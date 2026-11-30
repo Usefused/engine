@@ -1,0 +1,60 @@
+# Hostlier v2 bundle for Registry-provisioned Cloud Fused Engine (BYO PostgreSQL).
+# Pinned to the latest multi-arch ghcr.io/usefused/engine digest matching cloud-managed.hostlier.
+version: 2
+name: fused-engine-cloud-byo
+workload: service
+source:
+  image: ghcr.io/usefused/engine@sha256:d47be923e7e68045a112b8d5b107a31ef9acc02f915e603412d3699b788cd40c
+command:
+  - /app/fused-engine
+args:
+  - start
+  - --grpc-host=0.0.0.0
+primaryEndpoint: http
+endpoints:
+  http:
+    exposure: public
+    port: 8081
+    route: https://placeholder.run.usefused.com
+    protocol: http
+    streaming: true
+    websocket: true
+    httpVersions: [h1, h2]
+  grpc:
+    exposure: public
+    port: 50051
+    route: https://placeholder-exec.run.usefused.com
+    protocol: grpc
+    idleTimeoutSeconds: 600
+env:
+  FUSED_ENV: production
+  FUSED_ENGINE_ENVIRONMENT: production
+  FUSED_NATS_STORE_DIR: /app/data/nats
+  FUSED_DATABASE_MAX_CONNS: "2"
+  FUSED_DATABASE_MAX_CONN_IDLE_TIME: 2m
+  FUSED_UNIFIED_APP_WORKER_REQUIRED: "false"
+secrets:
+  FUSED_LICENSE_KEY: secret://placeholder-license
+  FUSED_ENCRYPTION_KEY: secret://placeholder-encryption-key
+  FUSED_DATABASE_URL: secret://placeholder-database-url
+configs:
+  engine-config:
+    mount: /app/engine.yaml
+    content: |
+      engine:
+        execution_retention_days: 30
+        execution_cleanup_batch: 1000
+        unified_apps:
+          max_concurrency: 1
+          queue_capacity: 32
+          queue_timeout_seconds: 5
+volumes:
+  runtime-data:
+    mount: /app/data
+    size: 256Mi
+resources:
+  cpu: "1"
+  memory: 1Gi
+health:
+  path: /health
+  timeoutSeconds: 120

@@ -83,6 +83,34 @@ env:
 
 ## Optional: Unified App Workers & Minion Integration
 
-- **Confined Unified App workers**: Hostlier Docker deployments support `security.seccompConfig` pointing to a managed config file containing the release's `seccomp.json` (see [deploy/unified-app-workers/README.md](../unified-app-workers/README.md)), together with `command: [/usr/bin/tini, --, /app/fused-engine]`, `args: [start]`, and `env.FUSED_UNIFIED_APP_WORKER_REQUIRED: "true"`.
+- **Unified App sandbox**: Unified Apps run in Engine's embedded QuickJS WebAssembly sandbox under standard `RuntimeDefault` seccomp—no custom `seccompConfig` or AppArmor profile is needed. Set `env.FUSED_UNIFIED_APP_WORKER_REQUIRED: "true"` to gate `/health` on sandbox readiness.
 - **Connect Hostlier Minion apps**: Once Engine is live, bind your Hostlier controller to it with `hostlier fused connect fused --engine-url https://engine.apps.example.com --server production`.
 - **Pin a release tag**: Replace `ghcr.io/usefused/engine:latest` with a specific release tag (for example `ghcr.io/usefused/engine:v0.64.0`) or immutable digest before deploying to production.
+
+## Registry-Provisioned Cloud Fused (k3s / Docker)
+
+Registry can provision per-tenant Cloud Fused Engines directly against a Hostlier controller via Hostlier's Go Cloud SDK (`cloud-go`) using the reference bundles in this directory:
+
+- [cloud-managed.hostlier](cloud-managed.hostlier): Cloud Fused Engine with managed PostgreSQL (either `dependencies.database` or a `workflow` step `id: database` with `package: postgres` and `config.mode: new-database`).
+- [cloud-byo.hostlier](cloud-byo.hostlier): Cloud Fused Engine with BYO PostgreSQL (optional; binds customer-validated `FUSED_DATABASE_URL` as an instance-owned Hostlier secret).
+- [threadify-cloud-managed.hostlier](threadify-cloud-managed.hostlier): hosted Threadify with loopback Valkey sidecar and managed PostgreSQL.
+- [threadify-cloud-byo.hostlier](threadify-cloud-byo.hostlier): hosted Threadify with BYO PostgreSQL (`POSTGRES_URL` instance-owned secret).
+
+Configure Registry with:
+
+```bash
+HOSTLIER_ENGINE_BUNDLE=/etc/hostlier/cloud-managed.hostlier
+HOSTLIER_ENGINE_BYO_BUNDLE=/etc/hostlier/cloud-byo.hostlier # optional
+HOSTLIER_CREDENTIAL_FILE=/run/secrets/hostlier-sdk.json
+HOSTLIER_STATE_DIR=/app/data/hostlier-state
+HOSTLIER_ENGINE_BASE_DOMAIN=run.usefused.com
+HOSTLIER_ENGINE_REGISTRY_ENDPOINT=https://registry.usefused.com/graphql
+
+# Optional: provision hosted Threadify through Hostlier too (shares HOSTLIER_CREDENTIAL_FILE by default)
+HOSTLIER_THREADIFY_BUNDLE=/etc/hostlier/threadify-cloud-managed.hostlier
+HOSTLIER_THREADIFY_BYO_BUNDLE=/etc/hostlier/threadify-cloud-byo.hostlier # optional
+HOSTLIER_THREADIFY_BASE_DOMAIN=run.threadify.dev
+# HOSTLIER_THREADIFY_CREDENTIAL_FILE=/run/secrets/hostlier-threadify-sdk.json # optional separate controller
+```
+
+For hardened Unified App deployments on k3s, add a `security` block (`runAsUser: 100`, `runAsGroup: 101`, `readOnlyRootFilesystem: true`, `noNewPrivileges: true`, `noSwap: true`, `dropCapabilities: [ALL]`, `pidsLimit`, and a bounded `/tmp` `tmpfs` mount) and set `FUSED_UNIFIED_APP_WORKER_REQUIRED: "true"`. No custom seccomp or AppArmor profile is required because Unified Apps run inside Engine's embedded QuickJS WebAssembly sandbox. Hostlier automatically applies `fsGroup: 101` (`OnRootMismatch`) for uniform non-root persistent volume Pods on k3s.
