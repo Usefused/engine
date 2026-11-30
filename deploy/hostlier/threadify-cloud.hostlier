@@ -24,7 +24,6 @@ env:
   THREADIFY_AI_GATEWAY_AUTH: threadify_license
   THREADIFY_AI_GATEWAY_URL: https://registry.usefused.com/api/ai/v1
   THREADIFY_AI_GATEWAY_MODEL: threadify-agent
-  THREADIFY_CLASSIFIER_CLOUD: "true"
   THREADIFY_CLASSIFIER_AUTH: threadify_license
   THREADIFY_CLASSIFIER_URL: https://registry.usefused.com/api/ai/v1
   THREADIFY_CLASSIFIER_MODEL: threadify-classifier
