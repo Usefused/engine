@@ -89,10 +89,10 @@ env:
 
 ## Registry-Provisioned Cloud Fused (k3s / Docker)
 
-Registry can provision per-tenant Cloud Fused Engines and hosted Threadify directly against a Hostlier controller via Hostlier's Go Cloud SDK (`cloud-go`) using one canonical bundle per product:
+Registry can provision per-tenant Cloud Fused Engines and hosted Threadify directly against a Hostlier controller via Hostlier's Go Cloud SDK (`cloud-go`) using one canonical managed-PostgreSQL bundle per product (BYO database provisioning is currently disabled):
 
-- [cloud.hostlier](cloud.hostlier): Cloud Fused Engine (managed PostgreSQL by default; Registry automatically derives the BYO PostgreSQL variant by stripping `dependencies.database` / `bindings.FUSED_DATABASE_URL` and binding `FUSED_DATABASE_URL` to a per-instance secret).
-- [threadify-cloud.hostlier](threadify-cloud.hostlier): hosted Threadify (managed PostgreSQL by default; Registry automatically derives the BYO PostgreSQL variant by stripping the postgres workflow step and binding `POSTGRES_URL` to a per-instance secret).
+- [cloud.hostlier](cloud.hostlier): Cloud Fused Engine with managed PostgreSQL.
+- [threadify-cloud.hostlier](threadify-cloud.hostlier): hosted Threadify with managed PostgreSQL and starter/scale tier sizing.
 
 Configure Registry with:
 

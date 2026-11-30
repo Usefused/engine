@@ -1,5 +1,5 @@
-# Hostlier v2 bundle for Registry-provisioned Cloud Fused Engine (managed & BYO PostgreSQL).
-# Registry automatically derives the BYO-database variant from this single manifest at startup.
+# Hostlier v2 bundle for Registry-provisioned Cloud Fused Engine (managed PostgreSQL).
+# Pinned to the latest multi-arch ghcr.io/usefused/engine digest.
 version: 2
 name: fused-engine-cloud
 workload: service
