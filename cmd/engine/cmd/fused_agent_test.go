@@ -87,20 +87,26 @@ func TestAgentDefaultsToRegistry(t *testing.T) {
 	} // Custom mode selects exactly its own credential.
 }
 
-// TestAgentRegistryGatewayPaths covers production defaults and installations mounted beneath a path prefix.
+// TestAgentRegistryGatewayPaths covers Cloud Registry (/api/ai/v1) and Enterprise Local Registry (/agent/v1) targets.
 func TestAgentRegistryGatewayPaths(t *testing.T) {
-	for _, test := range []struct{ endpoint, gateway string }{
-		{"https://registry.usefused.com/graphql", "https://registry.usefused.com/agent/v1"},
-		{"https://registry.example/graphql/", "https://registry.example/agent/v1"},
-		{"https://registry.example", "https://registry.example/agent/v1"},
-		{"https://registry.example/", "https://registry.example/agent/v1"},
-		{"https://registry.example/api/graphql/", "https://registry.example/api/agent/v1"},
-		{"https://registry.example/api/", "https://registry.example/api/agent/v1"},
-		{"http://127.0.0.1:9000/graphql", "http://127.0.0.1:9000/agent/v1"},
+	for _, test := range []struct {
+		name    string
+		engine  config.EngineConfig
+		gateway string
+	}{
+		{"cloud default", config.EngineConfig{LicenseKey: "test-license"}, "https://registry.usefused.com/api/ai/v1"},
+		{"cloud legacy graphql", config.EngineConfig{RegistryEndpoint: "https://registry.usefused.com/graphql", LicenseKey: "test-license"}, "https://registry.usefused.com/api/ai/v1"},
+		{"cloud custom override", config.EngineConfig{CloudRegistryEndpoint: "https://staging-registry.example/graphql", LicenseKey: "test-license"}, "https://staging-registry.example/api/ai/v1"},
+		{"local graphql slash", config.EngineConfig{RegistryEndpoint: "https://registry.example/graphql/", LicenseKey: "test-license"}, "https://registry.example/agent/v1"},
+		{"local bare", config.EngineConfig{RegistryEndpoint: "https://registry.example", LicenseKey: "test-license"}, "https://registry.example/agent/v1"},
+		{"local trailing slash", config.EngineConfig{RegistryEndpoint: "https://registry.example/", LicenseKey: "test-license"}, "https://registry.example/agent/v1"},
+		{"local prefix graphql", config.EngineConfig{RegistryEndpoint: "https://registry.example/api/graphql/", LicenseKey: "test-license"}, "https://registry.example/api/agent/v1"},
+		{"local prefix slash", config.EngineConfig{RegistryEndpoint: "https://registry.example/api/", LicenseKey: "test-license"}, "https://registry.example/api/agent/v1"},
+		{"local loopback", config.EngineConfig{RegistryEndpoint: "http://127.0.0.1:9000/graphql", LicenseKey: "test-license"}, "http://127.0.0.1:9000/agent/v1"},
 	} {
-		// Each endpoint shape must preserve its origin and deployment prefix.
-		t.Run(test.endpoint, func(t *testing.T) {
-			options, err := fusedAgentOptions(config.EngineConfig{RegistryEndpoint: test.endpoint, LicenseKey: "test-license"}, "identity")
+		// Each endpoint shape must preserve its origin, deployment prefix, and Cloud vs Local route path.
+		t.Run(test.name, func(t *testing.T) {
+			options, err := fusedAgentOptions(test.engine, "identity")
 			// Incorrect normalization sends completions to an unregistered Registry route.
 			if err != nil || options.GatewayURL != test.gateway {
 				t.Fatalf("gateway = %q, want %q; error: %v", options.GatewayURL, test.gateway, err)

@@ -18,12 +18,16 @@ health:
 env:
   THREADIFY_PUBLIC_URL: https://threadify-template.example.invalid
   THREADIFY_BROWSER_ORIGIN: https://threadify-template.example.invalid
-  # Cloud-hosted instances point the bundled agent at Registry's consolidated AI model gateway.
+  # Cloud-hosted instances point both the bundled agent and systemone classifier at Registry's consolidated AI gateway.
   # Admins can still switch to a custom BYOM gateway (with optional mTLS) in Settings -> AI.
   THREADIFY_WITH_AGENT: "true"
   THREADIFY_AI_GATEWAY_AUTH: threadify_license
   THREADIFY_AI_GATEWAY_URL: https://registry.usefused.com/api/ai/v1
   THREADIFY_AI_GATEWAY_MODEL: threadify-agent
+  THREADIFY_CLASSIFIER_CLOUD: "true"
+  THREADIFY_CLASSIFIER_AUTH: threadify_license
+  THREADIFY_CLASSIFIER_URL: https://registry.usefused.com/api/ai/v1
+  THREADIFY_CLASSIFIER_MODEL: threadify-classifier
   # Lowest hosted tier (starter) NATS JetStream & Postgres pool bounds.
   # provision.mjs overrides these for the scale tier (512 MiB NATS / 5 GiB Postgres).
   NATS_MAX_MEMORY_BYTES: "16777216"
