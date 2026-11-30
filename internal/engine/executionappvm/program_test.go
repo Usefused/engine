@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dop251/goja"
 )
 
 const isolatedProgramBundle = `
@@ -25,9 +27,21 @@ globalThis.FusedUnifiedApp = {
   }
 };`
 
+// loadTestCapabilityProgram compiles and inspects a bundle to mirror cached resident loading.
+func loadTestCapabilityProgram(bundle []byte) (*goja.Program, error) {
+	program, err := compileCapabilityBundle(bundle)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := inspectCapabilityProgram(context.Background(), program); err != nil {
+		return nil, err
+	}
+	return program, nil
+}
+
 // TestCachedProgramKeepsRuntimeStateIsolated shares bytecode across sequential and concurrent callers.
 func TestCachedProgramKeepsRuntimeStateIsolated(t *testing.T) {
-	program, err := loadCapabilityProgram(Frame{Bundle: []byte(isolatedProgramBundle)})
+	program, err := loadTestCapabilityProgram([]byte(isolatedProgramBundle))
 	// Inspection and execution must use the same immutable program without retaining inspection globals.
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +113,7 @@ func TestCachedProgramRetainsMappedDiagnostics(t *testing.T) {
 // TestLoadCapabilityProgramRejectsInvalidSource prevents a failed compile from entering the resident cache.
 func TestLoadCapabilityProgramRejectsInvalidSource(t *testing.T) {
 	for _, source := range []string{"", "const =", "globalThis.FusedUnifiedApp = {}", strings.Repeat(" ", MaxBundleBytes+1)} {
-		_, err := loadCapabilityProgram(Frame{Bundle: []byte(source)})
+		_, err := loadTestCapabilityProgram([]byte(source))
 		// Invalid size, syntax and declarations must all fail before the loaded acknowledgment.
 		if err == nil {
 			t.Fatalf("accepted invalid bundle of %d bytes", len(source))

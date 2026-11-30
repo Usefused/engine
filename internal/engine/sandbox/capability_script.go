@@ -36,11 +36,11 @@ func RunCapabilityScriptWithDeterminism(ctx context.Context, bundle []byte, inpu
 	if host == nil || len(bundle) == 0 || len(bundle) > maxCapabilityBundleBytes || len(input) > maxCapabilityInputBytes || !json.Valid(input) {
 		return nil, errors.New("capability invocation is invalid")
 	}
-	// Replay cannot silently use wall time or Goja's default random source.
+	// Replay cannot silently use wall time or an unseeded random source.
 	if !control.Valid() {
 		return nil, errors.New("capability deterministic controls are invalid")
 	}
-	return runCapabilityProcess(ctx, capabilityProcessFrame{Kind: "run", Bundle: bundle, Input: input, Determinism: control}, host)
+	return runCapabilityOneShot(ctx, bundle, input, host, control)
 }
 
 // runCapabilityScriptInProcess exposes the dependency-light interpreter only to package tests.

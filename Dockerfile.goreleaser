@@ -25,9 +25,6 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 # the in-container command name.
 ARG ENGINE_BINARY=fused-engine
 COPY ${ENGINE_BINARY} /app/fused-engine
-# GoReleaser places the Linux worker beside either Engine variant in each
-# Docker build context, preserving one worker path for both runtime images.
-COPY fused-execution-worker /app/fused-execution-worker
 COPY --from=execution-compiler-builder /app/runtime/execution /app/runtime/execution
 COPY engine.yaml /app/engine.yaml
 COPY entrypoint.sh /app/entrypoint.sh

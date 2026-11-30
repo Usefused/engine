@@ -32,5 +32,5 @@ openssl rand -base64 32
 ## Optional: gRPC & Unified App Workers
 
 - **gRPC (`50051`)**: To allow generated SDKs to connect over gRPC, expose port `50051` through Coolify's TCP proxy or a TLS-terminating load balancer and set `FUSED_ENGINE_PUBLIC_GRPC_URL`.
-- **Unified App Linux isolation**: If you run Unified Apps on a Linux Docker host, extract `seccomp.json` from the image as described in [deploy/unified-app-workers/README.md](../unified-app-workers/README.md), attach `security_opt: ["seccomp=/path/to/seccomp.json"]`, and set `FUSED_UNIFIED_APP_WORKER_REQUIRED=true`.
+- **Unified Apps**: Unified Apps run in Engine's embedded QuickJS WebAssembly sandbox under Docker's default seccomp profile—no custom `seccomp.json` or AppArmor profile is needed. Set `FUSED_UNIFIED_APP_WORKER_REQUIRED=true` if you want `/health` to enforce sandbox readiness.
 - **Backups**: Always back up both the `fused-postgres-data` volume and your `FUSED_ENCRYPTION_KEY` together.

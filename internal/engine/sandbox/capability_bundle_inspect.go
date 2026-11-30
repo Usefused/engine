@@ -8,13 +8,13 @@ import (
 	"github.com/Usefused/engine/internal/engine/executionappvm"
 )
 
-// InspectCapabilityBundle evaluates declarations in an OS-confined worker.
+// InspectCapabilityBundle evaluates declarations inside the QuickJS WASM sandbox.
 func InspectCapabilityBundle(ctx context.Context, bundle []byte) (json.RawMessage, error) {
-	// Source size is bounded before the parent allocates a child protocol frame.
+	// Source size is bounded before allocating guest linear memory.
 	if len(bundle) == 0 || len(bundle) > maxCapabilityBundleBytes {
 		return nil, errors.New("capability bundle is invalid")
 	}
-	return runCapabilityProcess(ctx, capabilityProcessFrame{Kind: "inspect", Bundle: bundle}, nil)
+	return runCapabilityInspect(ctx, bundle)
 }
 
 // inspectCapabilityBundleInProcess exposes the same Goja inspector to package tests.

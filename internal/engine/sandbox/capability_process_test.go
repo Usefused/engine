@@ -1,9 +1,9 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Usefused/engine/internal/engine/executionappvm"
@@ -11,74 +11,55 @@ import (
 
 type operationFailureProcessHost struct{ capabilityScriptTestHost }
 
-// Fetch models the recorder's selected explanation without sending private provider data to the worker.
+// Fetch models the recorder's selected explanation without sending private provider data into the sandbox.
 func (*operationFailureProcessHost) Fetch(context.Context, json.RawMessage) (json.RawMessage, error) {
 	return nil, &executionappvm.OperationError{Message: "No such price: price_example"}
 }
 
-// TestCapabilityHostReplyPreservesOperationMessage checks the parent side of production IPC independently of isolation support.
-func TestCapabilityHostReplyPreservesOperationMessage(t *testing.T) {
-	var output bytes.Buffer
-	writer := &capabilityFrameWriter{encoder: json.NewEncoder(&output)}
-	request := capabilityProcessFrame{Kind: "call", RequestID: 5, ID: 1, Ordinal: 1, Method: "fetch", Payload: json.RawMessage(`{}`)}
-	serveCapabilityHostCall(context.Background(), writer, &operationFailureProcessHost{}, request, make(chan struct{}, 4))
-	var reply capabilityProcessFrame
-	// An error frame must remain decodable rather than breaking the worker connection.
-	if err := json.Unmarshal(output.Bytes(), &reply); err != nil {
-		t.Fatal(err)
-	}
-	// Only the selected message crosses the bridge; diagnostic payloads remain on the trusted side.
-	if reply.ErrorMessage != "No such price: price_example" || reply.Diagnostic != nil || reply.RequestID != 5 {
-		t.Fatalf("unexpected host reply: %#v", reply)
+// TestCapabilityWasmHostReplyPreservesOperationMessage verifies typed OperationError messages cross the WASM bridge as Error instances.
+func TestCapabilityWasmHostReplyPreservesOperationMessage(t *testing.T) {
+	const bundle = `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},async execute(){try{await __fusedHost.fetch(JSON.stringify({}));return {caught:""};}catch(e){return {caught:e instanceof Error ? e.message : String(e)};}}};`
+	control := CapabilityDeterminism{StartedAtUnixMs: 1700000000123, RandomSeed: 42}
+	output, err := RunCapabilityScriptWithDeterminism(context.Background(), []byte(bundle), json.RawMessage(`{}`), &operationFailureProcessHost{}, control)
+	if err != nil || string(output) != `{"caught":"No such price: price_example"}` {
+		t.Fatalf("unexpected operation failure result: output=%s err=%v", output, err)
 	}
 }
 
-// TestCapabilityWorkerRejectsDuplicateHostCalls ensures a compromised child cannot repeat an effect or replay ordinal.
-func TestCapabilityWorkerRejectsDuplicateHostCalls(t *testing.T) {
-	ids := make(map[uint64]struct{})
-	ordinals := make(map[int]struct{})
-	first := capabilityProcessFrame{Kind: "call", ID: 1, Ordinal: 1}
-	if err := admitCapabilityWorkerCall(first, ids, ordinals); err != nil {
-		t.Fatal(err)
-	}
-	// Repeating either identifier would create a second provider effect for one authored call.
-	if admitCapabilityWorkerCall(first, ids, ordinals) == nil {
-		t.Fatal("duplicate call ID was admitted")
-	}
-	if admitCapabilityWorkerCall(capabilityProcessFrame{Kind: "call", ID: 2, Ordinal: 1}, ids, ordinals) == nil {
-		t.Fatal("duplicate call ordinal was admitted")
-	}
-}
-
-// TestCapabilityWorkerPreservesInterpreterOrdinal verifies parent host context uses authored call order.
-func TestCapabilityWorkerPreservesInterpreterOrdinal(t *testing.T) {
+// TestCapabilityWasmPreservesInterpreterOrdinal verifies parent host context observes monotonic authored call order.
+func TestCapabilityWasmPreservesInterpreterOrdinal(t *testing.T) {
+	const bundle = `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},async execute({input}){const first=JSON.parse(await __fusedHost.fetch(JSON.stringify({input:{value:input.name}})));await __fusedHost.dbSet(JSON.stringify({id:first.id}));const second=JSON.parse(await __fusedHost.fetch(JSON.stringify({input:{value:first.id}})));return {id:second.id};}};`
 	host := &capabilityScriptTestHost{}
-	request := capabilityProcessFrame{Kind: "call", ID: 7, Ordinal: 3, Method: "fetch", Payload: json.RawMessage(`{"input":{"value":"Jane"}}`)}
-	value, err := dispatchCapabilityHostCall(context.Background(), host, request)
-	if err != nil || string(value) != `{"id":"Jane"}` {
-		t.Fatalf("host response = %s, %v", value, err)
+	output, err := RunCapabilityScript(context.Background(), []byte(bundle), json.RawMessage(`{"name":"Jane"}`), host)
+	if err != nil || string(output) != `{"id":"Jane"}` || string(host.data) != `{"id":"Jane"}` {
+		t.Fatalf("wasm output=%s data=%s error=%v", output, host.data, err)
 	}
 	host.mu.Lock()
 	defer host.mu.Unlock()
-	if len(host.ordinals) != 1 || host.ordinals[0] != 3 {
+	// Ordinal 2 belongs to dbSet, so the second fetch receives ordinal 3.
+	if len(host.ordinals) != 2 || host.ordinals[0] != 1 || host.ordinals[1] != 3 {
 		t.Fatalf("host ordinals = %v", host.ordinals)
 	}
 }
 
-// TestCapabilityWorkerRejectsUnselectedEffect ensures IPC never invents a new host operation.
-func TestCapabilityWorkerRejectsUnselectedEffect(t *testing.T) {
-	request := capabilityProcessFrame{Kind: "call", ID: 1, Ordinal: 1, Method: "http", Payload: json.RawMessage(`{}`)}
-	_, err := dispatchCapabilityHostCall(context.Background(), &capabilityScriptTestHost{}, request)
-	if err == nil {
-		t.Fatal("unknown host operation was admitted")
+// TestInspectCapabilityBundleInWasm exercises a large authored bundle in the QuickJS WASM runtime.
+func TestInspectCapabilityBundleInWasm(t *testing.T) {
+	const declaration = `globalThis.FusedExecutionManifest={schemaVersion:1,inputSchema:{type:"object"},outputSchema:{type:"object"},searchable:[],selectedOperations:[]};globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>({})};`
+	bundle := []byte(declaration + strings.Repeat("/* bundled dependency padding */", 25000))
+	manifest, err := InspectCapabilityBundle(context.Background(), bundle)
+	if err != nil {
+		t.Fatalf("wasm bundle inspection: %v", err)
+	}
+	const want = `{"schemaVersion":1,"inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"searchable":[],"selectedOperations":[]}`
+	if string(manifest) != want {
+		t.Fatalf("wasm manifest = %s", manifest)
 	}
 }
 
-// TestCapabilityWorkerRoundTripsDeterminism verifies IPC preserves the parent clock and seed.
+// TestCapabilityWorkerRoundTripsDeterminism verifies the WASM sandbox preserves the parent clock and seed.
 func TestCapabilityWorkerRoundTripsDeterminism(t *testing.T) {
-	// Some test hosts cannot install production process isolation, so only the real worker path is exercised when available.
 	if !IsCapabilityWorkerAvailable(context.Background()) {
-		t.Skip("capability worker isolation is unavailable")
+		t.Fatal("QuickJS WASM worker must be available without OS-specific confinement")
 	}
 	const bundle = `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},async execute(){return {time:Date.now(),random:Math.random()}}};`
 	control := CapabilityDeterminism{StartedAtUnixMs: 1700000000123, RandomSeed: 42}

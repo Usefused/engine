@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/Usefused/engine/internal/shared/config"
-	"io"
-	"sync"
 	"testing"
 	"time"
 )
@@ -157,19 +155,36 @@ func TestCapabilityAdmissionTimeoutCancellation(t *testing.T) {
 // TestCapabilityAdmissionCancellationWaitsForWorker prevents disconnected callers from oversubscribing CPU.
 func TestCapabilityAdmissionCancellationWaitsForWorker(t *testing.T) {
 	gate := newCapabilityAdmission(1, 10, time.Second)
-	release, _ := gate.acquire(context.Background(), context.Background(), "family", 4)
-	ctx, cancel := context.WithCancel(context.Background())
-	invocation := &capabilityInvocation{ctx: ctx, result: make(chan capabilityInvocationResult, 1), releaseAdmission: release}
-	worker := &persistentCapabilityWorker{slots: make(chan struct{}, 1), closed: make(chan struct{}), pending: map[uint64]*capabilityInvocation{1: invocation}, writer: &capabilityFrameWriter{encoder: json.NewEncoder(io.Discard)}}
-	worker.slotCond = sync.NewCond(&worker.mu)
-	worker.slots <- struct{}{}
-	cancel()
-	_, err := worker.await(ctx, 1, invocation)
-	// The HTTP caller returns, but actual interpreter completion still owns the lease.
-	if !errors.Is(err, context.Canceled) || gate.active != 1 {
-		t.Fatalf("early release: %v, active=%d", err, gate.active)
+	release, err := gate.acquire(context.Background(), context.Background(), "family", 4)
+	if err != nil {
+		t.Fatal(err)
 	}
-	worker.finish(1, capabilityInvocationResult{})
+	worker, err := startPersistentCapabilityWorker(context.Background(), context.Background(), []byte(managerTestBundle), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	host := &managerBlockingHost{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	control, err := NewCapabilityDeterminism()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, runErr := worker.run(ctx, json.RawMessage(`{"name":"Ada"}`), host, control, 1, release)
+		done <- runErr
+	}()
+	<-host.entered
+	// Active execution holds global admission capacity until the WASM invocation actually stops.
+	if gate.active != 1 {
+		t.Fatalf("active=%d, want 1", gate.active)
+	}
+	cancel()
+	if runErr := <-done; !errors.Is(runErr, context.Canceled) {
+		t.Fatalf("canceled run = %v", runErr)
+	}
 	if gate.active != 0 {
 		t.Fatal("completion did not release global capacity")
 	}

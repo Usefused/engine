@@ -106,7 +106,8 @@ func (manager *CapabilityWorkerManager) Run(ctx context.Context, familyID, appID
 	defer manager.release(familyID, entry)
 	ctx, span := otel.Tracer("engine").Start(ctx, "engine.unified_app.worker.run", trace.WithAttributes(
 		attribute.String("app.family_id", familyID), attribute.String("app.id", appID),
-		attribute.Int("worker.pid", entry.worker.command.Process.Pid), attribute.Int("worker.concurrency_limit", limit),
+		attribute.String("worker.runtime", "quickjs-wasm"), attribute.Int64("worker.id", int64(entry.worker.id)),
+		attribute.Int("worker.concurrency_limit", limit),
 	))
 	defer span.End()
 	return entry.worker.run(ctx, input, host, control, limit, release)
@@ -320,7 +321,7 @@ func (manager *CapabilityWorkerManager) loadEntryLocked(ctx context.Context, fam
 	entry.worker, entry.loading = worker, false
 	manager.cond.Broadcast()
 	slog.InfoContext(ctx, "Unified App worker loaded", "app_family_id", familyID, "app_id", appID,
-		"worker_pid", worker.command.Process.Pid, "startup_ms", time.Since(start).Milliseconds())
+		"worker_runtime", "quickjs-wasm", "worker_id", worker.id, "startup_ms", time.Since(start).Milliseconds())
 	return entry, nil
 }
 

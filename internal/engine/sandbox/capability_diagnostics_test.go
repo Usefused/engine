@@ -1,24 +1,23 @@
 package sandbox
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
-	"github.com/Usefused/engine/internal/engine/executionappvm"
 	"strings"
 	"testing"
+
+	"github.com/Usefused/engine/internal/engine/executionappvm"
 )
 
-// TestCapabilityPrivateDiagnosticFrame verifies worker IPC preserves detail without exposing it through ordinary errors.
+// TestCapabilityPrivateDiagnosticFrame verifies the WASM runtime preserves private diagnostics without exposing them through ordinary errors.
 func TestCapabilityPrivateDiagnosticFrame(t *testing.T) {
-	raw, _ := json.Marshal(capabilityProcessFrame{Kind: "done", Error: "capability execution failed", Diagnostic: &executionappvm.DiagnosticError{Phase: "execute", Message: "private exception", Stack: "unified-app.ts:18:3"}})
-	frame, err := decodeCapabilityFrame(raw)
-	// Valid trusted-worker frames retain their separate private diagnostic field.
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = capabilityProcessOutput(frame)
+	sourceMap := base64.StdEncoding.EncodeToString([]byte(`{"version":3,"sources":["unified-app.ts"],"names":[],"mappings":"AAiBA;AAAA"}`))
+	bundle := `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{throw new Error("private exception")}};` + "\n//# sourceMappingURL=data:application/json;base64," + sourceMap
+	_, err := RunCapabilityScript(context.Background(), []byte(bundle), json.RawMessage(`{}`), &capabilityScriptTestHost{})
 	detail := executionappvm.PrivateDiagnostic(err)
 	// Error() can pass through logs and caller adapters without revealing private frames or messages.
-	if detail == nil || detail.Message != "private exception" || detail.Stack != "unified-app.ts:18:3" || strings.Contains(err.Error(), "private") {
+	if detail == nil || !strings.Contains(detail.Message, "private exception") || !strings.Contains(detail.Stack, "unified-app.ts:18") || strings.Contains(err.Error(), "private") {
 		t.Fatalf("lost or disclosed worker diagnostic: %#v %v", detail, err)
 	}
 }

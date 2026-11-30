@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1
+FROM debian:bookworm-slim AS builder
+
+ARG TARGETARCH
+ARG WASI_SDK_VERSION=34
+ARG QUICKJS_NG_VERSION=v0.18.0
+
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates tar gzip binaryen && rm -rf /var/lib/apt/lists/*
+
+# Select the matching WASI SDK host architecture so builds run natively on amd64 and arm64.
+RUN case "${TARGETARCH}" in \
+      arm64) WASI_ARCH="arm64-linux" ;; \
+      amd64|"") WASI_ARCH="x86_64-linux" ;; \
+      *) echo "unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    curl -fsSL "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/wasi-sdk-${WASI_SDK_VERSION}.0-${WASI_ARCH}.tar.gz" \
+    | tar -xz -C /opt && \
+    mv "/opt/wasi-sdk-${WASI_SDK_VERSION}.0-${WASI_ARCH}" /opt/wasi-sdk
+
+WORKDIR /src
+RUN curl -fsSL "https://github.com/quickjs-ng/quickjs/archive/refs/tags/${QUICKJS_NG_VERSION}.tar.gz" \
+    | tar -xz --strip-components=1
+
+COPY shim.c /src/shim.c
+
+# Compile only core QuickJS (excluding quickjs-libc std/os) with O3+LTO and Binaryen wasm-opt as a capability-pure WASI reactor.
+RUN mkdir -p /out && /opt/wasi-sdk/bin/clang \
+    --target=wasm32-wasip1 \
+    -O3 \
+    -flto \
+    -DNDEBUG \
+    -D_GNU_SOURCE \
+    -DCONFIG_VERSION=\"${QUICKJS_NG_VERSION}\" \
+    -mexec-model=reactor \
+    -Wl,-z,stack-size=1048576 \
+    -Wl,--strip-all \
+    -I/src \
+    /src/quickjs.c \
+    /src/dtoa.c \
+    /src/libregexp.c \
+    /src/libunicode.c \
+    /src/shim.c \
+    -o /out/quickjs_worker.raw.wasm && \
+    wasm-opt -O3 --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
+    /out/quickjs_worker.raw.wasm -o /out/quickjs_worker.wasm
+
+FROM scratch AS export
+COPY --from=builder /out/quickjs_worker.wasm /quickjs_worker.wasm

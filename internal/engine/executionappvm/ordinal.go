@@ -13,3 +13,8 @@ func CallOrdinal(ctx context.Context) (int, bool) {
 	}
 	return ordinal, true
 }
+
+// WithCallOrdinal attaches the interpreter-assigned host call ordinal to a call context.
+func WithCallOrdinal(ctx context.Context, ordinal int) context.Context {
+	return context.WithValue(ctx, callOrdinalKey{}, ordinal)
+}

@@ -108,8 +108,6 @@ const app = authored;
 if (!app || !app.input || !app.output || !app.fetch || typeof app.execute !== "function") {
   throw new Error("Missing default Unified App export");
 }
-const inputSchema = toPublicSchema(app.input);
-const outputSchema = toPublicSchema(app.output);
 const searchable = app.fetch.searchable;
 const selectedOperations = ${selections};
 const recovery = app.recovery;
@@ -122,7 +120,14 @@ globalThis.FusedUnifiedApp = {
   // Restore Engine-owned progress on every attempt before entering authored code.
   execute: ({ input }) => executeWithSnapshot(app, input)
 };
-globalThis.FusedExecutionManifest = { schemaVersion: 1, inputSchema, outputSchema, searchable, selectedOperations, recovery, snapshot };
+// Build JSON Schemas lazily so runtime executions skip toPublicSchema while inspection still reads FusedExecutionManifest.
+Object.defineProperty(globalThis, "FusedExecutionManifest", {
+  configurable: true,
+  enumerable: true,
+  get() {
+    return { schemaVersion: 1, inputSchema: toPublicSchema(app.input), outputSchema: toPublicSchema(app.output), searchable, selectedOperations, recovery, snapshot };
+  },
+});
 `;
   const result = await build({
     stdin: { contents: source, resolveDir: path.dirname(entryFile), sourcefile: "fused-execution-entry.ts", loader: "ts" },

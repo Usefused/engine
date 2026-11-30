@@ -11,7 +11,6 @@ services:
     cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
-      - seccomp=./seccomp.json
     # Aggregate deployment limits complement per-family limits; tune against measured workload, not app count alone.
     cpus: ${FUSED_ENGINE_CPUS:-2}
     mem_limit: ${FUSED_ENGINE_MEMORY:-2g}

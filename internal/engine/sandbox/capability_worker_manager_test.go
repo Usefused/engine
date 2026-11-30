@@ -215,7 +215,7 @@ func TestCapabilityWorkerManagerReplacesDeadChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := manager.entries["family"].worker
-	_ = old.command.Process.Kill()
+	old.stop()
 	select {
 	case <-old.closed:
 	case <-ctx.Done():

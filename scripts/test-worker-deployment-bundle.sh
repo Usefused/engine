@@ -19,15 +19,13 @@ trap cleanup EXIT
 # Extraction must work before Engine startup, without a license or database configuration.
 container_id="$(docker create "$image")"
 docker cp "$container_id:/app/deploy/unified-app-workers/." "$bundle_dir/"
-for file in seccomp.json LICENSE.moby compose.yaml README.md; do
+for file in compose.yaml README.md; do
   cmp "$repo_root/deploy/unified-app-workers/$file" "$bundle_dir/$file"
 done
 
-# Validate Docker's acceptance of the extracted profile and the image's Compose init/Node paths.
+# Validate the image runs under standard RuntimeDefault seccomp without any custom host profile.
 docker run --rm --network none --cap-drop ALL \
   --security-opt no-new-privileges:true \
-  --security-opt "seccomp=$bundle_dir/seccomp.json" \
-  --entrypoint /usr/bin/tini "$image" -- node -e \
-  "JSON.parse(require('node:fs').readFileSync('/app/deploy/unified-app-workers/seccomp.json', 'utf8'))"
+  --entrypoint /usr/bin/tini "$image" -- /app/fused-engine --help >/dev/null
 
 echo "Worker deployment bundle verified: $image"
