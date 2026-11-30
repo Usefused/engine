@@ -955,12 +955,8 @@ func persistHeartbeatEntitlement(ctx context.Context, entitlementStore runtimeEn
 	return nil
 }
 
+// engineHeartbeatInterval returns the Registry-issued heartbeat cadence without allowing local env overrides that could defer license checks indefinitely.
 func engineHeartbeatInterval(entitlement models.RuntimeEntitlement) time.Duration {
-	// Local env remains an operator break-glass override for unusual network
-	// conditions, but the Registry contract is the normal source of truth.
-	if os.Getenv("FUSED_ENGINE_HEARTBEAT_INTERVAL") != "" {
-		return engineDurationFromEnv("FUSED_ENGINE_HEARTBEAT_INTERVAL", time.Minute)
-	}
 	return time.Duration(entitlement.Normalized().HeartbeatIntervalSeconds) * time.Second
 }
 

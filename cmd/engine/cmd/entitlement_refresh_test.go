@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/Usefused/engine/internal/engine/entitlement"
 	"github.com/Usefused/engine/internal/shared/models"
@@ -68,5 +69,15 @@ func TestEngineExecutionRetentionDaysTracksPlanChanges(t *testing.T) {
 	}
 	if got := engineExecutionRetentionDays(models.RuntimeEntitlement{ExecutionRetentionDays: models.IntPtr(30)}, 14); got != 30 {
 		t.Fatalf("updated retention = %d, want 30", got)
+	}
+}
+
+// TestEngineHeartbeatIntervalIgnoresEnvOverride ensures local env vars cannot defer license heartbeats indefinitely.
+func TestEngineHeartbeatIntervalIgnoresEnvOverride(t *testing.T) {
+	t.Setenv("FUSED_ENGINE_HEARTBEAT_INTERVAL", "87600h")
+
+	// Engine must obey the Registry-issued interval rather than any operator-supplied env var.
+	if got := engineHeartbeatInterval(models.RuntimeEntitlement{HeartbeatIntervalSeconds: 60}); got != time.Minute {
+		t.Fatalf("engineHeartbeatInterval() = %v, want %v", got, time.Minute)
 	}
 }
