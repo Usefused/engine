@@ -89,26 +89,22 @@ env:
 
 ## Registry-Provisioned Cloud Fused (k3s / Docker)
 
-Registry can provision per-tenant Cloud Fused Engines directly against a Hostlier controller via Hostlier's Go Cloud SDK (`cloud-go`) using the reference bundles in this directory:
+Registry can provision per-tenant Cloud Fused Engines and hosted Threadify directly against a Hostlier controller via Hostlier's Go Cloud SDK (`cloud-go`) using one canonical bundle per product:
 
-- [cloud-managed.hostlier](cloud-managed.hostlier): Cloud Fused Engine with managed PostgreSQL (either `dependencies.database` or a `workflow` step `id: database` with `package: postgres` and `config.mode: new-database`).
-- [cloud-byo.hostlier](cloud-byo.hostlier): Cloud Fused Engine with BYO PostgreSQL (optional; binds customer-validated `FUSED_DATABASE_URL` as an instance-owned Hostlier secret).
-- [threadify-cloud-managed.hostlier](threadify-cloud-managed.hostlier): hosted Threadify with loopback Valkey sidecar and managed PostgreSQL.
-- [threadify-cloud-byo.hostlier](threadify-cloud-byo.hostlier): hosted Threadify with BYO PostgreSQL (`POSTGRES_URL` instance-owned secret).
+- [cloud.hostlier](cloud.hostlier): Cloud Fused Engine (managed PostgreSQL by default; Registry automatically derives the BYO PostgreSQL variant by stripping `dependencies.database` / `bindings.FUSED_DATABASE_URL` and binding `FUSED_DATABASE_URL` to a per-instance secret).
+- [threadify-cloud.hostlier](threadify-cloud.hostlier): hosted Threadify (managed PostgreSQL by default; Registry automatically derives the BYO PostgreSQL variant by stripping the postgres workflow step and binding `POSTGRES_URL` to a per-instance secret).
 
 Configure Registry with:
 
 ```bash
-HOSTLIER_ENGINE_BUNDLE=/etc/hostlier/cloud-managed.hostlier
-HOSTLIER_ENGINE_BYO_BUNDLE=/etc/hostlier/cloud-byo.hostlier # optional
+HOSTLIER_ENGINE_BUNDLE=/etc/hostlier/cloud.hostlier
 HOSTLIER_CREDENTIAL_FILE=/run/secrets/hostlier-sdk.json
 HOSTLIER_STATE_DIR=/app/data/hostlier-state
 HOSTLIER_ENGINE_BASE_DOMAIN=run.usefused.com
 HOSTLIER_ENGINE_REGISTRY_ENDPOINT=https://registry.usefused.com/graphql
 
 # Optional: provision hosted Threadify through Hostlier too (shares HOSTLIER_CREDENTIAL_FILE by default)
-HOSTLIER_THREADIFY_BUNDLE=/etc/hostlier/threadify-cloud-managed.hostlier
-HOSTLIER_THREADIFY_BYO_BUNDLE=/etc/hostlier/threadify-cloud-byo.hostlier # optional
+HOSTLIER_THREADIFY_BUNDLE=/etc/hostlier/threadify-cloud.hostlier
 HOSTLIER_THREADIFY_BASE_DOMAIN=run.threadify.dev
 # HOSTLIER_THREADIFY_CREDENTIAL_FILE=/run/secrets/hostlier-threadify-sdk.json # optional separate controller
 ```

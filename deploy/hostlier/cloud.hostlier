@@ -1,7 +1,7 @@
-# Hostlier v2 bundle for Registry-provisioned Cloud Fused Engine (BYO PostgreSQL).
-# Pinned to the latest multi-arch ghcr.io/usefused/engine digest matching cloud-managed.hostlier.
+# Hostlier v2 bundle for Registry-provisioned Cloud Fused Engine (managed & BYO PostgreSQL).
+# Registry automatically derives the BYO-database variant from this single manifest at startup.
 version: 2
-name: fused-engine-cloud-byo
+name: fused-engine-cloud
 workload: service
 source:
   image: ghcr.io/usefused/engine@sha256:d47be923e7e68045a112b8d5b107a31ef9acc02f915e603412d3699b788cd40c
@@ -36,7 +36,6 @@ env:
 secrets:
   FUSED_LICENSE_KEY: secret://placeholder-license
   FUSED_ENCRYPTION_KEY: secret://placeholder-encryption-key
-  FUSED_DATABASE_URL: secret://placeholder-database-url
 configs:
   engine-config:
     mount: /app/engine.yaml
@@ -58,3 +57,10 @@ resources:
 health:
   path: /health
   timeoutSeconds: 120
+dependencies:
+  database:
+    type: postgres
+    source: provision
+    storage: 2Gi
+bindings:
+  FUSED_DATABASE_URL: database.url
