@@ -369,10 +369,18 @@ func validateBodySource(source ValueSource) error {
 	return nil
 }
 
+// WebhookSecretPlaceholder binds a service-level signature recipe to whichever bucket secret each webhook registration supplies.
+const WebhookSecretPlaceholder = "${webhook.secret}"
+
+// validateSecretRef prevents recipes from embedding literal verification secrets while allowing per-registration binding.
 func validateSecretRef(value string) error {
+	// Per-registration secret placeholder lets multiple webhook URLs on one service verify with distinct bucket secrets.
+	if value == WebhookSecretPlaceholder {
+		return nil
+	}
 	parsed, err := secretref.Parse(value)
 	if err != nil || parsed.Kind != secretref.KindSecret {
-		return errors.New("secret_ref must be a bucket secret reference")
+		return errors.New("secret_ref must be a bucket secret reference or ${webhook.secret}")
 	}
 	return nil
 }

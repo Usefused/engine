@@ -437,12 +437,18 @@ func validateSignaturePolicy(ctx context.Context, span trace.Span, w http.Respon
 	result := webhookverify.VerifyPolicy(ctx, config.SignaturePolicy, webhookverify.PolicyInput{
 		Request: r, RawBody: rawBody, CallbackURL: config.CallbackURL,
 		Resolve: func(resolveCtx context.Context, ref string) (string, error) {
-			// The reviewed recipe may select the key but never a different bucket
-			// binding than the immutable registration resolved at apply time.
-			if ref != config.SecretRef {
+			resolvedRef := ref
+			// Resolve per-registration placeholder against the registration's own immutable bucket secret binding.
+			if ref == signaturepolicy.WebhookSecretPlaceholder {
+				resolvedRef = config.SecretRef
+			} else if ref != config.SecretRef {
+				// Pinned recipes may never read a different bucket binding than the immutable registration resolved at apply time.
 				return "", errors.New("signature secret reference does not match registration")
 			}
-			return globalSecretResolver.GetWebhookSecret(resolveCtx, uuid.MustParse(config.AccountID), config.SecretBucketID, ref)
+			if resolvedRef == "" {
+				return "", errors.New("webhook registration has no signing secret")
+			}
+			return globalSecretResolver.GetWebhookSecret(resolveCtx, uuid.MustParse(config.AccountID), config.SecretBucketID, resolvedRef)
 		},
 	})
 	observability.WebhookVerify.Add(ctx, 1)

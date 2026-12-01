@@ -400,8 +400,14 @@ func validateSignaturePolicyBinding(policy *signaturepolicy.Config, secretRef, c
 		return nil
 	}
 	for _, rule := range policy.Rules {
-		// Signature rules referencing a secret must stay bound to the registration's immutable secret reference.
-		if ref := verificationSecretRef(rule.Verification); ref != "" && ref != secretRef {
+		ref := verificationSecretRef(rule.Verification)
+		// Per-registration placeholder requires each webhook registration to supply its own bucket secret reference.
+		if ref == signaturepolicy.WebhookSecretPlaceholder {
+			if strings.TrimSpace(secretRef) == "" {
+				return workspaceConfigHTTPError{status: http.StatusBadRequest, message: "webhook signature policy requires a registration secret"}
+			}
+		} else if ref != "" && ref != secretRef {
+			// Pinned bucket secret rules stay bound to the exact declared bucket secret reference.
 			return workspaceConfigHTTPError{status: http.StatusBadRequest, message: "webhook signature policy secret_ref must match the registration secret"}
 		}
 		// Exact-callback-URL recipes require either Engine's configured public URL or an explicit callback_base_url override.
