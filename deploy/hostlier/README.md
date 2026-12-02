@@ -98,9 +98,9 @@ Configure Registry with:
 
 ```bash
 HOSTLIER_ENGINE_BUNDLE=/etc/hostlier/cloud.hostlier
-HOSTLIER_CREDENTIAL_FILE=/run/secrets/hostlier-sdk.json
+HOSTLIER_CREDENTIAL_FILE=/run/secrets/hostlier-sdk.json # or HOSTLIER_CREDENTIAL_JSON via Hostlier secrets
 HOSTLIER_STATE_DIR=/app/data/hostlier-state
-HOSTLIER_ENGINE_BASE_DOMAIN=run.usefused.com
+HOSTLIER_ENGINE_BASE_DOMAIN=fused.run
 HOSTLIER_ENGINE_REGISTRY_ENDPOINT=https://registry.usefused.com/graphql
 
 # Optional: provision hosted Threadify through Hostlier too (shares HOSTLIER_CREDENTIAL_FILE by default)

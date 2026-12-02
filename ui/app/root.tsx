@@ -32,7 +32,7 @@ export async function clientLoader() {
     ENV: {
       BACKEND_URL: runtimeEnv.BACKEND_URL ?? "", // Relative when embedded in the Go backend
 			API_KEY: "",
-      WEBHOOK_BASE_URL: "https://run.usefused.com",
+      WEBHOOK_BASE_URL: "https://fused.run",
       SUPPORT_EMAIL: "hello@usefused.com",
       GA_MEASUREMENT_ID: "G-2LM4S365BM",
     },

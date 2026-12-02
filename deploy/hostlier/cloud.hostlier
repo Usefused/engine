@@ -15,7 +15,7 @@ endpoints:
   http:
     exposure: public
     port: 8081
-    route: https://placeholder.run.usefused.com
+    route: https://placeholder.fused.run
     protocol: http
     streaming: true
     websocket: true
@@ -23,7 +23,7 @@ endpoints:
   grpc:
     exposure: public
     port: 50051
-    route: https://placeholder-exec.run.usefused.com
+    route: https://placeholder-exec.fused.run
     protocol: grpc
     idleTimeoutSeconds: 600
 env:
