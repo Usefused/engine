@@ -1,8 +1,8 @@
 import { FieldLabel } from "~/components/forms/FieldLabel";
 import { Select } from "../components/forms/Select.ts";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent } from "react";
 import { Link, type MetaFunction } from "@remix-run/react";
-import { KeyRound, Plus, Ban, X } from "lucide-react";
+import { KeyRound, Plus, Ban, X, Search, ChevronLeft, ChevronRight } from "lucide-react";
 import { useToast } from "~/components/Toast";
 import { WorkspacePermissionGate, useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
 import { hasWorkspacePermission } from "~/lib/current-actor-access";
@@ -351,14 +351,48 @@ function CreatedSecretNotice({ secret, onClear }: { secret: string | null; onCle
   );
 }
 
-/** Presents readable client rows and a settled empty state without changing registration permissions. */
+const OAUTH_CLIENT_PAGE_SIZE = 10;
+
+/** Searches all registered clients before paging, while retaining each row's existing management permissions. */
 function OAuthClientsList(props: { clients: OAuthClient[]; loading: boolean; canManage: boolean; saving: boolean; onRevoke: (client: OAuthClient) => void }) {
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState(1);
+  // Match against the full collection so results on later pages remain discoverable.
+  const filtered = useMemo(() => filterOAuthClients(props.clients, query), [props.clients, query]);
+  const pageCount = Math.max(1, Math.ceil(filtered.length / OAUTH_CLIENT_PAGE_SIZE));
+  const currentPage = Math.min(page, pageCount);
+  const visibleClients = filtered.slice((currentPage - 1) * OAUTH_CLIENT_PAGE_SIZE, currentPage * OAUTH_CLIENT_PAGE_SIZE);
+
+  // Revocation or a refreshed collection can shorten the results; keep navigation on a valid page.
+  useEffect(() => setPage(currentPage), [currentPage]);
+
+  /** New search terms start at the first match instead of inheriting the previous result page. */
+  function handleSearch(event: ChangeEvent<HTMLInputElement>) {
+    setQuery(event.target.value);
+    setPage(1);
+  }
+
+  /** Clearing the filter restores the first page of the complete collection. */
+  function clearSearch() {
+    setQuery("");
+    setPage(1);
+  }
+
   return (
-    <section className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
-      <div className="px-4 py-3 border-b border-slate-200">
-        <h2 className="font-semibold text-slate-900">Registered clients</h2>
+    <section aria-labelledby="registered-clients-heading" className="bg-white border border-slate-200 rounded-xl shadow-sm overflow-hidden">
+      <div className="space-y-3 px-4 py-3 border-b border-slate-200">
+        <h2 id="registered-clients-heading" className="font-semibold text-slate-900">Registered clients</h2>
+        <div className="flex min-w-0 items-center gap-2">
+          <label className="relative min-w-0 flex-1">
+            <span className="sr-only">Search registered clients</span>
+            <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input type="search" value={query} onChange={handleSearch} disabled={props.loading} placeholder="Search by name, client ID, type, status, or scope" className="min-h-11 w-full min-w-0 rounded-lg border border-slate-300 py-2 pl-9 pr-3 text-base focus:border-slate-500 focus:outline-none focus:ring-1 focus:ring-slate-500 disabled:opacity-50 sm:text-sm" />
+          </label>
+          {/* Keep clearing available whenever the input contains text, including whitespace-only searches. */}
+          {query && <button type="button" onClick={clearSearch} className="min-h-11 shrink-0 rounded-lg border border-slate-300 px-3 text-sm text-slate-700 hover:bg-slate-50">Clear</button>}
+        </div>
       </div>
-      <div className="divide-y divide-slate-100">
+      <div aria-busy={props.loading} className="divide-y divide-slate-100">
         {props.loading && <p className="p-4 text-sm text-slate-500">Loading OAuth clients…</p>}
         {/* Wait for the list before offering guidance, and only suggest registration to managers. */}
         {!props.loading && props.clients.length === 0 && <div className="flex flex-col items-center px-5 py-8 text-center">
@@ -366,11 +400,46 @@ function OAuthClientsList(props: { clients: OAuthClient[]; loading: boolean; can
           <p className="text-sm font-semibold text-slate-900">No clients registered yet</p>
           <p className="mt-2 max-w-sm text-sm leading-6 text-slate-500">{props.canManage ? "Register a client above to let an app request access to this workspace." : "Registered OAuth clients will appear here."}</p>
         </div>}
-        {props.clients.map((client) => (
+        {/* A filtered empty result needs different guidance from a workspace with no registrations. */}
+        {!props.loading && props.clients.length > 0 && filtered.length === 0 && <p role="status" className="p-4 text-sm text-slate-500">No clients match your search. Try another name, client ID, type, status, or scope.</p>}
+        {/* Render only the selected page while preserving the server's newest-first ordering. */}
+        {visibleClients.map((client) => (
           <OAuthClientRow key={client.id} client={client} canManage={props.canManage} saving={props.saving} onRevoke={props.onRevoke} />
         ))}
       </div>
+      {/* Initial loading must not announce an empty page as a settled result. */}
+      {!props.loading && <OAuthClientsPagination total={filtered.length} page={currentPage} pageCount={pageCount} onPageChange={setPage} />}
     </section>
+  );
+}
+
+/** Matches visible client metadata without changing case-sensitive identifiers or registration data. */
+function filterOAuthClients(clients: OAuthClient[], query: string): OAuthClient[] {
+  const needle = query.trim().toLowerCase();
+  // An empty needle naturally includes every client without changing the server's order.
+  return clients.filter((client) => {
+    // Use the same lifecycle labels as the rows so status searches stay consistent with the displayed state.
+    const status = client.revoked_at ? "Revoked" : "Active";
+    return [client.name, client.client_id, client.client_type, status, ...client.allowed_scopes].join("\n").toLowerCase().includes(needle);
+  });
+}
+
+/** Shows the result range and bounded previous/next controls without stretching narrow screens. */
+function OAuthClientsPagination({ total, page, pageCount, onPageChange }: { total: number; page: number; pageCount: number; onPageChange: (page: number) => void }) {
+  // Empty results already have guidance in the list body and cannot be paged.
+  if (total === 0) return null;
+  const start = (page - 1) * OAUTH_CLIENT_PAGE_SIZE + 1;
+  const end = Math.min(total, page * OAUTH_CLIENT_PAGE_SIZE);
+  return (
+    <nav aria-label="Registered client pages" className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-4 py-3 text-xs text-slate-500">
+      <p role="status">Showing {start}–{end} of {total} clients</p>
+      <div className="flex items-center gap-2">
+        {/* Clamp navigation as well as disabling boundary controls to keep every selected page valid. */}
+        <button type="button" aria-label="Previous client page" onClick={() => onPageChange(Math.max(1, page - 1))} disabled={page === 1} className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-40"><ChevronLeft aria-hidden="true" className="h-4 w-4" /></button>
+        <span>Page {page} of {pageCount}</span>
+        <button type="button" aria-label="Next client page" onClick={() => onPageChange(Math.min(pageCount, page + 1))} disabled={page === pageCount} className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 disabled:opacity-40"><ChevronRight aria-hidden="true" className="h-4 w-4" /></button>
+      </div>
+    </nav>
   );
 }
 
