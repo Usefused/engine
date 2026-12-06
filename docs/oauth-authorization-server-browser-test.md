@@ -82,11 +82,11 @@ telemetry evidence. Redact them in any pasted output.
   code_verifier: `printf '%s' "$VERIFIER" | openssl dgst -sha256 -binary | \
   openssl base64 | tr '+/' '-_' | tr -d '='`.
 
-## Request a temporary client pair (local applications)
+## Request a temporary client pair (dynamic OAuth applications)
 
-Local applications can call `POST /oauth/register` without a bearer token,
+Local and deployed HTTPS applications can call `POST /oauth/register` without a bearer token,
 registration key, or browser session. Send JSON with `name`, `redirect_uri`
-(an HTTP loopback URL), and `scopes` (permission names), for example:
+(an HTTPS URL or HTTP loopback URL), and `scopes` (permission names), for example:
 
 ```json
 {"name":"Local app","redirect_uri":"http://localhost:4321/callback","scopes":["service.read"]}

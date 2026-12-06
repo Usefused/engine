@@ -564,16 +564,32 @@ func TestRegisterClientMintsTemporaryPair(t *testing.T) {
 	}
 }
 
-// TestRegisterClientRejectsNonLoopbackRedirect preserves the local callback boundary.
-func TestRegisterClientRejectsNonLoopbackRedirect(t *testing.T) {
+// TestRegisterClientAcceptsHTTPSAndRejectsInsecureRemoteRedirect allows deployed HTTPS web apps while rejecting plain HTTP remote callbacks.
+func TestRegisterClientAcceptsHTTPSAndRejectsInsecureRemoteRedirect(t *testing.T) {
 	repository := &fakeOAuthStore{}
 	service, _ := newTestService(t, repository)
-	_, err := service.RegisterClient(t.Context(), RegisterClientRequest{
-		RedirectURI: "https://example.com/callback", Scopes: []string{"app.read"},
+	httpsRes, err := service.RegisterClient(t.Context(), RegisterClientRequest{
+		Name: "Threadify", RedirectURI: "https://app.threadify.dev/u/connectors", Scopes: []string{"app.sdk.read"},
 	})
-	// Reject before persisting any client credentials.
-	if !errors.Is(err, ErrInvalidRequest) || repository.recordedRegister.ClientID != "" {
-		t.Fatalf("unexpected registration outcome: %v", err)
+	if err != nil || httpsRes.ClientID == "" || httpsRes.ClientSecret == "" {
+		t.Fatalf("expected HTTPS dynamic registration to succeed: %v", err)
+	}
+
+	repository = &fakeOAuthStore{}
+	service, _ = newTestService(t, repository)
+	for _, bad := range []string{
+		"http://example.com/callback",
+		"https://user:pass@example.com/callback",
+		"https://example.com/callback#frag",
+		"javascript:alert(1)",
+	} {
+		_, err := service.RegisterClient(t.Context(), RegisterClientRequest{
+			RedirectURI: bad, Scopes: []string{"app.sdk.read"},
+		})
+		// Reject before persisting any client credentials.
+		if !errors.Is(err, ErrInvalidRequest) || repository.recordedRegister.ClientID != "" {
+			t.Fatalf("unexpected registration outcome for %q: %v", bad, err)
+		}
 	}
 }
 

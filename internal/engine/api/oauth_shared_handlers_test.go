@@ -270,8 +270,40 @@ func TestOAuthSharedManagementConsentPresentation(t *testing.T) {
 	// Management consent uses the same native form submission and requires the same Origin preservation.
 	require.Equal(t, "same-origin", response.Header().Get("Referrer-Policy"))
 	require.Contains(t, response.Body.String(), `action="/oauth/authorize/consent"`)
+	require.Contains(t, response.Body.String(), "https://client.example")
 	require.Contains(t, response.Body.String(), "View connected services")
 	require.NotContains(t, response.Body.String(), `name="operation"`)
 	require.NotContains(t, response.Body.String(), `name="resource"`)
 	require.Contains(t, response.Header().Get("Content-Security-Policy"), "form-action 'self'")
+}
+
+// TestOAuthManagementConsentGroupsPermissionsByDomain verifies that multi-scope management consent renders grouped cards and privilege badges.
+func TestOAuthManagementConsentGroupsPermissionsByDomain(t *testing.T) {
+	f := newMCPConsentHTTPFixture(t)
+	response := httptest.NewRecorder()
+	renderOAuthConsentPage(response, httptest.NewRequest(http.MethodGet, "https://example.com/oauth/authorize", nil), f.store,
+		oauthprovider.AuthorizeResult{
+			Client: store.OAuthClient{Name: "Fused CLI"},
+			Scope: []string{
+				"app.sdk.read", "app.sdk.tokens.manage",
+				"app.api.read", "app.api.tokens.manage",
+				"app.unified_app.read", "app.unified_app.tokens.manage",
+				"credentials.reveal",
+			},
+		},
+		oauthprovider.AuthorizeRequest{ClientID: "client", RedirectURI: "https://client.example/callback", State: "state"}, nil)
+	require.Equal(t, http.StatusOK, response.Code)
+	body := response.Body.String()
+	// Verify resource cards, permission counts, privilege badges, and revocation guidance render cleanly without scripts.
+	require.Contains(t, body, "7 permissions")
+	require.Contains(t, body, "<strong>SDKs</strong>")
+	require.Contains(t, body, "<strong>REST APIs</strong>")
+	require.Contains(t, body, "<strong>Unified Apps</strong>")
+	require.Contains(t, body, "<strong>Credentials</strong>")
+	require.Contains(t, body, `data-level="read">Read</span>`)
+	require.Contains(t, body, `data-level="tokens">Tokens</span>`)
+	require.Contains(t, body, `data-level="sensitive">Sensitive</span>`)
+	require.Contains(t, body, `data-tone="sensitive"`)
+	require.Contains(t, body, "Connected apps")
+	require.NotContains(t, body, "<script")
 }

@@ -38,11 +38,10 @@ type RegisterClientResult struct {
 	ClientIDExpiresAt time.Time
 }
 
-// RegisterClient mints a short-lived client pair bound to a loopback callback.
+// RegisterClient mints a short-lived confidential client pair bound to an exact HTTPS or HTTP-loopback callback.
 // Registration grants no user permissions; consent and PKCE remain mandatory.
 func (s *Service) RegisterClient(ctx context.Context, req RegisterClientRequest) (RegisterClientResult, error) {
-	// CLI registration must remain loopback-only even though MCP supports remote callbacks.
-	if err := validateLoopbackRedirectURI(req.RedirectURI); err != nil {
+	if err := validateDynamicRedirectURI(req.RedirectURI); err != nil {
 		return RegisterClientResult{}, err
 	}
 	name := strings.TrimSpace(req.Name)
@@ -94,21 +93,24 @@ func (s *Service) registerClient(ctx context.Context, input store.OAuthClientReg
 	return CreateClientResult{Client: result.Client, ClientSecret: rawSecret}, nil
 }
 
-// validateLoopbackRedirectURI admits only explicit HTTP loopback redirects for
-// dynamically-registered clients: the authorization code lands on the authorizing
-// user's own machine, so a remote attacker cannot harvest it.
-func validateLoopbackRedirectURI(raw string) error {
+// validateDynamicRedirectURI admits exact HTTPS redirect URIs (for deployed web
+// applications) and explicit HTTP loopback redirects (for local development),
+// while rejecting non-loopback plain HTTP, credentials, and fragments.
+func validateDynamicRedirectURI(raw string) error {
 	parsed, err := url.Parse(raw)
-	// Reject ambiguous callbacks before accepting a local client.
-	if err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil || parsed.Fragment != "" {
-		return fmt.Errorf("%w: redirect_uri must be an HTTP loopback URL", ErrInvalidRequest)
+	if err != nil || parsed.Host == "" || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" {
+		return fmt.Errorf("%w: redirect_uri must be a valid HTTPS or HTTP loopback URL", ErrInvalidRequest)
 	}
-	host := parsed.Hostname()
-	// Only literal loopback hosts may receive anonymous-client codes.
-	if !strings.EqualFold(host, "localhost") && host != "127.0.0.1" && host != "::1" {
-		return fmt.Errorf("%w: redirect_uri must be a loopback address", ErrInvalidRequest)
+	if parsed.Scheme == "https" {
+		return nil
 	}
-	return nil
+	if parsed.Scheme == "http" {
+		host := parsed.Hostname()
+		if strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1" {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: redirect_uri must use https or an explicit http loopback address", ErrInvalidRequest)
 }
 
 // randomIdentifier supplies unpredictable, namespaced credentials for temporary clients.

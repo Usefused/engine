@@ -301,13 +301,30 @@ func oauthConsentFailureMessage(err error) string {
 
 // -- Consent page rendering (server-rendered, mirrors connect_input_handlers.go) --
 
+type oauthScopeItem struct {
+	Scope       string
+	Description string
+	Level       string
+	LevelLabel  string
+}
+
+type oauthScopeGroup struct {
+	Key   string
+	Title string
+	Icon  string
+	Tone  string
+	Items []oauthScopeItem
+}
+
 type oauthConsentPage struct {
 	Runtime             *runtimeConsentPage
 	MCP                 *mcpOAuthConsentPage
 	PickerScript        template.JS
 	Branding            hostedConnectBranding
 	ClientName          string
+	CallbackOrigin      string
 	ScopeLabels         []string
+	ScopeGroups         []oauthScopeGroup
 	FormAction          string
 	ClientID            string
 	RedirectURI         string
@@ -326,15 +343,16 @@ var oauthConsentTemplate = parseHostedConnectTemplate("oauth-consent", `<!doctyp
   {{template "hosted-connect-shell-style"}}
   <style>`+branding.SelectStyles+branding.OAuthConsentStyles+`</style>
 </head>
-<body><main class="oauth-consent{{if .Runtime}} oauth-runtime{{end}}" style="--connect-accent:{{.Branding.PrimaryColor}};--connect-accent-foreground:{{.Branding.AccentForeground}}">
+<body><main class="oauth-consent{{if .Runtime}} oauth-runtime{{else if not .MCP}} oauth-account-consent{{end}}" style="--connect-accent:{{.Branding.PrimaryColor}};--connect-accent-foreground:{{.Branding.AccentForeground}}">
   <header class="connect-brand">{{if .Branding.LogoURL}}<img class="connect-logo" src="{{.Branding.LogoURL}}" width="48" height="48" alt="" referrerpolicy="no-referrer">{{end}}<span>{{.Branding.DisplayName}}</span></header>
   {{/* Runtime consent names the server; management consent retains its permission summary. */}}
   {{if .MCP}}<p class="connect-eyebrow">Connect MCP server</p><h1>Allow {{.ClientName}} to use {{.MCP.Name}}?</h1>
+  {{if .CallbackOrigin}}<p class="oauth-release">Redirecting to <code>{{.CallbackOrigin}}</code></p>{{end}}
   <p class="connect-copy">Choose the actions this connection can perform. New actions added later will need your approval.</p>
   {{else if .Runtime}}
   <p class="connect-eyebrow">Application permissions</p>
   <h1>Connect {{.Runtime.Name}}?</h1>
-  <p class="oauth-release">Version {{.Runtime.Version}} <span aria-hidden="true">·</span> Requested by {{.ClientName}}</p>
+  <p class="oauth-release">Version {{.Runtime.Version}} <span aria-hidden="true">·</span> Requested by {{.ClientName}}{{if .CallbackOrigin}} <span aria-hidden="true">·</span> <code>{{.CallbackOrigin}}</code>{{end}}</p>
   <section class="oauth-access" aria-labelledby="runtime-access-title">
     <h2 id="runtime-access-title">Integration access</h2>
     <p class="oauth-section-copy">This app can use only the operations listed below.</p>
@@ -346,8 +364,32 @@ var oauthConsentTemplate = parseHostedConnectTemplate("oauth-consent", `<!doctyp
   {{if .Runtime.Management}}<section class="oauth-deployment" aria-labelledby="runtime-deployment-title"><span class="oauth-permission-icon" aria-hidden="true">↗</span><div><h2 id="runtime-deployment-title">Manage this app’s releases</h2><p>The controller can publish versions and issue execution credentials for this application only.</p><p class="oauth-boundary">New integrations, provider versions, operations or buckets require your approval.</p></div></section>{{end}}
   {{else}}<p class="connect-eyebrow">Authorize application</p>
   <h1>{{.ClientName}} wants to access your account</h1>
-  <p class="connect-copy">This application will be able to:</p>
-  <ul class="oauth-scopes">{{range .ScopeLabels}}<li>{{.}}</li>{{end}}</ul>{{end}}
+  {{if .CallbackOrigin}}<p class="oauth-release">Redirecting to <code>{{.CallbackOrigin}}</code></p>{{end}}
+  <section class="oauth-access" aria-labelledby="account-access-title">
+    <div class="oauth-access-header">
+      <h2 id="account-access-title">Requested permissions</h2>
+      <span class="oauth-scope-count">{{len .ScopeLabels}} {{if eq (len .ScopeLabels) 1}}permission{{else}}permissions{{end}}</span>
+    </div>
+    <p class="oauth-section-copy">This application will be able to:</p>
+    <ul class="oauth-scope-groups">{{range .ScopeGroups}}
+      <li class="oauth-scope-group">
+        <div class="oauth-scope-group-header">
+          <span class="oauth-permission-icon"{{if .Tone}} data-tone="{{.Tone}}"{{end}} aria-hidden="true">{{if eq .Icon "sdk"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>{{else if eq .Icon "api"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>{{else if eq .Icon "unified_app"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>{{else if eq .Icon "mcp"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>{{else if eq .Icon "webhook"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>{{else if eq .Icon "bucket"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/><path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3"/></svg>{{else if eq .Icon "credentials"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="M21 2l-9.6 9.6"/><path d="M15.5 7.5l3 3L22 7l-3-3"/></svg>{{else if eq .Icon "connection"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>{{else if eq .Icon "billing"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/></svg>{{else if eq .Icon "security"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>{{else if eq .Icon "service"}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>{{else}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M9 12l2 2 4-4"/></svg>{{end}}</span>
+          <div class="oauth-scope-group-title">
+            <strong>{{.Title}}</strong>
+            <span>{{len .Items}} {{if eq (len .Items) 1}}permission{{else}}permissions{{end}}</span>
+          </div>
+        </div>
+        <ul class="oauth-scopes">{{range .Items}}
+          <li class="oauth-scope-item" title="{{.Scope}}">
+            <span class="oauth-scope-main"><span class="oauth-scope-dot" data-level="{{.Level}}" aria-hidden="true"></span><span>{{.Description}}</span></span>
+            <span class="oauth-scope-level" data-level="{{.Level}}">{{.LevelLabel}}</span>
+          </li>
+        {{end}}</ul>
+      </li>
+    {{end}}</ul>
+  </section>
+  <p class="oauth-privacy"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg><span>You can review or revoke this application’s access anytime in Connected apps.</span></p>{{end}}
   <form method="post" action="{{.FormAction}}">
     <input type="hidden" name="client_id" value="{{.ClientID}}">
     <input type="hidden" name="redirect_uri" value="{{.RedirectURI}}">
@@ -429,7 +471,9 @@ func renderOAuthConsentPage(w http.ResponseWriter, r *http.Request, s store.Stor
 		labels = append(labels, oauthScopeDescription(scope))
 	}
 	page := oauthConsentPage{
-		MCP: mcp, Branding: pageBranding, ClientName: result.Client.Name, ScopeLabels: labels,
+		MCP: mcp, Branding: pageBranding, ClientName: result.Client.Name,
+		CallbackOrigin: oauthCallbackOrigin(req.RedirectURI),
+		ScopeLabels: labels, ScopeGroups: groupOAuthScopes(result.Scope),
 		FormAction: "/oauth/authorize/consent", ClientID: req.ClientID, RedirectURI: req.RedirectURI,
 		Scope: strings.Join(result.Scope, " "), State: req.State,
 		CodeChallenge: req.CodeChallenge, CodeChallengeMethod: req.CodeChallengeMethod,
@@ -511,11 +555,108 @@ var oauthScopeDescriptions = map[string]string{
 	"access.manage":                 "Manage access and permissions",
 }
 
+// oauthScopeDescription resolves a human-readable label for a protocol-validated scope.
 func oauthScopeDescription(scope string) string {
+	// Fall back to the raw scope identifier when an extension scope has no curated copy.
 	if description, ok := oauthScopeDescriptions[scope]; ok {
 		return description
 	}
 	return scope
+}
+
+// groupOAuthScopes organizes validated OAuth scopes into resource cards while preserving first-seen order.
+func groupOAuthScopes(scopes []string) []oauthScopeGroup {
+	groups := make([]oauthScopeGroup, 0, len(scopes))
+	indexByKey := make(map[string]int, len(scopes))
+	for _, scope := range scopes {
+		key, title, icon := oauthScopeCategory(scope)
+		level, levelLabel := oauthScopeAccessLevel(scope)
+		item := oauthScopeItem{
+			Scope:       scope,
+			Description: oauthScopeDescription(scope),
+			Level:       level,
+			LevelLabel:  levelLabel,
+		}
+		idx, exists := indexByKey[key]
+		// Preserve the first-seen category order while merging related scopes into one resource card.
+		if !exists {
+			idx = len(groups)
+			indexByKey[key] = idx
+			groups = append(groups, oauthScopeGroup{Key: key, Title: title, Icon: icon})
+		}
+		// Escalate the group icon tone whenever any scope in the card grants sensitive access.
+		if level == "sensitive" {
+			groups[idx].Tone = "sensitive"
+		}
+		groups[idx].Items = append(groups[idx].Items, item)
+	}
+	return groups
+}
+
+// oauthScopeCategory maps a scope string onto its resource group title and inline icon key.
+func oauthScopeCategory(scope string) (key, title, icon string) {
+	switch {
+	case strings.HasPrefix(scope, "app.sdk."):
+		// Group SDK read, use, management, and execution-token scopes together.
+		return "sdk", "SDKs", "sdk"
+	case strings.HasPrefix(scope, "app.api."):
+		// Group REST API read, use, management, and execution-token scopes together.
+		return "api", "REST APIs", "api"
+	case strings.HasPrefix(scope, "app.unified_app."):
+		// Group Unified App read, use, management, and execution-token scopes together.
+		return "unified_app", "Unified Apps", "unified_app"
+	case strings.HasPrefix(scope, "app.mcp."), scope == store.OAuthMCPScope:
+		// Group MCP server scopes under one runtime heading.
+		return "mcp", "MCP Servers", "mcp"
+	case strings.HasPrefix(scope, "app.webhook."):
+		// Group inbound webhook scopes together.
+		return "webhook", "Webhooks", "webhook"
+	case strings.HasPrefix(scope, "service."), strings.HasPrefix(scope, "catalogue."):
+		// Group service catalog and workspace service scopes together.
+		return "service", "Services", "service"
+	case strings.HasPrefix(scope, "bucket."):
+		// Group credential bucket scopes together.
+		return "bucket", "Buckets", "bucket"
+	case strings.HasPrefix(scope, "credentials."):
+		// Keep secret and credential metadata scopes visually isolated for review.
+		return "credentials", "Credentials", "credentials"
+	case strings.HasPrefix(scope, "connection."):
+		// Group connected user/OAuth account scopes together.
+		return "connection", "Connections", "connection"
+	case strings.HasPrefix(scope, "billing."):
+		// Keep commercial subscription and billing scopes under their own heading.
+		return "billing", "Billing", "billing"
+	case strings.HasPrefix(scope, "access."), strings.HasPrefix(scope, "audit."):
+		// Group RBAC and audit permissions under security governance.
+		return "security", "Access & Audit", "security"
+	case strings.HasPrefix(scope, "workspace."), strings.HasPrefix(scope, "account."), strings.HasPrefix(scope, "notification."):
+		// Group workspace, account, and notification settings together.
+		return "workspace", "Workspace & Account", "workspace"
+	default:
+		// Unknown or custom scopes remain visible in a generic fallback group.
+		return "other", "Other Permissions", "other"
+	}
+}
+
+// oauthScopeAccessLevel classifies each scope by privilege tier so mutating and sensitive grants stand out visually.
+func oauthScopeAccessLevel(scope string) (level, label string) {
+	switch {
+	case scope == "credentials.reveal", scope == "billing.manage", scope == "access.manage":
+		// Secret export, billing changes, and RBAC administration carry the highest impact.
+		return "sensitive", "Sensitive"
+	case strings.HasSuffix(scope, ".tokens.manage"):
+		// Execution-token management can mint or revoke app runtime credentials.
+		return "tokens", "Tokens"
+	case strings.HasSuffix(scope, ".manage"), strings.HasSuffix(scope, ".create"), strings.HasSuffix(scope, ".update"), strings.HasSuffix(scope, ".import"):
+		// Mutating resource permissions are flagged above read-only access.
+		return "manage", "Write"
+	case strings.HasSuffix(scope, ".use"), strings.HasSuffix(scope, ".consume"), scope == store.OAuthMCPScope:
+		// Execution-only scopes sit between read-only and administrative writes.
+		return "use", "Use"
+	default:
+		// Read and metadata scopes default to the calm read-only badge.
+		return "read", "Read"
+	}
 }
 
 // renderOAuthErrorPage renders Engine-owned OAuth failures by reusing the
@@ -617,9 +758,17 @@ func writeOAuthTokenError(w http.ResponseWriter, status int, code string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
 }
 
+func oauthCallbackOrigin(raw string) string {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return ""
+	}
+	return strings.ToLower(parsed.Scheme) + "://" + parsed.Host
+}
+
 // oauthRegisterRequest is the JSON body of POST /oauth/register. The redirect
-// URI must be loopback and the scopes are the permission names the ephemeral
-// client may later request at consent.
+// URI must be HTTPS or HTTP loopback, and scopes are the permission names the
+// ephemeral client may later request at consent.
 type oauthRegisterRequest struct {
 	Name        string   `json:"name"`
 	RedirectURI string   `json:"redirect_uri"`
@@ -630,7 +779,7 @@ type oauthRegisterRequest struct {
 
 // oauthRegisterHandler issues temporary credentials before user login and consent.
 func oauthRegisterHandler(service OAuthProviderService) http.HandlerFunc {
-	// CLI registration keeps its loopback-only schema and response contract.
+	// Dynamic registration accepts HTTPS and loopback callbacks behind a strict request schema.
 	return oauthRegistrationHandler(maxOAuthFormBytes, func(r *http.Request) (any, error) {
 		// Unconfigured Engines cannot mint a client identity.
 		if service == nil {
