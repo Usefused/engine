@@ -92,6 +92,31 @@ type ServiceContractEndpointMatch struct {
 	Endpoint       fusedobject.Endpoint
 }
 
+// ServiceContractWebhookSelection is the database-facing webhook selector for
+// one app selection.
+type ServiceContractWebhookSelection struct {
+	SelectionIndex   int         `json:"selection_index"`
+	ServiceID        uuid.UUID   `json:"service_id"`
+	ServiceVersionID uuid.UUID   `json:"service_version_id"`
+	SelectAll        bool        `json:"select_all"`
+	WebhookIDs       []uuid.UUID `json:"webhook_ids,omitempty"`
+	WebhookNames     []string    `json:"webhook_names,omitempty"`
+}
+
+// ServiceContractWebhookMatch contains one selected immutable webhook contract
+// alongside its owning service name from the snapshot metadata.
+type ServiceContractWebhookMatch struct {
+	SelectionIndex int
+	ServiceName    string
+	Webhook        fusedobject.Webhook
+}
+
+// ServiceContractWebhookSelectionBatchStore exposes set-based webhook contract
+// lookup for OpenAPI export and discovery callers.
+type ServiceContractWebhookSelectionBatchStore interface {
+	ListServiceContractWebhooksForSelections(ctx context.Context, selections []ServiceContractWebhookSelection) ([]ServiceContractWebhookMatch, error)
+}
+
 // ServiceContractMetadataRef identifies one immutable service contract
 // snapshot without exposing SDK wire models to the persistence layer.
 type ServiceContractMetadataRef struct {
@@ -729,6 +754,88 @@ func scanServiceContractEndpointMatches(rows pgx.Rows) ([]ServiceContractEndpoin
 			return nil, fmt.Errorf("decode selected service contract operation: %w", err)
 		}
 		matches = append(matches, ServiceContractEndpointMatch{SelectionIndex: selectionIndex, Endpoint: endpoint})
+	}
+	return matches, rows.Err()
+}
+
+// ListServiceContractWebhooksForSelections returns selected immutable webhook contracts
+// for an app scope through one set-based query.
+func (s *postgresStore) ListServiceContractWebhooksForSelections(ctx context.Context, selections []ServiceContractWebhookSelection) ([]ServiceContractWebhookMatch, error) {
+	if len(selections) == 0 {
+		return nil, nil
+	}
+	payload, err := json.Marshal(selections)
+	if err != nil {
+		return nil, fmt.Errorf("encode service contract webhook selections: %w", err)
+	}
+	rows, err := s.db.Query(ctx, `
+		WITH requested AS (
+			SELECT (item->>'selection_index')::integer AS selection_index,
+			       (item->>'service_id')::uuid AS service_id,
+			       (item->>'service_version_id')::uuid AS service_version_id,
+			       COALESCE((item->>'select_all')::boolean, false) AS select_all,
+			       CASE WHEN jsonb_typeof(item->'webhook_ids') = 'array'
+			            THEN item->'webhook_ids' ELSE '[]'::jsonb END AS webhook_ids,
+			       CASE WHEN jsonb_typeof(item->'webhook_names') = 'array'
+			            THEN item->'webhook_names' ELSE '[]'::jsonb END AS webhook_names
+			FROM jsonb_array_elements($1::jsonb) AS item
+		), resolved AS (
+			SELECT requested.*, snapshots.id AS snapshot_id
+			FROM requested
+			LEFT JOIN fused_service_contract_snapshots snapshots
+			  ON snapshots.service_id = requested.service_id
+			 AND snapshots.service_version_id = requested.service_version_id
+		)
+		SELECT resolved.selection_index,
+		       COALESCE(snapshots.service_metadata->>'name', '') AS service_name,
+		       webhooks.webhook_json
+		FROM resolved
+		JOIN fused_service_contract_snapshots snapshots
+		  ON snapshots.id = resolved.snapshot_id
+		JOIN fused_service_contract_webhooks webhooks
+		  ON webhooks.snapshot_id = resolved.snapshot_id
+		 AND (
+		   resolved.select_all
+		   OR EXISTS (
+		     SELECT 1
+		     FROM jsonb_array_elements_text(resolved.webhook_ids) allowed(webhook_id)
+		     WHERE allowed.webhook_id::uuid = webhooks.webhook_id
+		   )
+		   OR EXISTS (
+		     SELECT 1
+		     FROM jsonb_array_elements_text(resolved.webhook_names) allowed(webhook_name)
+		     WHERE allowed.webhook_name = webhooks.name
+		   )
+		 )
+		ORDER BY resolved.selection_index, webhooks.name`, payload)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanServiceContractWebhookMatches(rows)
+}
+
+func scanServiceContractWebhookMatches(rows pgx.Rows) ([]ServiceContractWebhookMatch, error) {
+	var matches []ServiceContractWebhookMatch
+	for rows.Next() {
+		var selectionIndex int
+		var serviceName string
+		var webhookJSON []byte
+		if err := rows.Scan(&selectionIndex, &serviceName, &webhookJSON); err != nil {
+			return nil, err
+		}
+		if len(webhookJSON) == 0 {
+			continue
+		}
+		var webhook fusedobject.Webhook
+		if err := json.Unmarshal(webhookJSON, &webhook); err != nil {
+			return nil, fmt.Errorf("decode selected service contract webhook: %w", err)
+		}
+		matches = append(matches, ServiceContractWebhookMatch{
+			SelectionIndex: selectionIndex,
+			ServiceName:    strings.TrimSpace(serviceName),
+			Webhook:        webhook,
+		})
 	}
 	return matches, rows.Err()
 }

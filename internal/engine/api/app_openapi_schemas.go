@@ -18,8 +18,19 @@ import (
 	"github.com/Usefused/engine/internal/shared/schemaref"
 )
 
+type appOpenAPIWebhook struct {
+	key         string
+	serviceName string
+	eventName   string
+	method      string
+	summary     string
+	description string
+	bodySchema  map[string]any
+}
+
 type appOpenAPIExport struct {
 	operations []appOpenAPIOperation
+	webhooks   []appOpenAPIWebhook
 	components map[string]any
 	err        error
 }

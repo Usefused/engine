@@ -701,6 +701,14 @@ func (s *cachedStore) ListServiceContractEndpointsForSelections(ctx context.Cont
 	return delegate.ListServiceContractEndpointsForSelections(ctx, selections, endpointNames)
 }
 
+func (s *cachedStore) ListServiceContractWebhooksForSelections(ctx context.Context, selections []ServiceContractWebhookSelection) ([]ServiceContractWebhookMatch, error) {
+	delegate, ok := s.Store.(ServiceContractWebhookSelectionBatchStore)
+	if !ok {
+		return nil, nil
+	}
+	return delegate.ListServiceContractWebhooksForSelections(ctx, selections)
+}
+
 func (s *cachedStore) ListServiceContractEndpointsByIDs(ctx context.Context, serviceID, serviceVersionID uuid.UUID, endpointIDs []uuid.UUID) ([]fusedobject.Endpoint, error) {
 	delegate, err := s.serviceContractSnapshotStore()
 	if err != nil {

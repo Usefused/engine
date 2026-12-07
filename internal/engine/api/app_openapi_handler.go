@@ -246,6 +246,12 @@ func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractS
 	if err != nil {
 		return nil, err
 	}
+	if operationFilter == "" {
+		export.webhooks, err = loadPhysicalAppOpenAPIWebhooks(ctx, contracts, export, selections)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if err := appendBridgeOpenAPIOperations(export, bridges, operationFilter); err != nil {
 		return nil, err
 	}
@@ -841,7 +847,7 @@ func composeAppOpenAPIDocument(app *store.App, family *store.AppFamily, export *
 		components[key] = schema
 	}
 	requestRefs, responseRefs, mapping := operationOpenAPIComponents(components, export.operations)
-	return map[string]any{
+	doc := map[string]any{
 		"openapi": "3.1.0", "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
 		"info": map[string]any{
 			"title": family.DisplayName + " execution API", "version": app.Version,
@@ -857,6 +863,11 @@ func composeAppOpenAPIDocument(app *store.App, family *store.AppFamily, export *
 		"x-fused-app-name": family.DisplayName, "x-fused-app-version": app.Version,
 		"x-fused-operation-count": len(export.operations),
 	}
+	if len(export.webhooks) > 0 {
+		doc["webhooks"] = openAPIWebhooksMap(export.webhooks)
+		doc["x-fused-webhook-count"] = len(export.webhooks)
+	}
+	return doc
 }
 
 // paginationIntentOpenAPISchema exposes only the request-level page cap and the shared hard ceiling.
