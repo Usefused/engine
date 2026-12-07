@@ -37,7 +37,7 @@ func MountConfigRoutes(r chi.Router, configStore store.ConfigRepository, s store
 	})
 	r.Get("/sdks/{app_id}/download", SDKPackageDownloadHandler(s, proxy, packageClient))
 	contractStore, _ := s.(appOpenAPIContractStore)
-	r.Get("/apps/{app_id}/openapi", AppOpenAPIHandler(s, contractStore))
+	r.Get("/apps/{app_id}/openapi", AppOpenAPIHandler(s, contractStore, enginePublicGRPCURL))
 	// Try inspects only authorized credential metadata and never dispatches provider work.
 	r.Get("/apps/{app_id}/try-readiness", AppTryReadinessHandler(s, contractStore))
 	// Ordinary receipt readers receive the failure message without private payloads.

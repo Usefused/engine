@@ -35,7 +35,11 @@ type appOpenAPIOperation struct {
 }
 
 // AppOpenAPIHandler exports one exact SDK or Unified App as an OpenAPI 3.1 document.
-func AppOpenAPIHandler(engineStore store.Store, contracts appOpenAPIContractStore) http.HandlerFunc {
+func AppOpenAPIHandler(engineStore store.Store, contracts appOpenAPIContractStore, publicGRPCURL ...string) http.HandlerFunc {
+	grpcURL := ""
+	if len(publicGRPCURL) > 0 {
+		grpcURL = strings.TrimSpace(publicGRPCURL[0])
+	}
 	return func(response http.ResponseWriter, request *http.Request) {
 		actor, app, err := lifecycleActorAndApp(request.Context(), engineStore, request)
 		if err != nil {
@@ -60,6 +64,9 @@ func AppOpenAPIHandler(engineStore store.Store, contracts appOpenAPIContractStor
 		response.Header().Set("Content-Type", "application/vnd.oai.openapi+json;version=3.1.0")
 		response.Header().Set("Cache-Control", "no-store")
 		response.Header().Set("X-Content-Type-Options", "nosniff")
+		if grpcURL != "" {
+			response.Header().Set("X-Fused-GRPC-URL", grpcURL)
+		}
 		_, _ = response.Write(document)
 	}
 }
