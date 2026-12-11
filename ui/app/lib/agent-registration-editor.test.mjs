@@ -1,3 +1,4 @@
+import * as requiredLabels from "../components/forms/FieldLabel.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -20,6 +21,7 @@ function Highlighter() {
 Highlighter.registerLanguage =
   /** Token registration does not affect editing behavior in JSDOM. */ () => {};
 const dependencies = {
+    "~/components/forms/FieldLabel": requiredLabels,
   "~/lib/agent-card-draft": drafts,
   "~/lib/code-indentation": indentation,
   "~/lib/code-diff": differences,

@@ -198,7 +198,7 @@ func TestHostedConnectInputRendersClosedFieldTypes(t *testing.T) {
 	for _, expected := range []string{
 		`<input type="text" id="field-subdomain"`, `placeholder="acme"`, `required`,
 		`<select id="field-region"`, `Choose a region`, `<option value="eu" selected>Europe &amp; UK</option>`,
-		`Jira &lt;site&gt;`, `Enter the provider site.`, `Controls regional routing.`, `Required`, `Optional`,
+		`Jira &lt;site&gt;`, `Enter the provider site.`, `Controls regional routing.`, `class="connect-field-required" aria-hidden="true" title="Required">*</span>`, `Optional`,
 	} {
 		if !strings.Contains(body, expected) {
 			t.Errorf("hosted form missing %q: %s", expected, body)

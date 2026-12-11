@@ -112,7 +112,7 @@ export function AppCreationFlow({ onDescribe, children, generatesSource, disable
     {/* Ask inline at either intent or source stage, preserving both the goal and any earlier valid draft. */}
     {mode === "describe" && question && <form onSubmit={answerQuestion} className="space-y-3 rounded-xl border border-blue-200 bg-blue-50 p-5">
       <h2 className="font-semibold text-slate-900">One detail before we continue</h2>
-      <label htmlFor="app-description-answer" className="block text-sm text-slate-800">{question}</label>
+      <label htmlFor="app-description-answer" className="block text-sm text-slate-800"><FieldLabel required>{question}</FieldLabel></label>
       <textarea id="app-description-answer" required autoFocus maxLength={2048} disabled={locked} value={answer} onChange={(event) => setAnswer(event.target.value)} className="min-h-20 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
       <button type="submit" disabled={locked || !answer.trim()} className="rounded-lg bg-slate-950 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">Continue</button>
     </form>}

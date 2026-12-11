@@ -1,3 +1,4 @@
+import * as requiredLabels from "../components/forms/FieldLabel.ts";
 import { Select } from "../components/forms/Select.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -23,6 +24,7 @@ async function mountPublisher(overrides = {}, props = {}) {
   globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   const publications = [], pages = [];
   const dependencies = {
+    "~/components/forms/FieldLabel": requiredLabels,
     // Keep the real dropdown so selection events exercise production form semantics.
     "~/components/forms/Select": { Select },
     // The workspace back link renders in a separate portal outside this focused component fixture.

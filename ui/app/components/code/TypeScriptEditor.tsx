@@ -1,3 +1,4 @@
+import { RequiredIndicator } from "~/components/forms/FieldLabel";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type UIEvent, type KeyboardEvent, type RefObject, type ReactNode, type ClipboardEvent } from "react";
 import { Redo2, Undo2 } from "lucide-react";
 import { diffCode, codeDiffContext } from "~/lib/code-diff";
@@ -257,7 +258,7 @@ export function TypeScriptEditor({ id, value, baseline, onChange, disabled, requ
   return <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm focus-within:border-violet-300 focus-within:ring-2 focus-within:ring-violet-100">
     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2.5">
       {/* Custom document names share the same syntax marker and editor chrome. */}
-      <div className="flex min-w-0 items-center gap-2.5"><span aria-hidden="true" className="rounded bg-blue-600 px-1 py-0.5 text-[10px] font-bold leading-none text-white">{jsonMode ? "{}" : yamlMode ? "YML" : "TS"}</span><span className="truncate font-mono text-xs font-medium text-slate-700">{displayFilename}</span></div>
+      <div className="flex min-w-0 items-center gap-2.5"><span aria-hidden="true" className="rounded bg-blue-600 px-1 py-0.5 text-[10px] font-bold leading-none text-white">{jsonMode ? "{}" : yamlMode ? "YML" : "TS"}</span><span className="truncate font-mono text-xs font-medium text-slate-700">{displayFilename}</span>{/* Source editors share the same required marker as ordinary fields. */}<RequiredIndicator required={required} /></div>
       <div className="flex flex-wrap items-center gap-2">
         <HistoryButtons canUndo={history.canUndo} canRedo={history.canRedo} disabled={disabled} onUndo={/** Reverts the last source edit and returns focus when editing. */ () => history.apply("undo", !reviewing)} onRedo={/** Reapplies the next undone source edit and returns focus when editing. */ () => history.apply("redo", !reviewing)} />
         {/* Review counts remain visible; custom toolbars replace only the redundant language label. */}

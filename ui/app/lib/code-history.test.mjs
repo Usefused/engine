@@ -1,3 +1,4 @@
+import * as requiredLabels from "../components/forms/FieldLabel.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -69,6 +70,7 @@ test("UnifiedAppCodeEditor supports undo and redo via toolbar buttons and keyboa
   function Highlighter() { return null; }
   Highlighter.registerLanguage = () => {};
   const dependencies = {
+    "~/components/forms/FieldLabel": requiredLabels,
     "~/lib/code-diff": differences,
     "~/lib/code-indentation": indentation,
     "~/lib/code-history": codeHistory,

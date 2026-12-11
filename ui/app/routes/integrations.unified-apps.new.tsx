@@ -1,3 +1,4 @@
+import { FieldLabel } from "~/components/forms/FieldLabel";
 import { PageBackLink } from "~/components/layout/PageBackLink";
 import { templatePublishPath } from "~/lib/unified-template";
 import { UnifiedAppBucketScope } from "~/components/apps/UnifiedAppBucketScope";
@@ -480,17 +481,17 @@ export default function CreateUnifiedApp() {
         {/* Metadata stays concise; native required controls retain validation without oversized badges. */}
         {draft && <fieldset aria-label="App settings" disabled={busy || describing || selecting} className="min-w-0 space-y-3">
           <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,2fr)_7rem_minmax(0,1fr)]">
-            <label className="min-w-0 space-y-1 text-xs font-medium text-slate-600"><span className="block">App name</span>
+            <label className="min-w-0 space-y-1 text-xs font-medium text-slate-600"><FieldLabel required>App name</FieldLabel>
               <input required className={fieldClass} readOnly={Boolean(editID)} value={name} onChange={/** Metadata edits invalidate the previously compiled configuration. */ (event) => { setName(event.target.value); invalidatePlan(); }} />
             </label>
             <label className="min-w-0 space-y-1 text-xs font-medium text-slate-600">
               {/* Existing families require an immutable successor label. */}
-              <span className="block">{editID ? "New version" : "Version"}</span>
+              <FieldLabel required>{editID ? "New version" : "Version"}</FieldLabel>
               <input required className={fieldClass} value={version} onChange={/** Version changes require a fresh compilation receipt. */ (event) => { setVersion(event.target.value); invalidatePlan(); }} />
             </label>
             {/* Runtime routing needs room for permitted-bucket tags and the default selector as the form expands. */}
             <div className={`min-w-0 space-y-1 text-xs font-medium text-slate-600 ${runtimeBucketNames(draft.configSettings?.runtime_buckets).length ? "sm:col-span-full" : ""}`}>
-              <div className="flex items-center justify-between gap-2"><label htmlFor="unified-credential-bucket">Bucket</label>
+              <div className="flex items-center justify-between gap-2"><label htmlFor="unified-credential-bucket"><FieldLabel required>Bucket</FieldLabel></label>
                 {/* Only new families may choose a newly created default credential binding. */}
                 {!editID && credentialCreation.create && <CreateCredentialButton onClick={credentialCreation.create} />}
               </div>

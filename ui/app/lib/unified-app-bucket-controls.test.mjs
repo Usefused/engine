@@ -13,6 +13,7 @@ const require = createRequire(import.meta.url);
 const aliases = {
   "./UnifiedAppInput": "../components/apps/UnifiedAppInput.tsx",
   "~/components/forms/Select": "../components/forms/Select.ts",
+  "~/components/forms/FieldLabel": "../components/forms/FieldLabel.ts",
   "~/components/CopyValue": "../components/CopyValue.tsx",
   "~/lib/app-execution-url": "./app-execution-url.ts",
   "~/lib/unified-app-runtime-buckets": "./unified-app-runtime-buckets.ts",

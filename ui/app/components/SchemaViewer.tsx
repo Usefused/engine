@@ -1,3 +1,4 @@
+import { RequiredIndicator } from "~/components/forms/FieldLabel";
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight, Loader2, Link2, AlertCircle, Info } from "lucide-react";
 import { api } from "~/lib/api";
@@ -174,6 +175,7 @@ function SchemaNode({ node, serviceId, depth, name, required, isWebhookEvent }: 
 
 // ─── Shared row wrapper ───────────────────────────────────────────────────────
 
+/** Keep schema requirement markers consistent and readable on the dark inspection panel. */
 function Row({
   name, required, children, onToggle, expanded,
 }: {
@@ -197,7 +199,8 @@ function Row({
       {name && (
         <span className="shrink-0 font-semibold text-white leading-snug whitespace-nowrap">
           {name}
-          {required === true  && <span className="ml-0.5 text-red-400 font-bold text-[9px]">*</span>}
+          {/* Read-only schema fields retain an accessible requirement alongside the visual marker. */}
+          {required === true && <span className="ml-0.5"><RequiredIndicator accessible onDark /></span>}
           {required === false && <span className="ml-0.5 text-slate-500 font-normal text-[9px]">?</span>}
         </span>
       )}

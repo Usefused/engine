@@ -1,3 +1,4 @@
+import { FieldLabel } from "~/components/forms/FieldLabel";
 import { Select } from "~/components/forms/Select";
 import { PageBackLink } from "~/components/layout/PageBackLink";
 import { useEffect, useState, type FormEvent } from "react";
@@ -258,9 +259,9 @@ type TemplateMetadataProps = { draft: UnifiedTemplate; onEdit: (field: "name" | 
 /** Keeps common presentation fields visible and puts optional release metadata behind one disclosure. */
 function TemplateMetadata({ draft, onEdit }: TemplateMetadataProps) {
   return <div className="space-y-5">
-    <label className="block space-y-2 text-sm font-medium">Name<input aria-label="Template name" required maxLength={200} className={fieldClass} value={draft.name} onChange={(event) => onEdit("name", event.target.value)} /></label>
+    <label className="block space-y-2 text-sm font-medium"><FieldLabel required>Name</FieldLabel><input aria-label="Template name" required maxLength={200} className={fieldClass} value={draft.name} onChange={(event) => onEdit("name", event.target.value)} /></label>
     <label className="block space-y-2 text-sm font-medium">Description<textarea aria-label="Description" maxLength={16000} rows={3} className={fieldClass} value={draft.description} onChange={(event) => onEdit("description", event.target.value)} /></label>
-    <label className="block space-y-2 text-sm font-medium">Release version<input aria-label="Release version" required maxLength={128} className={fieldClass} value={draft.version} onChange={(event) => onEdit("version", event.target.value)} /></label>
+    <label className="block space-y-2 text-sm font-medium"><FieldLabel required>Release version</FieldLabel><input aria-label="Release version" required maxLength={128} className={fieldClass} value={draft.version} onChange={(event) => onEdit("version", event.target.value)} /></label>
     <details><summary className="cursor-pointer text-sm text-slate-600">More details</summary><div className="mt-4 space-y-4">
       <label className="block space-y-2 text-sm font-medium">Slug<input aria-label="Template slug" maxLength={100} className={fieldClass} value={draft.slug} onChange={(event) => onEdit("slug", event.target.value)} /></label>
       <label className="block space-y-2 text-sm font-medium">Category<input aria-label="Category" maxLength={100} className={fieldClass} value={draft.category} onChange={(event) => onEdit("category", event.target.value)} /></label>

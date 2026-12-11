@@ -1,3 +1,4 @@
+import { FieldLabel } from "~/components/forms/FieldLabel";
 import { useId, useState, type KeyboardEvent } from "react";
 import { Select } from "~/components/forms/Select";
 import type { AppBuildSelector } from "~/lib/app-builder-contract";
@@ -47,7 +48,7 @@ export function UnifiedAppBucketScope({ value, buckets, bucket, lockedBucketName
     {/* Runtime details stay attached to the bucket field and disappear for a fixed selection. */}
     {dynamic && <div className="space-y-3 rounded-b-lg border-t border-slate-200 bg-slate-50/60 px-3 py-3 text-sm font-normal" aria-label="Runtime bucket scope">
       <RuntimeBucketTags value={value} names={buckets.map((item) => item.display_name)} onChange={onChange} />
-      <label className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-slate-200 pt-3"><span className="text-xs text-slate-600">Default bucket <span className="text-slate-400">· when none is selected</span></span>
+      <label className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-slate-200 pt-3"><span className="text-xs text-slate-600"><FieldLabel required>Default bucket <span className="text-slate-400">· when none is selected</span></FieldLabel></span>
         <Select aria-label="Default bucket" required className="w-full rounded-md border-slate-200 bg-white text-sm sm:w-48" value={bucket} disabled={lockedBucketName !== undefined} onChange={(event) => onBucketChange(event.target.value)}>{defaultOptions()}</Select>
       </label>
       <p className="text-xs leading-5 text-slate-500">Each run can use a permitted bucket. Access is checked on every execution.</p>

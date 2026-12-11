@@ -1,3 +1,4 @@
+import * as requiredLabels from "../components/forms/FieldLabel.ts";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -10,8 +11,8 @@ import * as select from '../components/forms/Select.ts';
 const require = createRequire(import.meta.url);
 const compiled = ts.transpileModule(readFileSync(new URL('../components/apps/UnifiedAppInput.tsx', import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
 const exports = {};
-// Resolve the schema helper without replacing production field extraction.
-new Function('require', 'exports', compiled)(name => name === '~/lib/unified-app-input-fields' ? fields : name === '~/components/forms/Select' ? select : require(name), exports);
+// Resolve real schema extraction and shared labels so accessibility assertions match the dashboard.
+new Function('require', 'exports', compiled)(name => name === '~/lib/unified-app-input-fields' ? fields : name === '~/components/forms/Select' ? select : name === '~/components/forms/FieldLabel' ? requiredLabels : require(name), exports);
 const { UnifiedAppInput } = exports;
 // Chip edits must preserve JSON types and never commit malformed or unfinished drafts.
 test('input chips preserve types, nested values, special keys and raw drafts', async () => {
@@ -62,7 +63,7 @@ test('schema chips edit inline, preserve types, and track independent invalid dr
   assert.equal(document.querySelectorAll('textarea').length,4);assert.equal(text,'{}');assert.doesNotMatch(document.body.textContent,/Add field|Save field/);
   // The declared object type must be visible before any value is supplied, and Enter must support multiline JSON.
   const payload=document.querySelector('[aria-label="payload"]');
-  assert.match(payload.parentElement.textContent,/payloadobjectRequired/);assert.equal(payload.rows,4);
+  assert.match(payload.parentElement.textContent,/payload\*object/);assert.equal(payload.rows,4);
   assert.equal(payload.getAttribute('aria-required'),'true');assert.equal(payload.placeholder,'Enter a JSON object…');
   let enterPrevented=false;
   await act(async()=>Simulate.keyDown(payload,{key:'Enter',preventDefault(){enterPrevented=true;}}));

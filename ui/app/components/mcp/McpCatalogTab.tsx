@@ -1,3 +1,4 @@
+import { FieldLabel } from "~/components/forms/FieldLabel";
 import { importedMcpEnabled } from "~/lib/features";
 import { McpCatalogDetails, catalogTypeBadges } from "./McpCatalogDetails";
 import { ServiceCatalogHeader, ServiceCatalogOptions } from "~/components/integration-details/ServiceCatalogHeader";
@@ -151,7 +152,7 @@ function ImportForm({ initial, busy, onDiscover, onCancel }: { initial: McpCatal
   }}>
     {/* The form changes the current service attachment; it never asks for another server identity. */}
     <h3 className="text-sm font-semibold text-slate-900">{connectionActionLabel(initial)}</h3>
-    <label className="block space-y-1 text-sm font-medium text-slate-700"><span>Server URL</span><input className={inputClass} required type="url" pattern="https://.*" placeholder="https://example.com/mcp" value={url} disabled={busy} onChange={(event) => setURL(event.target.value)} /></label>
+    <label className="block space-y-1 text-sm font-medium text-slate-700"><FieldLabel required>Server URL</FieldLabel><input className={inputClass} required type="url" pattern="https://.*" placeholder="https://example.com/mcp" value={url} disabled={busy} onChange={(event) => setURL(event.target.value)} /></label>
     <p className="text-xs text-slate-500">Remote Streamable HTTP servers over HTTPS are supported.</p>
     <p className="text-xs text-slate-500">Discovery must be available without signing in. Authenticated discovery isn't supported yet.</p>
     <div className="flex items-center gap-4"><button className={buttonClass} disabled={busy} type="submit">Discover server</button><button type="button" disabled={busy} className="text-sm text-slate-500" onClick={onCancel}>Cancel</button></div>

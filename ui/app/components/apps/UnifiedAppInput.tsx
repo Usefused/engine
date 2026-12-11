@@ -1,3 +1,4 @@
+import { RequiredIndicator } from "~/components/forms/FieldLabel";
 import { useId, useState } from "react";
 import { Plus, X } from "lucide-react";
 import { Select } from "~/components/forms/Select";
@@ -192,9 +193,9 @@ function SchemaField({ item, editor, disabled }: { item: InputField; editor: Inp
   const fieldID = `${editor.id}-${item.name}`;
   return <div className={`min-w-0 rounded-lg border bg-white p-3 transition-colors focus-within:ring-2 ${invalid ? "border-red-300 focus-within:ring-red-100" : "border-slate-200 focus-within:border-violet-300 focus-within:ring-violet-50"}`}>
     <div className="flex min-h-6 items-center gap-2">
-      <label htmlFor={fieldID} className="min-w-0 break-all text-xs font-semibold text-slate-800">{item.name}</label>
+      <label htmlFor={fieldID} className="min-w-0 break-all text-xs font-semibold text-slate-800">{item.name}{/* Native aria-required supplies the spoken state for these editable fields. */}{item.required && <span className="ml-1"><RequiredIndicator /></span>}</label>
       <span id={`${fieldID}-type`} className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">{item.type}</span>
-      <span className="ml-auto text-[10px] text-slate-400">{item.required ? "Required" : "Optional"}</span>
+      <span className="ml-auto text-[10px] text-slate-400">{/* Requiredness is already marked beside the field name. */}{!item.required && "Optional"}</span>
       {/* Clearing also discards invalid local syntax without inventing an empty object or array. */}
       {present && <button type="button" disabled={disabled} aria-label={`Clear ${item.name}`} onClick={/** Removes only the selected field. */ () => editor.remove(item.name)} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50"><X className="h-3.5 w-3.5" aria-hidden="true" /></button>}
     </div>

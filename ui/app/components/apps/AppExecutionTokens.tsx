@@ -1,3 +1,4 @@
+import { FieldLabel } from "~/components/forms/FieldLabel";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { KeyRound, Loader2, Plus, X } from "lucide-react";
 import { createPortal } from "react-dom";
@@ -138,11 +139,11 @@ function TokenGenerator({ familyID, onBusyChange, onPromptChange, headerActions 
     {open && <form onSubmit={generate} className="space-y-3">
       <div className="max-w-lg space-y-3">
         <div>
-          <label htmlFor={`${id}-name`} className="mb-1.5 block text-xs font-medium text-slate-600">Token name</label>
+          <label htmlFor={`${id}-name`} className="mb-1.5 block text-xs font-medium text-slate-600"><FieldLabel required>Token name</FieldLabel></label>
           <input id={`${id}-name`} name="tokenName" autoFocus required maxLength={128} disabled={busy} value={name} onChange={event => setName(event.target.value)} placeholder="e.g. backend-production" className="h-9 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400" />
         </div>
         <div>
-          <label htmlFor={`${id}-expiry`} className="mb-1.5 block text-xs font-medium text-slate-600">Expires after</label>
+          <label htmlFor={`${id}-expiry`} className="mb-1.5 block text-xs font-medium text-slate-600">{/* Only custom expiry requires a user-entered duration. */}<FieldLabel required={expiry === "custom"}>Expires after</FieldLabel></label>
           <div className="flex flex-wrap items-center gap-2">
             <Select id={`${id}-expiry`} disabled={busy} value={expiry} onChange={event => setExpiry(event.target.value)} className="h-9 border-slate-200 py-1"><option value="86400">1 day</option><option value="2592000">30 days</option><option value="7776000">90 days</option><option value="31536000">1 year</option><option value="custom">Custom</option><option value="never">Never</option></Select>
             {/* Accessible names replace repeated visible labels; amount and unit read as one duration. */}

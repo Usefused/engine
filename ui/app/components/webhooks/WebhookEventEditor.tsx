@@ -1,3 +1,4 @@
+import { FieldLabel } from "~/components/forms/FieldLabel";
 import { useState, type ChangeEvent, type SyntheticEvent } from "react";
 import { ChevronDown, Plus, Trash2 } from "lucide-react";
 import { Select } from "../forms/Select.ts";
@@ -40,7 +41,7 @@ function EventFields({ event, onChange, onRemove }: { event: WebhookDraftEvent; 
     </summary>
     <fieldset className="min-w-0 border-t border-slate-100 p-4">
       <legend className="sr-only">Webhook event</legend>
-      <label className="block text-xs font-medium text-slate-600">Event name <span className="text-slate-400" aria-hidden="true">*</span><input required aria-label="Event name" className={webhookFieldClass} value={event.name} onChange={changeName} placeholder="invoice.created" /></label>
+      <label className="block text-xs font-medium text-slate-600"><FieldLabel required>Event name</FieldLabel><input required aria-label="Event name" className={webhookFieldClass} value={event.name} onChange={changeName} placeholder="invoice.created" /></label>
       <label className="mt-4 block text-xs font-medium text-slate-600">Description<textarea className={webhookFieldClass} rows={2} value={event.description} onChange={changeDescription} placeholder="What happens when this event is sent?" /></label>
       <div className="mt-4 border-t border-slate-100 pt-1"><DeliveryMethod event={event} onChange={onChange} /><PayloadFields event={event} onChange={onChange} /></div>
       <div className="mt-4 flex border-t border-slate-100 pt-3"><button type="button" className="inline-flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium text-slate-500 hover:bg-red-50 hover:text-red-700" onClick={onRemove}><Trash2 className="h-3.5 w-3.5" />Remove event</button></div>

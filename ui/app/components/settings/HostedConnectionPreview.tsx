@@ -56,8 +56,8 @@ function previewDocument(props: HostedConnectionPreviewProps): string {
           <div className="connect-form">
             <p className="connect-form-helper">These details select the correct provider account or site.</p>
             <div className="connect-field">
-              <label className="connect-label" htmlFor="preview-account"><span>Account URL</span><span className="connect-field-requirement">Required</span></label>
-              <input id="preview-account" placeholder="your-team.example.com" readOnly tabIndex={-1} />
+              <label className="connect-label" htmlFor="preview-account"><span>Account URL</span><span className="connect-field-required" aria-hidden="true" title="Required">*</span></label>
+              <input id="preview-account" aria-required="true" placeholder="your-team.example.com" readOnly tabIndex={-1} />
               <p className="connect-field-description">Example field — actual fields depend on the service.</p>
             </div>
             <span className="connect-action">Continue</span>

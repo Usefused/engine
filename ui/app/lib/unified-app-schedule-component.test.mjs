@@ -1,3 +1,4 @@
+import * as requiredLabels from "../components/forms/FieldLabel.ts";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -22,6 +23,7 @@ test('schedule forms preserve errors, precise dates, and mutation results across
   globalThis.setInterval=callback=>{poll=callback;return 1;};
   globalThis.clearInterval=()=>{};
   const dependencies={
+    "~/components/forms/FieldLabel": requiredLabels,
     '~/lib/unified-app-schedule':helpers,
     // The surrounding schedule test keeps JSON events focused; schema fields have their own component coverage.
     './ScheduleInputEditor': { ScheduleInputEditor: ({text,onChange}) => createElement('textarea',{value:text,onChange:event=>onChange(event.target.value)}) },

@@ -1,3 +1,4 @@
+import { FieldLabel } from "~/components/forms/FieldLabel";
 import { useEffect, useRef, useState, type RefObject, type FormEvent, type ChangeEvent } from "react";
 import { useNavigate } from "@remix-run/react";
 import { X } from "lucide-react";
@@ -94,7 +95,7 @@ export function ServiceLifecycleEditor({ service, anchor, onClose, onSaved }: { 
       <form onSubmit={schedule} className="space-y-3">
         <h3 className="font-medium text-slate-900">Deprecate and schedule deletion</h3>
         <p className="text-slate-500">Warn consumers now and remove the service on your chosen date. You can change or cancel the date before deletion.</p>
-        <label className="block text-slate-700">Delete on <span className="text-slate-500">(your local time)</span><input type="datetime-local" required aria-label="Deletion date" value={date} onChange={changeDate} disabled={busy || !state} className="mt-1.5 w-full rounded-md border border-slate-200 bg-white px-3 py-2" /></label>
+        <label className="block text-slate-700"><FieldLabel required>Delete on <span className="text-slate-500">(your local time)</span></FieldLabel><input type="datetime-local" required aria-label="Deletion date" value={date} onChange={changeDate} disabled={busy || !state} className="mt-1.5 w-full rounded-md border border-slate-200 bg-white px-3 py-2" /></label>
         <div className="flex flex-wrap gap-2"><button type="submit" disabled={busy || !state || !date} className="rounded-md bg-slate-950 px-3 py-2 font-medium text-white disabled:opacity-50">{state?.delete_at ? "Update deletion date" : "Schedule deletion"}</button>
           {/* Cancellation appears only for an existing schedule. */}
           {state?.delete_at && <button type="button" disabled={busy} onClick={cancel} className="rounded-md px-3 py-2 text-slate-700 hover:bg-slate-100">Cancel deletion</button>}

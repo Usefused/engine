@@ -1,3 +1,4 @@
+import { FieldLabel } from "~/components/forms/FieldLabel";
 import { useRef, useState, type RefObject, type ChangeEvent, type FormEvent } from "react";
 import { AnchoredPopover, focusPopoverAnchor } from "~/components/forms/AnchoredPopover";
 import { Loader2, X } from "lucide-react";
@@ -46,7 +47,7 @@ export function ServiceDetailsEditor({ service, anchor, onClose, onSaved }: { se
         <button type="button" onClick={dismiss} disabled={busy} aria-label="Close service details" className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"><X className="h-4 w-4" /></button>
       </div>
       <div className="space-y-4">
-        <label className="block text-sm font-medium text-slate-700">Name
+        <label className="block text-sm font-medium text-slate-700"><FieldLabel required>Name</FieldLabel>
           <input aria-label="Name" autoFocus required maxLength={255} value={name} onChange={changeName} disabled={busy} className="mt-1.5 block w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-normal text-slate-900 focus:border-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-100" />
         </label>
         <label className="block text-sm font-medium text-slate-700">Description

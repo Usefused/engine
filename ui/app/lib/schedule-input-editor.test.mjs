@@ -1,3 +1,4 @@
+import * as requiredLabels from "../components/forms/FieldLabel.ts";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -25,6 +26,7 @@ test('JSON editor follows active traffic, preserves drafts and blocks invalid da
  function Highlighter(){return null;}
  Highlighter.registerLanguage=()=>{};
  const dependencies={
+    "~/components/forms/FieldLabel": requiredLabels,
   '~/lib/schedule-input-validation':helpers, '~/lib/schema-example':examples,
   '~/lib/code-indentation':indentation, '~/lib/code-diff':differences, '~/lib/code-history':codeHistory,
   '~/lib/unified-app-io':{unifiedAppContract:document=>({input:document})},

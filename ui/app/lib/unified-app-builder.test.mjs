@@ -125,6 +125,7 @@ test("compact builder retains edits, review state, and compilation behavior acro
     "~/components/apps/UnifiedAppCompileAction": "../components/apps/UnifiedAppCompileAction.tsx",
     "~/components/apps/UnifiedAppBucketScope": "../components/apps/UnifiedAppBucketScope.tsx",
     "~/components/forms/Select": "../components/forms/Select.ts",
+  "~/components/forms/FieldLabel": "../components/forms/FieldLabel.ts",
   };
 
   /** Resolves production authoring components and fails on unexpected dependencies used by this fixture. */
@@ -314,6 +315,7 @@ test("deep-linked webhook registration focuses its covered service and explains 
     "~/components/apps/UnifiedAppCompileAction": "../components/apps/UnifiedAppCompileAction.tsx",
     "~/components/apps/UnifiedAppBucketScope": "../components/apps/UnifiedAppBucketScope.tsx",
     "~/components/forms/Select": "../components/forms/Select.ts",
+  "~/components/forms/FieldLabel": "../components/forms/FieldLabel.ts",
   };
   /** Loads production route components while isolating transport and picker dependencies. */
   function load(file) {

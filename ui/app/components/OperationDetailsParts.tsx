@@ -1,3 +1,4 @@
+import { RequiredIndicator } from "~/components/forms/FieldLabel";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useFusedAgent } from "~/components/agent/FusedAgentContext";
 import { handleDrawerKeyboard } from "~/lib/focus-trap";
@@ -73,14 +74,10 @@ function ParameterEncodingNote({ pathEncoding }: { pathEncoding?: string }) {
   return <span className="mt-1 block break-words font-sans text-[10px] text-slate-500">{label}</span>;
 }
 
-// ParameterRequirementBadge makes required state scannable without consuming
-// the width of separate Yes and No values.
+// ParameterRequirementBadge shares the dashboard marker while preserving spoken metadata requirements.
 function ParameterRequirementBadge({ required }: { required: boolean }) {
-  // Requirement badges use the same semantic colors for physical and unified inputs.
-  const style = required
-    ? "bg-blue-50 text-blue-700 ring-blue-200"
-    : "bg-slate-50 text-slate-500 ring-slate-200";
-  return <span className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold ring-1 ring-inset ${style}`}>{required ? "Required" : "Optional"}</span>;
+  // Provider-required parameters use the same red marker as editable fields; optional metadata stays explicit.
+  return required ? <RequiredIndicator accessible /> : <span className="text-[10px] text-slate-500">Optional</span>;
 }
 
 // ParameterRow keeps long identifiers contained while retaining the complete

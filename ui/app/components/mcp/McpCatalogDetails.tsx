@@ -1,3 +1,4 @@
+import { RequiredIndicator } from "~/components/forms/FieldLabel";
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Copy, X } from "lucide-react";
@@ -120,7 +121,7 @@ function McpResourceFacts({ item }: { item: McpCatalogItem }) {
 function McpPromptArguments({ argumentsList }: { argumentsList?: McpCatalogItem["arguments"] }) {
   // An absent or empty declaration must not invent prompt inputs.
   if (!argumentsList?.length) return null;
-  return <section><h3 className="mb-3 text-sm font-semibold text-slate-900">Arguments</h3><div className="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200">{argumentsList.map((argument) => <div key={argument.name} className="p-4"><div className="flex justify-between gap-3"><code className="break-all text-sm text-slate-800">{argument.name}</code>{/* Requirement labels come only from the provider's declaration. */}<span className="text-xs text-slate-500">{argument.required ? "Required" : "Optional"}</span></div>{/* Arguments may omit descriptive copy. */}{argument.description && <p className="mt-2 whitespace-pre-wrap text-sm text-slate-500">{argument.description}</p>}</div>)}</div></section>;
+  return <section><h3 className="mb-3 text-sm font-semibold text-slate-900">Arguments</h3><div className="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200">{argumentsList.map(/** Preserve each provider-declared argument requirement in the shared marker. */ (argument) => <div key={argument.name} className="p-4"><div className="flex justify-between gap-3"><code className="break-all text-sm text-slate-800">{argument.name}</code>{/* Requirement labels come only from the provider's declaration. */}<span className="text-xs text-slate-500">{argument.required ? <RequiredIndicator accessible /> : "Optional"}</span></div>{/* Arguments may omit descriptive copy. */}{argument.description && <p className="mt-2 whitespace-pre-wrap text-sm text-slate-500">{argument.description}</p>}</div>)}</div></section>;
 }
 
 /** Shows declared fields at a glance, retaining the recursive schema for constraints and nested types. */
@@ -148,7 +149,7 @@ function McpSchemaField({ name, field, required }: { name: string; field: unknow
   // Union types remain intact; undeclared types are left unlabelled rather than guessed.
   const type = Array.isArray(node.type) ? node.type.join(" | ") : typeof node.type === "string" ? node.type : "";
   return <div className="p-4">
-    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2"><code className="break-all text-sm font-medium text-slate-900">{name}</code>{/* Types appear only when the schema explicitly supplies one. */}{type && <span className="font-mono text-xs text-slate-500">{type}</span>}<span className="ml-auto text-xs text-slate-500">{required ? "Required" : "Optional"}</span></div>
+    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2"><code className="break-all text-sm font-medium text-slate-900">{name}</code>{/* Types appear only when the schema explicitly supplies one. */}{type && <span className="font-mono text-xs text-slate-500">{type}</span>}{/* Schema metadata has no native control to announce requiredness. */}<span className="ml-auto text-xs text-slate-500">{required ? <RequiredIndicator accessible /> : "Optional"}</span></div>
     {/* Descriptions render as plain text so remote metadata cannot introduce markup or scripts. */}
     {typeof node.description === "string" && <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-slate-600">{node.description}</p>}
   </div>;

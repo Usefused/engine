@@ -142,7 +142,7 @@ var connectInputTemplate = parseHostedConnectTemplate("connect-input", `<!doctyp
       <p class="connect-form-helper" id="connect-form-helper">These details select the correct provider account or site.</p>
       {{range .Fields}}
         <div class="connect-field">
-          <label class="connect-label" for="field-{{.Name}}"><span>{{.Label}}</span><span class="connect-field-requirement">{{if .Required}}Required{{else}}Optional{{end}}</span></label>
+          <label class="connect-label" for="field-{{.Name}}"><span>{{.Label}}</span>{{/* Native required controls announce semantics; their label needs only the shared visual marker. */}}{{if .Required}}<span class="connect-field-required" aria-hidden="true" title="Required">*</span>{{else}}<span class="connect-field-requirement">Optional</span>{{end}}</label>
           {{if .Select}}
             <select id="field-{{.Name}}" name="{{.Name}}" aria-describedby="{{if .Description}}{{.DescriptionID}}{{else}}connect-form-helper{{end}}" {{if .Required}}required{{end}}>
               <option value="" {{if not .Value}}selected{{end}}>{{if .Placeholder}}{{.Placeholder}}{{else}}Select an option{{end}}</option>

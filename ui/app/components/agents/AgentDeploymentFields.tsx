@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ChevronDown } from "lucide-react";
-import { FieldLabel } from "~/components/forms/FieldLabel";
+import { FieldLabel, RequiredIndicator } from "~/components/forms/FieldLabel";
 import { Select } from "~/components/forms/Select";
 import {
   BucketSecretPicker,
@@ -138,7 +138,7 @@ export function AgentDeploymentFields({
               disabled={disabled}
               className="mt-1"
             />
-            I reviewed the changed endpoint or credential for this agent.
+            <span>I reviewed the changed endpoint or credential for this agent. <RequiredIndicator /></span>
           </label>
         )}
       </div>
