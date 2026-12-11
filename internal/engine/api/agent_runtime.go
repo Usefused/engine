@@ -27,7 +27,12 @@ func (s *EngineGRPCServer) agentGateway() *agentgateway.Gateway {
 
 // agentUpstreamSecret resolves only the bucket and secret reference captured in the reviewed deployment.
 func (s *EngineGRPCServer) agentUpstreamSecret(ctx context.Context, target models.AgentRegistration) (string, error) {
-	return sandbox.NewSecretResolver(s.store, s.masterKey).GetWebhookSecret(ctx, target.AccountID, target.Upstream.BucketID, target.Upstream.SecretRef)
+	ref, err := agentcard.OriginSecretReference(target.Upstream.SecretRef)
+	// Agent cards use both secret and secrets spellings; the shared resolver consumes their canonical secret reference.
+	if err != nil {
+		return "", err
+	}
+	return sandbox.NewSecretResolver(s.store, s.masterKey).GetWebhookSecret(ctx, target.AccountID, target.Upstream.BucketID, ref.String())
 }
 
 // appAgentCaller retains the app family as principal and the immutable version as task ownership scope.

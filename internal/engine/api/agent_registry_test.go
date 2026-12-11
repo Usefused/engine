@@ -98,6 +98,50 @@ func issueFixtureAgentToken(t *testing.T, router http.Handler, ctx context.Conte
 	return result.Token, result.Metadata.ID
 }
 
+// TestRegisteredAgentBearerOriginPostgres proves a picker-authored reference resolves an encrypted origin credential after grant checks.
+func TestRegisteredAgentBearerOriginPostgres(t *testing.T) {
+	ctx, s, configs, _, actor := agentPostgresFixture(t)
+	masterKey := bytes.Repeat([]byte{7}, 32)
+	bucket, err := s.CreateBucket(ctx, "agent-origin", false)
+	require.NoError(t, err)
+	var calls atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Only the stored origin credential may reach this server, never the calling agent's runtime token.
+		require.Equal(t, "Bearer fixture-origin-token", r.Header.Get("Authorization"))
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/a2a+json")
+		_, _ = w.Write([]byte(`{"message":{"messageId":"origin-reply","contextId":"origin-context","role":"ROLE_AGENT","parts":[{"text":"Invoice is paid"}]}}`))
+	}))
+	defer origin.Close()
+	server := NewEngineGRPCServer(s, nil, masterKey, configs, nil, auth.NewTokenValidator(s), nil)
+	router := chi.NewRouter()
+	MountAgentControlRoutes(router, s)
+	MountAgentRuntimeRoutes(router, server, "https://fused.example")
+	router.Put("/workspace/buckets/{id}/secrets", UpsertBucketSecretHandler(s, masterKey))
+	stored := agentHTTPRequest(t, router, ctx, "PUT", "/workspace/buckets/"+bucket.ID.String()+"/secrets", "", map[string]any{"key_name": "ORIGIN_TOKEN", "value": "fixture-origin-token"})
+	require.Equal(t, http.StatusNoContent, stored.Code, stored.Body.String())
+	var card map[string]any
+	require.NoError(t, json.Unmarshal(agentFixtureCard(origin.URL, "Invoice questions"), &card))
+	card["securitySchemes"] = map[string]any{"origin": map[string]any{"httpAuthSecurityScheme": map[string]string{"scheme": "bearer"}}}
+	card["securityRequirements"] = []any{map[string]any{"schemes": map[string]any{"origin": map[string]any{"list": []string{}}}}}
+	registered := agentHTTPRequest(t, router, ctx, "POST", "/agents", "", map[string]any{"name": "billing", "environment": "development", "owner": "demo", "card": card, "upstream": map[string]any{"bucket_id": bucket.ID, "secret_ref": "${bucket.secrets.ORIGIN_TOKEN}"}})
+	require.Equal(t, 200, registered.Code, registered.Body.String())
+	var billing models.AgentRegistration
+	require.NoError(t, json.Unmarshal(registered.Body.Bytes(), &billing))
+	support := registerFixtureAgent(t, router, ctx, "support", origin.URL)
+	token, _ := issueFixtureAgentToken(t, router, ctx, support.ID)
+	message := json.RawMessage(`{"message":{"messageId":"invoice-check","role":"ROLE_USER","parts":[{"text":"Invoice status?"}]}}`)
+	denied := agentHTTPRequest(t, router, t.Context(), "POST", "/a2a/"+billing.ID.String()+"/message:send", token, message)
+	require.Equal(t, 403, denied.Code)
+	require.Zero(t, calls.Load())
+	require.NoError(t, agentRepository(s).SetGrant(ctx, actor.AccountID, models.AgentGrant{Caller: models.AgentCaller{Kind: "agent", ID: support.ID}, TargetID: billing.ID, Active: true}, actor.SubjectID))
+	allowed := agentHTTPRequest(t, router, t.Context(), "POST", "/a2a/"+billing.ID.String()+"/message:send", token, message)
+	require.Equal(t, 200, allowed.Code, allowed.Body.String())
+	require.Contains(t, allowed.Body.String(), "Invoice is paid")
+	require.NotContains(t, allowed.Body.String(), "fixture-origin-token")
+	require.EqualValues(t, 1, calls.Load())
+}
+
 // TestRegisteredAgentsPostgresLifecycle proves real registration, directed grants, task ownership, and immediate revocation.
 func TestRegisteredAgentsPostgresLifecycle(t *testing.T) {
 	ctx, s, configs, pool, actor := agentPostgresFixture(t)

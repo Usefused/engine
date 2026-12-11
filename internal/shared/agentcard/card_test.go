@@ -5,6 +5,7 @@ import (
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"strings"
 	"testing"
 )
 
@@ -53,8 +54,36 @@ func TestCardAuthenticationRejectsUnsupportedRequirements(t *testing.T) {
 	value.Upstream.BucketID = uuid.New()
 	value.Upstream.SecretRef = "${bucket.secrets.AGENT_TOKEN}"
 	require.NoError(t, ValidateRegistration(&value))
+	value.Upstream.SecretRef = "${bucket.env.AGENT_TOKEN}"
+	require.Error(t, ValidateRegistration(&value))
+	value.Upstream.SecretRef = "${bucket.secrets.AGENT_TOKEN}"
 	card["securitySchemes"] = map[string]any{"origin": map[string]any{"apiKeySecurityScheme": map[string]string{"location": "header", "name": "X-Key"}}}
 	value.Card, err = json.Marshal(card)
 	require.NoError(t, err)
 	require.Error(t, ValidateRegistration(&value))
+}
+
+// TestOriginSecretReference preserves compatibility with UI references without admitting literal credentials or other stores.
+func TestOriginSecretReference(t *testing.T) {
+	for _, reference := range []string{"${bucket.secret.TOKEN}", "${bucket.secrets.TOKEN}", "${bucket.secrets.secret.TOKEN}", "${bucket.secrets.secrets.TOKEN}"} {
+		t.Run(reference, func(t *testing.T) {
+			// Both spellings must select the same exact secret key while preserving an explicit bucket name.
+			ref, err := OriginSecretReference(reference)
+			require.NoError(t, err)
+			require.Equal(t, "secret:TOKEN", ref.SecretKeyName())
+			// The first secrets segment is a bucket name only in the four-segment forms.
+			if strings.Count(reference, ".") == 3 {
+				require.Equal(t, "secrets", ref.Bucket)
+			} else {
+				require.Equal(t, "default", ref.Bucket)
+			}
+		})
+	}
+	for _, reference := range []string{"literal-token", "Bearer ${bucket.secrets.TOKEN}", "${bucket.env.TOKEN}", "${bucket.auth.billing.token}", "${bucket.secrets.TOKEN.extra}"} {
+		t.Run(reference, func(t *testing.T) {
+			// Invalid input must never become an implicit credential or a different storage namespace.
+			_, err := OriginSecretReference(reference)
+			require.Error(t, err)
+		})
+	}
 }

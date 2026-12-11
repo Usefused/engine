@@ -12,6 +12,7 @@ import (
 
 	"github.com/Usefused/engine/internal/shared/canonicaljson"
 	"github.com/Usefused/engine/internal/shared/models"
+	"github.com/Usefused/engine/internal/shared/secretref"
 	"github.com/google/uuid"
 )
 
@@ -96,6 +97,12 @@ func ValidateRegistration(value *models.AgentRegistration) error {
 	if (value.Upstream.SecretRef == "") != (value.Upstream.BucketID == uuid.Nil) {
 		return errors.New("upstream secret_ref and bucket_id must be provided together")
 	}
+	// Reject unusable credentials during registration instead of discovering invalid reference syntax at dispatch.
+	if value.Upstream.SecretRef != "" {
+		if _, err := OriginSecretReference(value.Upstream.SecretRef); err != nil {
+			return err
+		}
+	}
 	// Authenticated origins need an explicit gateway credential instead of forwarding caller tokens.
 	if !supportsAuthentication(card, value.Upstream.SecretRef != "") {
 		return errors.New("the card must allow anonymous access or a single HTTP bearer scheme with an upstream secret reference")
@@ -121,6 +128,26 @@ func ValidateRegistration(value *models.AgentRegistration) error {
 	binding, _ := json.Marshal(value.Upstream)
 	value.BindingHash = Hash(binding)
 	return nil
+}
+
+// OriginSecretReference accepts agent-picker and named-bucket syntax without changing the pinned bucket identity.
+func OriginSecretReference(value string) (secretref.Ref, error) {
+	inner, ok := secretref.SingleTag(value)
+	// Origin credentials are whole references, never literals or interpolated header expressions.
+	if !ok {
+		return secretref.Ref{}, errors.New("agent origin requires a bucket secret reference")
+	}
+	parts := strings.Split(inner, ".")
+	// Normalize only the store segment; a bucket named "secrets" must retain its own name.
+	if (len(parts) == 3 || len(parts) == 4) && parts[0] == "bucket" && parts[len(parts)-2] == "secrets" {
+		parts[len(parts)-2] = "secret"
+	}
+	ref, err := secretref.Parse("${" + strings.Join(parts, ".") + "}")
+	// Non-secret namespaces cannot supply bearer material, even when their reference grammar is otherwise valid.
+	if err != nil || ref.Kind != secretref.KindSecret {
+		return secretref.Ref{}, errors.New("agent origin requires a bucket secret reference")
+	}
+	return ref, nil
 }
 
 // supportsAuthentication rejects schemes the finite gateway cannot fulfill instead of silently sending the wrong credential.
