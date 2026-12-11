@@ -11,7 +11,6 @@ import * as drafts from "./agent-card-draft.ts";
 import * as indentation from "./code-indentation.ts";
 import * as differences from "./code-diff.ts";
 import * as history from "./code-history.ts";
-import * as select from "../components/forms/Select.ts";
 
 const require = createRequire(import.meta.url);
 /** Syntax colors are decorative; preserve the real textarea, history, validity, and attachment handlers. */
@@ -25,7 +24,6 @@ const dependencies = {
   "~/lib/code-indentation": indentation,
   "~/lib/code-diff": differences,
   "~/lib/code-history": history,
-  "~/components/forms/Select": select,
   "react-syntax-highlighter/dist/esm/prism-light.js": { default: Highlighter },
 };
 
@@ -223,10 +221,10 @@ test("one card editor displays attachments, converts modes, and retains failed d
   );
 });
 
-// Native submission must preserve pending references even while optional dependency controls are collapsed.
-test("required-agent chips retain pending references and submit exact selected deployments", async () => {
+// Catalogue browsing, filtering, and review must never silently change the submitted dependency set.
+test("required-agent list preserves exact selections across search, review, and disabled states", async () => {
   await withDOM(
-    /** Exercise the actual shared searchable select and native form serialization. */ async (
+    /** Exercise the actual checkbox list and native form serialization. */ async (
       root,
       window
     ) => {
@@ -241,51 +239,135 @@ test("required-agent chips retain pending references and submit exact selected d
           id: "billing",
           name: "billing",
           environment: "dev",
-          card: { name: "Billing" },
+          card: { name: "Billing", description: "Invoice lookup" },
+        },
+        {
+          id: "billing-prod",
+          name: "billing",
+          environment: "prod",
+          card: { name: "Billing", description: "Production invoices" },
         },
       ];
       const value = {
         ...agents[0],
         requires_agents: [{ agent: "future", environment: "prod" }],
       };
-      await act(
-        /** Mount an existing declaration whose target has not registered yet. */ async () =>
-          root.render(
-            createElement(
-              "form",
-              null,
-              createElement(RequiredAgentsPicker, {
-                agents,
-                value,
-                disabled: false,
-              })
+      /** Preserve component state while locking and unlocking the surrounding registration form. */
+      async function render(disabled = false) {
+        await act(
+          /** Mount the real picker with its saved pending declaration. */ async () =>
+            root.render(
+              createElement(
+                "form",
+                null,
+                createElement(RequiredAgentsPicker, {
+                  agents,
+                  value,
+                  disabled,
+                })
+              )
             )
-          )
-      );
+        );
+      }
+      /** Use the same visible catalogue/review actions as the SDK builder. */
+      async function click(text) {
+        const button = [...document.querySelectorAll("button")].find(
+          /** Match the deliberate action by its visible text. */ (item) =>
+            item.textContent === text
+        );
+        assert.ok(button, text);
+        await act(
+          /** Flush the selected view before reading its rows. */ async () =>
+            Simulate.click(button)
+        );
+      }
+      /** Toggle the exact environment-specific checkbox, independently from its display name. */
+      async function toggle(name) {
+        const checkbox = document.querySelector(`input[aria-label="${name}"]`);
+        assert.ok(checkbox, name);
+        await act(
+          /** Change the declaration through the native row handler. */ async () =>
+            Simulate.change(checkbox)
+        );
+      }
+      /** Search affects visible rows only, never hidden form values. */
+      async function search(query) {
+        await act(
+          /** Apply the same controlled search used by keyboard input. */ async () =>
+            Simulate.change(document.querySelector('input[type="search"]'), {
+              target: { value: query },
+            })
+        );
+      }
+      await render();
       const form = document.querySelector("form");
       assert.deepEqual(new window.FormData(form).getAll("dependencies"), [
         "prod/future",
       ]);
-      assert.equal(document.querySelector('option[value="dev/support"]'), null);
+      assert.equal(document.querySelector("select"), null);
+      await click("Add agents");
+      let preventedSubmit = false;
       await act(
-        /** Add a registered deployment through the same native change used by the searchable control. */ async () =>
-          Simulate.change(document.querySelector("select"), {
-            target: { value: "dev/billing" },
+        /** Pressing Enter in catalogue search must not trigger the enclosing registration submit. */ async () =>
+          Simulate.keyDown(document.querySelector('input[type="search"]'), {
+            key: "Enter",
+            preventDefault:
+              /** Observe the native submit prevention without faking a registration request. */ () => {
+                preventedSubmit = true;
+              },
           })
+      );
+      assert.equal(preventedSubmit, true);
+      assert.equal(
+        document.querySelector('input[aria-label="Support (dev/support)"]'),
+        null
+      );
+      assert.ok(
+        document.querySelector('input[aria-label="Billing (prod/billing)"]')
+      );
+      await toggle("Billing (dev/billing)");
+      assert.deepEqual(new window.FormData(form).getAll("dependencies"), [
+        "prod/future",
+        "dev/billing",
+      ]);
+      await search("prod");
+      assert.equal(
+        document.querySelector('input[aria-label="Billing (dev/billing)"]'),
+        null
       );
       assert.deepEqual(new window.FormData(form).getAll("dependencies"), [
         "prod/future",
         "dev/billing",
       ]);
-      await act(
-        /** Removing a chip must narrow only this draft's declared dependency list. */ async () =>
-          Simulate.click(
-            document.querySelector('[aria-label="Remove prod/future"]')
-          )
+      await search("no matching agent");
+      assert.match(
+        document.querySelector('[role="status"]').textContent,
+        /No agents match/
       );
+      await search("");
+      await click("Done selecting");
+      assert.equal(document.querySelector('input[type="search"]'), null);
+      assert.equal(
+        document.querySelector('input[aria-label="Billing (prod/billing)"]'),
+        null
+      );
+      await toggle("future (prod/future)");
       assert.deepEqual(new window.FormData(form).getAll("dependencies"), [
         "dev/billing",
       ]);
+      await render(true);
+      assert.equal(
+        document.querySelector('input[type="checkbox"]').disabled,
+        true
+      );
+      await toggle("Billing (dev/billing)");
+      assert.deepEqual(new window.FormData(form).getAll("dependencies"), [
+        "dev/billing",
+      ]);
+      await render(false);
+      await toggle("Billing (dev/billing)");
+      assert.deepEqual(new window.FormData(form).getAll("dependencies"), []);
+      assert.ok(document.querySelector('input[type="search"]'));
     }
   );
 });
