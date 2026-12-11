@@ -20,6 +20,7 @@ import { useToast } from "~/components/Toast";
 import {
   CataloguePageHeader,
   catalogueActionClassName,
+  catalogueSecondaryActionClassName,
 } from "~/components/layout/CataloguePageHeader";
 
 /** Label the independent agent registry alongside other integration sources. */
@@ -281,9 +282,9 @@ function AgentRegistry() {
         icon={Bot}
         description="Register agents hosted anywhere and control which agents and apps can call them."
         actions={
-          <div className="flex gap-2">
+          <div className="flex items-center gap-2">
             <button
-              className={button}
+              className={catalogueSecondaryActionClassName}
               onClick={
                 /** Fetch a fresh catalogue without changing authorization. */ () =>
                   setRevision(revision + 1)

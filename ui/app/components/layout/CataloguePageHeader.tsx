@@ -1,7 +1,10 @@
 import type { ComponentType, ReactNode } from "react";
 import type { LucideProps } from "lucide-react";
 
-export const catalogueActionClassName = "inline-flex h-9 shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-md border border-slate-950 bg-slate-950 px-2.5 sm:px-3 text-sm font-medium text-white shadow-sm transition-colors hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-950";
+// Keep primary and secondary header actions aligned independently of their visual emphasis.
+const catalogueActionLayoutClassName = "inline-flex h-9 shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-md border px-2.5 sm:px-3 text-sm font-medium shadow-sm transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-950";
+export const catalogueActionClassName = `${catalogueActionLayoutClassName} border-slate-950 bg-slate-950 text-white hover:bg-slate-800`;
+export const catalogueSecondaryActionClassName = `${catalogueActionLayoutClassName} border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-50`;
 
 type CataloguePageHeaderProps = {
   title: string;
