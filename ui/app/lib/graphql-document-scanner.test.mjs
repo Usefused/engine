@@ -60,17 +60,17 @@ test("keeps the Registry repo-boundary manifest synchronized when present", (t) 
   }
 });
 
-// Pin the reviewed inventory, including exact-registration metadata, analytics, receipt reads, and public catalog paging.
+// Pin the reviewed inventory, including agent-origin secret metadata without plaintext credential reads.
 test("accounts for every current UI GraphQL call and document variant", () => {
   const scan = scanCurrentUI();
-  // Pin the current reviewed Engine and Registry inventory, including the agent caller-family picker.
-  assert.equal(scan.call_count, 127);
-  assert.equal(scan.calls.length, 127);
-  assert.equal(scan.document_count, 145);
-  assert.equal(scan.documents.length, 145);
+  // The agent credential selector adds one Engine metadata query while Registry projections remain unchanged.
+  assert.equal(scan.call_count, 128);
+  assert.equal(scan.calls.length, 128);
+  assert.equal(scan.document_count, 146);
+  assert.equal(scan.documents.length, 146);
   assert.equal(scan.documents.filter(/** Registry documents are validated against its separate schema. */ ({ endpoint }) => endpoint === "registry").length, 39);
-  assert.equal(scan.documents.filter(/** Engine documents retain their own schema-validation boundary. */ ({ endpoint }) => endpoint === "engine").length, 106);
-  assert.equal(scan.calls.reduce(/** Every expanded variant must belong to a scanned call. */ (count, call) => count + call.document_count, 0), 145);
+  assert.equal(scan.documents.filter(/** Engine documents retain their own schema-validation boundary. */ ({ endpoint }) => endpoint === "engine").length, 107);
+  assert.equal(scan.calls.reduce(/** Every expanded variant must belong to a scanned call. */ (count, call) => count + call.document_count, 0), 146);
 });
 
 test("resolves imported fragments and expands conditional and map variants", () => {

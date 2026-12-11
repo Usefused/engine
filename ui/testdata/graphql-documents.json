@@ -1,6 +1,6 @@
 {
-  "call_count": 127,
-  "document_count": 145,
+  "call_count": 128,
+  "document_count": 146,
   "calls": [
     {
       "endpoint": "engine",
@@ -65,6 +65,12 @@
     {
       "endpoint": "engine",
       "file": "app/components/buckets/SecretReferenceField.tsx",
+      "call": 1,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/components/buckets/useBucketSecretChoices.ts",
       "call": 1,
       "document_count": 1
     },
@@ -842,6 +848,13 @@
       "call": 1,
       "variant": 1,
       "document": "query NewSecretMetadata($bucketId: String!, $limit: Int!, $offset: Int!) {\n            secretMetaPage(bucket_id: $bucketId, limit: $limit, offset: $offset) { total items { key_name key_names service_id } }\n          }"
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/components/buckets/useBucketSecretChoices.ts",
+      "call": 1,
+      "variant": 1,
+      "document": "query AgentSecretChoices($bucketId: String!, $limit: Int!, $offset: Int!) {\n        secretMetaPage(bucket_id: $bucketId, limit: $limit, offset: $offset) { total items { key_name key_names service_id } }\n      }"
     },
     {
       "endpoint": "engine",

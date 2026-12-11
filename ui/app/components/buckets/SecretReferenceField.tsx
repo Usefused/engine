@@ -38,13 +38,13 @@ export function SecretReferenceField({ value, onChange, required = false, disabl
   </div>;
 }
 
-/** Exposes the reference draft to assistance while its secret value remains private and user-submitted. */
-function CreateSecretDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (reference: string) => void }) {
+/** Creates a secret in place and returns its reference and bucket identity without exposing its value. */
+export function CreateSecretDialog({ onClose, onCreated, initialBucketId = "" }: { onClose: () => void; onCreated: (reference: string, bucket: Bucket) => void; initialBucketId?: string }) {
   const agent = useFusedAgent();
   const id = useId();
   const [access, setAccess] = useState<CurrentActorAccess | null>(null);
   const [buckets, setBuckets] = useState<Bucket[]>([]);
-  const [bucketId, setBucketId] = useState("");
+  const [bucketId, setBucketId] = useState(initialBucketId);
   const [keyName, setKeyName] = useState("");
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
@@ -95,7 +95,7 @@ function CreateSecretDialog({ onClose, onCreated }: { onClose: () => void; onCre
         },
         save: (payload) => api.workspace.upsertBucketSecret(payload),
       });
-      setValue(""); onCreated(reference);
+      setValue(""); onCreated(reference, bucket);
     } catch (cause) {
       // Known validation errors contain no values; transport errors might echo request data.
       setError(cause instanceof Error && /^(Choose a bucket|Enter a secret|A secret with)/.test(cause.message) ? cause.message : "Could not save the secret. Check the Bucket page before retrying.");

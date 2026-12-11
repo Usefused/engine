@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { type MetaFunction } from "@remix-run/react";
-import { Bot, ChevronDown, Plus, RefreshCw } from "lucide-react";
+import { Bot, Plus, RefreshCw } from "lucide-react";
 import {
   api,
   type RegisteredAgent,
@@ -19,6 +19,8 @@ import { SettingsDisclosureCard } from "~/components/settings/SettingsDisclosure
 import { useToast } from "~/components/Toast";
 import { AgentCardEditor } from "~/components/agents/AgentCardEditor";
 import { RequiredAgentsPicker } from "~/components/agents/RequiredAgentsPicker";
+import { AgentDeploymentFields } from "~/components/agents/AgentDeploymentFields";
+import { agentUpstream } from "~/lib/agent-deployment";
 import { parseAgentCard, type AgentCardDraft } from "~/lib/agent-card-draft";
 import {
   CataloguePageHeader,
@@ -732,16 +734,8 @@ function AgentCardForm({
           }
         ),
       };
-      const endpoint = String(data.get("endpoint") ?? "");
-      const bucket = String(data.get("bucket") ?? "");
-      const secret = String(data.get("secret") ?? "");
-      // Explicit routing/auth edits are sent together; omitted settings retain the reviewed card interface.
-      if (endpoint || bucket || secret)
-        input.upstream = {
-          url: endpoint,
-          ...(bucket ? { bucket_id: bucket } : {}),
-          ...(secret ? { secret_ref: secret } : {}),
-        };
+      // Send the explicit reviewed binding, including intentional removal of an old origin credential.
+      input.upstream = agentUpstream(data, card);
       await onSave(input);
     } catch (error) {
       // Syntax errors identify the active editor mode without discarding any form fields.
@@ -801,55 +795,11 @@ function AgentCardForm({
           value={value}
           disabled={busy || reading}
         />
-        <details className="group border-t border-slate-100 pt-4">
-          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-sm font-medium text-slate-700 [&::-webkit-details-marker]:hidden">
-            <span>Deployment settings</span>
-            <span className="flex items-center gap-2 text-xs font-normal text-slate-400">
-              Optional
-              <ChevronDown
-                className="h-4 w-4 transition-transform group-open:rotate-180"
-                aria-hidden="true"
-              />
-            </span>
-          </summary>
-          <label className="mt-3 block text-sm">
-            <FieldLabel>Owner</FieldLabel>
-            <input name="owner" defaultValue={value?.owner} className={field} />
-          </label>
-          <label className="mt-3 block text-sm">
-            <FieldLabel>A2A endpoint</FieldLabel>
-            <input
-              name="endpoint"
-              type="url"
-              defaultValue={value?.upstream.url}
-              className={field}
-            />
-          </label>
-          <label className="mt-3 block text-sm">
-            <FieldLabel>Credential bucket ID</FieldLabel>
-            <input
-              name="bucket"
-              // A bucket without a secret reference does not configure origin authentication.
-              defaultValue={
-                value?.upstream.secret_ref ? value.upstream.bucket_id : ""
-              }
-              className={field}
-            />
-          </label>
-          <label className="mt-3 block text-sm">
-            <FieldLabel>Bearer secret reference</FieldLabel>
-            <input
-              name="secret"
-              placeholder="${bucket.secrets.AGENT_TOKEN}"
-              defaultValue={value?.upstream.secret_ref}
-              className={field}
-            />
-          </label>
-          <label className="mt-3 flex gap-2 text-sm">
-            <input type="checkbox" name="accept" />I reviewed the deployment
-            connection change.
-          </label>
-        </details>
+        <AgentDeploymentFields
+          draft={card}
+          value={value}
+          disabled={busy || reading}
+        />
       </fieldset>
       {/* Parsing failures keep the user's draft intact for correction. */}
       {error && (
