@@ -1,816 +1,89 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { type MetaFunction } from "@remix-run/react";
+import { useEffect, useState } from "react";
+import { useNavigate, type MetaFunction } from "@remix-run/react";
 import { Bot, Plus, RefreshCw } from "lucide-react";
-import {
-  api,
-  type RegisteredAgent,
-  type AgentGrant,
-  type AgentTokenMetadata,
-} from "~/lib/api";
-import {
-  WorkspacePermissionGate,
-  useCurrentActorAccess,
-} from "~/components/access/CurrentActorAccess";
+import { api, type RegisteredAgent } from "~/lib/api";
+import { WorkspacePermissionGate, useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
 import { hasWorkspacePermission } from "~/lib/current-actor-access";
 import { IntegrationSourceTabs } from "~/components/layout/IntegrationSourceTabs";
-import { Select } from "~/components/forms/Select";
-import { FieldLabel } from "~/components/forms/FieldLabel";
-import { SettingsDisclosureCard } from "~/components/settings/SettingsDisclosureCard";
+import { CataloguePageHeader, catalogueActionClassName, catalogueSecondaryActionClassName } from "~/components/layout/CataloguePageHeader";
+import { IntegrationCatalogueCard, IntegrationCatalogueGrid, IntegrationDescription } from "~/components/layout/IntegrationCatalogueCard";
+import { ServiceIcon } from "~/components/ServiceIcon";
+import { AgentCardForm } from "~/components/agents/AgentCardForm";
 import { useToast } from "~/components/Toast";
-import { AgentCardEditor } from "~/components/agents/AgentCardEditor";
-import { RequiredAgentsPicker } from "~/components/agents/RequiredAgentsPicker";
-import { AgentDeploymentFields } from "~/components/agents/AgentDeploymentFields";
-import { agentUpstream } from "~/lib/agent-deployment";
-import { parseAgentCard, type AgentCardDraft } from "~/lib/agent-card-draft";
-import {
-  CataloguePageHeader,
-  catalogueActionClassName,
-  catalogueSecondaryActionClassName,
-} from "~/components/layout/CataloguePageHeader";
 
-/** Label the independent agent registry alongside other integration sources. */
+/** Name the agent catalogue independently from each registration's detail page. */
 export const meta: MetaFunction = () => [{ title: "Agents - Fused" }];
-const field =
-  "mt-1 min-h-11 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm";
-const button =
-  "inline-flex min-h-11 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-950";
-type CallerApp = {
-  app_family_id: string;
-  name: string;
-  kind: string;
-  version: string;
-};
 
-/** Keep private agent metadata behind the management catalogue permission. */
+/** Keep private catalogue entries behind the same permission as directly opened details. */
 export default function AgentsPage() {
-  return (
-    <>
-      <IntegrationSourceTabs />
-      <WorkspacePermissionGate permission="agent.read" area="registered agents">
-        <AgentRegistry />
-      </WorkspacePermissionGate>
-    </>
-  );
+  return <><IntegrationSourceTabs /><WorkspacePermissionGate permission="agent.read" area="registered agents"><AgentRegistry /></WorkspacePermissionGate></>;
 }
 
-/** Manage cards, lifecycle, and directed caller grants through the same API as the CLI. */
+/** Present agents as navigable integration cards and send new registrations to their own detail page. */
 function AgentRegistry() {
+  const navigate = useNavigate();
   const toast = useToast();
   const { access } = useCurrentActorAccess();
   const canManage = hasWorkspacePermission(access, "agent.manage");
-  const canGrant = hasWorkspacePermission(access, "access.manage");
   const [agents, setAgents] = useState<RegisteredAgent[]>([]);
-  const [apps, setApps] = useState<CallerApp[]>([]);
-  const [selected, setSelected] = useState("");
-  const [grants, setGrants] = useState<AgentGrant[]>([]);
-  const [tokens, setTokens] = useState<AgentTokenMetadata[]>([]);
   const [error, setError] = useState("");
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [loaded, setLoaded] = useState(false);
   const [revision, setRevision] = useState(0);
   const [creating, setCreating] = useState(false);
-  const [callerKind, setCallerKind] = useState<"agent" | "app">("agent");
-  const [callerID, setCallerID] = useState("");
-  const [issued, setIssued] = useState<{
-    token: string;
-    metadata: { id: string; expires_at: string };
-  } | null>(null);
-  const current = agents.find(
-    /** Selection remains tied to the stable registration ID. */ (agent) =>
-      agent.id === selected
-  );
 
-  useEffect(
-    /** Ignore late catalogue responses after navigation or refresh. */ () => {
-      let active = true;
-      setLoaded(false);
-      setError("");
-      api.agents
-        .list()
-        .then(
-          /** Publish only the latest requested snapshot. */ (values) => {
-            if (active) {
-              setAgents(values);
-              setLoaded(true);
-            }
-          }
-        )
-        .catch(
-          /** Distinguish failed reads from an empty registry. */ () => {
-            // A failed request settles loading while preserving the last successful snapshot.
-            if (active) {
-              setError("Unable to load registered agents.");
-              setLoaded(true);
-            }
-          }
-        );
-      return /** Dispose pending state updates when the request is no longer owned. */ () => {
-        active = false;
-      };
-    },
-    [revision]
-  );
-  useEffect(
-    /** Reload directed relationships when the selected target changes. */ () => {
-      let active = true;
-      setGrants([]);
-      setTokens([]);
-      // Creation has no stable target whose callers could be loaded.
-      if (!selected) return;
-      api.agents
-        .tokens(selected)
-        .then(
-          /** Token inventory contains metadata only, never previously issued secrets. */ (
-            values
-          ) => {
-            if (active) setTokens(values);
-          }
-        )
-        .catch(
-          /** Rotation errors must remain visible to the current deployment manager. */ () => {
-            if (active) setError("Unable to load deployment tokens.");
-          }
-        );
-      api.agents
-        .grants(selected)
-        .then(
-          /** Prevent an old target's access list from replacing the current one. */ (
-            values
-          ) => {
-            if (active) setGrants(values);
-          }
-        )
-        .catch(
-          /** Expose permission or storage failures instead of showing an empty access list. */ () => {
-            if (active) setError("Unable to load agent access.");
-          }
-        );
-      return /** Detach this request from the next target selection. */ () => {
-        active = false;
-      };
-    },
-    [selected, revision]
-  );
-  // A one-time credential must disappear when navigating away from its owning deployment.
-  useEffect(
-    /** Retain the issued credential through ordinary refresh while clearing it on target changes. */ () => {
-      setIssued(null);
-    },
-    [selected]
-  );
-  useEffect(
-    /** App catalogue visibility is independent from agent-card visibility. */ () => {
-      let active = true;
-      // Only access managers need a caller picker for granting app-family access.
-      if (!canGrant) return;
-      api
-        .mcpGraphql<{ apps: { items: CallerApp[] } }>(
-          `query { apps(limit:100,offset:0) { items { app_family_id name kind version } } }`
-        )
-        .then(
-          /** Collapse immutable versions into one caller-family choice. */ (
-            result
-          ) => {
-            if (active)
-              setApps(
-                Array.from(
-                  new Map(
-                    result.apps.items
-                      .filter(
-                        /** Only supported consumer families can receive agent grants. */ (
-                          item
-                        ) => item.kind === "sdk" || item.kind === "mcp"
-                      )
-                      .map(
-                        /** Stable family identity deduplicates SDK/MCP app versions. */ (
-                          item
-                        ) => [item.app_family_id, item]
-                      )
-                  ).values()
-                )
-              );
-          }
-        )
-        .catch(
-          /** App permission failures leave agent caller selection available. */ () => {
-            if (active) setApps([]);
-          }
-        );
-      return /** Stop stale app catalogue results updating the current view. */ () => {
-        active = false;
-      };
-    },
-    [canGrant]
-  );
+  useEffect(/** Ignore catalogue responses owned by a previous page or refresh. */ () => {
+    let active = true;
+    setLoading(true);
+    setError("");
+    api.agents.list().then(/** Publish only the latest requested catalogue. */ values => {
+      // Navigation must not replace another view's data.
+      if (active) setAgents(values);
+    }).catch(/** Failed reads remain distinct from an empty registry. */ () => {
+      // The current request alone owns visible errors.
+      if (active) setError("Unable to load registered agents. Refresh to try again.");
+    }).finally(/** Finish loading only while this request is still owned. */ () => {
+      // A newer refresh owns its own loading state.
+      if (active) setLoading(false);
+    });
+    return /** Detach outstanding requests when leaving the catalogue. */ () => { active = false; };
+  }, [revision]);
 
-  /** Execute one management mutation and refresh from authoritative state afterwards. */
-  async function mutate(action: () => Promise<unknown>, confirmation?: string) {
-    // Revocations use the existing console confirmation flow before changing live caller access.
-    if (confirmation && !(await toast.confirm(confirmation))) return;
+  /** Registration creates one identity and immediately opens its canonical detail URL. */
+  async function save(input: Record<string, unknown>) {
+    // Stale or repeated form submissions cannot create duplicate registrations.
+    if (!canManage || busy) return;
     setBusy(true);
     setError("");
     try {
-      await action();
-      toast.success("Agent updated.");
-      setRevision(
-        /** Refresh against the latest mutation counter. */ (value) => value + 1
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Agent operation failed.");
+      const saved = await api.agents.create(input);
+      toast.success("Agent registered.");
+      navigate(`/integrations/agents/${encodeURIComponent(saved.id)}`);
+    } catch (error) {
+      // Preserve the draft while exposing actionable server errors.
+      setError(error instanceof Error ? error.message : "Unable to register this agent.");
     } finally {
       setBusy(false);
     }
   }
 
-  /** Revoke a directed caller edge through the existing confirmation flow. */
-  async function revokeCaller(grant: AgentGrant) {
-    // Navigation can clear the selected target before an asynchronous action begins.
-    if (!current) return;
-    await mutate(
-      /** Preserve the caller namespace and exact target. */ () =>
-        api.agents.grant(current.id, grant.caller, false),
-      "Revoke this caller's access? New messages and task requests will be denied immediately."
-    );
-  }
-
-  /** Revoke a runtime credential by metadata ID, independently from registration lifecycle. */
-  async function revokeCredential(id: string) {
-    // A token action must remain attached to its selected deployment.
-    if (!current) return;
-    await mutate(
-      /** Never resend the token's secret during rotation. */ async () => {
-        await api.agents.revokeToken(current.id, id);
-        setIssued(null);
-      },
-      "Revoke this runtime token? Its deployment instance will lose access immediately."
-    );
-  }
-
-  /** Preserve stable identity while explicitly changing the deployment's runnable state. */
-  async function changeLifecycle() {
-    // A cleared selection cannot provide an optimistic revision for mutation.
-    if (!current) return;
-    const active = current.status === "active";
-    await mutate(
-      /** Apply only the revision displayed in the current card. */ () =>
-        api.agents.update(current.id, {
-          expected_revision: current.revision,
-          status: active ? "disabled" : "active",
-        }),
-      active
-        ? "Disable this agent? Incoming and outgoing calls will be denied until it is enabled again."
-        : undefined
-    );
-  }
-
-  /** Save registration metadata with the revision the user actually reviewed. */
-  async function save(input: Record<string, unknown>) {
-    await mutate(
-      /** Creation allocates a stable identity; updates preserve it through an explicit revision. */ async () => {
-        const saved =
-          current && !creating
-            ? await api.agents.update(current.id, {
-                ...input,
-                expected_revision: current.revision,
-              })
-            : await api.agents.create(input);
-        setSelected(saved.id);
-        setCreating(false);
-      }
-    );
-  }
-
-  return (
-    <div className="space-y-6">
-      <CataloguePageHeader
-        title="Agents"
-        icon={Bot}
-        description="Register agents hosted anywhere and control which agents and apps can call them."
-        actions={
-          <div className="flex items-center gap-2">
-            <button
-              className={catalogueSecondaryActionClassName}
-              onClick={
-                /** Fetch a fresh catalogue without changing authorization. */ () =>
-                  setRevision(revision + 1)
-              }
-            >
-              <RefreshCw className="h-4 w-4" />
-              Refresh
-            </button>
-            {/* Registration requires management authority independently of card visibility. */}
-            {canManage && (
-              <button
-                className={catalogueActionClassName}
-                onClick={
-                  /** Start a distinct registration without reusing an existing identity. */ () => {
-                    setCreating(true);
-                    setSelected("");
-                  }
-                }
-              >
-                <Plus className="h-4 w-4" />
-                Register agent
-              </button>
-            )}
-          </div>
-        }
-      />
-      {/* Failures remain visible while preserving the last successful snapshot for context. */}
-      {error && (
-        <p
-          role="alert"
-          className="rounded-lg bg-red-50 p-3 text-sm text-red-700"
-        >
-          {error}
-        </p>
-      )}
-      {/* The first registration needs no empty sidebar alongside its form. */}
-      <div
-        className={`grid gap-6 ${
-          agents.length > 0 ? "lg:grid-cols-[280px_1fr]" : ""
-        }`}
-      >
-        <section
-          aria-label="Registered agents"
-          hidden={creating && agents.length === 0}
-          className="space-y-2"
-        >
-          {/* Initial loading and an empty registry have distinct explanations. */}
-          {!loaded && <p role="status">Loading agents…</p>}
-          {loaded && !error && agents.length === 0 && (
-            <p className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-500">
-              Register an Agent Card to bring your first agent into Fused.
-            </p>
-          )}
-          {agents.map(
-            /** The stable identity keeps selection intact across card revisions. */ (
-              agent
-            ) => (
-              <button
-                key={agent.id}
-                onClick={
-                  /** Selecting a card never grants communication access. */ () => {
-                    setSelected(agent.id);
-                    setCreating(false);
-                  }
-                }
-                className={`w-full rounded-xl border p-4 text-left ${
-                  selected === agent.id
-                    ? "border-slate-950 bg-slate-50"
-                    : "border-slate-200 bg-white"
-                }`}
-              >
-                <strong className="block">{agent.card.name}</strong>
-                <span className="text-xs text-slate-500">
-                  {agent.environment} · {agent.status} · revision{" "}
-                  {agent.revision}
-                </span>
-              </button>
-            )
-          )}
-        </section>
-        <div className="min-w-0 space-y-5">
-          {/* Create and update use one form so their metadata validation stays consistent. */}
-          {creating && (
-            <AgentCardForm agents={agents} busy={busy} onSave={save} />
-          )}
-          {/* Editing stays collapsed so descriptions and caller access lead the detail view. */}
-          {current && canManage && !creating && (
-            <SettingsDisclosureCard
-              id="agent-registration"
-              title="Edit registration"
-              description="Update the Agent Card, ownership, or deployment connection."
-            >
-              <AgentCardForm
-                key={current.id + ":" + current.revision}
-                agents={agents}
-                value={current}
-                busy={busy}
-                onSave={save}
-              />
-            </SettingsDisclosureCard>
-          )}
-          {current && !creating && (
-            <>
-              <section className="rounded-xl border border-slate-200 bg-white p-5">
-                <h2 className="text-lg font-semibold">{current.card.name}</h2>
-                <p className="mt-2 text-sm text-slate-600">
-                  {current.card.description}
-                </p>
-                <p className="mt-2 text-xs text-slate-500">
-                  Owner: {current.owner} · Card version: {current.card.version}
-                </p>
-                <h3 className="mt-5 font-medium">Capabilities</h3>
-                <ul className="mt-2 space-y-3">
-                  {current.card.skills.map(
-                    /** Skills remain descriptive rather than permission switches. */ (
-                      skill
-                    ) => (
-                      <li key={skill.id}>
-                        <strong className="text-sm">{skill.name}</strong>
-                        <p className="text-sm text-slate-600">
-                          {skill.description}
-                        </p>
-                      </li>
-                    )
-                  )}
-                </ul>
-              </section>
-              <section className="rounded-xl border border-slate-200 bg-white p-5">
-                <h2 className="font-semibold">Allowed callers</h2>
-                <p className="mt-1 text-sm text-slate-500">
-                  These agents and apps can communicate with this agent.
-                </p>
-                <ul className="mt-3 space-y-2">
-                  {grants
-                    .filter(
-                      /** Show incoming active edges from the shared grant graph. */ (
-                        grant
-                      ) => grant.target_id === current.id && grant.active
-                    )
-                    .map(
-                      /** Caller kind and stable identity together distinguish principals. */ (
-                        grant
-                      ) => (
-                        <li
-                          key={grant.caller.kind + grant.caller.id}
-                          className="flex flex-wrap items-center justify-between gap-2 text-sm"
-                        >
-                          <span>{callerLabel(grant.caller, agents, apps)}</span>
-                          {/* Revocation remains an explicit access-manager action. */}
-                          {canGrant && (
-                            <button
-                              disabled={busy}
-                              className={button}
-                              onClick={
-                                /** Revoke the exact edge without affecting the caller's other targets. */ () =>
-                                  void revokeCaller(grant)
-                              }
-                            >
-                              Revoke
-                            </button>
-                          )}
-                        </li>
-                      )
-                    )}
-                </ul>
-                {/* A caller selection requests a directed grant to this exact target. */}
-                {canGrant && (
-                  <form
-                    className="mt-4 flex flex-wrap items-end gap-3"
-                    onSubmit={
-                      /** Grant only the selected stable principal, never a card name. */ (
-                        event
-                      ) => {
-                        event.preventDefault();
-                        void mutate(
-                          /** Grant only the explicitly selected caller identity. */ () =>
-                            api.agents.grant(
-                              current.id,
-                              { kind: callerKind, id: callerID },
-                              true
-                            )
-                        );
-                      }
-                    }
-                  >
-                    <label className="text-sm">
-                      <FieldLabel>Caller type</FieldLabel>
-                      <Select
-                        className={field}
-                        value={callerKind}
-                        onChange={
-                          /** A type change clears any identity from the previous namespace. */ (
-                            event
-                          ) => {
-                            setCallerKind(
-                              event.target.value as "agent" | "app"
-                            );
-                            setCallerID("");
-                          }
-                        }
-                      >
-                        <option value="agent">Registered agent</option>
-                        <option value="app">MCP / SDK app</option>
-                      </Select>
-                    </label>
-                    <label className="min-w-48 flex-1 text-sm">
-                      <FieldLabel required>Caller</FieldLabel>
-                      <Select
-                        className={field}
-                        required
-                        value={callerID}
-                        onChange={
-                          /** IDs are selected from the authorized management catalogue. */ (
-                            event
-                          ) => setCallerID(event.target.value)
-                        }
-                      >
-                        <option value="">Select caller</option>
-                        {/* The chosen namespace determines the identity type being granted. */}
-                        {callerKind === "agent"
-                          ? agents.map(
-                              /** Display deployment context while submitting stable IDs. */ (
-                                item
-                              ) => (
-                                <option key={item.id} value={item.id}>
-                                  {item.card.name} · {item.environment}
-                                </option>
-                              )
-                            )
-                          : apps.map(
-                              /** Versions of a combined app share this one family grant. */ (
-                                item
-                              ) => (
-                                <option
-                                  key={item.app_family_id}
-                                  value={item.app_family_id}
-                                >
-                                  {item.name} · {item.kind}
-                                </option>
-                              )
-                            )}
-                      </Select>
-                    </label>
-                    <button className={button} disabled={busy || !callerID}>
-                      Grant access
-                    </button>
-                  </form>
-                )}
-              </section>
-              <section className="rounded-xl border border-slate-200 bg-white p-5">
-                <h2 className="font-semibold">Agents this agent needs</h2>
-                <ul className="mt-2 space-y-2">
-                  {current.requires_agents.map(
-                    /** Compare declarations with the one effective directed grant graph. */ (
-                      ref
-                    ) => {
-                      const target = agents.find(
-                        (item) =>
-                          item.name === ref.agent &&
-                          item.environment === ref.environment
-                      );
-                      const allowed = grants.some(
-                        (grant) =>
-                          grant.active &&
-                          grant.caller.kind === "agent" &&
-                          grant.caller.id === current.id &&
-                          grant.target_id === target?.id
-                      );
-                      return (
-                        <li
-                          className="text-sm"
-                          key={ref.environment + ref.agent}
-                        >
-                          {ref.agent} · {ref.environment} —{" "}
-                          {allowed ? "Access granted" : "Pending access"}
-                        </li>
-                      );
-                    }
-                  )}
-                </ul>
-              </section>
-              {/* Runtime credential issuance and disablement remain behind registration-management authority. */}
-              {canManage && (
-                <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-5">
-                  <h2 className="font-semibold">Deployment access</h2>
-                  <ul className="space-y-2">
-                    {tokens.map(
-                      /** Metadata supports revoking a token after the one-time issuance view is closed. */ (
-                        token
-                      ) => (
-                        <li
-                          key={token.id}
-                          className="flex items-center justify-between gap-2 text-sm"
-                        >
-                          <span>
-                            {token.name} · expires{" "}
-                            {new Date(token.expires_at).toLocaleDateString()}
-                          </span>
-                          {/* Revoked credentials remain visible without offering a misleading second revocation. */}
-                          {!token.revoked_at && (
-                            <button
-                              className={button}
-                              disabled={busy}
-                              onClick={
-                                /** Revoke only the selected credential while preserving other deployment instances. */ () =>
-                                  void revokeCredential(token.id)
-                              }
-                            >
-                              Revoke token
-                            </button>
-                          )}
-                        </li>
-                      )
-                    )}
-                  </ul>
-                  <div className="flex flex-wrap gap-3">
-                    <button
-                      disabled={busy || current.status !== "active"}
-                      className={button}
-                      onClick={
-                        /** Rotate by issuing a new credential before explicitly revoking the previous one. */ () =>
-                          void mutate(
-                            /** Keep one-time token material only in this page state. */ async () => {
-                              setIssued(
-                                await api.agents.token(
-                                  current.id,
-                                  "console deployment"
-                                )
-                              );
-                            }
-                          )
-                      }
-                    >
-                      Issue runtime token
-                    </button>
-                    <button
-                      disabled={busy}
-                      className={button}
-                      onClick={
-                        /** Lifecycle changes preserve registration identity and use an optimistic revision. */ () =>
-                          void changeLifecycle()
-                      }
-                    >
-                      {current.status === "active"
-                        ? "Disable agent"
-                        : "Enable agent"}
-                    </button>
-                  </div>
-                  {/* A new credential is displayed only in this transient response and can be immediately revoked. */}
-                  {issued && (
-                    <div className="rounded-lg bg-slate-50 p-3">
-                      <p className="text-sm">
-                        Save this token now. It will not be shown again.
-                      </p>
-                      <code className="mt-2 block break-all text-xs">
-                        {issued.token}
-                      </code>
-                      <button
-                        className={button + " mt-3"}
-                        disabled={busy}
-                        onClick={
-                          /** Revoke by metadata ID without transmitting the secret again. */ () =>
-                            void revokeCredential(issued.metadata.id)
-                        }
-                      >
-                        Revoke this token
-                      </button>
-                    </div>
-                  )}
-                </section>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** Resolve readable caller names without treating a missing catalogue label as proof of revoked access. */
-function callerLabel(
-  caller: AgentGrant["caller"],
-  agents: RegisteredAgent[],
-  apps: CallerApp[]
-): string {
-  // Agent and app identities occupy independent namespaces.
-  if (caller.kind === "agent")
-    return (
-      agents.find(
-        /** Match stable registration identity only. */ (value) =>
-          value.id === caller.id
-      )?.card.name ?? caller.id
-    );
-  return (
-    apps.find(
-      /** Match the stable app family rather than an immutable version ID. */ (
-        value
-      ) => value.app_family_id === caller.id
-    )?.name ?? caller.id
-  );
-}
-
-/** Review one editable card while keeping optional dependencies and deployment metadata compact. */
-function AgentCardForm({
-  agents,
-  value,
-  busy,
-  onSave,
-}: {
-  agents: RegisteredAgent[];
-  value?: RegisteredAgent;
-  busy: boolean;
-  onSave: (input: Record<string, unknown>) => Promise<void>;
-}) {
-  // Existing registrations start with their complete saved document; new drafts start empty.
-  const [card, setCard] = useState<AgentCardDraft>({
-    source: value ? JSON.stringify(value.card, null, 2) : "",
-    format: "json",
-  });
-  const [reading, setReading] = useState(false);
-  const [error, setError] = useState("");
-  /** Convert the reviewed form into one optimistic management request. */
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    // An attachment must finish loading before the reviewed document can be registered.
-    if (busy || reading) return;
-    setError("");
-    const data = new FormData(event.currentTarget);
-    try {
-      const input: Record<string, unknown> = {
-        name: data.get("name"),
-        environment: data.get("environment"),
-        owner: data.get("owner"),
-        card: parseAgentCard(card),
-        accept_binding_change: data.get("accept") === "on",
-        requires_agents: data.getAll("dependencies").map(
-          /** Selector values retain the exact registered name and environment. */ (
-            raw
-          ) => {
-            const [environment, agent] = String(raw).split("/");
-            return { agent, environment };
-          }
-        ),
-      };
-      // Send the explicit reviewed binding, including intentional removal of an old origin credential.
-      input.upstream = agentUpstream(data, card);
-      await onSave(input);
-    } catch (error) {
-      // Syntax errors identify the active editor mode without discarding any form fields.
-      setError(
-        error instanceof Error
-          ? error.message
-          : "Check the Agent Card and registration fields."
-      );
-    }
-  }
-  return (
-    <form
-      onSubmit={submit}
-      className="max-w-3xl space-y-5 rounded-xl border border-slate-200 bg-white p-5"
-    >
-      {/* Updates preserve identity; creation starts a new independent registration. */}
-      <h2 className="font-semibold">
-        {value ? "Update registration" : "Register agent"}
-      </h2>
-      <fieldset disabled={busy || reading} className="min-w-0 space-y-5">
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="text-sm">
-            <FieldLabel required>Registration name</FieldLabel>
-            <input
-              required
-              name="name"
-              defaultValue={value?.name}
-              pattern="[a-z][a-z0-9_-]{0,63}"
-              className={field}
-            />
-          </label>
-          <label className="text-sm">
-            <FieldLabel required>Environment</FieldLabel>
-            <input
-              required
-              name="environment"
-              defaultValue={value?.environment ?? "production"}
-              className={field}
-            />
-          </label>
-        </div>
-        <AgentCardEditor
-          value={card}
-          disabled={busy || reading}
-          onReadingChange={setReading}
-          onChange={
-            /** Imported and typed content update the same draft and clear outdated submit feedback. */ (
-              draft
-            ) => {
-              setCard(draft);
-              setError("");
-            }
-          }
-        />
-        <RequiredAgentsPicker
-          agents={agents}
-          value={value}
-          disabled={busy || reading}
-        />
-        <AgentDeploymentFields
-          draft={card}
-          value={value}
-          disabled={busy || reading}
-        />
-      </fieldset>
-      {/* Parsing failures keep the user's draft intact for correction. */}
-      {error && (
-        <p role="alert" className="text-sm text-red-700">
-          {error}
-        </p>
-      )}
-      {/* Reading and saving both lock submission so only the visible, settled draft is sent. */}
-      <button disabled={busy || reading} className={catalogueActionClassName}>
-        {value ? "Save new revision" : "Register agent"}
-      </button>
-    </form>
-  );
+  return <div className="min-w-0 space-y-6">
+    <CataloguePageHeader title="Agents" icon={Bot} description="Register agents hosted anywhere and control which agents and apps can call them." actions={<div className="flex items-center gap-2">
+      <button type="button" disabled={loading || busy} className={catalogueSecondaryActionClassName} onClick={/** Reload catalogue metadata without changing access. */ () => setRevision(/** Refreshes use the latest state. */ value => value + 1)}><RefreshCw className="h-4 w-4" aria-hidden="true" />Refresh</button>
+      {/* Only registration managers may open or submit the shared card form. */}
+      {canManage && <button type="button" disabled={busy} className={catalogueActionClassName} onClick={/** Keep creation explicit and reversible without changing a saved agent. */ () => setCreating(/** Toggle the local draft only. */ value => !value)}><Plus className="h-4 w-4" aria-hidden="true" />{creating ? "Cancel registration" : "Register agent"}</button>}
+    </div>} />
+    {/* Failures retain the existing catalogue and any unsaved registration draft. */}
+    {error && <p role="alert" className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+    {creating && canManage && <AgentCardForm agents={agents} busy={busy} onSave={save} />}
+    <section aria-label="Registered agents">
+      {/* Loading and an empty catalogue must remain distinct. */}
+      {loading && <p role="status" className="text-sm text-slate-500">Loading agents…</p>}
+      {!loading && !error && agents.length === 0 && <p className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-500">Register an Agent Card to bring your first agent into Fused.</p>}
+      <IntegrationCatalogueGrid>{agents.map(/** Stable agent identity owns both its React key and native detail link. */ agent => <IntegrationCatalogueCard key={agent.id} href={`/integrations/agents/${encodeURIComponent(agent.id)}`} title={agent.card.name} icon={<ServiceIcon name={agent.card.name} />} identity={<p className="mt-1 text-xs text-slate-500">{agent.environment} · Revision {agent.revision}</p>} badges={<span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">{agent.status}</span>}>
+        <IntegrationDescription description={agent.card.description} />
+        <p className="mt-4 text-xs text-slate-500">Capabilities: {agent.card.skills.length} · Card {agent.card.version}</p>
+      </IntegrationCatalogueCard>)}</IntegrationCatalogueGrid>
+    </section>
+  </div>;
 }

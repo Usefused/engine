@@ -1,10 +1,9 @@
 import { Select } from "./forms/Select.ts";
 import { FormEvent } from "react";
-import { Link } from "@remix-run/react";
 import { Check, Loader2, Search, X, ChevronLeft, ChevronRight } from "lucide-react";
 import { Service, ActivatedService, serviceHref } from "~/lib/api";
-import { formatServiceName, formatVersion, truncateWords, stripMarkdown } from "~/lib/format";
-import { openServiceLink } from "~/lib/service-navigation";
+import { formatServiceName, formatVersion } from "~/lib/format";
+import { IntegrationCatalogueCard, IntegrationCatalogueGrid, IntegrationDescription } from "~/components/layout/IntegrationCatalogueCard";
 import { ServiceIcon } from "~/components/ServiceIcon";
 
 // ListableService is the minimal normalised shape that IntegrationsListTab
@@ -314,15 +313,15 @@ function IntegrationEmptyState({ query, isAuth, viewType, setShowNewPanel }: Int
   return <div className="text-center py-16 text-slate-400"><p className="text-sm text-slate-400">Search for any API service on Fused.</p></div>;
 }
 
-// IntegrationCollection renders responsive service cards and keeps pagination outside the grid.
+// IntegrationCollection reuses the integration grid while keeping service pagination outside the cards.
 function IntegrationCollection(props: IntegrationResultsProps) {
   return (
     <div>
-      <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-2 xl:grid-cols-3">
+      <IntegrationCatalogueGrid>
         {props.integrations.map((service) => (
           <IntegrationCard key={service.id} service={service} {...props} />
         ))}
-      </div>
+      </IntegrationCatalogueGrid>
       <IntegrationPagination {...props} />
     </div>
   );
@@ -330,53 +329,35 @@ function IntegrationCollection(props: IntegrationResultsProps) {
 
 type IntegrationCardProps = IntegrationResultsProps & { service: ListableService };
 
-// IntegrationCard keeps decorative content out of pointer hit testing so only its link and add action own hover.
+// IntegrationCard supplies service metadata and actions to the catalogue card shared with agents.
 function IntegrationCard(props: IntegrationCardProps) {
   const { service, viewType } = props;
   const href = detailHref(service);
   // Provider attribution is meaningful only for a service owned by another Registry account.
   const providerName = service.is_owner === false ? service.provider?.name || service.provider?.handle : "";
   const apiURL = defaultAPIURL(service);
-  return (
-    <article className="group relative flex cursor-pointer flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white p-5 shadow-sm transition-[border-color,box-shadow] duration-200 hover:border-black hover:shadow-lg hover:shadow-slate-200/70">
-      {/* A real full-card link covers text, statistics and whitespace while retaining native keyboard and new-tab behavior. */}
-      <Link to={href} target="_blank" rel="noopener noreferrer" onClick={(event) => openServiceLink(event, href)}
-        className="absolute inset-0 z-10 cursor-pointer rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-600">
-        <span className="sr-only">{formatServiceName(service.name)}</span>
-      </Link>
-      {/* Text, badges and icons must not compete with the link for hover or cursor ownership. */}
-      <div className="pointer-events-none">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          <ServiceIcon name={service.name} iconURL={service.icon_url} />
-          <div className="min-w-0">
-            <h3 className="truncate text-sm font-semibold text-slate-900 group-hover:text-blue-700">{formatServiceName(service.name)}</h3>
-            {/* Owned services need no attribution; foreign services identify their actual provider. */}
-            {providerName && <p className="mt-0.5 truncate text-xs text-slate-500">@{providerName}</p>}
-            {/* The effective API target belongs to service identity rather than the analytics body. */}
-            {apiURL && <p title={apiURL} className="mt-1 break-all font-mono text-[11px] leading-4 text-slate-400">{apiURL}</p>}
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          {/* Show Local vs Cloud provenance when recorded on workspace services. */}
-          <ServiceRegistrySourceBadge source={service.registry_source} />
-          {/* Visibility and exact local version remain independently readable. */}
-          <ServiceVisibilityBadge isPublic={service.is_public} />
-          {/* Workspace versions remain visible when their cards appear in combined search results. */}
-          {service.version && (
-            <span className="px-2 py-0.5 bg-slate-100 text-slate-600 text-[10px] font-medium rounded-md">{formatVersion(service.version)}</span>
-          )}
-        </div>
-      </div>
-      <IntegrationDescription description={service.description} />
-      <ServiceAnalytics endpointCount={service.endpoint_count} webhookCount={service.webhook_count} />
-      </div>
-      {/* Only authenticated discovery cards need an add action or membership marker; other cards need no empty footer. */}
-      {props.isAuth && viewType !== "workspace" && <div className="pointer-events-none mt-5 flex justify-end border-t border-slate-100 pt-4">
-        <IntegrationActions {...props} />
-      </div>}
-    </article>
-  );
+  return <IntegrationCatalogueCard
+    href={href}
+    title={formatServiceName(service.name)}
+    icon={<ServiceIcon name={service.name} iconURL={service.icon_url} />}
+    identity={<>
+      {/* Owned services need no attribution; foreign services identify their actual provider. */}
+      {providerName && <p className="mt-0.5 truncate text-xs text-slate-500">@{providerName}</p>}
+      {/* The effective API target belongs to service identity rather than the analytics body. */}
+      {apiURL && <p title={apiURL} className="mt-1 break-all font-mono text-[11px] leading-4 text-slate-400">{apiURL}</p>}
+    </>}
+    badges={<>
+      <ServiceRegistrySourceBadge source={service.registry_source} />
+      <ServiceVisibilityBadge isPublic={service.is_public} />
+      {/* Exact workspace versions remain visible in combined search results. */}
+      {service.version && <span className="px-2 py-0.5 bg-slate-100 text-slate-600 text-[10px] font-medium rounded-md">{formatVersion(service.version)}</span>}
+    </>}
+    // Workspace cards have no activation footer; discovery retains its existing permission checks.
+    footer={props.isAuth && viewType !== "workspace" && <IntegrationActions {...props} />}
+  >
+    <IntegrationDescription description={service.description} />
+    <ServiceAnalytics endpointCount={service.endpoint_count} webhookCount={service.webhook_count} />
+  </IntegrationCatalogueCard>;
 }
 
 /** Shows Registry provenance ('local' or 'cloud') when recorded on a workspace service. */
@@ -395,16 +376,6 @@ function ServiceVisibilityBadge({ isPublic }: { isPublic?: boolean | null }) {
   return isPublic
     ? <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-blue-700">PUBLIC</span>
     : <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-slate-600">PRIVATE</span>;
-}
-
-/** Renders provider-authored catalogue prose only when meaningful content exists. */
-function IntegrationDescription({ description }: { description?: string }) {
-  const content = description?.trim();
-  // Missing descriptions leave the card quiet instead of inventing catalogue copy.
-  if (!content) return null;
-  // Cards preview a short, link-free excerpt (30 words); the service detail page retains the full provider prose.
-  const excerpt = truncateWords(stripMarkdown(content), 30);
-  return <p className="mt-4 whitespace-pre-wrap break-words text-sm leading-6 text-slate-600">{excerpt}</p>;
 }
 
 /** Presents compact contract breadth without implying runtime usage analytics. */

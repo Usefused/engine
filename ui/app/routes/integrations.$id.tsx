@@ -1,3 +1,4 @@
+import { IntegrationDetailHeader } from "~/components/integration-details/IntegrationDetailHeader";
 import { ServiceLifecycleEditor, ServiceLifecycleNotice } from "~/components/integration-details/ServiceLifecycleEditor";
 import { ServiceDetailsEditor } from "~/components/integration-details/ServiceDetailsEditor";
 import { PageBackLink } from "~/components/layout/PageBackLink";
@@ -1415,7 +1416,7 @@ function LoadedDetail() {
   );
 }
 
-// DetailHeader aligns service actions with the title beneath compact parent navigation; drift-watch configuration remains hidden.
+// DetailHeader supplies service-specific controls to the identity layout shared with agent details.
 function DetailHeader({
   srv,
   overallStatus,
@@ -1426,29 +1427,21 @@ function DetailHeader({
   importWarnings: NonNullable<Service["import_warnings"]>;
 }) {
   const { serviceVersions } = useDetail();
-  return (
-    <div className="flex min-w-0 flex-col items-start justify-between gap-4 sm:flex-row">
-      <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-start gap-3">
-          <ServiceIcon name={srv.name} iconURL={srv.icon_url} />
-          <div className="min-w-0 flex-1">
-            <h1 className="break-words text-xl font-semibold text-slate-900">{formatServiceName(srv.name)}</h1>
-            <ProviderIdentity srv={srv} />
-          </div>
-        </div>
-        {/* The selector already labels version visibility; a second badge adds no information. */}
-        <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2">
-          <VersionSelector currentVersionTag={srv.current_service_version} versions={serviceVersions} />
-          <VisibilityControl srv={srv} />
-          <DriftStatusBadge status={overallStatus} />
-          <ServiceHeaderWarningIcon warningCount={importWarnings.length} />
-          {/* Drift-watch configuration is temporarily unavailable in the service UI. */}
-          <ShareControl serviceName={srv.name} />
-        </div>
-      </div>
-      <HeaderActions srv={srv} />
-    </div>
-  );
+  return <IntegrationDetailHeader
+    title={formatServiceName(srv.name)}
+    icon={<ServiceIcon name={srv.name} iconURL={srv.icon_url} />}
+    identity={<ProviderIdentity srv={srv} />}
+    metadata={<>
+      {/* Version visibility remains owned by the existing selector and controls. */}
+      <VersionSelector currentVersionTag={srv.current_service_version} versions={serviceVersions} />
+      <VisibilityControl srv={srv} />
+      <DriftStatusBadge status={overallStatus} />
+      <ServiceHeaderWarningIcon warningCount={importWarnings.length} />
+      {/* Drift-watch configuration remains unavailable in the service UI. */}
+      <ShareControl serviceName={srv.name} />
+    </>}
+    actions={<HeaderActions srv={srv} />}
+  />;
 }
 
 function DriftStatusBadge({ status }: { status: string }) {

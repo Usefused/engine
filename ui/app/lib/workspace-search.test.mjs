@@ -133,8 +133,8 @@ test('workspace search keeps pagination controls visible', async () => {
   const source = readFileSync(new URL('../components/IntegrationsListTab.tsx', import.meta.url), 'utf8') + '\nexport { IntegrationPagination };';
   const compiled = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
   const exports = {};
-  // Native select markup is enough to assert the page options without loading styling helpers.
-  const dependencies = { './forms/Select.ts': { Select: 'select' }, '@remix-run/react': {}, '~/lib/api': {}, '~/lib/format': {}, '~/lib/service-navigation': {}, '~/components/ServiceIcon': {} };
+  // Pagination keeps native selects; unrelated shared cards are not mounted in this focused fixture.
+  const dependencies = { './forms/Select.ts': { Select: 'select' }, '@remix-run/react': {}, '~/lib/api': {}, '~/lib/format': {}, '~/components/layout/IntegrationCatalogueCard': {}, '~/components/ServiceIcon': {} };
   new Function('require', 'exports', compiled)(name => dependencies[name] ?? require(name), exports);
   const props = { loading: false, query: 'stripe', viewType: 'workspace', totalPages: 3, totalItems: 25, page: 2, onPageChange: () => {} };
   const html = renderToStaticMarkup(createElement(exports.IntegrationPagination, props));

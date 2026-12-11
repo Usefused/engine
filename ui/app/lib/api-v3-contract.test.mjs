@@ -7,6 +7,7 @@ import { mutableWorkspaceNotificationID } from "./workspace-notification.ts";
 
 const apiPath = fileURLToPath(import.meta.resolve("./api.ts"));
 const integrationsIndexPath = fileURLToPath(import.meta.resolve("../routes/integrations._index.tsx"));
+const integrationCatalogueCardPath = fileURLToPath(import.meta.resolve("../components/layout/IntegrationCatalogueCard.tsx"));
 const integrationsListPath = fileURLToPath(import.meta.resolve("../components/IntegrationsListTab.tsx"));
 const serviceIconPath = fileURLToPath(import.meta.resolve("../components/ServiceIcon.tsx"));
 const integrationDetailPath = fileURLToPath(import.meta.resolve("../routes/integrations.$id.tsx"));
@@ -85,14 +86,16 @@ test("service add actions expose bounded single-flight feedback", async () => {
   assert.match(detailAction, /Loader2[\s\S]*animate-spin/);
 });
 
-// Catalogue rendering must expose useful service context without introducing per-card network reads.
+// Shared catalogue rendering must preserve service context and native detail navigation without per-card reads.
 test("services render as descriptive catalogue cards", async () => {
-  const [routeSource, listSource, iconSource, detailSource] = await Promise.all([
+  const [routeSource, serviceListSource, iconSource, detailSource, cardSource] = await Promise.all([
     readFile(integrationsIndexPath, "utf8"),
     readFile(integrationsListPath, "utf8"),
     readFile(serviceIconPath, "utf8"),
     readFile(integrationDetailPath, "utf8"),
+    readFile(integrationCatalogueCardPath, "utf8"),
   ]);
+  const listSource = serviceListSource + cardSource;
 
   assert.match(routeSource, /id name description icon_url endpoint_count webhook_count base_url/);
   assert.match(listSource, /function IntegrationCard/);

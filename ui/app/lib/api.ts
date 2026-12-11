@@ -1363,6 +1363,8 @@ export type AgentGrant = { caller: { kind: "agent" | "app"; id: string }; target
 
 export const api = {
   agents: {
+    /** Resolve a directly opened registration by its stable identity, independently from catalogue state. */
+    get: (id: string) => req<RegisteredAgent>(`/agents/${encodeURIComponent(id)}`),
     /** List revocation handles without retrieving reusable runtime secrets. */
     tokens: (id:string) => req<AgentTokenMetadata[]>(`/agents/${encodeURIComponent(id)}/tokens`),
     /** Read the management catalogue under the current browser session's permissions. */

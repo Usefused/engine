@@ -4,6 +4,7 @@ const TITLES: Record<string, string> = {
   "/privacy-policy": "Privacy Policy - Fused",
   "/terms-of-service": "Terms of Service - Fused",
   "/integrations": "Services - Fused",
+  "/integrations/agents": "Agents - Fused",
   "/integrations/sdks": "Apps - Fused",
   "/integrations/unified-apps/templates": "Unified App templates - Fused",
   "/integrations/unified-apps/new": "Create Unified App - Fused",
@@ -47,6 +48,8 @@ export function routeTitle(pathname: string, search = ""): string {
   if (/^\/integrations\/sdks\/[^/]+$/.test(normalizedPath)) {
     return "App details - Fused";
   }
+  // Registered agents own their detail identity instead of falling through to provider services.
+  if (/^\/integrations\/agents\/[^/]+$/.test(normalizedPath)) return "Agent details - Fused";
   if (/^\/integrations\/[^/]+(?:\/[^/]+)?$/.test(normalizedPath)) {
     return "Service details - Fused";
   }

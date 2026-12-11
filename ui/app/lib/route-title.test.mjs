@@ -10,6 +10,7 @@ test("titles every primary Engine route", () => {
     ["/privacy-policy", "Privacy Policy - Fused"],
     ["/terms-of-service", "Terms of Service - Fused"],
     ["/integrations", "Services - Fused"],
+    ["/integrations/agents", "Agents - Fused"],
     ["/integrations/sdks", "Apps - Fused"],
     ["/integrations/mcp", "Apps - Fused"],
     ["/integrations/access/people", "People - Fused"],
@@ -32,6 +33,7 @@ test("titles route-specific creation and detail pages", () => {
   assert.equal(routeTitle("/integrations/sdks/app-id"), "App details - Fused");
   assert.equal(routeTitle("/integrations/mcp/server-id"), "MCP server details - Fused");
   assert.equal(routeTitle("/integrations/mcp/server-id/analytics"), "MCP server activity - Fused");
+  assert.equal(routeTitle("/integrations/agents/agent-id"), "Agent details - Fused");
   assert.equal(routeTitle("/integrations/stripe"), "Service details - Fused");
   assert.equal(routeTitle("/integrations/acme/stripe"), "Service details - Fused");
 });
