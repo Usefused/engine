@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type UIEvent, type KeyboardEvent, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type UIEvent, type KeyboardEvent, type RefObject, type ReactNode, type ClipboardEvent } from "react";
 import { Redo2, Undo2 } from "lucide-react";
 import { diffCode, codeDiffContext } from "~/lib/code-diff";
 import { classifyCodeEditKind, codeHistoryShortcut, createCodeHistory, recordCodeEdit, redoCodeHistory, syncExternalCodeValue, undoCodeHistory, type CodeEditKind, type CodeSelection } from "~/lib/code-history";
@@ -47,6 +47,12 @@ interface TypeScriptEditorProps {
   language?: "typescript" | "yaml" | "json";
   validationMessage?: string;
   describedBy?: string;
+  label?: string;
+  filename?: string;
+  placeholder?: string;
+  compact?: boolean;
+  headerActions?: ReactNode;
+  formatPastedSource?: (source: string) => string;
 }
 
 /** Detects an unmodified Tab/Shift+Tab press intended to adjust code indentation rather than move focus. */
@@ -137,12 +143,18 @@ function HistoryButtons({ canUndo, canRedo, disabled, onUndo, onRedo }: {
 }
 
 /** Shares native editing and line-level change review without mixing removed text into the authored value. */
-export function TypeScriptEditor({ id, value, baseline, onChange, disabled, required, language = "typescript", validationMessage = "", describedBy }: TypeScriptEditorProps) {
+export function TypeScriptEditor({ id, value, baseline, onChange, disabled, required, language = "typescript", validationMessage = "", describedBy, label: labelOverride, filename, placeholder, compact, headerActions, formatPastedSource }: TypeScriptEditorProps) {
   // Language changes presentation only; the parent owns the corresponding source or configuration text.
   const yamlMode = language === "yaml";
   // JSON shares editing ergonomics while keeping payload labels distinct from app source.
   const jsonMode = language === "json";
-  const label = jsonMode ? "Input JSON" : yamlMode ? "YAML configuration" : "TypeScript source";
+  // Embedded editors can describe their document while existing app editors retain their labels.
+  const label = labelOverride ?? (jsonMode ? "Input JSON" : yamlMode ? "YAML configuration" : "TypeScript source");
+  // Compact document editors keep the same height when users switch between JSON and YAML.
+  const heightClassName = compact || jsonMode ? "h-64" : "h-96";
+  // Existing filenames and prompts remain the defaults for app authoring and invocation inputs.
+  const displayFilename = filename ?? (jsonMode ? "input.json" : yamlMode ? "app.yaml" : "app.ts");
+  const inputPlaceholder = placeholder ?? (jsonMode ? "Enter the app input as JSON…" : yamlMode ? "App configuration…" : "Generated TypeScript will appear here…");
   const textarea = useRef<HTMLTextAreaElement>(null);
   const pendingSelection = useRef<CodeSelection | null>(null);
   const escapeTab = useRef(false);
@@ -182,6 +194,22 @@ export function TypeScriptEditor({ id, value, baseline, onChange, disabled, requ
     const kind = classifyCodeEditKind(history.currentValue(), nextValue);
     history.record(nextValue, kind, history.lastSelection(), afterSelection);
     onChange(nextValue);
+  }
+
+  /** Format a completed pasted document as one undoable edit without reformatting ordinary keystrokes. */
+  function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    // Existing editors and locked forms retain native paste behavior.
+    if (!formatPastedSource || disabled) return;
+    const element = event.currentTarget;
+    const source = value.slice(0, element.selectionStart) + event.clipboardData.getData("text/plain") + value.slice(element.selectionEnd);
+    const formatted = formatPastedSource(source);
+    // Invalid or already formatted source follows the native change handler and keeps its caret behavior.
+    if (formatted === source) return;
+    event.preventDefault();
+    const selection: CodeSelection = { start: formatted.length, end: formatted.length, direction: "none" };
+    pendingSelection.current = selection;
+    history.record(formatted, "discrete", readTextareaSelection(element), selection);
+    onChange(formatted);
   }
 
   // Restore selection after React commits the controlled value, including backward block selections.
@@ -227,12 +255,14 @@ export function TypeScriptEditor({ id, value, baseline, onChange, disabled, requ
   }
 
   return <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm focus-within:border-violet-300 focus-within:ring-2 focus-within:ring-violet-100">
-    <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-2.5">
-      <div className="flex items-center gap-2.5"><span aria-hidden="true" className="rounded bg-blue-600 px-1 py-0.5 text-[10px] font-bold leading-none text-white">{jsonMode ? "{}" : yamlMode ? "YML" : "TS"}</span><span className="font-mono text-xs font-medium text-slate-700">{jsonMode ? "input.json" : yamlMode ? "app.yaml" : "app.ts"}</span></div>
-      <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-4 py-2.5">
+      {/* Custom document names share the same syntax marker and editor chrome. */}
+      <div className="flex min-w-0 items-center gap-2.5"><span aria-hidden="true" className="rounded bg-blue-600 px-1 py-0.5 text-[10px] font-bold leading-none text-white">{jsonMode ? "{}" : yamlMode ? "YML" : "TS"}</span><span className="truncate font-mono text-xs font-medium text-slate-700">{displayFilename}</span></div>
+      <div className="flex flex-wrap items-center gap-2">
         <HistoryButtons canUndo={history.canUndo} canRedo={history.canRedo} disabled={disabled} onUndo={/** Reverts the last source edit and returns focus when editing. */ () => history.apply("undo", !reviewing)} onRedo={/** Reapplies the next undone source edit and returns focus when editing. */ () => history.apply("redo", !reviewing)} />
-        {/* Counts and signs communicate changes without relying on red/green alone. */}
-        {hasChanges ? <button type="button" aria-pressed={reviewing} onClick={() => setReview(!reviewing)} className="flex items-center gap-2 rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-200 focus-visible:outline-slate-950"><span>{reviewing ? "Back to editing" : "Review changes"}</span><span className="text-green-700">+{addedLines.size}</span><span className="text-red-700">−{removedCount}</span></button> : <span className="text-xs font-normal text-slate-400">{jsonMode ? "JSON" : yamlMode ? "YAML" : "TypeScript"}</span>}
+        {/* Review counts remain visible; custom toolbars replace only the redundant language label. */}
+        {hasChanges ? <button type="button" aria-pressed={reviewing} onClick={() => setReview(!reviewing)} className="flex items-center gap-2 rounded-md px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-200 focus-visible:outline-slate-950"><span>{reviewing ? "Back to editing" : "Review changes"}</span><span className="text-green-700">+{addedLines.size}</span><span className="text-red-700">−{removedCount}</span></button> : !headerActions && <span className="text-xs font-normal text-slate-400">{jsonMode ? "JSON" : yamlMode ? "YAML" : "TypeScript"}</span>}
+        {headerActions}
       </div>
     </div>
     {/* Removed lines are read-only review evidence, never textarea content. */}
@@ -244,10 +274,10 @@ export function TypeScriptEditor({ id, value, baseline, onChange, disabled, requ
         </div>)}
       </div>
     </div>}
-    <div hidden={reviewing} className={`fused-typescript-editor relative ${jsonMode ? "h-64" : "h-96"} text-slate-800`} style={textMetrics}>
+    <div hidden={reviewing} className={`fused-typescript-editor relative ${heightClassName} text-slate-800`} style={textMetrics}>
       <div ref={highlight} aria-hidden="true" className="fused-code-highlight pointer-events-none absolute inset-0 overflow-hidden">{highlighted}</div>
       <div ref={gutter} aria-hidden="true" className="fused-code-highlight pointer-events-none absolute inset-y-0 left-0 z-10 w-10 overflow-hidden border-r border-slate-100 bg-slate-50 text-right text-slate-400"><pre className="m-0 py-4 pr-2" style={textMetrics}>{Array.from({ length: lineCount }, (_, index) => index + 1).join("\n")}</pre></div>
-      <textarea ref={textarea} id={id} aria-label={label} aria-describedby={`${id}-help ${describedBy ?? ""}`} aria-invalid={Boolean(validationMessage)} onKeyDown={handleKeyDown} onSelect={/** Tracks caret movement so subsequent edits save accurate pre-edit undo selection. */ (event) => history.trackSelection(event.currentTarget)} value={value} onChange={updateSource} onScroll={syncScroll} required={required} disabled={disabled} spellCheck={false} autoCapitalize="off" autoComplete="off" autoCorrect="off" wrap="off" placeholder={jsonMode ? "Enter the app input as JSON…" : yamlMode ? "App configuration…" : "Generated TypeScript will appear here…"} className="absolute inset-0 m-0 h-full w-full resize-none overflow-auto border-0 bg-transparent text-transparent caret-slate-900 outline-none placeholder:text-slate-400 selection:bg-violet-200/60 disabled:cursor-wait" style={{ ...textMetrics, padding: "16px 16px 16px 56px" }} />
+      <textarea ref={textarea} id={id} aria-label={label} aria-describedby={`${id}-help ${describedBy ?? ""}`} aria-invalid={Boolean(validationMessage)} onKeyDown={handleKeyDown} onPaste={handlePaste} onSelect={/** Tracks caret movement so subsequent edits save accurate pre-edit undo selection. */ (event) => history.trackSelection(event.currentTarget)} value={value} onChange={updateSource} onScroll={syncScroll} required={required} disabled={disabled} spellCheck={false} autoCapitalize="off" autoComplete="off" autoCorrect="off" wrap="off" placeholder={inputPlaceholder} className="absolute inset-0 m-0 h-full w-full resize-none overflow-auto border-0 bg-transparent text-transparent caret-slate-900 outline-none placeholder:text-slate-400 selection:bg-violet-200/60 disabled:cursor-wait" style={{ ...textMetrics, padding: "16px 16px 16px 56px" }} />
     </div>
     <div className="flex justify-between gap-4 border-t border-slate-100 px-4 py-1.5 text-[10px] font-normal text-slate-400"><span id={`${id}-help`}>{reviewing ? "Changes since this editor was opened · removed lines are not included in your app" : "Tab to indent · Shift+Tab to outdent · ⌘Z / Ctrl+Z to undo · Esc then Tab to leave"}</span><span aria-hidden="true">{lineCount} lines</span></div>
   </div>;

@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { type MetaFunction } from "@remix-run/react";
-import { Bot, Plus, RefreshCw } from "lucide-react";
+import { Bot, ChevronDown, Plus, RefreshCw } from "lucide-react";
 import {
   api,
   type RegisteredAgent,
@@ -17,6 +17,9 @@ import { Select } from "~/components/forms/Select";
 import { FieldLabel } from "~/components/forms/FieldLabel";
 import { SettingsDisclosureCard } from "~/components/settings/SettingsDisclosureCard";
 import { useToast } from "~/components/Toast";
+import { AgentCardEditor } from "~/components/agents/AgentCardEditor";
+import { RequiredAgentsPicker } from "~/components/agents/RequiredAgentsPicker";
+import { parseAgentCard, type AgentCardDraft } from "~/lib/agent-card-draft";
 import {
   CataloguePageHeader,
   catalogueActionClassName,
@@ -320,8 +323,17 @@ function AgentRegistry() {
           {error}
         </p>
       )}
-      <div className="grid gap-6 lg:grid-cols-[280px_1fr]">
-        <section aria-label="Registered agents" className="space-y-2">
+      {/* The first registration needs no empty sidebar alongside its form. */}
+      <div
+        className={`grid gap-6 ${
+          agents.length > 0 ? "lg:grid-cols-[280px_1fr]" : ""
+        }`}
+      >
+        <section
+          aria-label="Registered agents"
+          hidden={creating && agents.length === 0}
+          className="space-y-2"
+        >
           {/* Initial loading and an empty registry have distinct explanations. */}
           {!loaded && <p role="status">Loading agents…</p>}
           {loaded && !error && agents.length === 0 && (
@@ -678,7 +690,7 @@ function callerLabel(
   );
 }
 
-/** Upload a card with separate Fused metadata and an explicit upstream-change acknowledgement. */
+/** Review one editable card while keeping optional dependencies and deployment metadata compact. */
 function AgentCardForm({
   agents,
   value,
@@ -690,13 +702,18 @@ function AgentCardForm({
   busy: boolean;
   onSave: (input: Record<string, unknown>) => Promise<void>;
 }) {
-  const [card, setCard] = useState(
-    value ? JSON.stringify(value.card, null, 2) : ""
-  );
+  // Existing registrations start with their complete saved document; new drafts start empty.
+  const [card, setCard] = useState<AgentCardDraft>({
+    source: value ? JSON.stringify(value.card, null, 2) : "",
+    format: "json",
+  });
+  const [reading, setReading] = useState(false);
   const [error, setError] = useState("");
   /** Convert the reviewed form into one optimistic management request. */
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    // An attachment must finish loading before the reviewed document can be registered.
+    if (busy || reading) return;
     setError("");
     const data = new FormData(event.currentTarget);
     try {
@@ -704,7 +721,7 @@ function AgentCardForm({
         name: data.get("name"),
         environment: data.get("environment"),
         owner: data.get("owner"),
-        card: JSON.parse(card),
+        card: parseAgentCard(card),
         accept_binding_change: data.get("accept") === "on",
         requires_agents: data.getAll("dependencies").map(
           /** Selector values retain the exact registered name and environment. */ (
@@ -726,166 +743,122 @@ function AgentCardForm({
           ...(secret ? { secret_ref: secret } : {}),
         };
       await onSave(input);
-    } catch {
+    } catch (error) {
+      // Syntax errors identify the active editor mode without discarding any form fields.
       setError(
-        "Enter a valid Agent Card JSON document and complete the registration fields."
+        error instanceof Error
+          ? error.message
+          : "Check the Agent Card and registration fields."
       );
     }
   }
   return (
     <form
       onSubmit={submit}
-      className="space-y-4 rounded-xl border border-slate-200 bg-white p-5"
+      className="max-w-3xl space-y-5 rounded-xl border border-slate-200 bg-white p-5"
     >
+      {/* Updates preserve identity; creation starts a new independent registration. */}
       <h2 className="font-semibold">
         {value ? "Update registration" : "Register agent"}
       </h2>
-      <div className="grid gap-3 sm:grid-cols-3">
-        <label className="text-sm">
-          <FieldLabel required>Registration name</FieldLabel>
-          <input
-            required
-            name="name"
-            defaultValue={value?.name}
-            pattern="[a-z][a-z0-9_-]{0,63}"
-            className={field}
-          />
-        </label>
-        <label className="text-sm">
-          <FieldLabel required>Environment</FieldLabel>
-          <input
-            required
-            name="environment"
-            defaultValue={value?.environment ?? "production"}
-            className={field}
-          />
-        </label>
-        <label className="text-sm">
-          <FieldLabel>Owner</FieldLabel>
-          <input name="owner" defaultValue={value?.owner} className={field} />
-        </label>
-      </div>
-      <label className="block text-sm">
-        <FieldLabel>Agent Card file</FieldLabel>
-        <input
-          type="file"
-          accept="application/json,.json"
-          className={field}
-          onChange={
-            /** Read local metadata without uploading code or credentials. */ async (
-              event
-            ) => {
-              const file = event.target.files?.[0];
-              // Dismissing the file chooser preserves the existing reviewed card.
-              if (!file) return;
-              // Oversized files must fail before allocating their preview.
-              if (file.size > 1048576) {
-                setError("Card must be no larger than 1 MiB.");
-                return;
-              }
-              setCard(await file.text());
-            }
-          }
-        />
-      </label>
-      <label className="block text-sm">
-        <FieldLabel required>Agent Card JSON</FieldLabel>
-        <textarea
-          required
+      <fieldset disabled={busy || reading} className="min-w-0 space-y-5">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="text-sm">
+            <FieldLabel required>Registration name</FieldLabel>
+            <input
+              required
+              name="name"
+              defaultValue={value?.name}
+              pattern="[a-z][a-z0-9_-]{0,63}"
+              className={field}
+            />
+          </label>
+          <label className="text-sm">
+            <FieldLabel required>Environment</FieldLabel>
+            <input
+              required
+              name="environment"
+              defaultValue={value?.environment ?? "production"}
+              className={field}
+            />
+          </label>
+        </div>
+        <AgentCardEditor
           value={card}
+          disabled={busy || reading}
+          onReadingChange={setReading}
           onChange={
-            /** The preview remains editable before the user submits the revision. */ (
-              event
-            ) => setCard(event.target.value)
-          }
-          rows={7}
-          className={field + " font-mono text-xs"}
-        />
-      </label>
-      <label className="block text-sm">
-        <FieldLabel>Agents this agent needs</FieldLabel>
-        <Select
-          multiple
-          name="dependencies"
-          className="mt-1 w-full"
-          defaultValue={(value?.requires_agents ?? []).map(
-            /** Preserve declared references independently from currently granted access. */ (
-              ref
-            ) => ref.environment + "/" + ref.agent
-          )}
-        >
-          {Array.from(
-            new Set([
-              ...agents.map(
-                /** Only deployment references enter this selector, never skill permissions. */ (
-                  item
-                ) => item.environment + "/" + item.name
-              ),
-              ...(value?.requires_agents ?? []).map(
-                /** Retain pending references even before their target is registered. */ (
-                  ref
-                ) => ref.environment + "/" + ref.agent
-              ),
-            ])
-          ).map(
-            /** Stable reference values prevent display labels from changing authorization intent. */ (
-              reference
-            ) => (
-              <option key={reference} value={reference}>
-                {reference}
-              </option>
-            )
-          )}
-        </Select>
-        <span className="mt-1 block text-xs text-slate-500">
-          Declare required agents here. An access manager grants communication
-          separately.
-        </span>
-      </label>
-      <details>
-        <summary className="cursor-pointer text-sm font-medium">
-          Deployment connection
-        </summary>
-        <label className="mt-3 block text-sm">
-          <FieldLabel>A2A endpoint</FieldLabel>
-          <input
-            name="endpoint"
-            type="url"
-            defaultValue={value?.upstream.url}
-            className={field}
-          />
-        </label>
-        <label className="mt-3 block text-sm">
-          <FieldLabel>Credential bucket ID</FieldLabel>
-          <input
-            name="bucket"
-            defaultValue={
-              value?.upstream.secret_ref ? value.upstream.bucket_id : ""
+            /** Imported and typed content update the same draft and clear outdated submit feedback. */ (
+              draft
+            ) => {
+              setCard(draft);
+              setError("");
             }
-            className={field}
-          />
-        </label>
-        <label className="mt-3 block text-sm">
-          <FieldLabel>Bearer secret reference</FieldLabel>
-          <input
-            name="secret"
-            placeholder="${bucket.secrets.AGENT_TOKEN}"
-            defaultValue={value?.upstream.secret_ref}
-            className={field}
-          />
-        </label>
-        <label className="mt-3 flex gap-2 text-sm">
-          <input type="checkbox" name="accept" />I reviewed the deployment
-          connection change.
-        </label>
-      </details>
+          }
+        />
+        <RequiredAgentsPicker
+          agents={agents}
+          value={value}
+          disabled={busy || reading}
+        />
+        <details className="group border-t border-slate-100 pt-4">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-3 text-sm font-medium text-slate-700 [&::-webkit-details-marker]:hidden">
+            <span>Deployment settings</span>
+            <span className="flex items-center gap-2 text-xs font-normal text-slate-400">
+              Optional
+              <ChevronDown
+                className="h-4 w-4 transition-transform group-open:rotate-180"
+                aria-hidden="true"
+              />
+            </span>
+          </summary>
+          <label className="mt-3 block text-sm">
+            <FieldLabel>Owner</FieldLabel>
+            <input name="owner" defaultValue={value?.owner} className={field} />
+          </label>
+          <label className="mt-3 block text-sm">
+            <FieldLabel>A2A endpoint</FieldLabel>
+            <input
+              name="endpoint"
+              type="url"
+              defaultValue={value?.upstream.url}
+              className={field}
+            />
+          </label>
+          <label className="mt-3 block text-sm">
+            <FieldLabel>Credential bucket ID</FieldLabel>
+            <input
+              name="bucket"
+              // A bucket without a secret reference does not configure origin authentication.
+              defaultValue={
+                value?.upstream.secret_ref ? value.upstream.bucket_id : ""
+              }
+              className={field}
+            />
+          </label>
+          <label className="mt-3 block text-sm">
+            <FieldLabel>Bearer secret reference</FieldLabel>
+            <input
+              name="secret"
+              placeholder="${bucket.secrets.AGENT_TOKEN}"
+              defaultValue={value?.upstream.secret_ref}
+              className={field}
+            />
+          </label>
+          <label className="mt-3 flex gap-2 text-sm">
+            <input type="checkbox" name="accept" />I reviewed the deployment
+            connection change.
+          </label>
+        </details>
+      </fieldset>
       {/* Parsing failures keep the user's draft intact for correction. */}
       {error && (
         <p role="alert" className="text-sm text-red-700">
           {error}
         </p>
       )}
-      <button disabled={busy} className={catalogueActionClassName}>
+      {/* Reading and saving both lock submission so only the visible, settled draft is sent. */}
+      <button disabled={busy || reading} className={catalogueActionClassName}>
         {value ? "Save new revision" : "Register agent"}
       </button>
     </form>
