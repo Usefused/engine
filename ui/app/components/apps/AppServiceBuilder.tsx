@@ -1349,7 +1349,7 @@ function BuilderPageHeader({ generationMode }: { generationMode: GenerationMode 
   );
 }
 
-// BuilderPage renders the shared entry flow around the existing selection and deployment controls.
+// BuilderPage fills the workspace using the shared dashboard gutters for both selection and setup.
 function BuilderPage({ destination, agents, agentCount, serviceCount, generationMode, error, loading, selection, generation, creation }: BuilderPageProps) {
   const review = <div className="space-y-4">
     {/* Catalogue loading must not unmount the describe form or the user's review settings. */}
@@ -1361,7 +1361,8 @@ function BuilderPage({ destination, agents, agentCount, serviceCount, generation
       <ConsumerGenerationPanel {...generation} />
     </div>
   </div>;
-  return <div className="mx-auto flex max-w-6xl flex-col px-4 py-8">
+  // The workspace shell owns horizontal spacing, avoiding duplicate gutters and a second width cap.
+  return <div className="flex w-full min-w-0 flex-col py-8">
     <BuilderPageHeader generationMode={generationMode} />
     {destination}
     {/* Existing-family and attachment flows already have an explicit capability source. */}

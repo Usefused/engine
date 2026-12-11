@@ -7,13 +7,15 @@ import { IntegrationsSidebar } from "~/components/layout/IntegrationsSidebar";
 import { CurrentActorAccessProvider } from "~/components/access/CurrentActorAccess";
 import { loginPathForLocation } from "~/lib/safe-navigation";
 
-// IntegrationsLayout keeps parent navigation and global utilities compact above each page's own title and actions.
+// IntegrationsLayout shares dashboard gutters while allowing the app builder to use the available workspace width.
 export default function IntegrationsLayout() {
   const navigate = useNavigate();
   const location = useLocation();
   const rootData = useRouteLoaderData<{ isAuth: boolean }>("root");
   const isAuth = rootData?.isAuth ?? false;
   const [signOutError, setSignOutError] = useState("");
+  // Side-by-side app selection and setup need the full workspace; reading pages retain their bounded line length.
+  const contentWidthClass = location.pathname === "/integrations/builder" ? "max-w-none" : "max-w-6xl";
 
   useEffect(/** Keep relocated workspace routes behind the same sign-in boundary. */ () => {
     // Explicit workspace prefixes take precedence over public provider-shaped URLs.
@@ -82,7 +84,7 @@ export default function IntegrationsLayout() {
         {/* Main content */}
         <main className="flex-1 min-w-0 overflow-y-auto">
           {signOutError && <p role="alert" className="m-4 rounded-md bg-red-50 p-3 text-sm text-red-700">{signOutError}</p>}
-          <div className="max-w-6xl mx-auto w-full px-4 pt-3 pb-5 sm:px-6 sm:pt-4 sm:pb-8 lg:px-8">
+          <div className={`${contentWidthClass} mx-auto w-full px-4 pt-3 pb-5 sm:px-6 sm:pt-4 sm:pb-8 lg:px-8`}>
             {/* Back navigation leads the page; global utilities share its row without displacing the title. */}
             <div className="mb-5 flex min-h-8 items-center justify-between gap-4">
               <div id="integrations-back-navigation" className="min-w-0 flex-1 empty:hidden" />
