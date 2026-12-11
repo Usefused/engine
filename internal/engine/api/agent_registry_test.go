@@ -286,9 +286,16 @@ func testAgentConsumerPublication(t *testing.T, ctx context.Context, s store.Sto
 		planHandler = MCPConfigPlanHandler(configs, s, registry)
 		applyHandler = MCPConfigApplyHandler(configs, s, registry)
 	}
+	// A new consumer needs an explicit family identity before an access manager can approve it.
+	unregistered := httptest.NewRecorder()
+	planHandler(unregistered, httptest.NewRequest("POST", "/plan", bytes.NewReader(bytes.ReplaceAll(body, []byte(name), []byte(name+"-new")))).WithContext(ctx))
+	require.Equal(t, http.StatusConflict, unregistered.Code, unregistered.Body.String())
+	require.Contains(t, unregistered.Body.String(), `"code":"agent_app_family_required"`)
 	denied := httptest.NewRecorder()
 	planHandler(denied, httptest.NewRequest("POST", "/sdk-config/plan", bytes.NewReader(body)).WithContext(ctx))
-	require.NotEqual(t, 200, denied.Code)
+	// Missing grants are actionable authorization denials, never retryable internal errors.
+	require.Equal(t, http.StatusForbidden, denied.Code, denied.Body.String())
+	require.Contains(t, denied.Body.String(), `"code":"agent_access_denied"`)
 	require.NoError(t, agentRepository(s).SetGrant(ctx, actor.AccountID, grant, actor.SubjectID))
 	planned := httptest.NewRecorder()
 	planHandler(planned, httptest.NewRequest("POST", "/sdk-config/plan", bytes.NewReader(body)).WithContext(ctx))
@@ -306,7 +313,8 @@ func testAgentConsumerPublication(t *testing.T, ctx context.Context, s store.Sto
 	require.NoError(t, agentRepository(s).SetGrant(ctx, actor.AccountID, grant, actor.SubjectID))
 	rejected := httptest.NewRecorder()
 	applyHandler(rejected, httptest.NewRequest("POST", "/apply", bytes.NewReader(applyBody)).WithContext(ContextWithAuthorizedPlanRevision(ctx, plan.Revision)))
-	require.NotEqual(t, 200, rejected.Code)
+	require.Equal(t, http.StatusForbidden, rejected.Code, rejected.Body.String())
+	require.Contains(t, rejected.Body.String(), `"code":"agent_access_denied"`)
 	grant.Active = true
 	require.NoError(t, agentRepository(s).SetGrant(ctx, actor.AccountID, grant, actor.SubjectID))
 	appliedResponse := httptest.NewRecorder()

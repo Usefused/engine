@@ -7,6 +7,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/models"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"net/http/httptest"
@@ -37,7 +38,55 @@ func (f *mcpAgentFixture) ExecuteAttachedAgent(_ context.Context, id auth.Runtim
 	if f.revoked {
 		return nil, errors.New("private-target.database.internal")
 	}
-	return json.RawMessage(`{"task":{"id":"owned-task","contextId":"owned-context"}}`), nil
+	return json.RawMessage(`{"task":{"id":"owned-task","contextId":"owned-context","status":{"state":"TASK_STATE_WORKING"}}}`), nil
+}
+
+// TestMCPAgentOutputSchema validates real tool output and ordinary execution against the advertised contract.
+func TestMCPAgentOutputSchema(t *testing.T) {
+	fixture := &mcpAgentFixture{}
+	SetMCPCapabilityAdapter(fixture)
+	defer SetMCPCapabilityAdapter(nil)
+	id := uuid.New()
+	admission := &mcpModernAdmission{target: &store.MCPRouteTarget{AppID: id}, identity: auth.RuntimeIdentity{AppID: id, Kind: store.AppKindMCP}}
+	tools, err := runMCPMetadata(t.Context(), nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, adaptMCPModernToolList(tools))
+	require.NoError(t, appendAgentMCPTools(t.Context(), tools, admission))
+	var schema jsonschema.Schema
+	for _, item := range tools["tools"].([]any) {
+		tool := item.(map[string]any)
+		// Only execute returns agent results; documentation retains its own contract.
+		if tool["name"] == "execute" {
+			raw, marshalErr := json.Marshal(tool["outputSchema"])
+			require.NoError(t, marshalErr)
+			require.NoError(t, json.Unmarshal(raw, &schema))
+		}
+	}
+	require.NotEmpty(t, schema.AnyOf)
+	resolved, err := schema.Resolve(nil)
+	require.NoError(t, err)
+	request := mcpJSONRPCRequest{ID: json.RawMessage(`1`), Params: json.RawMessage(`{"name":"execute","arguments":{"operationId":"agent:billing:sendMessage","params":{"message":{"messageId":"one","role":"ROLE_USER","parts":[{"text":"invoice"}]}}}}`)}
+	response := httptest.NewRecorder()
+	require.True(t, handleAgentMCPCall(t.Context(), response, httptest.NewRequest("POST", "/mcp", nil), request, admission))
+	var envelope struct {
+		Result struct {
+			StructuredContent any `json:"structuredContent"`
+		} `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &envelope))
+	require.NoError(t, resolved.Validate(envelope.Result.StructuredContent))
+	for _, payload := range []string{
+		`{"message":{"messageId":"reply","role":"ROLE_AGENT","parts":[{"text":"Invoice paid"}]}}`,
+		`{"id":"owned-task","contextId":"owned-context","status":{"state":"TASK_STATE_WORKING"}}`,
+		`{"stateHandle":"ordinary-state","content":[{"type":"text","text":"health"}]}`,
+	} {
+		var value any
+		require.NoError(t, json.Unmarshal([]byte(payload), &value))
+		require.NoError(t, resolved.Validate(value), payload)
+	}
+	// Broadening the response union must not make empty or malformed successes acceptable.
+	require.Error(t, resolved.Validate(map[string]any{}))
+	require.Error(t, resolved.Validate(map[string]any{"message": "invalid"}))
 }
 
 // TestMCPAgentsSearchAndExecution checks the agent-only catalogue and the existing generic execute tool.

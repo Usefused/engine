@@ -58,9 +58,27 @@ func appendAgentMCPTools(ctx context.Context, result map[string]any, admission *
 		if ok && tool["name"] == "execute" {
 			description, _ := tool["description"].(string)
 			tool["description"] = description + " Registered agents: " + strings.Join(names, ", ") + ". Use search_docs for their message and task methods; agent calls return A2A message/task objects."
+			// Validating MCP clients must accept A2A results as well as ordinary execution state.
+			tool["outputSchema"] = agentMCPOutputSchema(tool["outputSchema"])
 		}
 	}
 	return nil
+}
+
+// agentMCPOutputSchema preserves ordinary execution output while admitting the A2A response variants.
+func agentMCPOutputSchema(ordinary any) map[string]any {
+	message := map[string]any{"type": "object", "required": []string{"messageId", "role", "parts"}, "properties": map[string]any{"messageId": map[string]any{"type": "string"}, "role": map[string]any{"type": "string"}, "parts": map[string]any{"type": "array", "items": map[string]any{"type": "object"}}}}
+	task := map[string]any{"type": "object", "required": []string{"id", "contextId", "status"}, "properties": map[string]any{"id": map[string]any{"type": "string"}, "contextId": map[string]any{"type": "string"}, "status": map[string]any{"type": "object", "required": []string{"state"}, "properties": map[string]any{"state": map[string]any{"type": "string"}}}}}
+	variants := []any{
+		map[string]any{"type": "object", "required": []string{"message"}, "properties": map[string]any{"message": message}},
+		map[string]any{"type": "object", "required": []string{"task"}, "properties": map[string]any{"task": task}},
+		task,
+	}
+	// An absent ordinary schema must not introduce a null or unconstrained union branch.
+	if ordinary != nil {
+		variants = append(variants, ordinary)
+	}
+	return map[string]any{"type": "object", "anyOf": variants}
 }
 
 // agentMethodSchema describes protocol communication, never a business skill permission.

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"net/http"
 	"reflect"
 	"strings"
 
@@ -47,15 +48,19 @@ func resolveAgentAttachments(ctx context.Context, s store.Store, account uuid.UU
 	}
 	family, err := s.GetAppFamilyByIdentity(ctx, account, doc.Kind, canonicalName)
 	// A new family must first have an identity against which a target administrator can grant access.
-	if err != nil || family == nil {
-		return nil, errors.New("agent access requires an existing app family; create the app and grant its family access first")
+	if errors.Is(err, store.ErrAppFamilyNotFound) || (err == nil && family == nil) {
+		return nil, workspaceConfigHTTPError{status: http.StatusConflict, code: "agent_app_family_required", category: "conflict", message: "Agent access requires an existing app family.", remediation: "Create the app, then have an access manager grant its family access to the selected agents before planning."}
+	}
+	// A storage failure must not be reported as a missing family or an authorization denial.
+	if err != nil {
+		return nil, err
 	}
 	bindings, err := repository.ResolveBindings(ctx, account, family.AppFamilyID, doc.Agents)
 	// A missing grant is a pending dependency and blocks this version's publication.
-	if err != nil {
-		return nil, errors.New("agent access is pending or unavailable; approve this app family's target grants before planning")
+	if errors.Is(err, store.ErrAgentUnavailable) {
+		return nil, workspaceConfigHTTPError{status: http.StatusForbidden, code: "agent_access_denied", category: "authorization", message: "Access to a selected agent is unavailable or not granted.", remediation: "Have an access manager approve this app family's selected agent grants, then plan again.", cause: err}
 	}
-	return bindings, nil
+	return bindings, err
 }
 
 // verifyAgentAttachments rechecks grants and the reviewed destination before a saved plan can publish.
@@ -76,7 +81,7 @@ func verifyAgentAttachments(ctx context.Context, s store.Store, doc sdkConfigDoc
 	}
 	// The saved review must describe the same exact deployments and revisions.
 	if !reflect.DeepEqual(fresh, payload.Agents) {
-		return errors.New("agent attachment changed; plan again")
+		return workspaceConfigHTTPError{status: http.StatusConflict, code: "agent_attachment_changed", category: "conflict", message: "A selected agent changed after this plan was reviewed.", remediation: "Plan again to review the current agent deployment."}
 	}
 	return nil
 }

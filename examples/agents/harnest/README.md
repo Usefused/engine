@@ -176,7 +176,7 @@ agents:
     environment: development
 ```
 
-Use the normal app plan/apply workflow. MCP calls `execute` with `operationId: agent:support:sendMessage` and `params` containing the A2A message. A generated TypeScript SDK calls `sdk.agents.support.sendMessage(...)`. The app gets access to Support; it does not inherit Support's grant to Billing. See [app access examples](../../../../plans/agent-app-access-examples.md) for complete payloads and SDK variants.
+Use the normal app plan/apply workflow. MCP calls `execute` with `operationId: agent:support:sendMessage` and `params` containing the A2A message. A generated TypeScript SDK calls `sdk.agents.support.sendMessage(...)`. The app gets access to Support; it does not inherit Support's grant to Billing. See the [tested app access guide](APP-ACCESS.md) for grants, complete requests, discovery, revocation, and denied results.
 
 ## Register or update your own agent
 
