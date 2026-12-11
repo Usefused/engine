@@ -1406,7 +1406,7 @@ function BuilderCompactSelectionPane(props: BuilderSelectionPaneProps & {
   </div>;
 }
 
-// BuilderPageHeader names the artifact being configured.
+// BuilderPageHeader names the delivery surface and makes agent-only selection discoverable.
 function BuilderPageHeader({ generationMode }: { generationMode: GenerationMode }) {
   // A combined build advertises the single App identity before listing its delivery methods.
   if (generationMode === "app") return <div className="mb-8"><h1 className="text-3xl font-bold text-slate-900">Create App</h1><p className="text-slate-500">Choose operations for one App delivered through SDK, MCP, and REST.</p></div>;
@@ -1418,12 +1418,13 @@ function BuilderPageHeader({ generationMode }: { generationMode: GenerationMode 
         <h1 className="text-3xl font-bold text-slate-900 tracking-tight mb-1">
           {isMCP ? "Create MCP server" : isAPI ? "Create REST API" : "Create SDK"}
         </h1>
+        {/* Agent-capable delivery surfaces must not imply a mandatory provider-service selection. */}
         <p className="text-slate-500">
           {isMCP
-            ? "Choose the services and operations to make available through MCP."
+            ? "Choose agents or service operations to make available through MCP."
             : isAPI
               ? "Choose the services and operations to expose through the Fused REST API."
-              : "Choose the services and operations to include in the generated SDK."}
+              : "Choose agents or service operations to include in the generated SDK."}
         </p>
       </div>
     </div>
@@ -2642,8 +2643,8 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
 
   // Workflow extensions choose a destination within the same builder, never through a parallel installer.
   const destination = <>
-    {/* Existing app identities can request whole-agent selections independently from service permissions. */}
-    {source&&!picker&&hasWorkspacePermission(access,"agent.read")&&<AgentPicker value={agentSelections} onChange={setAgentSelections} disabled={generating||navigation.state!=="idle"}/>}
+    {/* New and existing apps can select agents without adding a service or granting runtime access. */}
+    {!picker&&hasWorkspacePermission(access,"agent.read")&&<AgentPicker value={agentSelections} onChange={setAgentSelections} disabled={generating||navigation.state!=="idle"}/>}
     {/* The named hosted selection stays visible beside the existing review and generation controls. */}
     {attachment && <section className="mb-5 rounded-xl border border-slate-200 bg-white p-5"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{attachment.name}</h2><span className="text-sm text-slate-500">Unified App · {attachment.version}</span></div><label className="mt-4 block text-sm font-medium"><FieldLabel required>Call name</FieldLabel><input required value={attachmentAlias} onChange={(event) => setAttachmentAlias(event.target.value)} className="mt-2 min-h-11 w-full rounded-lg border border-slate-300 px-3 text-sm" /></label><p className="mt-2 text-xs text-slate-500">This name identifies the app in your SDK or MCP. Existing operations and settings are preserved when creating a new version.</p></section>}
     {/* Hosted-app destinations were chosen in the overview dropdown; do not ask again here. */}

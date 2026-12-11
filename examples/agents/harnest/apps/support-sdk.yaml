@@ -1,0 +1,11 @@
+apiVersion: fused/v1
+kind: sdk
+name: support-sdk-only
+version: 1.0.0
+language: typescript
+generate: true
+bucket: default
+agents:
+  support:
+    agent: support
+    environment: development

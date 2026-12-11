@@ -145,7 +145,7 @@ func TestStoredAttachmentRequirementsFailClosed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			requirements, err := storedDesiredConfigSelectionRequirements(&store.ConfigPlan{ConfigType: test.kind, ResolvedPayload: raw}, accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse)
+			requirements, err := storedDesiredConfigSelectionRequirements(&store.ConfigPlan{ConfigType: test.kind, ResolvedPayload: raw}, uuid.New(), accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse)
 			// Only the fully resolved mixed consumer can proceed.
 			if test.wantDenied {
 				if !errors.Is(err, accesscontrol.ErrPolicyDenied) {

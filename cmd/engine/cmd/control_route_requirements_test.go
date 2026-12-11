@@ -427,16 +427,16 @@ func TestDynamicDesiredConfigApplyChoosesCreateOrManage(t *testing.T) {
 	}
 }
 
-// TestStoredAppsRequireSelectedService keeps every app bound to reviewed provider scope.
-func TestStoredAppsRequireSelectedService(t *testing.T) {
+// TestStoredAppsRequireExecutionScope keeps empty apps invalid even when agent-only apps are supported.
+func TestStoredAppsRequireExecutionScope(t *testing.T) {
 	bucketID := uuid.New()
 	plan := &store.ConfigPlan{
 		ResolvedPayload: []byte(`{"bucket_id":"` + bucketID.String() + `","selections":[]}`),
 	}
 	for _, configType := range []store.ConfigType{store.ConfigTypeSDK, store.ConfigTypeUnifiedApp, store.ConfigTypeMCP} {
 		plan.ConfigType = configType
-		// A digest cannot replace a selected service for either authored or generated apps.
-		if _, err := storedDesiredConfigSelectionRequirements(plan, accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse); !errors.Is(err, accesscontrol.ErrPolicyDenied) {
+		// A digest cannot replace a reviewed service, agent, or other dependency.
+		if _, err := storedDesiredConfigSelectionRequirements(plan, uuid.New(), accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse); !errors.Is(err, accesscontrol.ErrPolicyDenied) {
 			t.Fatalf("empty %s scope must be denied, got %v", configType, err)
 		}
 	}

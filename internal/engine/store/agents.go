@@ -34,7 +34,7 @@ type AgentRepository interface {
 	SetGrant(context.Context, uuid.UUID, models.AgentGrant, uuid.UUID) error
 	Grants(context.Context, uuid.UUID, uuid.UUID) ([]models.AgentGrant, error)
 	Allowed(context.Context, models.AgentCaller, uuid.UUID) (bool, error)
-	ResolveBindings(context.Context, uuid.UUID, uuid.UUID, map[string]models.AgentReference) ([]models.AgentBinding, error)
+	ResolveBindings(context.Context, uuid.UUID, map[string]models.AgentReference) ([]models.AgentBinding, error)
 	ReadBindings(context.Context, uuid.UUID, uuid.UUID) ([]models.AgentBinding, error)
 	BindObject(context.Context, models.AgentCaller, models.AgentRegistration, string, string) (string, error)
 	ResolveObject(context.Context, models.AgentCaller, models.AgentRegistration, string, string) (string, error)
@@ -43,13 +43,13 @@ type AgentRepository interface {
 
 type postgresAgents struct{ db storeDatabase }
 
-// validateAgentPublicationTx pins live authorization and reviewed routing through the app publication commit.
-func validateAgentPublicationTx(ctx context.Context, tx pgx.Tx, accountID, familyID uuid.UUID, bindings []models.AgentBinding) error {
+// validateAgentPublicationTx pins reviewed destinations without granting the new app runtime access.
+func validateAgentPublicationTx(ctx context.Context, tx pgx.Tx, accountID uuid.UUID, bindings []models.AgentBinding) error {
 	for _, binding := range bindings {
 		var hash string
 		var revision int64
-		err := tx.QueryRow(ctx, `SELECT a.binding_hash,a.revision FROM fused_registered_agents a JOIN fused_agent_grants g ON g.account_id=a.account_id AND g.target_id=a.id WHERE a.account_id=$1 AND a.id=$2 AND a.status='active' AND g.caller_kind='app' AND g.caller_id=$3 AND g.active FOR SHARE OF a,g`, accountID, binding.AgentID, familyID).Scan(&hash, &revision)
-		// A revoked grant or changed card must not publish after earlier HTTP-level review succeeded.
+		err := tx.QueryRow(ctx, `SELECT binding_hash,revision FROM fused_registered_agents WHERE account_id=$1 AND id=$2 AND status='active' FOR SHARE`, accountID, binding.AgentID).Scan(&hash, &revision)
+		// A changed or disabled destination requires a fresh review; caller grants remain runtime policy.
 		if err != nil || hash != binding.BindingHash || revision != binding.Revision {
 			return ErrAgentUnavailable
 		}
@@ -312,15 +312,19 @@ func (s *postgresAgents) Allowed(ctx context.Context, caller models.AgentCaller,
 	return allowed, err
 }
 
-// ResolveBindings admits only explicitly granted destinations for the existing consumer family.
-func (s *postgresAgents) ResolveBindings(ctx context.Context, accountID, familyID uuid.UUID, refs map[string]models.AgentReference) ([]models.AgentBinding, error) {
+// ResolveBindings pins account-local registrations visible to an authorized agent-catalogue reader.
+func (s *postgresAgents) ResolveBindings(ctx context.Context, accountID uuid.UUID, refs map[string]models.AgentReference) ([]models.AgentBinding, error) {
 	values := make([]models.AgentBinding, 0, len(refs))
 	for alias, ref := range refs {
 		var id uuid.UUID
-		err := s.db.QueryRow(ctx, `SELECT a.id FROM fused_registered_agents a JOIN fused_agent_grants g ON g.account_id=a.account_id AND g.target_id=a.id WHERE a.account_id=$1 AND a.name=$2 AND a.environment=$3 AND a.status='active' AND g.caller_kind='app' AND g.caller_id=$4 AND g.active`, accountID, ref.Agent, ref.Environment, familyID).Scan(&id)
-		// Pending or revoked requirements block publication instead of broadening app authority.
-		if err != nil {
+		err := s.db.QueryRow(ctx, `SELECT id FROM fused_registered_agents WHERE account_id=$1 AND name=$2 AND environment=$3 AND status='active'`, accountID, ref.Agent, ref.Environment).Scan(&id)
+		// Unknown and disabled deployments are unavailable; selecting one never creates a caller grant.
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrAgentUnavailable
+		}
+		// Storage outages must remain errors rather than masquerading as missing registrations.
+		if err != nil {
+			return nil, err
 		}
 		value, err := s.Get(ctx, accountID, id)
 		// Registration deletion or concurrent changes must not produce partial bindings.

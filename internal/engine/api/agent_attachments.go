@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"reflect"
@@ -10,7 +11,6 @@ import (
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/agentcard"
-	"github.com/Usefused/engine/internal/shared/canonical"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
 )
@@ -30,7 +30,7 @@ func validateAgentReferences(doc sdkConfigDocument) error {
 	return nil
 }
 
-// resolveAgentAttachments requires the existing consumer's approved direct grants before creating a plan.
+// resolveAgentAttachments reviews visible agent destinations independently from the app's future caller grants.
 func resolveAgentAttachments(ctx context.Context, s store.Store, account uuid.UUID, doc sdkConfigDocument) ([]models.AgentBinding, error) {
 	// Existing app configurations remain independent from agent registry availability.
 	if len(doc.Agents) == 0 {
@@ -41,29 +41,24 @@ func resolveAgentAttachments(ctx context.Context, s store.Store, account uuid.UU
 	if repository == nil {
 		return nil, errors.New("agent registry unavailable")
 	}
-	canonicalName, _, err := canonical.AppName(doc.Name)
-	// Consumer identity is resolved by the same canonical naming rules as publication.
-	if err != nil {
+	actor, ok := accesscontrol.ActorFromContext(ctx)
+	// Reading registered descriptions requires the same account and catalogue authority as the picker.
+	if !ok || actor.AccountID != account {
+		return nil, accesscontrol.ErrAuthenticationRequired
+	}
+	// Creating an app never substitutes for permission to inspect its selected agent registrations.
+	if err := accesscontrol.AuthorizeAll(ctx, accesscontrol.SnapshotAuthorizer{}, accesscontrol.Requirement{Permission: accesscontrol.PermissionAgentRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: actor.WorkspaceID}}); err != nil {
 		return nil, err
 	}
-	family, err := s.GetAppFamilyByIdentity(ctx, account, doc.Kind, canonicalName)
-	// A new family must first have an identity against which a target administrator can grant access.
-	if errors.Is(err, store.ErrAppFamilyNotFound) || (err == nil && family == nil) {
-		return nil, workspaceConfigHTTPError{status: http.StatusConflict, code: "agent_app_family_required", category: "conflict", message: "Agent access requires an existing app family.", remediation: "Create the app, then have an access manager grant its family access to the selected agents before planning."}
-	}
-	// A storage failure must not be reported as a missing family or an authorization denial.
-	if err != nil {
-		return nil, err
-	}
-	bindings, err := repository.ResolveBindings(ctx, account, family.AppFamilyID, doc.Agents)
-	// A missing grant is a pending dependency and blocks this version's publication.
+	bindings, err := repository.ResolveBindings(ctx, account, doc.Agents)
+	// Publication needs a real active destination, while runtime access can be approved after creation.
 	if errors.Is(err, store.ErrAgentUnavailable) {
-		return nil, workspaceConfigHTTPError{status: http.StatusForbidden, code: "agent_access_denied", category: "authorization", message: "Access to a selected agent is unavailable or not granted.", remediation: "Have an access manager approve this app family's selected agent grants, then plan again.", cause: err}
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, code: "agent_selection_unavailable", category: "validation", message: "A selected agent is unavailable.", remediation: "Select an active registered agent and environment, then plan again.", cause: err}
 	}
 	return bindings, err
 }
 
-// verifyAgentAttachments rechecks grants and the reviewed destination before a saved plan can publish.
+// verifyAgentAttachments rechecks catalogue authority and reviewed destinations before a saved plan publishes.
 func verifyAgentAttachments(ctx context.Context, s store.Store, doc sdkConfigDocument, payload appResolvedPayload) error {
 	// Older plans without agent attachments retain their original admission behavior.
 	if len(doc.Agents) == 0 && len(payload.Agents) == 0 {
@@ -75,7 +70,7 @@ func verifyAgentAttachments(ctx context.Context, s store.Store, doc sdkConfigDoc
 		return errors.New("agent attachment authorization unavailable")
 	}
 	fresh, err := resolveAgentAttachments(ctx, s, actor.AccountID, doc)
-	// Revocation and card/binding changes require a fresh review, never automatic retargeting.
+	// Missing destinations and unreadable registrations cannot be replaced or omitted automatically.
 	if err != nil {
 		return err
 	}
@@ -84,6 +79,36 @@ func verifyAgentAttachments(ctx context.Context, s store.Store, doc sdkConfigDoc
 		return workspaceConfigHTTPError{status: http.StatusConflict, code: "agent_attachment_changed", category: "conflict", message: "A selected agent changed after this plan was reviewed.", remediation: "Plan again to review the current agent deployment."}
 	}
 	return nil
+}
+
+// agentAttachmentPermissions persists catalogue-read authority for both the applying actor and app owner.
+func agentAttachmentPermissions(ctx context.Context, raw json.RawMessage, bindings []models.AgentBinding) (json.RawMessage, int, error) {
+	var requirements []accesscontrol.RequiredPermission
+	// A malformed permission snapshot must not be replaced with a smaller valid one.
+	if err := json.Unmarshal(raw, &requirements); err != nil {
+		return nil, 0, err
+	}
+	// Ordinary apps retain their exact existing requirements and labels.
+	if len(bindings) == 0 {
+		return raw, len(requirements), nil
+	}
+	workspaceID, err := requiredPermissionWorkspaceID(ctx)
+	// The stored requirement is bound to the authenticated workspace, never to client-supplied IDs.
+	if err != nil {
+		return nil, 0, err
+	}
+	requirements = append(requirements, accesscontrol.RequiredPermission{Permission: accesscontrol.PermissionAgentRead, ResourceType: accesscontrol.ResourceWorkspace, ResourceID: workspaceID, DisplayName: "workspace"})
+	encoded, err := json.Marshal(requirements)
+	return encoded, len(requirements), err
+}
+
+// withAgentSelectionNotice explains the separate grant step without mutating permissions during publication.
+func withAgentSelectionNotice(inbox notificationInbox, bindings []models.AgentBinding) notificationInbox {
+	// Apps without agents need no agent-specific setup guidance.
+	if len(bindings) > 0 {
+		inbox.Warnings = append(inbox.Warnings, "Creating this app does not grant agent access. Approve its app family under Agents → Allowed callers; discovery and calls remain blocked until granted.")
+	}
+	return inbox
 }
 
 // validateAgentAppRuntimeSelections permits agent-only consumers while retaining provider-schema validation.

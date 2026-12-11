@@ -8,9 +8,9 @@ import (
 	"github.com/google/uuid"
 )
 
-// hasDesiredExecutionScope admits local attachments without weakening the rejection of empty apps.
-func hasDesiredExecutionScope(services, hosted, bridges int) bool {
-	return services+hosted+bridges > 0
+// hasDesiredExecutionScope admits agent-only and other attachment-only apps while rejecting empty scope.
+func hasDesiredExecutionScope(services, hosted, bridges, agents int) bool {
+	return services+hosted+bridges+agents > 0
 }
 
 // desiredAppAttachmentRequirements checks delegation authority before handlers resolve exact Bridge contracts.

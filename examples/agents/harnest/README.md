@@ -161,9 +161,9 @@ Set `SUPPORT_ORIGIN_TOKEN` to Support's private origin secret in that terminal f
 
 Revoke the dependency with `fused-cli agent revoke "$BILLING_ID" agent "$SUPPORT_ID"`. Billing disappears from Support's discovery and subsequent direct A2A requests through Fused return 403. Support reports unavailable access instead of falling back to Billing's origin. Restore the same directed grant to continue testing.
 
-## 6. Let an existing MCP or SDK app call Support
+## 6. Let an MCP or SDK app call Support
 
-Grant the **existing app family ID**, then select Support in a new app version:
+Create an agent-only app from `apps/support-mcp.yaml` or `apps/support-sdk.yaml` using the normal app plan/apply commands. No service or existing app is required. Then grant its new **app family ID** access:
 
 ```sh
 fused-cli agent grant "$SUPPORT_ID" app "$APP_FAMILY_ID"
@@ -176,7 +176,7 @@ agents:
     environment: development
 ```
 
-Use the normal app plan/apply workflow. MCP calls `execute` with `operationId: agent:support:sendMessage` and `params` containing the A2A message. A generated TypeScript SDK calls `sdk.agents.support.sendMessage(...)`. The app gets access to Support; it does not inherit Support's grant to Billing. See the [tested app access guide](APP-ACCESS.md) for grants, complete requests, discovery, revocation, and denied results.
+The `agents` section above is also how an existing app adds Support in a new version. Creation and selection do not grant runtime access: discovery and calls stay blocked until approval. MCP calls `execute` with `operationId: agent:support:sendMessage` and `params` containing the A2A message. A generated TypeScript SDK calls `sdk.agents.support.sendMessage(...)`. The app gets access to Support; it does not inherit Support's grant to Billing. See the [tested app access guide](APP-ACCESS.md) for grants, complete requests, discovery, revocation, and denied results.
 
 ## Register or update your own agent
 

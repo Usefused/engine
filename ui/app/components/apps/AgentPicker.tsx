@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@remix-run/react";
 import { api, type AgentSelection, type RegisteredAgent } from "~/lib/api";
 
-/** Select whole registered agents alongside the existing app's provider operations. */
+/** Select whole registered agents for a new or existing app without requiring provider operations. */
 export function AgentPicker({
   value,
   onChange,
@@ -15,7 +15,7 @@ export function AgentPicker({
   const [agents, setAgents] = useState<RegisteredAgent[]>([]);
   const [error, setError] = useState("");
   useEffect(
-    /** Catalogue visibility is management-only; publication still requires the app's live grant. */ () => {
+    /** Catalogue visibility permits selection; runtime calls still require a separate app grant. */ () => {
       let active = true;
       api.agents
         .list()
@@ -77,8 +77,8 @@ export function AgentPicker({
     <section className="mb-5 rounded-xl border border-slate-200 bg-white p-5">
       <h2 className="font-semibold">Agents this app can call</h2>
       <p className="mt-1 text-sm text-slate-500">
-        Select agents for this version. An access manager must approve this app
-        as a caller before publication.{" "}
+        Create an app with agents, services, or both. After creation, an access manager
+        must approve this app as a caller before it can discover or call an agent.{" "}
         <Link className="underline" to="/integrations/agents">
           Manage agent access
         </Link>

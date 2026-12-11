@@ -1,25 +1,26 @@
 # Call Support from an MCP or SDK app
 
-This test-branch guide uses the registered `support` agent in `development` and an existing Fused app family. App access to Support and Support's own access to Billing are separate grants.
+This test-branch guide creates a new MCP or SDK app containing only the registered `support` agent in `development`. No API service or existing app is required. App access to Support and Support's own access to Billing are separate grants.
 
-## Grant and select
+## Create, then grant access
 
-An access manager uses the registered Support UUID and the stable `app_family_id` from `fused-cli app list --json`:
-
-```sh
-fused-cli agent grant "$SUPPORT_ID" app "$APP_FAMILY_ID"
-```
-
-App versions must also select Support. Keep the app's existing configuration, advance its version, and add:
+Start with [the MCP config](apps/support-mcp.yaml) or [the SDK config](apps/support-sdk.yaml). Both omit `services` entirely. The SDK configuration is:
 
 ```yaml
+apiVersion: fused/v1
+kind: sdk
+name: support-sdk-only
+version: 1.0.0
+language: typescript
+generate: true
+bucket: default
 agents:
   support:
     agent: support
     environment: development
 ```
 
-Use `kind: mcp` for the hosted MCP app or `kind: sdk` with `language: typescript` for the generated client. Publish through the existing workflow:
+For MCP, use `kind: mcp`, include a description, and omit `language` and `generate`. Publish through the existing workflow, replacing `app.yaml` with your chosen file:
 
 ```sh
 fused-cli app plan --file app.yaml --receipt-out app.plan.json --json
@@ -28,7 +29,15 @@ fused-cli app apply --file app.yaml --receipt app.plan.json --json
 
 Save a newly issued execution token privately. Existing app-family tokens continue to work across versions; each immutable version retains its own selected scope. An app runtime token never contains Support's origin credential or its outbound agent token.
 
-Planning without the agent grant returns HTTP **403**, `agent_access_denied`, before publication. A brand-new agent-only app currently needs an existing app family first; otherwise planning returns **409**, `agent_app_family_required`. The local smoke test creates baseline apps with one read-only local health operation, then publishes versions that select Support. Creating an app never approves its agent access implicitly.
+The app is created with a stable family ID and its selected agent bindings, but it cannot discover or call Support yet. An access manager uses the registered Support UUID and the new `app_family_id` from `fused-cli app list --json`:
+
+```sh
+fused-cli agent grant "$SUPPORT_ID" app "$APP_FAMILY_ID"
+```
+
+The same published app and token can now call Support. No republishing is needed. In the dashboard, select agents in **Create App**, create the app, then approve it under **Agents → Allowed callers**. An existing app can add agent selections in a new version using the same flow.
+
+Planning requires `agent.read` to inspect the selected registrations, alongside normal app creation and bucket permissions. It does not require or create a caller grant. Plan/apply still reject missing, disabled, or changed registrations; runtime checks enforce the current caller grant on every discovery and call.
 
 ## MCP call
 
@@ -79,11 +88,11 @@ Successful replies contain the A2A message or task in `result.structuredContent`
 Download the exact published version, install its declared dependencies, and build the package using its generated README. For the local test app:
 
 ```sh
-fused-cli app download support-sdk-demo@1.1.0 --json
+fused-cli app download support-sdk-only@1.0.0 --json
 ```
 
 ```typescript
-import { FusedSDK } from './fused-sdks/support-sdk-demo/dist';
+import { FusedSDK } from './fused-sdks/support-sdk-only/dist';
 
 const sdk = new FusedSDK({
   engineUrl: 'http://127.0.0.1:8081',
@@ -121,12 +130,13 @@ The existing app version and token remain valid, but Support disappears from dis
 | MCP `execute` | HTTP 200 carrying `result.isError: true`; the tool reports failed or denied access |
 | Generated SDK | Throws `AgentExecutionError` with `status === 403` |
 | SDK execution HTTP endpoint | HTTP 403 |
-| App plan selecting Support | HTTP 403, `agent_access_denied` |
 
 Restore the same `agent grant` to allow calls again; no token rotation or republishing is needed. A family grant cannot authorize Support in an older version that never selected it. Granting an app Support access also gives it no direct Billing access: Support uses its separate agent identity and Support → Billing grant for delegation.
 
 ## Local verification
 
-The live tests created `support-mcp-demo@1.1.0` and `support-sdk-demo@1.1.0`. Both called Support through Fused; Support delegated to Billing and returned fictional invoice `INV-1001`, paid, GBP 49.00. Revoking each app's Support grant removed it from discovery and caused the denied results above with zero origin dispatches. Older `1.0.0` versions remained denied after the family grants were restored.
+The agent-only smoke test creates `support-mcp-only@1.0.0` and `support-sdk-only@1.0.0` directly from these configs. Before grants, discovery is empty and calls are denied. After grants, both can call Support; revocation blocks them again without changing packages or tokens. The invoice question exercises Support's separate grant to Billing using fictional invoice `INV-1001`, paid, GBP 49.00.
 
-Local scripts, exact IDs, non-secret responses, and the consolidated verification report are under `.build/local/app-access/`. Credentials are stored separately in private, ignored files and are never embedded in the generated package or app YAML.
+The dashboard submit flow also created `support-ui-only@1.0.0` with just Support selected and token generation off; that UI fixture has no caller grant. The SDK form enables creation with only Support selected.
+
+Local scripts, exact IDs, non-secret responses, and `verification.json` are under `.build/local/agent-only/`. Credentials are stored separately in private, ignored files and are never embedded in the generated package or app YAML.

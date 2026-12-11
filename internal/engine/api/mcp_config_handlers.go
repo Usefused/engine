@@ -270,7 +270,7 @@ func createMCPConfigPlan(ctx context.Context, configStore store.ConfigRepository
 		ServiceBuckets: appResolvedBucketRefs(buckets.Overrides),
 	}
 	// Hosted references share SDK dependency admission and immutable identity.
-	// Agent aliases require this consumer family's own direct caller grants.
+	// Agent aliases pin visible registrations; the new family can receive caller grants after creation.
 	payload.Agents, err = resolveAgentAttachments(ctx, s, call.accountID, call.document)
 	if err != nil {
 		return sdkPlanResult{}, err
@@ -299,6 +299,11 @@ func createMCPConfigPlan(ctx context.Context, configStore store.ConfigRepository
 	if err != nil {
 		return sdkPlanResult{}, err
 	}
+	// Both actor and owning team need catalogue visibility without receiving agent execution authority.
+	requiredPermissions, requiredCount, err = agentAttachmentPermissions(ctx, requiredPermissions, payload.Agents)
+	if err != nil {
+		return sdkPlanResult{}, err
+	}
 	// Plan creation must not expose a family the actor cannot manage.
 	if err := preflightConfigOwnership(ctx, s, call.actor, owner, existingConfigResourceID(current), requiredPermissions); err != nil {
 		return sdkPlanResult{}, err
@@ -324,7 +329,7 @@ func createMCPConfigPlan(ctx context.Context, configStore store.ConfigRepository
 	}
 	return sdkPlanResult{
 		plan: plan, summary: summary,
-		notifications: withAppCredentialReadinessWarning(collectSDKPlanNotifications(ctx, configStore, registryClient, call, resolved), readiness),
+		notifications: withAgentSelectionNotice(withAppCredentialReadinessWarning(collectSDKPlanNotifications(ctx, configStore, registryClient, call, resolved), readiness), payload.Agents),
 		readiness:     readiness,
 	}, nil
 }

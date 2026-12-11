@@ -629,7 +629,7 @@ function AppsCatalogueHeader({
   onDeleteSelected: () => void;
 }) {
   // Unified Apps explain their coordination role; other tabs share the app catalogue introduction.
-  const description = type === "unified_app" ? "Combine approved services into one typed action for onboarding, fulfillment, or reporting." : "Choose which services and operations an app can use.";
+  const description = type === "unified_app" ? "Combine approved services into one typed action for onboarding, fulfillment, or reporting." : "Choose which agents and service operations an app can use.";
   const busy = deactivating || deleting;
   return <CataloguePageHeader title="Apps" icon={Layers3} description={description} actions={
     // The menu retains the per-type creation permissions rather than defaulting to one app kind.

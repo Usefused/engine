@@ -256,20 +256,12 @@ func TestRegisteredAgentsPostgresLifecycle(t *testing.T) {
 	require.Equal(t, 401, control.Code)
 }
 
-// testAgentConsumerPublication exercises agent-only SDK plan/apply, real family-token authentication, and revocation.
+// testAgentConsumerPublication creates a fresh agent-only app, then proves grants remain separate from publication.
 func testAgentConsumerPublication(t *testing.T, ctx context.Context, s store.Store, configs store.ConfigRepository, server *EngineGRPCServer, router http.Handler, actor accesscontrol.Actor, target models.AgentRegistration, message json.RawMessage, kind store.AppKind) {
 	t.Helper()
 	name := "agent-consumer-" + kind.String()
-	deliveryMode := store.AppDeliveryModeAPI
-	language := "typescript"
-	// MCP families own a transport and have no SDK/API delivery mode.
-	if kind == store.AppKindMCP {
-		deliveryMode = ""
-		language = ""
-	}
-	family, _, err := s.CreateOrGetAppFamily(ctx, store.AppFamily{AppFamilyID: uuid.New(), AccountID: actor.AccountID, Kind: kind, CanonicalName: name, DisplayName: name, TargetLanguage: language, DeliveryMode: deliveryMode, OwnerSubjectID: actor.SubjectID})
-	require.NoError(t, err)
-	grant := models.AgentGrant{Caller: models.AgentCaller{Kind: "app", ID: family.AppFamilyID}, TargetID: target.ID, Active: true}
+	_, err := s.GetAppFamilyByIdentity(ctx, actor.AccountID, kind.String(), name)
+	require.ErrorIs(t, err, store.ErrAppFamilyNotFound)
 	doc := map[string]any{"apiVersion": "fused/v1", "kind": kind.String(), "name": name, "version": "1.0.0", "language": "typescript", "bucket": "default", "generate": false, "agents": map[string]models.AgentReference{"billing": {Agent: "billing", Environment: "production"}}}
 	// MCP consumers describe their transport without requesting a generated package.
 	if kind == store.AppKindMCP {
@@ -286,37 +278,38 @@ func testAgentConsumerPublication(t *testing.T, ctx context.Context, s store.Sto
 		planHandler = MCPConfigPlanHandler(configs, s, registry)
 		applyHandler = MCPConfigApplyHandler(configs, s, registry)
 	}
-	// A new consumer needs an explicit family identity before an access manager can approve it.
-	unregistered := httptest.NewRecorder()
-	planHandler(unregistered, httptest.NewRequest("POST", "/plan", bytes.NewReader(bytes.ReplaceAll(body, []byte(name), []byte(name+"-new")))).WithContext(ctx))
-	require.Equal(t, http.StatusConflict, unregistered.Code, unregistered.Body.String())
-	require.Contains(t, unregistered.Body.String(), `"code":"agent_app_family_required"`)
+	// Catalogue permission is required even when the caller has app-create authority.
+	limited := actor
+	var limitedGrants []accesscontrol.Grant
+	for _, permission := range accesscontrol.AllPermissions() {
+		// Remove only catalogue visibility so the test cannot pass due to an unrelated denial.
+		if permission != accesscontrol.PermissionAgentRead {
+			limitedGrants = append(limitedGrants, accesscontrol.Grant{Permission: permission, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: actor.WorkspaceID}})
+		}
+	}
+	limited.Authorization, err = accesscontrol.NewAuthorizationSnapshot(1, limitedGrants...)
+	require.NoError(t, err)
 	denied := httptest.NewRecorder()
-	planHandler(denied, httptest.NewRequest("POST", "/sdk-config/plan", bytes.NewReader(body)).WithContext(ctx))
-	// Missing grants are actionable authorization denials, never retryable internal errors.
+	planHandler(denied, httptest.NewRequest("POST", "/plan", bytes.NewReader(body)).WithContext(accesscontrol.ContextWithActor(ctx, limited)))
 	require.Equal(t, http.StatusForbidden, denied.Code, denied.Body.String())
-	require.Contains(t, denied.Body.String(), `"code":"agent_access_denied"`)
-	require.NoError(t, agentRepository(s).SetGrant(ctx, actor.AccountID, grant, actor.SubjectID))
+	require.Contains(t, denied.Body.String(), "agent.read")
+	// Selection creates no family or grant during planning and needs no placeholder service.
 	planned := httptest.NewRecorder()
 	planHandler(planned, httptest.NewRequest("POST", "/sdk-config/plan", bytes.NewReader(body)).WithContext(ctx))
 	require.Equal(t, 200, planned.Code, planned.Body.String())
+	_, err = s.GetAppFamilyByIdentity(ctx, actor.AccountID, kind.String(), name)
+	require.ErrorIs(t, err, store.ErrAppFamilyNotFound)
+	require.Contains(t, planned.Body.String(), "Creating this app does not grant agent access")
 	var receipt struct {
 		PlanID uuid.UUID `json:"plan_id"`
 	}
 	require.NoError(t, json.Unmarshal(planned.Body.Bytes(), &receipt))
 	plan, err := configs.GetConfigPlan(ctx, receipt.PlanID)
 	require.NoError(t, err)
+	require.Contains(t, string(plan.RequiredPermissions), "agent.read")
 	applyBody, err := json.Marshal(map[string]any{"plan_id": plan.ID, "source_hash": plan.SourceHash})
 	require.NoError(t, err)
-	// A saved review cannot recreate a grant revoked after planning.
-	grant.Active = false
-	require.NoError(t, agentRepository(s).SetGrant(ctx, actor.AccountID, grant, actor.SubjectID))
-	rejected := httptest.NewRecorder()
-	applyHandler(rejected, httptest.NewRequest("POST", "/apply", bytes.NewReader(applyBody)).WithContext(ContextWithAuthorizedPlanRevision(ctx, plan.Revision)))
-	require.Equal(t, http.StatusForbidden, rejected.Code, rejected.Body.String())
-	require.Contains(t, rejected.Body.String(), `"code":"agent_access_denied"`)
-	grant.Active = true
-	require.NoError(t, agentRepository(s).SetGrant(ctx, actor.AccountID, grant, actor.SubjectID))
+	// Apply creates the family and runtime token atomically while keeping every agent unapproved.
 	appliedResponse := httptest.NewRecorder()
 	applyHandler(appliedResponse, httptest.NewRequest("POST", "/apply", bytes.NewReader(applyBody)).WithContext(ContextWithAuthorizedPlanRevision(ctx, plan.Revision)))
 	require.Equal(t, 200, appliedResponse.Code, appliedResponse.Body.String())
@@ -324,7 +317,22 @@ func testAgentConsumerPublication(t *testing.T, ctx context.Context, s store.Sto
 	require.NoError(t, json.Unmarshal(appliedResponse.Body.Bytes(), &applied))
 	identity, err := server.tokenValidator.Validate(ctx, applied.AppID, applied.ExecutionToken)
 	require.NoError(t, err)
+	family, err := s.GetAppFamilyByIdentity(ctx, actor.AccountID, kind.String(), name)
+	require.NoError(t, err)
 	bindings, err := server.AttachedAgents(ctx, identity)
+	require.NoError(t, err)
+	require.Empty(t, bindings)
+	_, err = server.ExecuteAttachedAgent(ctx, identity, "agent:billing:sendMessage", message)
+	require.ErrorIs(t, err, store.ErrAgentUnavailable)
+	grants, err := agentRepository(s).Grants(ctx, actor.AccountID, target.ID)
+	require.NoError(t, err)
+	for _, existing := range grants {
+		require.NotEqual(t, family.AppFamilyID, existing.Caller.ID, "publication must not create a grant")
+	}
+	// Approval targets the newly created stable family; the original package and token become usable unchanged.
+	grant := models.AgentGrant{Caller: models.AgentCaller{Kind: "app", ID: family.AppFamilyID}, TargetID: target.ID, Active: true}
+	require.NoError(t, agentRepository(s).SetGrant(ctx, actor.AccountID, grant, actor.SubjectID))
+	bindings, err = server.AttachedAgents(ctx, identity)
 	require.NoError(t, err)
 	require.Len(t, bindings, 1)
 	output, err := server.ExecuteAttachedAgent(ctx, identity, "agent:billing:sendMessage", message)
@@ -357,4 +365,47 @@ func testAgentConsumerPublication(t *testing.T, ctx context.Context, s store.Sto
 	require.NoError(t, agentRepository(s).SetGrant(ctx, actor.AccountID, grant, actor.SubjectID))
 	_, err = server.ExecuteAttachedAgent(ctx, identity, "agent:billing:sendMessage", message)
 	require.ErrorIs(t, err, store.ErrAgentUnavailable)
+}
+
+// TestAgentOnlyPlanRejectsChangedRegistration prevents deferred grants from weakening deployment review.
+func TestAgentOnlyPlanRejectsChangedRegistration(t *testing.T) {
+	for _, kind := range []store.AppKind{store.AppKindSDK, store.AppKindMCP} {
+		// Each delivery adapter must retain the same immutable registration check at apply.
+		t.Run(kind.String(), func(t *testing.T) {
+			ctx, s, configs, _, _ := agentPostgresFixture(t)
+			router := chi.NewRouter()
+			MountAgentControlRoutes(router, s)
+			target := registerFixtureAgent(t, router, ctx, "billing", "https://agents.example/a2a")
+			doc := map[string]any{"apiVersion": "fused/v1", "kind": kind.String(), "name": "agent-only-review", "version": "1.0.0", "bucket": "default", "agents": map[string]models.AgentReference{"billing": {Agent: "billing", Environment: "production"}}}
+			registry := &generationPlanningRegistryTrap{RegistryClient: &mockRegistryClient{}, t: t}
+			planHandler, applyHandler := SDKConfigPlanHandler(configs, s, registry), SDKConfigApplyHandler(configs, s, nil, registry)
+			// Delivery-specific metadata changes neither the selected target nor grant policy.
+			if kind == store.AppKindMCP {
+				doc["description"] = "Ask Billing about invoices."
+				planHandler, applyHandler = MCPConfigPlanHandler(configs, s, registry), MCPConfigApplyHandler(configs, s, registry)
+			} else {
+				doc["language"], doc["generate"] = "typescript", false
+			}
+			body, err := json.Marshal(map[string]any{"source_hash": "agent-only-review", "config_key": kind.String() + ":agent-only-review:1.0.0", "config": doc})
+			require.NoError(t, err)
+			planned := httptest.NewRecorder()
+			planHandler(planned, httptest.NewRequest("POST", "/plan", bytes.NewReader(body)).WithContext(ctx))
+			require.Equal(t, http.StatusOK, planned.Code, planned.Body.String())
+			var receipt struct {
+				PlanID uuid.UUID `json:"plan_id"`
+			}
+			require.NoError(t, json.Unmarshal(planned.Body.Bytes(), &receipt))
+			plan, err := configs.GetConfigPlan(ctx, receipt.PlanID)
+			require.NoError(t, err)
+			// Changing reviewed metadata after planning must require a fresh review even without any grant.
+			updated := agentHTTPRequest(t, router, ctx, "PUT", "/agents/"+target.ID.String(), "", map[string]any{"expected_revision": target.Revision, "card": agentFixtureCard("https://agents.example/a2a", "Updated billing capabilities")})
+			require.Equal(t, http.StatusOK, updated.Code, updated.Body.String())
+			applyBody, err := json.Marshal(map[string]any{"plan_id": plan.ID, "source_hash": plan.SourceHash})
+			require.NoError(t, err)
+			applied := httptest.NewRecorder()
+			applyHandler(applied, httptest.NewRequest("POST", "/apply", bytes.NewReader(applyBody)).WithContext(ContextWithAuthorizedPlanRevision(ctx, plan.Revision)))
+			require.Equal(t, http.StatusConflict, applied.Code, applied.Body.String())
+			require.Contains(t, applied.Body.String(), "agent_attachment_changed")
+		})
+	}
 }

@@ -1203,6 +1203,11 @@ func createSDKConfigPlan(
 	if err != nil {
 		return sdkPlanResult{}, err
 	}
+	// Agent catalogue access belongs to the saved review; caller approval remains a separate runtime grant.
+	requiredPermissions, requiredCount, err = agentAttachmentPermissions(ctx, requiredPermissions, attachmentPayload.Agents)
+	if err != nil {
+		return sdkPlanResult{}, err
+	}
 	// Planning must prove the same ownership that apply will enforce again.
 	if err := preflightConfigOwnership(ctx, s, call.actor, owner, optionalActorID(authorizationID), requiredPermissions); err != nil {
 		return sdkPlanResult{}, err
@@ -1232,7 +1237,7 @@ func createSDKConfigPlan(
 	return sdkPlanResult{
 		plan:          plan,
 		summary:       appPlanSummary(appID == uuid.Nil, !definition.noop && appID != uuid.Nil, definition.services, call.document, attachmentPayload.Bridges),
-		notifications: withAppCredentialReadinessWarning(notifications, definition.readiness),
+		notifications: withAgentSelectionNotice(withAppCredentialReadinessWarning(notifications, definition.readiness), attachmentPayload.Agents),
 		readiness:     definition.readiness,
 	}, nil
 }
@@ -1359,7 +1364,7 @@ func completeResolvedAppPayload(ctx context.Context, s store.Store, call sdkPlan
 	payload.CredentialSourceBindings = credentialSources
 	payload.ExecutionBundle = artifact
 	var err error
-	// An approved direct grant is required independently from provider service access.
+	// Selected agent registrations are pinned independently from provider services and future caller approval.
 	payload.Agents, err = resolveAgentAttachments(ctx, s, call.accountID, call.document)
 	if err != nil {
 		return err

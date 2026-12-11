@@ -335,6 +335,7 @@ func (r *storeBackedControlRequirementResolver) workspaceApplyRequirements(ctx c
 	return append(requirements, credentialRequirements...), nil
 }
 
+// configPlanActionRequirements authorizes plan edits against the saved dependency scope.
 func (r *storeBackedControlRequirementResolver) configPlanActionRequirements(
 	ctx context.Context,
 	actor accesscontrol.Actor,
@@ -354,7 +355,7 @@ func (r *storeBackedControlRequirementResolver) configPlanActionRequirements(
 		if err != nil {
 			return nil, err
 		}
-		selections, err := storedDesiredConfigSelectionRequirements(plan, accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse)
+		selections, err := storedDesiredConfigSelectionRequirements(plan, actor.WorkspaceID, accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse)
 		if err != nil {
 			return nil, err
 		}
@@ -369,6 +370,7 @@ func (r *storeBackedControlRequirementResolver) configPlanActionRequirements(
 	return workspaceActionRequirements(actor.WorkspaceID, payload.Actions)
 }
 
+// desiredConfigApplyRequirements binds publication to the reviewed plan and current caller authority.
 func (r *storeBackedControlRequirementResolver) desiredConfigApplyRequirements(ctx context.Context, actor accesscontrol.Actor, request *http.Request) ([]accesscontrol.Requirement, error) {
 	plan, err := r.planFromRequest(ctx, request)
 	if err != nil || plan.ConfigType == store.ConfigTypeWorkspace {
@@ -385,7 +387,7 @@ func (r *storeBackedControlRequirementResolver) desiredConfigApplyRequirements(c
 	if err != nil {
 		return nil, err
 	}
-	selections, err := storedDesiredConfigSelectionRequirements(plan, accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse)
+	selections, err := storedDesiredConfigSelectionRequirements(plan, actor.WorkspaceID, accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse)
 	if err != nil {
 		return nil, err
 	}
@@ -712,13 +714,14 @@ func (r *storeBackedControlRequirementResolver) desiredConfigDocumentRequirement
 		} `json:"services"`
 		UnifiedApps map[string]models.UnifiedAppReference `json:"unified_apps"`
 		Bridges     map[string]models.BridgeReference     `json:"bridges"`
+		Agents      map[string]models.AgentReference      `json:"agents"`
 	}
 	// Incomplete documents cannot safely establish service authorization targets.
 	if json.Unmarshal(raw, &doc) != nil || r.store == nil {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
-	// Local and hosted attachments are execution scope even without provider services.
-	if !hasDesiredExecutionScope(len(doc.Services), len(doc.UnifiedApps), len(doc.Bridges)) {
+	// Registered agents and other attachments provide explicit scope without provider services.
+	if !hasDesiredExecutionScope(len(doc.Services), len(doc.UnifiedApps), len(doc.Bridges), len(doc.Agents)) {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
 	attachments, err := r.desiredAppAttachmentRequirements(ctx, actor, configType, doc.UnifiedApps, len(doc.Bridges))
@@ -726,6 +729,12 @@ func (r *storeBackedControlRequirementResolver) desiredConfigDocumentRequirement
 	if err != nil {
 		return nil, err
 	}
+	agents, err := agentWorkspaceRequirements(configType, actor.WorkspaceID, len(doc.Agents))
+	// Agent selections require catalogue visibility, never a caller grant during creation.
+	if err != nil {
+		return nil, err
+	}
+	attachments = append(attachments, agents...)
 	// Attachment-only consumers retain bucket and dependency grants without invented provider scope.
 	if len(doc.Services) == 0 {
 		return r.appendDesiredConfigBucketRequirements(ctx, actor.WorkspaceID, attachments, doc.Bucket, doc.Services, bucketPermission)
@@ -794,9 +803,10 @@ func desiredConfigBucketNames(topLevel string, services map[string]struct {
 	return mapKeys(names), nil
 }
 
-// storedDesiredConfigSelectionRequirements checks provider, hosted, and local scope from the immutable plan at apply time.
+// storedDesiredConfigSelectionRequirements authorizes every saved dependency, including agent-only scope, at apply time.
 func storedDesiredConfigSelectionRequirements(
 	plan *store.ConfigPlan,
+	workspaceID uuid.UUID,
 	servicePermission accesscontrol.Permission,
 	bucketPermission accesscontrol.Permission,
 ) ([]accesscontrol.Requirement, error) {
@@ -811,13 +821,14 @@ func storedDesiredConfigSelectionRequirements(
 		} `json:"selections"`
 		UnifiedApps []models.UnifiedAppBinding `json:"unified_apps"`
 		Bridges     []models.BridgeBinding     `json:"bridges"`
+		Agents      []models.AgentBinding      `json:"agents"`
 	}
 	// The resolved bucket is required even when the authored app selects no provider services.
 	if json.Unmarshal(plan.ResolvedPayload, &payload) != nil || payload.BucketID == uuid.Nil {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
-	// Immutable Bridge scope also makes an attachment-only plan executable.
-	if !hasDesiredExecutionScope(len(payload.Selections), len(payload.UnifiedApps), len(payload.Bridges)) {
+	// Saved agent and attachment scope permits publication while empty apps remain invalid.
+	if !hasDesiredExecutionScope(len(payload.Selections), len(payload.UnifiedApps), len(payload.Bridges), len(payload.Agents)) {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
 	requirements, err := storedAppAttachmentRequirements(plan.ConfigType, payload.UnifiedApps, payload.Bridges)
@@ -825,6 +836,12 @@ func storedDesiredConfigSelectionRequirements(
 	if err != nil {
 		return nil, err
 	}
+	agents, err := agentWorkspaceRequirements(plan.ConfigType, workspaceID, len(payload.Agents))
+	// Apply rechecks catalogue authority without granting runtime access to selected agents.
+	if err != nil {
+		return nil, err
+	}
+	requirements = append(requirements, agents...)
 	for _, selection := range payload.Selections {
 		// Every physical grant must target a real, already-resolved service identity.
 		if selection.ServiceID == uuid.Nil {

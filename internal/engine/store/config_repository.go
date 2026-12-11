@@ -974,8 +974,8 @@ func bindAppFamilyServiceBucketsTx(ctx context.Context, tx pgx.Tx, familyID uuid
 
 // publishConfigAppTx persists immutable app publication identity atomically while preserving immutability checks.
 func publishConfigAppTx(ctx context.Context, tx pgx.Tx, familyID uuid.UUID, params ApplyAppConfigPlanParams) (uuid.UUID, bool, error) {
-	// Publication holds the approved agent rows until commit so revocation cannot race admission.
-	if err := validateAgentPublicationTx(ctx, tx, params.Scope.AccountID, familyID, params.Scope.Agents); err != nil {
+	// Hold selected registrations until commit; explicit caller grants are checked on each runtime call.
+	if err := validateAgentPublicationTx(ctx, tx, params.Scope.AccountID, params.Scope.Agents); err != nil {
 		return uuid.Nil, false, err
 	}
 	// Separately resolved local and agent bindings extend the canonical family capability surface.
