@@ -19,6 +19,10 @@ var unifiedAppAlias = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 // validateAttachedAppServices accepts hosted capabilities alongside ordinary physical selections.
 func validateAttachedAppServices(doc sdkConfigDocument) error {
+	// Registered-agent selections are admitted by the same versioned app validator.
+	if err := validateAgentReferences(doc); err != nil {
+		return err
+	}
 	// Local-provider references share immutable application admission.
 	if err := validateBridgeReferences(doc); err != nil {
 		return err
@@ -38,7 +42,7 @@ func validateAttachedAppServices(doc sdkConfigDocument) error {
 		}
 	}
 	// A reference-only consumer is valid; a completely empty app remains invalid.
-	if len(doc.Services) == 0 && (len(doc.UnifiedApps) > 0 || len(doc.Bridges) > 0) {
+	if len(doc.Services) == 0 && (len(doc.UnifiedApps) > 0 || len(doc.Bridges) > 0 || len(doc.Agents) > 0) {
 		return nil
 	}
 	return validateAppServiceDocs(doc.Services)

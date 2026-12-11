@@ -1,4 +1,6 @@
 import { CompactServiceCapabilities } from "./CompactServiceCapabilities";
+import { AgentPicker } from "./AgentPicker";
+import type { AgentSelection } from "~/lib/api";
 import { isSDKLanguage, sdkLanguageOrDefault, type SDKLanguage } from "~/lib/sdk-languages";
 import { ImportedMcpPicker, importedMcpCount, type ImportedMcpSelection } from "./ImportedMcpPicker";
 import { AppServiceAuthFields, type AppAuthService } from "~/components/apps/AppServiceAuthFields";
@@ -55,6 +57,7 @@ import { WorkflowAppDestination } from "~/components/workflows/WorkflowAppDestin
 export type Workflow = { id: string };
 export type WorkflowBuilderPin = { key: string; service_id: string; service_version_id?: string };
 export type WorkflowAppConfig = Record<string, unknown> & {
+  agents?: Record<string, AgentSelection>;
   kind: "sdk" | "mcp"; name: string; version: string; bucket: string;
   language?: string; description?: string; generate?: boolean;
   mcp?: { description: string; "fused-intelligent-classifier"?: boolean };
@@ -1570,6 +1573,9 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
   const navigation = useNavigation();
   const workflows = loaderData.workflows;
   const source = loaderData.source;
+  const [agentSelections,setAgentSelections]=useState<Record<string,AgentSelection>>(/** Initialize only from this immutable source app. */ ()=>source?.config.agents??{});
+  // Changing the immutable source must not carry another app's draft agent selections across identities.
+  useEffect(/** Reset draft references to the newly selected app's own configuration. */ ()=>{setAgentSelections(source?.config.agents??{});},[source?.appID]);
   const attachment = loaderData.attachment;
   const [authEdits, setAuthEdits] = useState<AppAuthEdits>({});
   const [generateExecutionToken, setGenerateExecutionToken] = useState(true);
@@ -2376,7 +2382,7 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
   // Hosted aliases count as callable capabilities even without physical selections.
   const attachedAliases = new Set(Object.keys(source?.config.unified_apps ?? {}));
   if (attachment) attachedAliases.add(attachmentAlias);
-  const totalSelected = builderPhysicalCount(source, physicalSelected) + workflowSelection.operations + attachedAliases.size;
+  const totalSelected = builderPhysicalCount(source, physicalSelected) + workflowSelection.operations + attachedAliases.size + Object.keys(agentSelections).length;
   const totalSelectedServices = builderServiceCount(source, workflowSelection, data, { selections, selectAllServices, webhookSelections, mcpSelections, versionSelections });
 
   // Task 7 (engine_workspace_registration_plan.md): the Registry's direct
@@ -2463,7 +2469,7 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
     });
     const validation = validateGenerationInput({
       selections: selectionPayload,
-      workflowCount: workflows.length + (attachment ? 1 : 0) + Object.keys(source?.config.unified_apps ?? {}).length,
+      workflowCount: workflows.length + (attachment ? 1 : 0) + Object.keys(source?.config.unified_apps ?? {}).length + Object.keys(agentSelections).length,
       source: workflowContext.config,
       data,
       sdkName,
@@ -2515,7 +2521,7 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
         generateExecutionToken,
         mode: generationMode,
         ownerTeamSlug,
-        config: applyAppAuthEdits(composeUnifiedAppConsumer(physicalConfig, source?.config, attachment, attachmentAlias), authEdits, authIdentities),
+        config: { ...applyAppAuthEdits(composeUnifiedAppConsumer(physicalConfig, source?.config, attachment, attachmentAlias), authEdits, authIdentities), agents: agentSelections },
         reviewPlan: credentialReview.review,
         selections: selectionPayload,
         name: sdkName,
@@ -2636,6 +2642,8 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
 
   // Workflow extensions choose a destination within the same builder, never through a parallel installer.
   const destination = <>
+    {/* Existing app identities can request whole-agent selections independently from service permissions. */}
+    {source&&!picker&&hasWorkspacePermission(access,"agent.read")&&<AgentPicker value={agentSelections} onChange={setAgentSelections} disabled={generating||navigation.state!=="idle"}/>}
     {/* The named hosted selection stays visible beside the existing review and generation controls. */}
     {attachment && <section className="mb-5 rounded-xl border border-slate-200 bg-white p-5"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{attachment.name}</h2><span className="text-sm text-slate-500">Unified App · {attachment.version}</span></div><label className="mt-4 block text-sm font-medium"><FieldLabel required>Call name</FieldLabel><input required value={attachmentAlias} onChange={(event) => setAttachmentAlias(event.target.value)} className="mt-2 min-h-11 w-full rounded-lg border border-slate-300 px-3 text-sm" /></label><p className="mt-2 text-xs text-slate-500">This name identifies the app in your SDK or MCP. Existing operations and settings are preserved when creating a new version.</p></section>}
     {/* Hosted-app destinations were chosen in the overview dropdown; do not ask again here. */}

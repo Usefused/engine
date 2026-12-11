@@ -140,6 +140,10 @@ func (s *EngineGRPCServer) handleRESTExecution(writer http.ResponseWriter, reque
 		return
 	}
 	// Attached hosted capabilities use the same consumer authentication and durable executor.
+	// Registered-agent messages share app authentication and live caller-to-target grants.
+	if s.tryAgentRun(writer, request, identity, decoded) {
+		return
+	}
 	if s.tryAttachedUnifiedAppRun(writer, request, identity, decoded) {
 		return
 	}

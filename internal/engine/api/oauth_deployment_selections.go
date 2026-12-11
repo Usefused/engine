@@ -28,7 +28,7 @@ func validateDeploymentPlan(ctx context.Context, repository store.Store, account
 	}
 	resolver, ok := repository.(store.GenerationSelectionResolver)
 	// A deployment must resolve concrete endpoint IDs before any version can be published.
-	if !ok || len(payload.Bridges) != 0 || len(payload.UnifiedApps) != 0 {
+	if !ok || len(payload.Bridges) != 0 || len(payload.UnifiedApps) != 0 || len(payload.Agents) != 0 {
 		return oauthprovider.ErrInvalidScope
 	}
 	planned := finalizeAppSelections(append([]models.SDKSelection(nil), payload.Selections...), payload.ContractBindings)

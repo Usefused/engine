@@ -148,6 +148,17 @@ func pathRequirement(permission accesscontrol.Permission, resourceType accesscon
 // even though their transport is mounted by prefix, so newly added Registry
 // endpoints remain denied until this local policy is deliberately extended.
 var controlRESTPolicies = []controlRoutePolicy{
+	// Registered agent management never accepts runtime deployment or app credentials.
+	{http.MethodGet, "/agents", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentRead)}},
+	{http.MethodPost, "/agents", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentManage)}},
+	{http.MethodGet, "/agents/{agent_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentRead)}},
+	{http.MethodPut, "/agents/{agent_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentManage)}},
+	{http.MethodGet, "/agents/{agent_id}/history", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentRead)}},
+	{http.MethodGet, "/agents/{agent_id}/grants", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentRead)}},
+	{http.MethodPut, "/agents/{agent_id}/grants", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAccessManage)}},
+	{http.MethodPost, "/agents/{agent_id}/tokens", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentManage)}},
+	{http.MethodGet, "/agents/{agent_id}/tokens", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentRead)}},
+	{http.MethodDelete, "/agents/{agent_id}/tokens/{token_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentManage)}},
 	{http.MethodPost, "/bridges/pairings", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionBridgeManage)}},
 	{http.MethodGet, "/bridges", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionBridgeRead)}},
 	{http.MethodDelete, "/bridges/{pairing_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionBridgeManage)}},

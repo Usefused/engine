@@ -1167,6 +1167,7 @@ type SDKContractBinding struct {
 }
 
 type SDKGenerationRequest struct {
+	Agents  []AgentBinding  `json:"agents,omitempty"`
 	Bridges []BridgeBinding `json:"bridges,omitempty"`
 	// UnifiedApps carries public hosted contracts, never source or execution tokens.
 	UnifiedApps      []UnifiedAppBinding `json:"unified_apps,omitempty"`

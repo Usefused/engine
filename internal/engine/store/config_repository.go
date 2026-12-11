@@ -974,8 +974,12 @@ func bindAppFamilyServiceBucketsTx(ctx context.Context, tx pgx.Tx, familyID uuid
 
 // publishConfigAppTx persists immutable app publication identity atomically while preserving immutability checks.
 func publishConfigAppTx(ctx context.Context, tx pgx.Tx, familyID uuid.UUID, params ApplyAppConfigPlanParams) (uuid.UUID, bool, error) {
-	// Only separately resolved Bridge bindings extend the canonical family capability surface.
-	capabilityKeys, capabilityHash, err := capability.KeysAndHashWithBridges(params.Scope.Selections, params.Scope.Bridges, params.Scope.UnifiedApps...)
+	// Publication holds the approved agent rows until commit so revocation cannot race admission.
+	if err := validateAgentPublicationTx(ctx, tx, params.Scope.AccountID, familyID, params.Scope.Agents); err != nil {
+		return uuid.Nil, false, err
+	}
+	// Separately resolved local and agent bindings extend the canonical family capability surface.
+	capabilityKeys, capabilityHash, err := capability.KeysAndHashWithAgents(params.Scope.Selections, params.Scope.Bridges, params.Scope.Agents, params.Scope.UnifiedApps...)
 	if err != nil {
 		return uuid.Nil, false, err
 	}
@@ -1192,7 +1196,7 @@ func validateAppApplySelections(scope AppRuntime) error {
 		return err
 	}
 	// A pinned bundle alone grants no operations; separately admitted Bridge bindings supply explicit local scope.
-	if len(selections) == 0 && len(scope.Bridges) == 0 {
+	if len(selections) == 0 && len(scope.Bridges) == 0 && len(scope.Agents) == 0 {
 		return models.ErrAppSelectionSchemaMismatch
 	}
 	return nil

@@ -44,6 +44,8 @@ var builtInRoles = []RoleDefinition{
 			PermissionWorkspaceUpdate,
 			PermissionBridgeRead,
 			PermissionBridgeManage,
+			PermissionAgentRead,
+			PermissionAgentManage,
 			PermissionServiceRead,
 			PermissionServiceConsume,
 			PermissionServiceManage,

@@ -63,6 +63,11 @@ func handleMCPModernSearchDocs(ctx context.Context, w http.ResponseWriter, reque
 		return
 	}
 	envelope, _ := json.Marshal(map[string]any{"result": result})
+	// Agent descriptions are merged only after the same connection's live authorization filtering.
+	if err := mergeAgentSearchResults(ctx, admission, arguments, result); err != nil {
+		writeMCPModernError(w, request.ID, -32603, "agent documentation unavailable", http.StatusServiceUnavailable, nil)
+		return
+	}
 	finishMCPSearchObservation(observation, string(envelope), "")
 	writeMCPModernResult(w, request.ID, result, admission.server)
 }

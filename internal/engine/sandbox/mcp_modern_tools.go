@@ -92,11 +92,20 @@ func handleMCPModernToolsList(ctx context.Context, span trace.Span, w http.Respo
 		writeMCPModernError(w, request.ID, -32603, "MCP Bridge catalogue unavailable", http.StatusServiceUnavailable, nil)
 		return
 	}
+	// Only currently authorized registered-agent aliases join this connection's tool guidance.
+	if err := appendAgentMCPTools(ctx, result, admission); err != nil {
+		writeMCPModernError(w, request.ID, -32603, "MCP agent catalogue unavailable", http.StatusServiceUnavailable, nil)
+		return
+	}
 	writeMCPModernResult(w, request.ID, result, admission.server)
 }
 
 // handleMCPModernToolsCall executes one tool and retains sandbox state only behind an explicit token-bound handle.
 func handleMCPModernToolsCall(ctx context.Context, span trace.Span, w http.ResponseWriter, r *http.Request, routeID, token string, request mcpJSONRPCRequest, admission *mcpModernAdmission) {
+	// Agent messages use the caller's immutable selection and live grant before physical scripts are admitted.
+	if handleAgentMCPCall(ctx, w, r, request, admission) {
+		return
+	}
 	// Local aliases must be admitted before the physical script decoder.
 	if handleBridgeMCPCall(ctx, w, r, request, admission) {
 		return

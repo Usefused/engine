@@ -382,6 +382,7 @@ func insertAppCapabilities(ctx context.Context, tx pgx.Tx, appID uuid.UUID, capa
 	return nil
 }
 
+// AssessAppCapabilityExpansion counts live tokens affected by newly selected immutable capabilities.
 func (s *postgresStore) AssessAppCapabilityExpansion(
 	ctx context.Context,
 	appFamilyID uuid.UUID,
@@ -408,14 +409,14 @@ func (s *postgresStore) AssessAppCapabilityExpansion(
 			EXCEPT
 			SELECT capability_key FROM existing
 		), missing_operations AS (
-            -- Imported revision pins still map to the same exact family-token operation grant.
+            -- Imported and agent revision pins retain their exact whole-target token operation grant.
 			SELECT regexp_replace(
 			         capability_key,
-			         '^(service:[^:]+:[^:]+(:mcp:[^:]+)?|unified:[^:]+):operation:',
+			         '^(service:[^:]+:[^:]+(:mcp:[^:]+)?|unified:[^:]+|agent:[^:]+:[^:]+):operation:',
 			         ''
 			       ) AS operation_name
 			FROM missing
-			WHERE capability_key ~ '^(service:[^:]+:[^:]+(:mcp:[^:]+)?|unified:[^:]+):operation:'
+			WHERE capability_key ~ '^(service:[^:]+:[^:]+(:mcp:[^:]+)?|unified:[^:]+|agent:[^:]+:[^:]+):operation:'
 		), expansion AS (
 			SELECT EXISTS(SELECT 1 FROM runnable_apps)
 			   AND EXISTS(SELECT 1 FROM missing) AS expands
@@ -660,7 +661,7 @@ var ErrSDKPackageNotGenerated = errors.New("app has no generated SDK package")
 func (s *postgresStore) GetSDKPackageBuildRequest(ctx context.Context, accountID, appID uuid.UUID) (*models.SDKGenerationRequest, error) {
 	var request models.SDKGenerationRequest
 	var deliveryMode AppDeliveryMode
-	var selections, bindings, attached, bridges []byte
+	var selections, bindings, attached, bridges, agents []byte
 	var planID uuid.UUID
 	err := s.db.QueryRow(ctx, `
 		SELECT family.display_name, app.version, app.app_family_id, app.app_id,
@@ -671,7 +672,7 @@ func (s *postgresStore) GetSDKPackageBuildRequest(ctx context.Context, accountID
 		       COALESCE((plan.resolved_payload->>'skip_sandbox')::boolean, false),
 		       COALESCE(plan.resolved_payload->>'default_engine_url', ''),
 		       COALESCE(plan.resolved_payload->'contract_bindings', '[]'::jsonb),
-		       plan.id, COALESCE(family.delivery_mode, ''), COALESCE(plan.resolved_payload->'unified_apps', '[]'::jsonb), COALESCE(plan.resolved_payload->'bridges', '[]'::jsonb)
+		       plan.id, COALESCE(family.delivery_mode, ''), COALESCE(plan.resolved_payload->'unified_apps', '[]'::jsonb), COALESCE(plan.resolved_payload->'bridges', '[]'::jsonb), COALESCE(plan.resolved_payload->'agents', '[]'::jsonb)
 		FROM fused_apps app
 		JOIN fused_app_families family
 		  ON family.app_family_id = app.app_family_id
@@ -693,7 +694,7 @@ func (s *postgresStore) GetSDKPackageBuildRequest(ctx context.Context, accountID
 		&request.Name, &request.Version, &request.AppFamilyID, &request.AppID,
 		&request.SourceHash, &request.GeneratorVersion, &request.TargetLanguage,
 		&selections, &request.Description, &request.IncludeMCP, &request.SkipSandbox,
-		&request.DefaultEngineURL, &bindings, &planID, &deliveryMode, &attached, &bridges,
+		&request.DefaultEngineURL, &bindings, &planID, &deliveryMode, &attached, &bridges, &agents,
 	)
 	// Absence and cross-account identity remain indistinguishable to callers.
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -724,6 +725,10 @@ func (s *postgresStore) GetSDKPackageBuildRequest(ctx context.Context, accountID
 		return nil, err
 	}
 	request.IdempotencyKey = planID.String()
+	// Package reconstruction retains the originally reviewed agent aliases without fresh discovery.
+	if err := json.Unmarshal(agents, &request.Agents); err != nil {
+		return nil, err
+	}
 	request.TargetType = AppKindSDK.String()
 	return &request, nil
 }

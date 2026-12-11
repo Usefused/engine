@@ -15,7 +15,16 @@ func buildStoredAppOpenAPIDocument(ctx context.Context, engineStore store.Store,
 	if err != nil {
 		return nil, err
 	}
-	return buildAppOpenAPIDocumentWithBundle(ctx, contracts, bundles, app, family, filter, bindings...)
+	var agents []models.AgentBinding
+	// Optional agent storage preserves compatibility for existing provider-only adapters.
+	if repository := agentRepository(engineStore); repository != nil {
+		agents, err = repository.ReadBindings(ctx, app.AccountID, app.AppID)
+		// An unreadable selection must not silently disappear from the exported contract.
+		if err != nil {
+			return nil, err
+		}
+	}
+	return buildAppOpenAPIWithAgents(ctx, contracts, bundles, app, family, filter, bindings, agents)
 }
 
 // storedOpenAPIBridgeBindings reads immutable local contracts even when a lightweight app projection omits capability keys.

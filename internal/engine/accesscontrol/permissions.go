@@ -11,6 +11,9 @@ import (
 type Permission string
 
 const (
+	// Agent management is separate from runtime communication grants and app permissions.
+	PermissionAgentRead   Permission = "agent.read"
+	PermissionAgentManage Permission = "agent.manage"
 	// Bridge grants scope local-provider registration separately from app execution.
 	PermissionBridgeRead      Permission = "bridge.read"
 	PermissionBridgeManage    Permission = "bridge.manage"
@@ -135,6 +138,8 @@ var (
 		PermissionAccessManage,
 		PermissionBridgeRead,
 		PermissionBridgeManage,
+		PermissionAgentRead,
+		PermissionAgentManage,
 	}
 	permissionSet = newPermissionSet(allPermissions)
 )

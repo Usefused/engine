@@ -60,6 +60,8 @@ type SDKConfigApplyRequest struct {
 }
 
 type sdkConfigDocument struct {
+	// Agents selects whole registered destinations without granting descriptive card skills.
+	Agents  map[string]models.AgentReference  `json:"agents,omitempty"`
 	Bridges map[string]models.BridgeReference `json:"bridges,omitempty"`
 	// UnifiedApps declares explicit hosted capabilities included in this immutable consumer.
 	UnifiedApps map[string]models.UnifiedAppReference `json:"unified_apps,omitempty"`
@@ -215,6 +217,8 @@ func (b appBucketSet) distinct() []store.Bucket {
 // selections used by both SDK and MCP config apply. SDK generation adds its
 // Registry-specific fields separately, while MCP never carries a target.
 type appResolvedPayload struct {
+	// Agents pins the registered deployment and reviewed routing identity for this app version.
+	Agents []models.AgentBinding `json:"agents,omitempty"`
 	// Authorization identity never selects the new immutable generation identity.
 	AuthorizationAppID uuid.UUID              `json:"authorization_app_id,omitempty"`
 	Bridges            []models.BridgeBinding `json:"bridges,omitempty"`
@@ -638,7 +642,7 @@ func validateUnifiedAppConfigDocument(doc sdkConfigDocument) error {
 	if err := validateAttachedAppServices(doc); err != nil {
 		return err
 	}
-	return validateExecutionOperationScope(doc.Services, len(doc.UnifiedApps)+len(doc.Bridges))
+	return validateExecutionOperationScope(doc.Services, len(doc.UnifiedApps)+len(doc.Bridges)+len(doc.Agents))
 }
 
 // validateExecutionIdentityAndRuntime validates hosted source identity and rejects unsupported runtime declarations.
@@ -894,6 +898,10 @@ func decodeAppApplyPlan(ctx context.Context, configStore store.ConfigRepository,
 		return sdkConfigDocument{}, appResolvedPayload{}, workspaceConfigHTTPError{status: http.StatusForbidden, message: err.Error()}
 	}
 	// Bridge pins must still match reviewed, authorized contracts before publication.
+	// Live agent grants are checked again so a saved plan cannot restore revoked access.
+	if err := verifyAgentAttachments(ctx, s, doc, payload); err != nil {
+		return sdkConfigDocument{}, appResolvedPayload{}, err
+	}
 	if err := verifyBridgeAttachments(ctx, s, doc, payload); err != nil {
 		return sdkConfigDocument{}, appResolvedPayload{}, err
 	}
@@ -1351,6 +1359,11 @@ func completeResolvedAppPayload(ctx context.Context, s store.Store, call sdkPlan
 	payload.CredentialSourceBindings = credentialSources
 	payload.ExecutionBundle = artifact
 	var err error
+	// An approved direct grant is required independently from provider service access.
+	payload.Agents, err = resolveAgentAttachments(ctx, s, call.accountID, call.document)
+	if err != nil {
+		return err
+	}
 	payload.UnifiedApps, err = resolveUnifiedAppAttachments(ctx, s, call.accountID, call.document)
 	// A failed hosted dependency must not be hidden by Bridge resolution.
 	if err != nil {
@@ -3747,7 +3760,7 @@ func ensureAppPayloadContractsCurrent(ctx context.Context, registryClient sandbo
 	}
 	bindings := allAppContractBindings(resolved)
 	// Bridge-only scope has no provider revisions; its exact local contracts are revalidated by verifyBridgeAttachments.
-	if len(bindings) == 0 && len(resolved.Selections) == 0 && len(resolved.Bridges) > 0 {
+	if len(bindings) == 0 && len(resolved.Selections) == 0 && (len(resolved.Bridges) > 0 || len(resolved.Agents) > 0) {
 		return nil
 	}
 	// Local runtime or retained generation identity must remain unchanged at each publication checkpoint.
@@ -4327,6 +4340,7 @@ func appRequiredOAuthSecretFields(name string) []appMissingCredentialField {
 // persistAppRuntimeParams carries the exact app version plus its family-level
 // bucket and owner inputs into the atomic config apply transaction.
 type persistAppRuntimeParams struct {
+	agents         []models.AgentBinding
 	bridges        []models.BridgeBinding
 	unifiedApps    []models.UnifiedAppBinding
 	accountID      uuid.UUID
@@ -4367,11 +4381,11 @@ func appRuntimeForApply(p persistAppRuntimeParams) (store.AppRuntime, error) {
 		return store.AppRuntime{}, workspaceConfigHTTPError{status: http.StatusConflict, message: "app bucket identity unavailable"}
 	}
 	// A validated local-only scope persists an explicit empty provider set, never ambiguous JSON null.
-	if p.selections == nil && len(p.bridges) > 0 {
+	if p.selections == nil && (len(p.bridges) > 0 || len(p.agents) > 0) {
 		p.selections = []models.SDKSelection{}
 	}
 	// Local attachments do not excuse malformed provider selections in mixed apps.
-	if err := validateAppRuntimeSelections(p.scopeSchemaVersion, p.selections, p.bundleDigest, p.bridges...); err != nil {
+	if err := validateAgentAppRuntimeSelections(p); err != nil {
 		return store.AppRuntime{}, err
 	}
 	selections, err := json.Marshal(p.selections)
@@ -4380,6 +4394,7 @@ func appRuntimeForApply(p persistAppRuntimeParams) (store.AppRuntime, error) {
 		return store.AppRuntime{}, workspaceConfigHTTPError{status: http.StatusConflict, message: "app selections are invalid"}
 	}
 	return store.AppRuntime{
+		Agents:                     p.agents,
 		UnifiedApps:                p.unifiedApps,
 		Bridges:                    p.bridges,
 		AccountID:                  p.accountID,
@@ -4492,6 +4507,7 @@ func applyGeneratedAppRuntime(
 		sourceHash:                 plan.SourceHash,
 		generatorVersion:           appGeneratorVersionForApply(doc, result),
 		unifiedApps:                payload.UnifiedApps,
+		agents:                     payload.Agents,
 		bridges:                    payload.Bridges,
 		generationJobID:            result.JobID,
 		generationStatus:           appGenerationStatusForApply(doc, result),

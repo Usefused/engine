@@ -1212,6 +1212,8 @@ func buildEngineRouter(deps engineRouterDeps) chi.Router {
 	// Runtime REST execution reuses the same process-wide sandbox cache and
 	// dispatcher initialized above; it never loops back through network gRPC.
 	api.MountAppExecutionRoute(r, executionServer)
+	// Direct A2A and app discovery share the same live registry and authorization evaluator.
+	api.MountAgentRuntimeRoutes(r, executionServer, deps.cfg.Engine.PublicURL)
 	// Hosted capabilities share this server's family-token authority and physical dispatcher.
 	api.MountUnifiedAppRoutes(r, executionServer)
 	// Execution reads use the handle issued by the hosted capability route above.

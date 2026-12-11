@@ -270,6 +270,11 @@ func createMCPConfigPlan(ctx context.Context, configStore store.ConfigRepository
 		ServiceBuckets: appResolvedBucketRefs(buckets.Overrides),
 	}
 	// Hosted references share SDK dependency admission and immutable identity.
+	// Agent aliases require this consumer family's own direct caller grants.
+	payload.Agents, err = resolveAgentAttachments(ctx, s, call.accountID, call.document)
+	if err != nil {
+		return sdkPlanResult{}, err
+	}
 	payload.UnifiedApps, err = resolveUnifiedAppAttachments(ctx, s, call.accountID, call.document)
 	if err != nil {
 		return sdkPlanResult{}, err
@@ -486,6 +491,7 @@ func executeMCPConfigApply(ctx context.Context, configStore store.ConfigReposito
 		description:                payload.Description,
 		fusedIntelligentClassifier: payload.FusedIntelligentClassifier,
 		unifiedApps:                payload.UnifiedApps,
+		agents:                     payload.Agents,
 		bridges:                    payload.Bridges,
 	})
 	// Runtime scope must be complete before publishing any family version.

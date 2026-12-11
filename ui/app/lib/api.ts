@@ -1356,7 +1356,30 @@ export interface OAuthConnectedApp {
 export interface BridgeInstallation { pairing_id: string; name: string; scope: "workspace" | "profiles"; profile_ids: string[]; generation: number; }
 export interface BridgeManifest { state: "online" | "offline"; profile_id: string; revision: string; manifest_hash: string; document: { operations: Array<{ connection_id: string; operation_id: string; contract_hash: string; contract_json: string }> }; }
 
+export type RegisteredAgent = { id: string; name: string; environment: string; owner: string; status: "active" | "disabled"; revision: number; card: { name: string; description: string; version: string; skills: Array<{ id: string; name: string; description: string; tags: string[] }> }; upstream: { url: string; bucket_id?: string; secret_ref?: string }; requires_agents: AgentSelection[] };
+export type AgentTokenMetadata = { id:string; name:string; expires_at:string; revoked_at?:string };
+export type AgentSelection = { agent: string; environment: string };
+export type AgentGrant = { caller: { kind: "agent" | "app"; id: string }; target_id: string; active: boolean; revision?: number };
+
 export const api = {
+  agents: {
+    /** List revocation handles without retrieving reusable runtime secrets. */
+    tokens: (id:string) => req<AgentTokenMetadata[]>(`/agents/${encodeURIComponent(id)}/tokens`),
+    /** Read the management catalogue under the current browser session's permissions. */
+    list: () => req<RegisteredAgent[]>("/agents"),
+    /** Register uploaded public card metadata alongside explicit deployment configuration. */
+    create: (input: Record<string, unknown>) => req<RegisteredAgent>("/agents", { method: "POST", body: JSON.stringify(input) }),
+    /** Preserve optimistic concurrency when replacing a card or changing lifecycle state. */
+    update: (id: string, input: Record<string, unknown>) => req<RegisteredAgent>(`/agents/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(input) }),
+    /** Both caller and dependency views use these same directed relationships. */
+    grants: (id: string) => req<AgentGrant[]>(`/agents/${encodeURIComponent(id)}/grants`),
+    /** Access approval requires the separate workspace access-management permission. */
+    grant: (id: string, caller: AgentGrant["caller"], active: boolean) => req<AgentGrant>(`/agents/${encodeURIComponent(id)}/grants`, { method: "PUT", body: JSON.stringify({ caller, active }) }),
+    /** Show a deployment credential once; persisted registrations never include its value. */
+    token: (id: string, name: string) => req<{ token: string; metadata: { id: string; expires_at: string } }>(`/agents/${encodeURIComponent(id)}/tokens`, { method: "POST", body: JSON.stringify({ name }) }),
+    /** Revocation uses the issued credential's opaque ID and never needs its secret value. */
+    revokeToken: (id: string, tokenID: string) => req<{ revoked: boolean }>(`/agents/${encodeURIComponent(id)}/tokens/${encodeURIComponent(tokenID)}`, { method: "DELETE" }),
+  },
   bridges: {
     /** Read only sanitized installation metadata through the normal browser session. */
     list: () => req<{ bridges: BridgeInstallation[] }>("/bridges"),

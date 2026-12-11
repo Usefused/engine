@@ -1,0 +1,8 @@
+kind: agent
+name: support
+environment: development
+owner: platform
+card_url: http://127.0.0.1:8766/support/.well-known/agent-card.json
+requires_agents:
+  - agent: billing
+    environment: development

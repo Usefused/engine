@@ -17,6 +17,8 @@ func registerNativeRESTControlRoutes(r chi.Router, deps engineRouterDeps) {
 	r.Get("/apps/{app_id}/executions/{execution_id}/attempts", api.UnifiedAppRecoveryControlHandler(deps.engineStore))
 	r.Post("/apps/{app_id}/executions/{execution_id}/rerun", api.UnifiedAppRecoveryControlHandler(deps.engineStore))
 	r.Get("/audit/export", api.AuditExportHandler(deps.engineStore))
+	// CLI and console share the same authenticated registration and grant endpoints.
+	api.MountAgentControlRoutes(r, deps.engineStore)
 	r.Mount("/workspace", api.WorkspaceHandler(deps.engineStore, deps.registryClient, deps.masterKey, deps.appTokenRevoker, deps.managedAuthConnectClient, deps.connectRedirectURI))
 	api.MountConfigRoutes(r, deps.configStore, deps.engineStore, deps.registryClient, deps.registryProxy, deps.registryClient, deps.masterKey, enginePublicGRPCURL, deps.controlAuth)
 }

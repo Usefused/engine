@@ -2091,6 +2091,8 @@ func engineSchemaQueries() []string {
 	queries = append(queries, managedAuthBrokerSchemaQueries()...)
 	// Bridge durability shares the Engine schema lifecycle and backup boundary.
 	queries = append(queries, bridgeSchemaQueries()...)
+	// Agent registry state shares Engine durability without sharing app credentials.
+	queries = append(queries, agentSchemaQueries()...)
 	return queries
 }
 

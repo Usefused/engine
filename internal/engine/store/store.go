@@ -56,6 +56,7 @@ var (
 )
 
 type AppRuntime struct {
+	Agents  []models.AgentBinding
 	Bridges []models.BridgeBinding
 	// UnifiedApps contributes hosted delegation to immutable publication capability accounting.
 	UnifiedApps []models.UnifiedAppBinding

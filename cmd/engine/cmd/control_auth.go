@@ -11,6 +11,7 @@ import (
 )
 
 var controlPlanePrefixes = []string{
+	"/agents",
 	"/bridges",
 	"/auth",
 	"/graphql",
@@ -192,6 +193,19 @@ func classifyEngineRequest(r *http.Request) engineRequestClass {
 // isRuntimeControlExclusion recognizes only runtime routes that own an
 // authenticator independent from the control-plane credential middleware.
 func isRuntimeControlExclusion(request *http.Request) bool {
+	// Exact app-agent discovery still validates the path's app ID against its family token.
+	parts := strings.Split(strings.Trim(request.URL.Path, "/"), "/")
+	if request.Method == http.MethodGet && len(parts) == 4 && parts[0] == "v1" && parts[1] == "apps" && parts[2] != "" && parts[3] == "agents" {
+		return true
+	}
+	// Registered-agent runtime routes authenticate deployment credentials independently of management.
+	if request.Method == http.MethodGet && (request.URL.Path == "/v1/agents/discover" || len(parts) == 4 && parts[0] == "v1" && parts[1] == "agents" && parts[2] != "" && parts[3] == "card") {
+		return true
+	}
+	// Only the finite mounted A2A methods own deployment-token authentication.
+	if len(parts) >= 3 && parts[0] == "a2a" && parts[1] != "" {
+		return len(parts) == 3 && parts[2] == "message:send" && request.Method == http.MethodPost || len(parts) == 4 && parts[2] == "tasks" && parts[3] != "" && (request.Method == http.MethodGet || request.Method == http.MethodPost && strings.HasSuffix(parts[3], ":cancel"))
+	}
 	// Provider callbacks and one-time input forms authenticate with opaque
 	// browser state, so requiring a control credential would expose or break the
 	// generated SDK connect flow. App execution similarly authenticates only an
@@ -223,7 +237,7 @@ func isRuntimeControlExclusion(request *http.Request) bool {
 	if !strings.HasPrefix(path, prefix) {
 		return false
 	}
-	parts := strings.Split(strings.TrimPrefix(path, prefix), "/")
+	parts = strings.Split(strings.TrimPrefix(path, prefix), "/")
 	return len(parts) == 2 && parts[0] != "" && parts[1] == "executions"
 }
 

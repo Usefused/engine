@@ -1,0 +1,6 @@
+kind: agent
+name: billing
+environment: development
+owner: finance
+card_url: http://127.0.0.1:8766/billing/.well-known/agent-card.json
+requires_agents: []

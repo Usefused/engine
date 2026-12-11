@@ -42,7 +42,21 @@ func validateDirectAPIOpenAPIPlan(ctx context.Context, s store.Store, doc sdkCon
 	if err != nil {
 		return err
 	}
-	_, err = buildAppOpenAPIDocument(ctx, contracts, app, family, "", bridges...)
+	var agents []models.AgentBinding
+	// Agent-only REST consumers still need an exportable, authorized communication contract.
+	if len(doc.Agents) > 0 {
+		actor, authenticated := accesscontrol.ActorFromContext(ctx)
+		// Planning cannot infer a tenant from client-provided deployment names.
+		if !authenticated {
+			return accesscontrol.ErrAuthenticationRequired
+		}
+		agents, err = resolveAgentAttachments(ctx, s, actor.AccountID, doc)
+		// Pending grants cannot be bypassed by requesting an OpenAPI-only app.
+		if err != nil {
+			return err
+		}
+	}
+	_, err = buildAppOpenAPIWithAgents(ctx, contracts, nil, app, family, "", bridges, agents)
 	// The exporter already classifies schema absence and inconsistency with a stable repairable error code.
 	if err != nil {
 		return err

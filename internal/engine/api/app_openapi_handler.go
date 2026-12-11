@@ -107,11 +107,18 @@ func buildAppOpenAPIDocument(ctx context.Context, contracts appOpenAPIContractSt
 
 // buildAppOpenAPIDocumentWithBundle combines exact provider, Bridge, and authored contracts in one export.
 func buildAppOpenAPIDocumentWithBundle(ctx context.Context, contracts appOpenAPIContractStore, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily, operationFilter string, bridges ...models.BridgeBinding) ([]byte, error) {
+	return buildAppOpenAPIWithAgents(ctx, contracts, bundles, app, family, operationFilter, bridges, nil)
+}
+
+// buildAppOpenAPIWithAgents exports admitted agent communication alongside existing provider and authored contracts.
+func buildAppOpenAPIWithAgents(ctx context.Context, contracts appOpenAPIContractStore, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily, operationFilter string, bridges []models.BridgeBinding, agents []models.AgentBinding) ([]byte, error) {
 	filter, err := validateAppOpenAPIOperationFilter(operationFilter)
+	// Invalid selectors cannot widen an export to unrelated operations.
 	if err != nil {
 		return nil, err
 	}
-	export, err := loadAppOpenAPIOperations(ctx, contracts, app, filter, bridges)
+	export, err := loadAppOpenAPIOperations(ctx, contracts, app, filter, bridges, agents...)
+	// Every selected capability must have a usable immutable descriptor.
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +233,7 @@ func unifiedAppOpenAPIResponseSchema(output map[string]any) map[string]any {
 }
 
 // loadAppOpenAPIOperations exports only immutable provider and local capabilities selected by this app.
-func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractStore, app *store.App, operationFilter string, bridges []models.BridgeBinding) (*appOpenAPIExport, error) {
+func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractStore, app *store.App, operationFilter string, bridges []models.BridgeBinding, agents ...models.AgentBinding) (*appOpenAPIExport, error) {
 	// Unknown scope versions cannot safely establish operation membership.
 	if app == nil || app.ScopeSchemaVersion != models.AppScopeSchemaVersion {
 		return nil, workspaceConfigHTTPError{status: http.StatusConflict, message: "app scope is incompatible"}
@@ -237,7 +244,7 @@ func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractS
 		return nil, err
 	}
 	// Local attachments are real execution scope; entirely empty apps remain invalid.
-	if len(selections)+len(bridges) == 0 {
+	if len(selections)+len(bridges)+len(agents) == 0 {
 		return nil, workspaceConfigHTTPError{status: http.StatusConflict, message: "app selections are unavailable"}
 	}
 	export := &appOpenAPIExport{components: make(map[string]any)}
@@ -255,7 +262,8 @@ func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractS
 	if err := appendBridgeOpenAPIOperations(export, bridges, operationFilter); err != nil {
 		return nil, err
 	}
-	// Provider and local aliases share the same REST operation namespace.
+	appendAgentOpenAPIOperations(export, agents, operationFilter)
+	// Provider, local, and agent aliases share the same REST operation namespace.
 	export.operations, err = rejectAmbiguousAppOpenAPIOperations(export.operations)
 	if err != nil {
 		return nil, err

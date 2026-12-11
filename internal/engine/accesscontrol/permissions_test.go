@@ -20,9 +20,9 @@ func TestPermissionCatalogueContainsUniqueValidNames(t *testing.T) {
 		}
 		seen[permission] = struct{}{}
 	}
-	// Private webhook messages and Cloud Registry fallback/publish add distinct grants without widening ordinary catalogue read.
-	if len(permissions) != 54 {
-		t.Fatalf("permission catalogue contains %d entries, want 54", len(permissions))
+	// Agent card visibility and registration management remain explicit additions to the public catalogue.
+	if len(permissions) != 56 {
+		t.Fatalf("permission catalogue contains %d entries, want 56", len(permissions))
 	}
 }
 
