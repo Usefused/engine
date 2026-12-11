@@ -1,0 +1,24 @@
+name: Fused Billing Demo
+description: Looks up sample invoices and explains their payment status.
+version: 1.0.0
+supportedInterfaces:
+  - url: http://127.0.0.1:8911/a2a
+    protocolBinding: HTTP+JSON
+    protocolVersion: "1.0"
+capabilities:
+  streaming: false
+defaultInputModes: [text/plain]
+defaultOutputModes: [text/plain]
+securitySchemes:
+  origin:
+    httpAuthSecurityScheme:
+      scheme: bearer
+securityRequirements:
+  - schemes:
+      origin:
+        list: []
+skills:
+  - id: billing
+    name: Billing assistance
+    description: Looks up sample invoices and explains their payment status.
+    tags: [billing, demo]

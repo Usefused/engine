@@ -29,6 +29,8 @@ The CLI uses the normal saved login, `--engine-url`, `--key`, timeout, and reque
 
 ## Two local agents
 
+For real Harnest/ADK agents with model-driven delegation, authenticated origins, and a registration guide, use [the Support and Billing Harnest example](harnest/README.md). The standard-library fixture below is a smaller protocol-only test.
+
 Run the fixture from the Engine checkout:
 
 ```sh

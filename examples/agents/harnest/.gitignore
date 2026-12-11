@@ -1,0 +1,15 @@
+**/.harnest/
+**/.venv/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+**/.ruff_cache/
+**/harnest-runtime.lock
+**/harnest-development.lock
+.build/
+.env
+.env.*
+!.env.example
+registration/*.local.yaml
+registration/*.plan.json
+registration/*-card.json
