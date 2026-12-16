@@ -18,11 +18,11 @@ interface AppOwnerControlsProps {
 export function AppOwnerControls(props: AppOwnerControlsProps): ReactElement {
   return createElement(
     "div",
-    { className: "space-y-3", "data-component": "app-owner-controls" },
+    { className: "grid min-w-0 gap-3 @min-[17.5rem]:grid-cols-[minmax(0,1fr)_minmax(9.5rem,1.15fr)]", "data-component": "app-owner-controls" },
     // Personal ownership is already explicit in the selector; team ownership needs its access warning.
     props.ownerTeamId ? createElement(
       "div",
-      { className: "rounded-lg border border-blue-100 bg-blue-50/60 p-2 text-xs leading-4 text-blue-900" },
+      { className: "col-span-full rounded-lg border border-blue-100 bg-blue-50/60 p-2 text-xs leading-4 text-blue-900" },
       "Fused checks both your access and the owning team's access. Only services and buckets available to both are shown."
     ) : null,
     ownerTeamControl(props),
@@ -34,18 +34,19 @@ export function AppOwnerControls(props: AppOwnerControlsProps): ReactElement {
 function ownerTeamControl(props: AppOwnerControlsProps): ReactElement {
   return createElement(
     "div",
-    null,
-    createElement("label", { className: "mb-1 block text-sm font-medium text-slate-700" }, "Owning team"),
+    { className: "min-w-0" },
+    createElement("label", { htmlFor: "app-owner-team", className: "mb-1 block text-sm font-medium text-slate-700" }, createElement(FieldLabel, null, "Owning team")),
     createElement(
       Select,
       {
+        id: "app-owner-team",
         value: props.ownerTeamId,
-        onChange: (event: ChangeEvent<HTMLSelectElement>) => props.onOwnerTeamChange(event.target.value),
-        className: "w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm",
+        onChange: /** Pass only the chosen identifier to the owner-scoped builder. */ (event: ChangeEvent<HTMLSelectElement>) => props.onOwnerTeamChange(event.target.value),
+        className: "h-10 w-full truncate rounded-lg border border-slate-300 bg-white px-3 text-sm",
         "data-track": "select_app_owner_team",
       },
-      createElement("option", { value: "" }, "Personal (you)"),
-      ...props.ownerTeams.map((team) => createElement("option", { key: team.id, value: team.id }, team.name))
+      createElement("option", { value: "" }, "Personal"),
+      ...props.ownerTeams.map(/** Preserve the authorized team identity behind its display name. */ (team) => createElement("option", { key: team.id, value: team.id }, team.name))
     )
   );
 }
@@ -54,14 +55,14 @@ function ownerTeamControl(props: AppOwnerControlsProps): ReactElement {
 function bucketControl(props: AppOwnerControlsProps): ReactElement {
   return createElement(
     "div",
-    null,
+    { className: "min-w-0" },
     createElement(
       "div",
-      { className: "mb-2 flex flex-wrap items-center justify-between gap-3" },
+      { className: "mb-1 flex flex-wrap items-center justify-between gap-1" },
       createElement("label", { htmlFor: "app-credential-bucket", className: "block text-sm font-medium text-slate-700" }, createElement(FieldLabel, { required: true }, "Bucket")),
       // Only actors allowed to create buckets receive the creation action.
       props.onCreateCredential
-        ? createElement(CreateCredentialButton, { onClick: props.onCreateCredential })
+        ? createElement(CreateCredentialButton, { onClick: props.onCreateCredential }, createElement("span", { className: "text-xs font-medium text-[var(--brand-violet-hover)]" }, "Create bucket"))
         : null
     ),
     createElement(
@@ -71,12 +72,12 @@ function bucketControl(props: AppOwnerControlsProps): ReactElement {
         id: "app-credential-bucket",
         value: props.bucketId,
         disabled: props.buckets.length === 0,
-        onChange: (event: ChangeEvent<HTMLSelectElement>) => props.onBucketChange(event.target.value),
-        className: "w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm disabled:bg-slate-100",
+        onChange: /** Pass only the chosen identifier to the owner-scoped builder. */ (event: ChangeEvent<HTMLSelectElement>) => props.onBucketChange(event.target.value),
+        className: "h-10 w-full truncate rounded-lg border border-slate-300 bg-white px-3 text-sm disabled:bg-slate-100",
         "data-track": "select_app_bucket",
       },
       createElement("option", { value: "" }, "Choose a bucket"),
-      ...props.buckets.map((bucket) => createElement("option", { key: bucket.resource_id, value: bucket.resource_id }, bucket.display_name))
+      ...props.buckets.map(/** Keep the stable bucket identifier separate from the visible name. */ (bucket) => createElement("option", { key: bucket.resource_id, value: bucket.resource_id }, bucket.display_name))
     ),
     // Empty choices explain access without forcing users to abandon the form.
     props.buckets.length === 0

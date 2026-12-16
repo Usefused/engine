@@ -11,6 +11,8 @@ import { applyAppAuthEdits, type AppAuthEdits } from "~/lib/app-service-auth";
 import { FieldLabel } from "~/components/forms/FieldLabel";
 import type { ChooseDescribeService, DescribeProgress } from "~/lib/app-describe-contract";
 import { Select } from "../forms/Select.ts";
+import { CataloguePageHeader } from "~/components/layout/CataloguePageHeader";
+import { PageBackLink } from "~/components/layout/PageBackLink";
 import { AppCreationFlow } from "./AppCreationFlow";
 import { describeApp } from "~/lib/app-describe-api";
 import { loadDescribedSelection } from "~/lib/app-describe-selection";
@@ -43,7 +45,7 @@ import {
 import { useCredentialSetCreation } from "~/components/buckets/useCredentialSetCreation";
 import { useToast } from "~/components/Toast";
 import { fetchEventSource } from "@microsoft/fetch-event-source";
-import { CheckSquare, Square, ChevronDown, ChevronRight, Loader2, Plus, ChevronLeft } from "lucide-react";
+import { Code2, Globe2, Layers3, TerminalSquare, CheckSquare, Square, ChevronDown, ChevronRight, Loader2, Plus, ChevronLeft } from "lucide-react";
 import EndpointSelectionList from "~/components/EndpointSelectionList";
 import WebhookSelectionList from "~/components/WebhookSelectionList";
 import {
@@ -245,7 +247,7 @@ function generationBucket(input: GenerationInput): AppBuildSelector | undefined 
 function validateGenerationInput(input: GenerationInput): GenerationValidation {
   // Unified workflow definitions are executable choices even without manually selected physical operations.
   if (input.selections.length + input.workflowCount === 0) {
-    return { ok: false, severity: "warning", message: `Please select at least one workflow, endpoint, or webhook to ${generationActionName(input.generationMode)}.` };
+    return { ok: false, severity: "warning", message: `Select an agent, service operation, webhook, or workflow to ${generationActionName(input.generationMode)}.` };
   }
   if (input.selections.some((selection) => !selection.service_version_id)) {
     return { ok: false, severity: "error", message: `Each selected service needs a service version before you ${generationActionName(input.generationMode)}.` };
@@ -779,14 +781,11 @@ type BuilderSelectionPaneProps = BuilderServiceInteractions & {
 };
 
 type BuilderPageProps = {
-  creation?: { onDescribe: (goal: string, progress: DescribeProgress, chooseService: ChooseDescribeService) => Promise<void>; onBusyChange: (busy: boolean) => void; hasSelection: boolean; initialManual: boolean };
+  creation?: { onDescribe: (goal: string, progress: DescribeProgress, chooseService: ChooseDescribeService) => Promise<void>; onBusyChange: (busy: boolean) => void; initiallyDescribing: boolean };
   destination?: ReactNode;
   agents?: ReactNode;
-  agentCount: number;
-  serviceCount: number;
   generationMode: GenerationMode;
   error: string;
-  loading: boolean;
   selection: BuilderSelectionPaneProps;
   generation: ConsumerGenerationPanelProps;
 };
@@ -1087,7 +1086,7 @@ function BuilderServiceCard({ item, generationMode, state }: {
   state: BuilderServiceInteractions;
 }) {
   const view = serviceCardView(item, state);
-  return <AppSelectionCard name={capitalizeFirstLetter(item.service.name)} reference={serviceReference(item.service)} selectedCount={view.totalSelected} expanded={view.expanded} loading={state.loadingService[item.service.id]} onExpand={/** Load the selected service contract through the existing version-aware disclosure. */ () => state.toggleExpand(item.service.id)}>
+  return <AppSelectionCard name={capitalizeFirstLetter(item.service.name)} reference={serviceReference(item.service)} iconURL={item.service.icon_url} selectedCount={view.totalSelected} expanded={view.expanded} loading={state.loadingService[item.service.id]} onExpand={/** Load the selected service contract through the existing version-aware disclosure. */ () => state.toggleExpand(item.service.id)}>
     <BuilderExpandedService item={item} view={view} generationMode={generationMode} state={state} />
   </AppSelectionCard>;
 }
@@ -1133,7 +1132,7 @@ function BuilderEmptyServices(props: Pick<
 >) {
   const copy = emptyServiceCopy(props);
   return (
-    <div className="text-center py-12 text-slate-400 bg-white rounded-xl border border-dashed border-slate-200">
+    <div className="px-4 py-10 text-center text-sm text-slate-500">
       <p className="font-medium text-slate-600">{copy.title}</p>
       <p className="mt-1 text-sm">{copy.detail}</p>
     </div>
@@ -1142,11 +1141,14 @@ function BuilderEmptyServices(props: Pick<
 
 // BuilderSearchForm retains server-backed service search within the shared picker control.
 function BuilderSearchForm({ query, setQuery, searching, handleSearch, handleClear }: Pick<BuilderSelectionPaneProps, "query" | "setQuery" | "searching" | "handleSearch" | "handleClear">) {
-  return <AppSelectionSearch query={query} onChange={setQuery} searching={searching} onSearch={handleSearch} onClear={handleClear} label="Search services" placeholder="Search for a service (e.g. Stripe, Shopify...)" trackingName="search_services" clearTrackingName="clear_service_search" toolName="search_services_sdk" toolDescription="Search for services or endpoints to include in the app." />;
+  return <AppSelectionSearch query={query} onChange={setQuery} searching={searching} onSearch={handleSearch} onClear={handleClear} label="Search services" placeholder="Search services" trackingName="search_services" clearTrackingName="clear_service_search" toolName="search_services_sdk" toolDescription="Search for services or endpoints to include in the app." />;
 }
 
 // BuilderServiceList delegates each service to a bounded-complexity card.
 function BuilderServiceList(props: BuilderSelectionPaneProps) {
+  // An unfinished lookup cannot establish an empty catalogue or an access problem.
+  if (props.loading && props.data.length === 0) return <p role="status" className="p-6 text-center text-sm text-slate-500">Loading services…</p>;
+  // Only a completed empty result can offer recovery guidance.
   if (props.data.length === 0) return <BuilderEmptyServices {...props} />;
   return (
     <>
@@ -1211,21 +1213,24 @@ function BuilderPagination(props: Pick<
 // BuilderSelectionPane distinguishes available service discovery from review of selected services.
 function BuilderSelectionPane(props: BuilderSelectionPaneProps) {
   const selected = props.data.filter((row) => hasServiceSelection(row.service.id, props));
-  // A cleared selection returns to discovery so removing the last operation cannot strand the user.
-  const browsing = props.browsingServices || selected.length === 0;
+  const { browsingServices: browsing, setBrowsingServices } = props;
+  useEffect(/** Reopen the full catalogue after removing the last operation from the Selected filter. */ () => {
+    // Return the parent to discovery too, so server-backed search and pagination resume.
+    if (!browsing && selected.length === 0 && !props.existingConfig) setBrowsingServices(true);
+  }, [browsing, selected.length, props.existingConfig, setBrowsingServices]);
   return (
     <div className="flex-1 flex flex-col min-h-0 min-w-0">
       <div>
         {/* Existing app scope and private routing are preserved; this flow only adds workflow definitions. */}
-        {props.existingConfig ? <div className="rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-600">
-          <h3 className="mb-3 font-semibold text-slate-900">Services</h3>
+        {props.existingConfig ? <div className="p-4 text-sm text-slate-600">
           <p className="mb-3">Existing service operations and credentials are preserved.</p>
           <ul className="space-y-2">{Object.entries(props.existingConfig.services).map(([name, config]) => <li key={name} className="flex flex-wrap items-center gap-2"><span>{name}</span><span className="rounded bg-slate-100 px-2 py-0.5 text-xs">{config.version}</span></li>)}</ul>
         </div> : <>
         {/* Services and agents share the same discovery/review control without changing their scope models. */}
-        <AppSelectionHeader kind="services" selectedCount={selected.length} browsing={browsing} onBrowse={props.setBrowsingServices} disabled={props.generating} />
-        {browsing && <BuilderSearchForm {...props} />}
-        <div className="flex-1 overflow-y-auto pr-2 pb-8 space-y-4">
+        <AppSelectionHeader kind="services" selectedCount={selected.length} browsing={browsing} onBrowse={setBrowsingServices} disabled={props.generating}>
+          <BuilderSearchForm {...props} />
+        </AppSelectionHeader>
+        <div className="min-w-0 divide-y divide-slate-100">
           <BuilderServiceList {...props} data={browsing ? props.data : selected} />
           {browsing && <BuilderPagination {...props} />}
         </div>
@@ -1324,49 +1329,36 @@ function BuilderCompactSelectionPane(props: BuilderSelectionPaneProps & {
   </div>;
 }
 
-// BuilderPageHeader names the delivery surface and makes agent-only selection discoverable.
-function BuilderPageHeader({ generationMode }: { generationMode: GenerationMode }) {
-  // A combined build advertises the single App identity before listing its delivery methods.
-  if (generationMode === "app") return <div className="mb-8"><h1 className="text-3xl font-bold text-slate-900">Create App</h1><p className="text-slate-500">Choose operations for one App delivered through SDK, MCP, and REST.</p></div>;
-  const isMCP = generationMode === "mcp";
-  const isAPI = generationMode === "api";
-  return (
-    <div className="flex items-center justify-between mb-8">
-      <div>
-        <h1 className="text-3xl font-bold text-slate-900 tracking-tight mb-1">
-          {isMCP ? "Create MCP server" : isAPI ? "Create REST API" : "Create SDK"}
-        </h1>
-        {/* Agent-capable delivery surfaces must not imply a mandatory provider-service selection. */}
-        <p className="text-slate-500">
-          {isMCP
-            ? "Choose agents or service operations to make available through MCP."
-            : isAPI
-              ? "Choose the services and operations to expose through the Fused REST API."
-              : "Choose agents or service operations to include in the generated SDK."}
-        </p>
-      </div>
-    </div>
-  );
-}
+// Match the catalogue's titles and delivery icons while making the available choices explicit.
+const builderHeaders = {
+  app: { title: "Create App", icon: Layers3, description: "Choose what your app can use across SDK, MCP, and REST." },
+  sdk: { title: "Create SDK", icon: Code2, description: "Choose the agents and service operations to include in your SDK." },
+  mcp: { title: "Create MCP server", icon: TerminalSquare, description: "Choose the agents and service operations your MCP server exposes." },
+  api: { title: "Create REST API", icon: Globe2, description: "Choose the operations to expose through your REST API." },
+};
 
-// BuilderPage fills the workspace using the shared dashboard gutters for both selection and setup.
-function BuilderPage({ destination, agents, agentCount, serviceCount, generationMode, error, loading, selection, generation, creation }: BuilderPageProps) {
-  const review = <div className="space-y-4">
-    {/* Catalogue loading must not unmount the describe form or the user's review settings. */}
-    {loading && <p role="status" className="text-sm text-slate-500">Loading available integrations…</p>}
+/** Keep the builder aligned with the app catalogue, including its parent navigation and header actions. */
+function BuilderPage({ destination, agents, generationMode, error, selection, generation, creation }: BuilderPageProps) {
+  // Combined delivery has no dedicated catalogue tab.
+  const backTo = generationMode === "app" ? "/integrations/sdks" : `/integrations/sdks?type=${generationMode}`;
+  /** Place optional drafting beside the title so the catalogue is immediately accessible. */
+  function renderHeader(action?: ReactNode) {
+    return <CataloguePageHeader {...builderHeaders[generationMode]} actions={action} />;
+  }
+  const review = <div className="@container space-y-4">
+    {/* Reserve disruptive alerts for failures. Pending catalogue reads stay in their own panel. */}
     {error && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}</p>}
-    {/* Equal desktop columns give integration selection and setup the same usable width. */}
-    <div className="grid min-w-0 grid-cols-1 items-start gap-6 lg:grid-cols-2">
-      <AppIntegrationPicker services={<BuilderSelectionPane {...selection} />} agents={agents} serviceCount={serviceCount} agentCount={agentCount} />
+    {/* Use the available workspace width so the sidebar cannot squeeze the setup controls off screen. */}
+    <div className="grid min-w-0 grid-cols-1 items-start gap-5 @min-[42rem]:grid-cols-[minmax(0,1fr)_minmax(20rem,0.92fr)] @min-[65rem]:gap-6">
+      <AppIntegrationPicker services={<BuilderSelectionPane {...selection} />} agents={agents} serviceCount={generation.totalSelectedServices} agentCount={generation.agentCount} />
       <ConsumerGenerationPanel {...generation} />
     </div>
   </div>;
-  // The workspace shell owns horizontal spacing, avoiding duplicate gutters and a second width cap.
-  return <div className="flex w-full min-w-0 flex-col py-8">
-    <BuilderPageHeader generationMode={generationMode} />
-    {destination}
-    {/* Existing-family and attachment flows already have an explicit capability source. */}
-    {creation ? <AppCreationFlow {...creation} disabled={generation.generating}>{review}</AppCreationFlow> : review}
+  return <div className="min-w-0 space-y-5">
+    <PageBackLink to={backTo}>Back to apps</PageBackLink>
+    {/* Existing-family and attachment flows already have a destination and a defined source. */}
+    {creation ? <AppCreationFlow {...creation} renderHeader={renderHeader} disabled={generation.generating}>{destination}{review}</AppCreationFlow>
+      : <>{renderHeader()}{destination}{review}</>}
   </div>;
 }
 
@@ -1493,9 +1485,12 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
   const navigation = useNavigation();
   const workflows = loaderData.workflows;
   const source = loaderData.source;
-  const [agentSelections,setAgentSelections]=useState<Record<string,AgentSelection>>(/** Initialize only from this immutable source app. */ ()=>source?.config.agents??{});
+  const [agentSelections, setAgentSelections] = useState<Record<string, AgentSelection>>(/** New app drafts start empty, existing apps retain their exact aliases. */ () => source?.config.agents ?? {});
   // Changing the immutable source must not carry another app's draft agent selections across identities.
-  useEffect(/** Reset draft references to the newly selected app's own configuration. */ ()=>{setAgentSelections(source?.config.agents??{});},[source?.appID]);
+  useEffect(/** Only the new source can supply the initial agent scope. */ () => {
+    // A new app has no inherited agent selections.
+    setAgentSelections(source?.config.agents ?? {});
+  }, [source?.appID]);
   const attachment = loaderData.attachment;
   const [authEdits, setAuthEdits] = useState<AppAuthEdits>({});
   const [generateExecutionToken, setGenerateExecutionToken] = useState(true);
@@ -1518,7 +1513,7 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
   const initialSelectedServiceId = initialBuilderServiceId(searchParams, loaderData.services);
 
   const [data, setData] = useState<ServiceData[]>([]);
-  // Described selections enter review; an empty/manual builder starts in discovery.
+  // Only proposals and an explicit Selected filter start a review.
   const [browsingServices, setBrowsingServices] = useState(!picker || Object.keys(picker.seed).length === 0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -2302,7 +2297,8 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
   // Hosted aliases count as callable capabilities even without physical selections.
   const attachedAliases = new Set(Object.keys(source?.config.unified_apps ?? {}));
   if (attachment) attachedAliases.add(attachmentAlias);
-  const totalSelected = builderPhysicalCount(source, physicalSelected) + workflowSelection.operations + attachedAliases.size + Object.keys(agentSelections).length;
+  const agentCount = Object.keys(agentSelections).length;
+  const totalSelected = builderPhysicalCount(source, physicalSelected) + workflowSelection.operations + attachedAliases.size + agentCount;
   const totalSelectedServices = builderServiceCount(source, workflowSelection, data, { selections, selectAllServices, webhookSelections, mcpSelections, versionSelections });
 
   // Task 7 (engine_workspace_registration_plan.md): the Registry's direct
@@ -2389,7 +2385,8 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
     });
     const validation = validateGenerationInput({
       selections: selectionPayload,
-      workflowCount: workflows.length + (attachment ? 1 : 0) + Object.keys(source?.config.unified_apps ?? {}).length + Object.keys(agentSelections).length,
+      // Agent-only apps satisfy the same non-service scope check as hosted workflow attachments.
+      workflowCount: workflows.length + attachedAliases.size + agentCount,
       source: workflowContext.config,
       data,
       sdkName,
@@ -2542,6 +2539,7 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
     isDuplicate,
     language,
     setLanguage,
+    agentCount,
     totalSelectedServices,
     totalSelected,
     unactivatedSelectedServiceIds,
@@ -2583,15 +2581,12 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
   </fieldset>;
 
   const pageContent = <BuilderPage
-        creation={source || attachment ? undefined : { onDescribe: describe, onBusyChange: setDescribing, hasSelection: totalSelected > 0, initialManual: searchParams.get("mode") === "manual" }}
+        creation={source || attachment ? undefined : { onDescribe: describe, onBusyChange: setDescribing, initiallyDescribing: searchParams.get("mode") === "describe" }}
         destination={destination}
         // Catalogue authorization controls visibility; draft selection never grants runtime caller access.
         agents={hasWorkspacePermission(access, "agent.read") ? <AgentPicker value={agentSelections} onChange={setAgentSelections} disabled={generating || navigation.state !== "idle"} /> : undefined}
-        agentCount={Object.keys(agentSelections).length}
-        serviceCount={totalSelectedServices}
         generationMode={generationMode}
         error={error || workflowSelection.error}
-        loading={loading}
         selection={selection}
         generation={generation}
       />;

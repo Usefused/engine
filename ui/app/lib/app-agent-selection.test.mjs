@@ -108,13 +108,20 @@ test("shared integration picker preserves service and agent scope independently"
     await act(/** Complete the catalogue read before using the picker. */ async () => root.render(h(MemoryRouter, null, h(Draft))));
     await click(button("Agents"));
     await fill(document.querySelector('[aria-label="Search agents"]'), "Support");
-    await expand("development");
-    await click(document.querySelector('[aria-label="Use Support (development)"]'));
+    // The checkbox is immediately available. Inspecting the card and narrowing results are separate actions.
+    const useSupport = document.querySelector('[aria-label="Use Support (development)"]');
+    assert.equal(document.querySelector('a[href="/integrations/agents/support-dev"]'), null);
+    await click(useSupport);
     assert.deepEqual(draft.agents, { agent_support: { agent: "support", environment: "development" } });
     assert.equal(draft.operations.size, 0, "agent-only scope requires no placeholder service");
-    assert.equal(document.querySelectorAll('[aria-label^="Use Support"]').length, 1, "review shows only selected agents");
-    assert.match(document.body.textContent, /approve this app as a caller/);
+    assert.equal(document.querySelectorAll('[aria-label^="Use Support"]').length, 2, "one choice keeps the other deployment available");
+    assert.equal(document.querySelector('[aria-label="Search agents"]').value, "Support");
+    assert.match(document.body.textContent, /An access manager must approve agent access/);
+    await expand("development");
+    assert.equal(useSupport.checked, true, "inspecting capabilities must leave the selection intact");
     assert.ok(document.querySelector('a[href="/integrations/agents/support-dev"]'));
+    await click(button("Selected"));
+    assert.equal(document.querySelectorAll('[aria-label^="Use Support"]').length, 1, "explicit review filters to selected deployments");
     await click(button("Services"));
     await fill(document.querySelector('[placeholder="Search operations..."]'), "health");
     await click(document.querySelector('input[type="checkbox"]'));

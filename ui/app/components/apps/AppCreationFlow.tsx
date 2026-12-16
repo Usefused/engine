@@ -1,3 +1,4 @@
+import { catalogueSecondaryActionClassName } from "~/components/layout/CataloguePageHeader";
 import { FieldLabel } from "~/components/forms/FieldLabel";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Check, AlertCircle, Loader2, Sparkles } from "lucide-react";
@@ -11,15 +12,15 @@ interface AppCreationFlowProps {
   generatesSource?: boolean;
   disabled?: boolean;
   lockIntent?: boolean;
-  initialManual?: boolean;
-  hasSelection?: boolean;
+  initiallyDescribing: boolean;
+  renderHeader: (action: ReactNode) => ReactNode;
   onBusyChange?: (busy: boolean) => void;
 }
 
 /** Shares describe, clarification, and manual review while the parent owns one persistent selection. */
-export function AppCreationFlow({ onDescribe, children, generatesSource, disabled, lockIntent, initialManual, hasSelection, onBusyChange }: AppCreationFlowProps) {
-  const [mode, setMode] = useState(initialManual ? "manual" : "describe");
-  const [reviewing, setReviewing] = useState(false);
+export function AppCreationFlow({ onDescribe, children, generatesSource, disabled, lockIntent, initiallyDescribing, renderHeader, onBusyChange }: AppCreationFlowProps) {
+  // Direct selection is always visible. An explicit describe link also opens the optional drafting form.
+  const [showDescription, setShowDescription] = useState(initiallyDescribing);
   const [goal, setGoal] = useState("");
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState<DescribeStage>("intent");
@@ -72,9 +73,14 @@ export function AppCreationFlow({ onDescribe, children, generatesSource, disable
 
   /** Replaces the proposal only after discovery succeeds, preserving the original goal and explicit answers. */
   async function runDescription(nextAnswers: DescribeAnswer[]) {
+    // Lock manual edits until discovery has finished updating the shared draft.
     setBusy(true); onBusyChange?.(true); setError(""); setSteps({}); setStage("intent"); setFinished(false);
     setQuestion(""); setAnswer(""); setAnswers(nextAnswers);
-    try { await onDescribe(describeGoalWithAnswers(goal, nextAnswers), reportProgress, chooseService); setReviewing(true); setStage("review"); setFinished(true); }
+    try {
+      await onDescribe(describeGoalWithAnswers(goal, nextAnswers), reportProgress, chooseService);
+      // Return to the populated builder while keeping the original goal available for refinement.
+      setStage("review"); setFinished(true); setShowDescription(false);
+    }
     catch (cause) {
       // A question is an expected authoring step, not a failed app or an invitation to rewrite the whole goal.
       if (cause instanceof AppDescriptionClarificationError) setQuestion(cause.message);
@@ -99,41 +105,41 @@ export function AppCreationFlow({ onDescribe, children, generatesSource, disable
   /** Editing the original request invalidates answers that belonged to its previous intent. */
   function changeGoal(value: string) { setGoal(value); setQuestion(""); setAnswer(""); setAnswers([]); setError(""); }
 
+  // A pending choice must be resolved before its form can close.
   const locked = busy || Boolean(disabled) || Boolean(lockIntent);
-  const showReview = [hasSelection, reviewing, mode === "manual"].some(Boolean);
-  return <div className="space-y-6">
-    <CreationModes mode={mode} setMode={setMode} disabled={locked} />
-    {/* Switching modes preserves the description and the single parent-owned selection. */}
-    {mode === "describe" && <DescribeForm goal={goal} setGoal={changeGoal} disabled={locked} onSubmit={describe} />}
-    {/* Prior answers remain visible so later questions never hide what the user already decided. */}
-    {mode === "describe" && answers.length > 0 && <dl className="space-y-3 rounded-lg bg-slate-50 p-4 text-sm">
-      {answers.map((item, index) => <div key={index}><dt className="font-medium text-slate-700">{item.question}</dt><dd className="mt-1 whitespace-pre-wrap text-slate-600">{item.answer}</dd></div>)}
-    </dl>}
-    {/* Ask inline at either intent or source stage, preserving both the goal and any earlier valid draft. */}
-    {mode === "describe" && question && <form onSubmit={answerQuestion} className="space-y-3 rounded-xl border border-blue-200 bg-blue-50 p-5">
-      <h2 className="font-semibold text-slate-900">One detail before we continue</h2>
-      <label htmlFor="app-description-answer" className="block text-sm text-slate-800"><FieldLabel required>{question}</FieldLabel></label>
-      <textarea id="app-description-answer" required autoFocus maxLength={2048} disabled={locked} value={answer} onChange={(event) => setAnswer(event.target.value)} className="min-h-20 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
-      <button type="submit" disabled={locked || !answer.trim()} className="rounded-lg bg-slate-950 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">Continue</button>
-    </form>}
-    {/* Progress and clarification stay beside the editable goal, without replacing an earlier valid draft. */}
-    {mode === "describe" && Object.keys(steps).length > 0 && <DescribeSteps stage={stage} steps={steps} finished={finished} failed={Boolean(error)} busy={busy && !choice} generatesSource={Boolean(generatesSource)} />}
-    {/* Provider ambiguity is resolved within the same shared flow for every app type. */}
-    {choice && <ServiceChoice key={choice.reference} reference={choice.reference} candidates={choice.candidates} onFinish={finishChoice} />}
-    {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}</p>}
-    {/* Keep the picker mounted across mode changes so browsing and unfinished manual edits survive. */}
-    {/* Intent can be locked during config editing without locking the editor itself. */}
-    <fieldset disabled={busy || Boolean(disabled)} hidden={!showReview} className="min-w-0 space-y-6">
-      {hasSelection && <h2 className="text-lg font-semibold text-slate-900">Review your app</h2>}
+  const action = <button type="button" aria-expanded={showDescription} aria-controls="app-drafting"
+    disabled={locked} className={catalogueSecondaryActionClassName}
+    onClick={/** Keep the goal and manual draft intact when toggling assistance. */ () => setShowDescription(!showDescription)}>
+    <Sparkles aria-hidden="true" className="h-4 w-4 text-[var(--brand-violet)]" />
+    {/* Describe stays available without taking a full row away from the catalogue. */}
+    {showDescription ? "Close" : <span>Describe<span className="hidden sm:inline"> with AI</span></span>}
+  </button>;
+  return <div className="space-y-5">
+    {renderHeader(action)}
+    <div id="app-drafting" hidden={!showDescription} className="space-y-4">
+      <DescribeForm goal={goal} setGoal={changeGoal} disabled={locked} onSubmit={describe} />
+      {/* Prior answers remain visible so later questions never hide what the user already decided. */}
+      {answers.length > 0 && <dl className="space-y-3 rounded-lg bg-slate-50 p-4 text-sm">
+        {answers.map(/** Preserve the order in which clarifications informed the proposal. */ (item, index) => <div key={index}><dt className="font-medium text-slate-700">{item.question}</dt><dd className="mt-1 whitespace-pre-wrap text-slate-600">{item.answer}</dd></div>)}
+      </dl>}
+      {/* Ask inline at either intent or source stage, preserving both the goal and any earlier valid draft. */}
+      {question && <form onSubmit={answerQuestion} className="space-y-3 rounded-xl border border-blue-200 bg-blue-50 p-5">
+        <h2 className="font-semibold text-slate-900">One detail before we continue</h2>
+        <label htmlFor="app-description-answer" className="block text-sm text-slate-800"><FieldLabel required>{question}</FieldLabel></label>
+        <textarea id="app-description-answer" required autoFocus maxLength={2048} disabled={locked} value={answer} onChange={/** Keep the answer local until the user chooses Continue. */ (event) => setAnswer(event.target.value)} className="min-h-20 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm" />
+        <button type="submit" disabled={locked || !answer.trim()} className="rounded-lg bg-slate-950 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">Continue</button>
+      </form>}
+      {/* Progress and clarification stay beside the editable goal, without replacing an earlier valid draft. */}
+      {Object.keys(steps).length > 0 && <DescribeSteps stage={stage} steps={steps} finished={finished} failed={Boolean(error)} busy={busy && !choice} generatesSource={Boolean(generatesSource)} />}
+      {/* Provider ambiguity is resolved within the same shared flow for every app type. */}
+      {choice && <ServiceChoice key={choice.reference} reference={choice.reference} candidates={choice.candidates} onFinish={finishChoice} />}
+      {/* Keep drafting failures with the goal so they never obscure a manual selection. */}
+      {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}</p>}
+    </div>
+    {/* Keep the catalogue and settings mounted and stationary when the first item is selected. */}
+    <fieldset disabled={busy || Boolean(disabled)} className="min-w-0">
       {children}
     </fieldset>
-  </div>;
-}
-
-/** Offers two entrances to the same persistent selection, never a second builder state. */
-function CreationModes({ mode, setMode, disabled }: { mode: string; setMode: (mode: string) => void; disabled: boolean }) {
-  return <div role="group" aria-label="Choose how to build" className="inline-flex gap-1 rounded-lg bg-slate-100 p-1">
-    {[{ id: "describe", label: "Describe" }, { id: "manual", label: "Select manually" }].map(({ id, label }) => <button key={id} type="button" aria-pressed={mode === id} disabled={disabled} onClick={() => setMode(id)} className={`rounded-md px-4 py-2 text-sm font-medium ${mode === id ? "bg-white shadow-sm" : "text-slate-500"}`}>{label}</button>)}
   </div>;
 }
 
@@ -141,8 +147,8 @@ function CreationModes({ mode, setMode, disabled }: { mode: string; setMode: (mo
 function DescribeForm({ goal, setGoal, disabled, onSubmit }: { goal: string; setGoal: (goal: string) => void; disabled: boolean; onSubmit: (event: FormEvent) => void }) {
   return <form onSubmit={onSubmit} className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 sm:p-6">
     <label htmlFor="app-goal" className="block font-semibold text-slate-900"><FieldLabel required>What would you like to build?</FieldLabel></label>
-    <textarea id="app-goal" required maxLength={16384} value={goal} disabled={disabled} onChange={(event) => setGoal(event.target.value)} className="min-h-36 w-full resize-y rounded-lg border border-slate-300 px-3 py-2 text-sm focus:ring-2 focus:ring-[var(--brand-violet)]" placeholder="Describe what you want the app to do. We'll ask if anything needs clarifying." />
-    <p className="text-xs leading-relaxed text-slate-500">Your description is sent to AI providers through Fused for app drafting and operation discovery. Unified App drafting also sends selected operation contracts. Provider credentials and execution data are not included.</p>
+    <textarea id="app-goal" required maxLength={16384} value={goal} disabled={disabled} onChange={/** Editing the goal invalidates previous clarification answers. */ (event) => setGoal(event.target.value)} className="min-h-36 w-full resize-y rounded-lg border border-slate-300 px-3 py-2 text-sm focus:ring-2 focus:ring-[var(--brand-violet)]" placeholder="Describe what you want the app to do. We'll ask if anything needs clarifying." />
+    <p className="text-xs leading-relaxed text-slate-500">Fused sends your description to AI providers to suggest service operations. Credentials and execution data stay private.</p>
     <button type="submit" disabled={disabled || !goal.trim()} className="inline-flex items-center gap-2 rounded-lg bg-slate-950 px-4 py-2 text-sm font-medium text-white disabled:opacity-50"><Sparkles className="h-4 w-4" />Describe app</button>
   </form>;
 }

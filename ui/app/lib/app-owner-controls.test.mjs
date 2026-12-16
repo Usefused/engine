@@ -29,9 +29,10 @@ test("explains personal ownership and shared credential choices", () => {
   const noTeams = renderToStaticMarkup(createElement(AppOwnerControls, {
     ownerTeams: [], ownerTeamId: "", buckets: [], bucketId: "", onOwnerTeamChange() {}, onBucketChange() {},
   }));
-	assert.match(noTeams, /Personal \(you\)/i);
-	// The compact form uses the selected option itself to explain personal ownership.
-	assert.doesNotMatch(noTeams, /personal ownership still works/i);
+  // Short personal ownership text fits beside the credential selector at narrow widths.
+  assert.match(noTeams, />Personal<\/option>/i);
+  // The compact form uses the selected option itself to explain personal ownership.
+  assert.doesNotMatch(noTeams, /personal ownership still works/i);
 
   const noBuckets = renderToStaticMarkup(createElement(AppOwnerControls, {
     ownerTeams: [{ id: "team-1", name: "Support", slug: "support" }], ownerTeamId: "team-1", buckets: [], bucketId: "", onOwnerTeamChange() {}, onBucketChange() {},
