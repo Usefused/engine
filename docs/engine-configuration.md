@@ -149,11 +149,17 @@ engine:
     # cache_dir: /var/lib/fused/agent
 ```
 
-The default model is the Registry's configured LLM. Fused sends its license only
-to Registry's licensed `/agent/v1/chat/completions` route; model credentials never
-enter the browser. Both streaming replies and non-streaming tool continuations use
-this gateway. Registry must be upgraded alongside Fused for this route and
-the authorized `agentOperationContracts` query.
+The workspace agent requests `fused-agent` by default. Registry selects the
+model and charges its configured rate against prepaid AI credits. To select a
+different hosted model, set `engine.ai.gateway.model` or `FUSED_AGENT_MODEL`
+to a catalog ID such as `deepseek/deepseek-flash` and leave the gateway URL
+unset. The Engine uses its license for Cloud Registry at `/api/ai/v1` or
+Enterprise Local Registry at `/agent/v1`.
+
+Registry uses `fused-agent` for Unified App intent parsing, drafting and
+revisions too. The example catalog selects DeepSeek Flash. Registry operators
+can change the shared default in `ai-models.yaml`. A workspace model override
+applies only to that agent's chat requests.
 
 The first enabled startup downloads the pinned native runtime from the matching
 Fused release. Startup runs independently of Fused readiness. `/agent/status`

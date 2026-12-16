@@ -104,17 +104,19 @@ func fusedAgentOptions(engine config.EngineConfig, identity string) (agentbundle
 	}
 	// Registry configuration may include /graphql; REST routes share its base path without the suffix.
 	registryBase := strings.TrimSuffix(strings.TrimRight(targetEndpoint, "/"), "/graphql")
-	options := agentbundle.Options{EngineURL: "http://127.0.0.1", Version: Version, CacheDir: ai.CacheDir, ArchivePath: ai.RuntimeArchive, IdentityKey: identity, Model: "fused-agent", RegistryGateway: "true", GatewayURL: registryBase + gatewayPath, GatewayKey: engine.LicenseKey}
+	options := agentbundle.Options{EngineURL: "http://127.0.0.1", Version: Version, CacheDir: ai.CacheDir, ArchivePath: ai.RuntimeArchive, IdentityKey: identity, Model: strings.TrimSpace(ai.Gateway.Model), RegistryGateway: "true", GatewayURL: registryBase + gatewayPath, GatewayKey: engine.LicenseKey}
 	// A custom gateway never receives the Engine license, even when its credential setting is incomplete.
 	if ai.Gateway.BaseURL != "" {
 		options.GatewayURL = ai.Gateway.BaseURL
-		options.Model = ai.Gateway.Model
 		options.RegistryGateway = "false"
 		options.GatewayKey = os.Getenv(ai.Gateway.APIKeyEnv)
 		// Incomplete configuration or runtime state must not grant an unverified agent connection.
 		if options.Model == "" || options.GatewayKey == "" {
 			return options, fmt.Errorf("custom agent gateway requires a model and a populated api_key_env")
 		}
+	} else if options.Model == "" {
+		// Registry owns the provider and rates behind the default. Custom gateways always require an explicit model.
+		options.Model = "fused-agent"
 	}
 	// Incomplete configuration or runtime state must not grant an unverified agent connection.
 	if err := config.ValidateAgentURL(options.GatewayURL); err != nil {

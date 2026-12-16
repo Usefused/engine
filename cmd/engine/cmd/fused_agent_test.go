@@ -114,3 +114,33 @@ func TestAgentRegistryGatewayPaths(t *testing.T) {
 		})
 	}
 }
+
+// TestHostedAgentModelSelection keeps model selection independent of the licensed gateway transport.
+func TestHostedAgentModelSelection(t *testing.T) {
+	engine := config.EngineConfig{LicenseKey: "test-license"}
+	options, err := fusedAgentOptions(engine, "identity")
+	// Omitted models must follow the centrally priced Fused agent alias.
+	if err != nil || options.Model != "fused-agent" || options.RegistryGateway != "true" {
+		t.Fatalf("default model = %q, error = %v", options.Model, err)
+	}
+	t.Setenv("FUSED_AGENT_MODEL", "deepseek/deepseek-flash")
+	t.Setenv("FUSED_AGENT_GATEWAY_URL", "")
+	t.Setenv("FUSED_AGENT_ENABLED", "true")
+	engine.AI, err = config.ResolveAgentConfig(engine.AI)
+	// A hosted model override must not require a second set of provider credentials.
+	if err != nil {
+		t.Fatal(err)
+	}
+	options, err = fusedAgentOptions(engine, "identity")
+	// Provider-qualified IDs stay intact while the licensed route and credential remain fixed.
+	if err != nil || options.Model != "deepseek/deepseek-flash" || options.RegistryGateway != "true" ||
+		options.GatewayURL != "https://registry.usefused.com/api/ai/v1" || options.GatewayKey != engine.LicenseKey {
+		t.Fatalf("hosted override model = %q, error = %v", options.Model, err)
+	}
+	engine.AI.Gateway = config.AgentGatewayConfig{BaseURL: "https://custom.example/v1", APIKeyEnv: "FUSED_TEST_MODEL_KEY"}
+	t.Setenv("FUSED_TEST_MODEL_KEY", "custom-key")
+	// The hosted alias must never make an incomplete custom gateway look valid.
+	if _, err := fusedAgentOptions(engine, "identity"); err == nil {
+		t.Fatal("accepted a custom gateway without a model")
+	}
+}
