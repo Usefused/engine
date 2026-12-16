@@ -5,6 +5,7 @@ import { createElement, type ChangeEvent, type ReactElement } from "react";
 import type { AppBuildSelector, AppOwningTeam } from "../../lib/app-builder-contract";
 
 interface AppOwnerControlsProps {
+  needsBucket: boolean;
   ownerTeams: AppOwningTeam[];
   ownerTeamId: string;
   buckets: AppBuildSelector[];
@@ -18,15 +19,17 @@ interface AppOwnerControlsProps {
 export function AppOwnerControls(props: AppOwnerControlsProps): ReactElement {
   return createElement(
     "div",
-    { className: "grid min-w-0 gap-3 @min-[17.5rem]:grid-cols-[minmax(0,1fr)_minmax(9.5rem,1.15fr)]", "data-component": "app-owner-controls" },
+    // Without a provider binding, the owner selector uses the full form width.
+    { className: props.needsBucket ? "grid min-w-0 gap-3 @min-[17.5rem]:grid-cols-[minmax(0,1fr)_minmax(9.5rem,1.15fr)]" : "min-w-0", "data-component": "app-owner-controls" },
     // Personal ownership is already explicit in the selector; team ownership needs its access warning.
-    props.ownerTeamId ? createElement(
+    props.needsBucket && props.ownerTeamId ? createElement(
       "div",
       { className: "col-span-full rounded-lg border border-blue-100 bg-blue-50/60 p-2 text-xs leading-4 text-blue-900" },
       "Fused checks both your access and the owning team's access. Only services and buckets available to both are shown."
     ) : null,
     ownerTeamControl(props),
-    bucketControl(props)
+    // No credential selector or create action belongs to an attachment-only app.
+    props.needsBucket ? bucketControl(props) : null
   );
 }
 

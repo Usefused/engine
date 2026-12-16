@@ -263,21 +263,21 @@ func (s *EngineGRPCServer) authenticatedAppRuntimeFromGRPC(ctx context.Context) 
 	if scope.Kind == store.AppKindUnifiedApp && s.admitUnifiedAppTraffic(ctx, appID) != nil {
 		return nil, auth.RuntimeIdentity{}, status.Error(codes.PermissionDenied, "unified app version is not current")
 	}
-	// Invalid persisted selections cannot broaden provider authority at invocation time.
-	if _, err := models.DecodeAppSelections(scope.ScopeSchemaVersion, scope.Selections); err != nil {
+	// Use the same service-aware bucket requirement as REST for authenticated SDK calls.
+	if !validProviderScope(scope) {
 		return nil, auth.RuntimeIdentity{}, status.Error(codes.PermissionDenied, "app scope is unavailable")
 	}
 	return scope, identity, nil
 }
 
-// grpcRuntimeMatchesIdentity binds an authenticated version to its stored tenant, family scope, and bucket.
+// grpcRuntimeMatchesIdentity binds an authenticated version to its tenant before provider scope validation.
 func grpcRuntimeMatchesIdentity(scope *store.AppRuntime, identity auth.RuntimeIdentity, appID uuid.UUID) bool {
 	// Missing runtime state never becomes an implicit wildcard scope.
 	if scope == nil {
 		return false
 	}
 	return scope.AccountID == identity.AccountID && scope.AppID == identity.AppID &&
-		scope.AppID == appID && scope.BucketID != uuid.Nil
+		scope.AppID == appID
 }
 
 func appRuntimeSelectsService(raw []byte, serviceID uuid.UUID) bool {

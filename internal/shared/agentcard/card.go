@@ -103,9 +103,9 @@ func ValidateRegistration(value *models.AgentRegistration) error {
 			return err
 		}
 	}
-	// Authenticated origins need an explicit gateway credential instead of forwarding caller tokens.
-	if !supportsAuthentication(card, value.Upstream.SecretRef != "") {
-		return errors.New("the card must allow anonymous access or a single HTTP bearer scheme with an upstream secret reference")
+	// Bearer setup can follow registration. Unsupported schemes and mismatched supplied credentials still fail.
+	if !AuthenticationReady(card, value.Upstream.SecretRef != "") && !AuthenticationReady(card, true) {
+		return errors.New("the card must allow anonymous access or a single HTTP bearer scheme")
 	}
 	// Lifecycle values remain finite so unknown states cannot accidentally become callable.
 	if value.Status != "active" && value.Status != "disabled" {
@@ -150,8 +150,8 @@ func OriginSecretReference(value string) (secretref.Ref, error) {
 	return ref, nil
 }
 
-// supportsAuthentication rejects schemes the finite gateway cannot fulfill instead of silently sending the wrong credential.
-func supportsAuthentication(card Card, hasSecret bool) bool {
+// AuthenticationReady checks whether the gateway can satisfy at least one declared alternative with the current binding.
+func AuthenticationReady(card Card, hasSecret bool) bool {
 	// An unsecured origin can optionally accept an administrator-supplied bearer credential.
 	if len(card.SecurityRequirements) == 0 {
 		return true

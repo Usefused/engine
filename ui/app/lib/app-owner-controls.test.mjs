@@ -5,8 +5,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { AppOwnerControls } from "../components/access/AppOwnerControls.ts";
 
+// A selected service requires a bucket accessible to both the caller and owner.
 test("renders owning team and intersection-only credential choices in product language", () => {
   const html = renderToStaticMarkup(createElement(AppOwnerControls, {
+    needsBucket: true,
     ownerTeams: [{ id: "team-1", name: "Support", slug: "support" }],
     ownerTeamId: "team-1",
     buckets: [{ resource_type: "BUCKET", resource_id: "bucket-1", display_name: "Support production" }],
@@ -27,6 +29,7 @@ test("renders owning team and intersection-only credential choices in product la
 // The compact owner picker communicates personal ownership while retaining team credential guidance.
 test("explains personal ownership and shared credential choices", () => {
   const noTeams = renderToStaticMarkup(createElement(AppOwnerControls, {
+    needsBucket: true,
     ownerTeams: [], ownerTeamId: "", buckets: [], bucketId: "", onOwnerTeamChange() {}, onBucketChange() {},
   }));
   // Short personal ownership text fits beside the credential selector at narrow widths.
@@ -35,7 +38,18 @@ test("explains personal ownership and shared credential choices", () => {
   assert.doesNotMatch(noTeams, /personal ownership still works/i);
 
   const noBuckets = renderToStaticMarkup(createElement(AppOwnerControls, {
+    needsBucket: true,
     ownerTeams: [{ id: "team-1", name: "Support", slug: "support" }], ownerTeamId: "team-1", buckets: [], bucketId: "", onOwnerTeamChange() {}, onBucketChange() {},
   }));
   assert.match(noBuckets, /do not share access to a bucket/i);
+});
+
+// Removing the final service retains ownership without leaking a previous credential choice into the form.
+test("agent-only apps expose only the owner selector even when buckets are available", () => {
+  const html = renderToStaticMarkup(createElement(AppOwnerControls, {
+    needsBucket: false, ownerTeams: [{ id: "team", name: "Support", slug: "support" }], ownerTeamId: "team",
+    buckets: [{ resource_id: "old", display_name: "Old credential" }], bucketId: "old",
+  }));
+  assert.match(html, /Owning team/);
+  assert.doesNotMatch(html, /bucket|Old credential/i);
 });

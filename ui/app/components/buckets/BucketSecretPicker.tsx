@@ -290,9 +290,9 @@ function BucketChoice({
       }
       className="w-full"
     >
-      {/* Anonymous cards can explicitly remove an old credential binding. */}
+      {/* Leaving this empty defers protected setup or clears a previously configured credential. */}
       <option value="">
-        {required ? "Choose a bucket" : "No authentication"}
+        {required ? "Choose a bucket" : "No bucket"}
       </option>
       {/* Keep saved bindings visible if permissions or catalogue loading temporarily hide their bucket. */}
       {value.bucketID &&

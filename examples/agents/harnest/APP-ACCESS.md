@@ -4,7 +4,7 @@ This test-branch guide creates a new MCP or SDK app containing only the register
 
 ## Create, then grant access
 
-Start with [the MCP config](apps/support-mcp.yaml) or [the SDK config](apps/support-sdk.yaml). Both omit `services` entirely. The SDK configuration is:
+Start with [the MCP config](apps/support-mcp.yaml) or [the SDK config](apps/support-sdk.yaml). Both omit `services` and `bucket`. The SDK example uses one agent.
 
 ```yaml
 apiVersion: fused/v1
@@ -13,7 +13,6 @@ name: support-sdk-only
 version: 1.0.0
 language: typescript
 generate: true
-bucket: default
 agents:
   support:
     agent: support
@@ -37,7 +36,7 @@ fused-cli agent grant "$SUPPORT_ID" app "$APP_FAMILY_ID"
 
 The same published app and token can now call Support. No republishing is needed. In the dashboard, select agents in **Create App**, create the app, then approve it under **Agents → Allowed callers**. An existing app can add agent selections in a new version using the same flow.
 
-Planning requires `agent.read` to inspect the selected registrations, alongside normal app creation and bucket permissions. It does not require or create a caller grant. Plan/apply still reject missing, disabled, or changed registrations; runtime checks enforce the current caller grant on every discovery and call.
+Planning requires `agent.read` and permission to create the app. For an agent-only app, omit the bucket. Fused uses the credentials on Support’s registration and checks its caller grant on every discovery and call. Selecting any service also requires an authorized app bucket, including when the app keeps Support. Existing configs that explicitly specify a bucket still need permission to use it.
 
 ## MCP call
 

@@ -62,8 +62,8 @@ export function AgentDeploymentFields({
   const changed = bindingChanged(value, endpoint, credential);
   const binding = JSON.stringify({ endpoint, ...credential });
   useEffect(
-    /** Required authentication becomes visible as soon as an attached card declares it. */ () => {
-      // Changed bindings need visible review; new protected origins must expose their required fields.
+    /** Surface setup guidance without making credentials a prerequisite for registration. */ () => {
+      // A changed binding needs review and a new protected origin needs a clear explanation.
       if (changed || (connection.requiresSecret && !saved.secretRef))
         setExpanded(true);
     },
@@ -85,7 +85,7 @@ export function AgentDeploymentFields({
         <span className="flex items-center gap-2 text-xs font-normal text-slate-400">
           {/* The summary explains whether the card still needs a private origin credential. */}
           {connection.requiresSecret && !credential.secretRef
-            ? "Token required"
+            ? "Token needed for calls"
             : "From Agent Card"}
           <ChevronDown
             className="h-4 w-4 transition-transform group-open:rotate-180"
@@ -111,9 +111,15 @@ export function AgentDeploymentFields({
           <BucketSecretPicker
             value={credential}
             onChange={setCredential}
-            required={connection.requiresSecret}
+            required={false}
             disabled={disabled}
           />
+        )}
+        {/* Deferred setup must never imply that a protected endpoint will receive anonymous calls. */}
+        {!connection.error && connection.requiresSecret && !credential.secretRef && (
+          <p className="text-xs leading-5 text-slate-500">
+            You can register now. Add a bearer token before callers can discover or use this agent.
+          </p>
         )}
         <label className="block text-sm">
           <FieldLabel>Owner</FieldLabel>

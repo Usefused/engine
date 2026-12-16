@@ -160,8 +160,8 @@ func validateHostedAppDefinition(doc sdkConfigDocument, kind string) error {
 	if strings.TrimSpace(doc.Name) == "" || !validAppVersion(doc.Version) {
 		return fmt.Errorf("%s config requires name and a SemVer-compatible version", kind)
 	}
-	// One explicit bucket prevents credential routing from changing implicitly at runtime.
-	if strings.TrimSpace(doc.Bucket) == "" {
+	// Only physical service selections need a default provider credential route.
+	if store.AppKind(doc.Kind).RequiresBucket(len(doc.Services)) && strings.TrimSpace(doc.Bucket) == "" {
 		return fmt.Errorf("%s config requires exactly one bucket", kind)
 	}
 	// Hosted identity must be admitted before any service or graph work can make the version runnable.

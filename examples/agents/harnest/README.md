@@ -163,7 +163,7 @@ Revoke the dependency with `fused-cli agent revoke "$BILLING_ID" agent "$SUPPORT
 
 ## 6. Let an MCP or SDK app call Support
 
-Create an agent-only app from `apps/support-mcp.yaml` or `apps/support-sdk.yaml` using the normal app plan/apply commands. No service or existing app is required. Then grant its new **app family ID** access:
+Create an agent-only app from `apps/support-mcp.yaml` or `apps/support-sdk.yaml` using the normal app plan/apply commands. The app needs no bucket, service, or existing app. Add an app bucket if you later select service operations. Then grant its new **app family ID** access:
 
 ```sh
 fused-cli agent grant "$SUPPORT_ID" app "$APP_FAMILY_ID"
@@ -181,7 +181,7 @@ The `agents` section above is also how an existing app adds Support in a new ver
 ## Register or update your own agent
 
 1. Host it wherever you choose. Publish a card with an A2A 1.0 `HTTP+JSON` interface reachable by Engine. For Harnest, author `agent-card.yaml` and serve the agent; Harnest publishes JSON at `/.well-known/agent-card.json`.
-2. Create a `kind: agent` registration file like the templates, using a unique name/environment. List requested targets under `requires_agents`. For a bearer-protected origin, add the bucket ID and secret reference; for an anonymous origin, omit `upstream` authentication fields.
+2. Create a `kind: agent` registration file like the templates, using a unique name/environment. List requested targets under `requires_agents`. You can omit `upstream` when registering. For a bearer-protected agent, configure the bucket ID and secret reference together before callers can discover or call it. Set them before publishing an app that uses the agent, since changing the credential binding requires a new app version.
 3. Run `fused-cli agent register --file your-agent.agent.yaml`. Approve each caller→target relationship explicitly and issue runtime tokens only to agents making outbound Fused calls.
 
 To **upload a local card**, use `card_file` in place of `card_url`. Fused's CLI accepts JSON here; Harnest's authored card is YAML, so fetch its published JSON first:

@@ -22,6 +22,12 @@ func (kind AppKind) Valid() bool {
 	return kind == AppKindSDK || kind == AppKindMCP || kind == AppKindUnifiedApp
 }
 
+// RequiresBucket keeps provider credentials mandatory for services and the authored Unified App runtime.
+func (kind AppKind) RequiresBucket(serviceCount int) bool {
+	// SDK and MCP attachments communicate through their own reviewed identities.
+	return serviceCount > 0 || (kind != AppKindSDK && kind != AppKindMCP)
+}
+
 func (kind AppKind) String() string {
 	return string(kind)
 }

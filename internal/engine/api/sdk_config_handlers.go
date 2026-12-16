@@ -196,8 +196,13 @@ func (b appBucketSet) forService(serviceID uuid.UUID) store.Bucket {
 // deduplicated by ID, for callers that need the full RBAC/readiness surface
 // rather than a per-service lookup.
 func (b appBucketSet) distinct() []store.Bucket {
-	seen := map[uuid.UUID]bool{b.Default.ID: true}
-	out := []store.Bucket{b.Default}
+	seen := make(map[uuid.UUID]bool)
+	var out []store.Bucket
+	// A service-free consumer has no default bucket and must never request bucket.use on a nil ID.
+	if b.Default.ID != uuid.Nil {
+		seen[b.Default.ID] = true
+		out = append(out, b.Default)
+	}
 	candidates := append([]store.Bucket{}, b.Runtime...)
 	for _, bucket := range b.Overrides {
 		candidates = append(candidates, bucket)
@@ -782,8 +787,8 @@ func validateSDKOutputFields(doc sdkConfigDocument) error {
 	if strings.TrimSpace(doc.Description) != "" {
 		return errors.New("sdk config must not set description")
 	}
-	// A single bucket is the credential-routing boundary for every generated app version.
-	if strings.TrimSpace(doc.Bucket) == "" {
+	// Only physical service selections need a default provider credential route.
+	if store.AppKind(doc.Kind).RequiresBucket(len(doc.Services)) && strings.TrimSpace(doc.Bucket) == "" {
 		return errors.New("sdk config requires exactly one bucket")
 	}
 	return nil
@@ -913,9 +918,12 @@ func decodeAppApplyPlan(ctx context.Context, configStore store.ConfigRepository,
 	if err := verifyRuntimeBucketPlan(ctx, s, doc, payload.RuntimeBuckets); err != nil {
 		return sdkConfigDocument{}, appResolvedPayload{}, err
 	}
-	_, err := validateAppBucketIdentity(ctx, s, doc.Bucket, payload.BucketID)
-	if err != nil {
-		return sdkConfigDocument{}, appResolvedPayload{}, err
+	// Revalidate any named or pinned identity. A service-free review can omit both, never just one.
+	if store.AppKind(doc.Kind).RequiresBucket(len(doc.Services)) || doc.Bucket != "" || payload.BucketID != uuid.Nil {
+		// A stale or partial binding cannot become a different default at apply time.
+		if _, err := validateAppBucketIdentity(ctx, s, doc.Bucket, payload.BucketID); err != nil {
+			return sdkConfigDocument{}, appResolvedPayload{}, err
+		}
 	}
 	// Every per-service override gets the same immutable-identity re-check as
 	// the family default before apply may persist or trust any of them.
@@ -1477,7 +1485,12 @@ func resolveAppPlanOwnerAndBucket(
 	if err != nil {
 		return configOwner{}, nil, nil, err
 	}
+	// Skip bucket lookup entirely for attachment-only apps. Explicit legacy bindings remain authorized.
+	if strings.TrimSpace(doc.Bucket) == "" && !store.AppKind(doc.Kind).RequiresBucket(len(doc.Services)) {
+		return owner, &store.Bucket{}, nil, nil
+	}
 	bucket, err := resolveAppBucket(ctx, s, doc.Bucket)
+	// Service-bearing apps and explicit bucket names must resolve before any permissions are recorded.
 	if err != nil {
 		return configOwner{}, nil, nil, err
 	}
@@ -4043,8 +4056,11 @@ type appCredentialReadiness struct {
 // inspectAppBucketReadiness reports mutable credential availability without
 // making it authority for publishing an otherwise valid immutable app.
 func inspectAppBucketReadiness(ctx context.Context, s store.Store, buckets appBucketSet, selections []models.SDKSelection, serviceNames map[uuid.UUID]string) (*appCredentialReadiness, error) {
-	// A missing bucket identity is a malformed plan dependency rather than a
-	// deferrable credential-value concern.
+	// An attachment has no provider material to inspect, even when the destination uses a bearer token.
+	if len(selections) == 0 {
+		return nil, nil
+	}
+	// Physical services always require a pinned default, including anonymous endpoints.
 	if buckets.Default.ID == uuid.Nil {
 		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: "app config requires exactly one bucket"}
 	}
@@ -4381,8 +4397,10 @@ type persistAppRuntimeParams struct {
 
 // appRuntimeForApply copies admitted provider and Bridge scope into the immutable runtime record.
 func appRuntimeForApply(p persistAppRuntimeParams) (store.AppRuntime, error) {
-	// Every app still owns a concrete family bucket even when its operations are local.
-	if p.bucketID == uuid.Nil || strings.TrimSpace(p.bucketName) == "" {
+	// A missing default is valid only for service-free consumers with no override or partial binding.
+	needsBucket := p.kind.RequiresBucket(len(p.selections)) || len(p.serviceBuckets) > 0
+	// A named bucket and its authorized ID must be present together.
+	if (p.bucketID == uuid.Nil) != (strings.TrimSpace(p.bucketName) == "") || (needsBucket && p.bucketID == uuid.Nil) {
 		return store.AppRuntime{}, workspaceConfigHTTPError{status: http.StatusConflict, message: "app bucket identity unavailable"}
 	}
 	// A validated local-only scope persists an explicit empty provider set, never ambiguous JSON null.

@@ -212,9 +212,8 @@ func (s *EngineGRPCServer) authenticateRESTApp(request *http.Request, appID uuid
 	if err != nil || !validRESTAppScope(scope, identity, appID) {
 		return nil, auth.RuntimeIdentity{}, newRESTExecutionError(http.StatusForbidden, "app_scope_unavailable", "app scope is unavailable")
 	}
-	// Authentication succeeds only for a runtime whose nested selection
-	// contract is current; otherwise a removed field could widen execution.
-	if _, err := models.DecodeAppSelections(scope.ScopeSchemaVersion, scope.Selections); err != nil {
+	// Only an explicit, schema-valid empty service set can execute without a provider bucket.
+	if !validProviderScope(scope) {
 		return nil, auth.RuntimeIdentity{}, newRESTExecutionError(http.StatusForbidden, "app_scope_unavailable", "app scope is unavailable")
 	}
 	return scope, identity, nil
@@ -234,10 +233,17 @@ func restBearerToken(request *http.Request) (string, error) {
 	return token, nil
 }
 
-// validRESTAppScope requires one exact SDK or Unified App runtime with matching token kind.
+// validProviderScope shares provider schema and credential admission across exact SDK transports.
+func validProviderScope(scope *store.AppRuntime) bool {
+	selections, err := models.DecodeAppSelections(scope.ScopeSchemaVersion, scope.Selections)
+	// Malformed selections cannot masquerade as a service-free attachment.
+	return err == nil && (scope.BucketID != uuid.Nil || !scope.Kind.RequiresBucket(len(selections)))
+}
+
+// validRESTAppScope checks identity independently of the subsequent provider scope validation.
 func validRESTAppScope(scope *store.AppRuntime, identity auth.RuntimeIdentity, appID uuid.UUID) bool {
 	return scope != nil && scope.AppID == appID && scope.AppID == identity.AppID &&
-		scope.AccountID == identity.AccountID && scope.BucketID != uuid.Nil && scope.Kind == identity.Kind &&
+		scope.AccountID == identity.AccountID && scope.Kind == identity.Kind &&
 		(scope.Kind == store.AppKindSDK || scope.Kind == store.AppKindUnifiedApp)
 }
 

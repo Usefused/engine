@@ -736,6 +736,7 @@ func applyAppConfigPlanTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfig
 	}, nil
 }
 
+// prepareAppApplyTx locks the reviewed generation and rechecks its owner and any credential bindings.
 func prepareAppApplyTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfigPlanParams) error {
 	if err := lockConfigGeneration(ctx, tx, params.Plan); err != nil {
 		return err
@@ -747,8 +748,12 @@ func prepareAppApplyTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfigPla
 	if !equalOwner(ownerSubjectID, ownerTeamID, optionalUUID(params.Scope.OwnerSubjectID), optionalUUID(params.Scope.OwnerTeamID)) {
 		return ErrAppOwnerMismatch
 	}
-	if err := verifyAuthorizedAppBucketTx(ctx, tx, params.Scope.BucketID, params.AuthorizedBucketName); err != nil {
-		return err
+	// Only an explicitly authorized default can be rechecked against a live bucket.
+	if params.Scope.BucketID != uuid.Nil {
+		// Abort the entire transaction if the reviewed identity was replaced.
+		if err := verifyAuthorizedAppBucketTx(ctx, tx, params.Scope.BucketID, params.AuthorizedBucketName); err != nil {
+			return err
+		}
 	}
 	// Every per-service override must independently match a live bucket by
 	// ID and name before any of them can be trusted for this apply.
@@ -789,14 +794,16 @@ func persistAppRuntimeTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfigP
 	if err := ensureAppFamilyOwnerBindingTx(ctx, tx, familyID, params.Scope); err != nil {
 		return uuid.Nil, uuid.Nil, false, false, err
 	}
-	// Bucket selection is immutable at family scope and must precede publication.
-	if err := bindAppFamilyBucketTx(ctx, tx, familyID, params.Scope.BucketID); err != nil {
-		return uuid.Nil, uuid.Nil, false, false, err
-	}
-	// Per-service overrides are bound (or cleared, if reverted) right after the
-	// family default so runtime resolution always sees a consistent picture.
-	if err := bindAppFamilyServiceBucketsTx(ctx, tx, familyID, params.AuthorizedServiceBuckets); err != nil {
-		return uuid.Nil, uuid.Nil, false, false, err
+	// An attachment-only release must not create a default or clear overrides used by older service versions.
+	if params.Scope.BucketID != uuid.Nil {
+		// A family can acquire its first bucket when services are added but cannot replace an existing default.
+		if err := bindAppFamilyBucketTx(ctx, tx, familyID, params.Scope.BucketID); err != nil {
+			return uuid.Nil, uuid.Nil, false, false, err
+		}
+		// Keep service overrides atomic with their authorized default.
+		if err := bindAppFamilyServiceBucketsTx(ctx, tx, familyID, params.AuthorizedServiceBuckets); err != nil {
+			return uuid.Nil, uuid.Nil, false, false, err
+		}
 	}
 	// The entitlement lock is shared by every path that can activate this version.
 	if err := admitConfiguredAppActivation(ctx, tx, familyID, *params); err != nil {
@@ -1159,6 +1166,10 @@ func validateAppApplyParams(params ApplyAppConfigPlanParams) error {
 	if !appKindMatchesConfigType(params.Scope.Kind, params.Plan.State.ConfigType) {
 		return ErrAppKindInvalid
 	}
+	// Overrides cannot stand alone without an authorized family default.
+	if params.Scope.BucketID == uuid.Nil && len(params.AuthorizedServiceBuckets) > 0 {
+		return errors.New("service bucket overrides require an authorized app bucket")
+	}
 	// Persistence and runtime reads share one strict selection decoder for explicit provider authority.
 	if err := validateAppApplySelections(params.Scope); err != nil {
 		return err
@@ -1194,6 +1205,10 @@ func validateAppApplySelections(scope AppRuntime) error {
 	// Missing or malformed selections cannot become an implicit provider scope.
 	if err != nil {
 		return err
+	}
+	// Recheck the actual decoded operations so a missing default cannot slip past the planning layer.
+	if scope.BucketID == uuid.Nil && scope.Kind.RequiresBucket(len(selections)) {
+		return errors.New("authorized app bucket identity is required")
 	}
 	// A pinned bundle alone grants no operations; separately admitted Bridge bindings supply explicit local scope.
 	if len(selections) == 0 && len(scope.Bridges) == 0 && len(scope.Agents) == 0 {
@@ -1308,6 +1323,7 @@ func validateAppGeneratorVersion(configType ConfigType, generatorVersion string)
 	}
 }
 
+// validateAppApplyScopeIdentity validates complete identity pairs before checking the decoded provider scope.
 func validateAppApplyScopeIdentity(scope AppRuntime, bucketName string) error {
 	if scope.AccountID == uuid.Nil || scope.AppID == uuid.Nil || !validAppOwner(optionalUUID(scope.OwnerSubjectID), optionalUUID(scope.OwnerTeamID)) {
 		return errors.New("app runtime identity is required")
@@ -1315,7 +1331,8 @@ func validateAppApplyScopeIdentity(scope AppRuntime, bucketName string) error {
 	if !scope.Kind.Valid() {
 		return ErrAppKindInvalid
 	}
-	if scope.BucketID == uuid.Nil || strings.TrimSpace(bucketName) == "" {
+	// A partial binding must not be treated as an intentional omission.
+	if (scope.BucketID == uuid.Nil) != (strings.TrimSpace(bucketName) == "") {
 		return errors.New("authorized app bucket identity is required")
 	}
 	return nil

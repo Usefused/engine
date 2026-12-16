@@ -33,6 +33,7 @@ import {
   planAndApplyApp,
 } from "~/lib/app-builder";
 import {
+  preferredAppBucket,
   appCreationModeFromSearch,
   unactivatedBuilderServices,
   appKindForCreationMode,
@@ -62,7 +63,7 @@ export type Workflow = { id: string };
 export type WorkflowBuilderPin = { key: string; service_id: string; service_version_id?: string };
 export type WorkflowAppConfig = Record<string, unknown> & {
   agents?: Record<string, AgentSelection>;
-  kind: "sdk" | "mcp"; name: string; version: string; bucket: string;
+  kind: "sdk" | "mcp"; name: string; version: string; bucket?: string;
   language?: string; description?: string; generate?: boolean;
   mcp?: { description: string; "fused-intelligent-classifier"?: boolean };
   services: Record<string, { version: string; operations?: string[]; select_all?: boolean; auth?: AppAuthService["auth"] }>;
@@ -116,7 +117,7 @@ type GenerationInput = {
 
 type GenerationValidation =
   | { ok: false; severity: "error" | "warning"; message: string }
-  | { ok: true; bucket: AppBuildSelector; hasWebhookSelections: boolean };
+  | { ok: true; bucket?: AppBuildSelector; hasWebhookSelections: boolean };
 
 type GenerationStreamEvent =
   | { type: "thinking"; message?: string }
@@ -239,7 +240,9 @@ function generationActionName(mode: GenerationMode): string {
 /** Resolves eligible new-app credentials or preserves an existing family's immutable binding. */
 function generationBucket(input: GenerationInput): AppBuildSelector | undefined {
   // Engine revalidates existing-family credential use during ordinary plan/apply.
-  if (input.source) return { resource_type: "BUCKET", resource_id: input.source.bucket, display_name: input.source.bucket };
+  if (input.source?.bucket) return { resource_type: "BUCKET", resource_id: input.source.bucket, display_name: input.source.bucket };
+  // A service-free source cannot acquire a binding from an earlier draft.
+  if (input.source) return undefined;
   return input.availableBuckets.find((candidate) => candidate.resource_id === input.bucketId);
 }
 
@@ -258,8 +261,11 @@ function validateGenerationInput(input: GenerationInput): GenerationValidation {
   if (!input.sdkName.trim()) {
     return { ok: false, severity: "warning", message: `${generationArtifactName(input.generationMode)} name is required.` };
   }
-  const bucket = generationBucket(input);
-  if (!bucket) {
+  // A service-free draft must drop even a previously selected bucket before plan creation.
+  const needsBucket = input.source ? Object.keys(input.source.services ?? {}).length > 0 : input.selections.length > 0;
+  const bucket = needsBucket ? generationBucket(input) : undefined;
+  // Preserve actor and owner validation for every selected service, including mixed drafts.
+  if (needsBucket && !bucket) {
     const message = input.ownerTeamId
       ? "Choose a bucket available to both you and the owning team."
       : "Choose a bucket you can use.";
@@ -314,7 +320,7 @@ function buildGenerationConfig(input: {
   mode: GenerationMode;
   name: string;
   version: string;
-  bucket: string;
+  bucket?: string;
   selections: AppSelection[];
   data: ServiceData[];
   language: SDKLanguage;
@@ -326,7 +332,8 @@ function buildGenerationConfig(input: {
     kind: appKindForCreationMode(input.mode),
     name: input.name.trim(),
     version: input.version.trim(),
-    bucket: input.bucket,
+    // Omit the field entirely when all selected targets manage their own credentials.
+    ...(input.bucket ? { bucket: input.bucket } : {}),
     services: appServicesConfig(input.selections, input.data),
   };
   // MCP metadata and classifier consent belong to the immutable creation document.
@@ -1395,7 +1402,8 @@ function builderWorkflowContext(source: BuilderSource, params: URLSearchParams) 
   // New apps retain explicit delivery selection and ordinary owner/credential controls.
   if (!source) return { appID: "", config: undefined, identity: undefined, bucket: "", mode: appCreationModeFromSearch(params) };
   return {
-    appID: source.appID, config: source.config, bucket: source.config.bucket,
+    // Older service versions retain their binding while agent-only sources can omit one.
+    appID: source.appID, config: source.config, bucket: source.config.bucket ?? "",
     identity: { name: source.config.name, bucket: source.config.bucket, owner: source.owner_team },
     mode: existingBuilderMode(source.config),
   };
@@ -1960,25 +1968,28 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
       .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "Could not load owning teams."));
   }, [workflowContext.appID]);
 
-  // loadAvailableBuckets refreshes buckets usable by both actor and owner.
-  const loadAvailableBuckets = () => {
-    // Successors retain their stored credential scope without loading new-app selectors.
-    if (source || picker) return Promise.resolve();
-    return listAppBuildSelectors(ownerTeamId, "BUCKET", "", 100, 0).then((bucketPage) => {
-      setAvailableBuckets(bucketPage.items);
-      setBucketId((current) =>
-        bucketPage.items.some((bucket) => bucket.resource_id === current)
-          ? current
-          : bucketPage.items[0]?.resource_id || ""
-      );
-      return bucketPage;
+  const totalSelectedServices = builderServiceCount(source, workflowSelection, data, { selections, selectAllServices, webhookSelections, mcpSelections, versionSelections });
+  // Only new service-bearing apps need to discover credentials shared with their owner.
+  const loadBuckets = !source && !picker && totalSelectedServices > 0;
+  const [bucketError, setBucketError] = useState("");
+  useEffect(/** Keep stale owner requests and removed services from repopulating the selector. */ () => {
+    // Discard old choices before fetching a new owner's authorized list.
+    setAvailableBuckets([]);
+    setBucketError("");
+    // Agent-only drafts stay independent of bucket permissions and catalogue availability.
+    if (!loadBuckets) return;
+    let active = true;
+    listAppBuildSelectors(ownerTeamId, "BUCKET", "", 100, 0).then(/** Only this owner's authorized choices may become defaults. */ page => {
+      // Owner or scope changes invalidate an in-flight request.
+      if (!active) return;
+      setAvailableBuckets(page.items);
+      setBucketId(/** Preserve a previous selection only if the new catalogue still allows it. */ current => preferredAppBucket(page.items, current));
+    }).catch(/** Report credential lookup failures only while the form needs the selector. */ (cause: unknown) => {
+      // An obsolete failure must not obstruct a new owner or agent-only draft.
+      if (active) setBucketError(cause instanceof Error ? cause.message : "Could not load available buckets.");
     });
-  };
-
-  // Owner changes refresh credential choices independently of catalogue visibility.
-  useEffect(() => {
-    loadAvailableBuckets().catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "Could not load team access."));
-  }, [ownerTeamId, workflowContext.appID]);
+    return /** Ignore late responses once the draft changes. */ () => { active = false; };
+  }, [ownerTeamId, loadBuckets]);
 
   // Reopening discovery fetches current authorized services; review never broad-loads the catalogue.
   useEffect(() => {
@@ -2299,7 +2310,6 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
   if (attachment) attachedAliases.add(attachmentAlias);
   const agentCount = Object.keys(agentSelections).length;
   const totalSelected = builderPhysicalCount(source, physicalSelected) + workflowSelection.operations + attachedAliases.size + agentCount;
-  const totalSelectedServices = builderServiceCount(source, workflowSelection, data, { selections, selectAllServices, webhookSelections, mcpSelections, versionSelections });
 
   // Task 7 (engine_workspace_registration_plan.md): the Registry's direct
   // /sdks/generate is now workspace-gated server-side (Task 6), so a
@@ -2425,7 +2435,8 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
         mode: generationMode,
         name: sdkName,
         version: appVersion,
-        bucket: validation.bucket.display_name,
+        // Attachment-only apps do not request a credential grant during publication.
+        bucket: validation.bucket?.display_name,
         selections: selectionPayload,
         data,
         language,
@@ -2523,7 +2534,8 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
     ownerTeamId,
     setOwnerTeamId,
     availableBuckets,
-    bucketId: workflowContext.bucket || bucketId,
+    // A retained selection must still be present in the current owner's available list.
+    bucketId: workflowContext.bucket || (availableBuckets.some(/** Match immutable bucket IDs, never display names. */ item => item.resource_id === bucketId) ? bucketId : ""),
     setBucketId,
     onCreateCredential: credentialCreation.create,
     sdkName,
@@ -2586,7 +2598,8 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
         // Catalogue authorization controls visibility; draft selection never grants runtime caller access.
         agents={hasWorkspacePermission(access, "agent.read") ? <AgentPicker value={agentSelections} onChange={setAgentSelections} disabled={generating || navigation.state !== "idle"} /> : undefined}
         generationMode={generationMode}
-        error={error || workflowSelection.error}
+        // Credential lookup errors apply only to drafts that still contain services.
+        error={error || workflowSelection.error || (loadBuckets ? bucketError : "")}
         selection={selection}
         generation={generation}
       />;

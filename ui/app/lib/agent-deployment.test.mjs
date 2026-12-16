@@ -66,17 +66,18 @@ test("agent connection derives the endpoint and bearer requirement from the card
   assert.match(agentConnection(draft(card)).error, /does not support/);
 });
 
-// Explicit payloads preserve bucket identity and can remove authentication only when the new card permits it.
+// Registration permits deferred authentication, but a chosen bucket must always identify an exact token.
 test("agent upstream rejects arbitrary endpoints and partial credentials, and clears optional authentication", () => {
   const card = originCard();
   const data = new globalThis.FormData();
   data.set("endpoint", "http://127.0.0.1:8911/a2a");
+  assert.deepEqual(agentUpstream(data, draft(card)), { url: data.get("endpoint") });
+  data.set("bucket", "bucket-one");
   assert.throws(
-    /** A protected origin must not accidentally register without its gateway token. */ () =>
+    /** The empty pair is optional, while a partial credential cannot be saved. */ () =>
       agentUpstream(data, draft(card)),
     /bucket and bearer/
   );
-  data.set("bucket", "bucket-one");
   data.set("secret", "${bucket.secrets.ORIGIN_TOKEN}");
   assert.deepEqual(agentUpstream(data, draft(card)), {
     url: "http://127.0.0.1:8911/a2a",

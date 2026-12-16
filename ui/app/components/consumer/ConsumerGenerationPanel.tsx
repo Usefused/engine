@@ -20,7 +20,7 @@ export interface ConsumerGenerationPanelProps {
   setGenerateExecutionToken: (value: boolean) => void;
   serviceAuthentication?: ReactNode;
   generationMode: AppCreationMode;
-  existingApp?: { name: string; bucket: string; owner: string };
+  existingApp?: { name: string; bucket?: string; owner: string };
   selectedWorkflowCount?: number;
   selectionError?: string;
   selectionPending?: boolean;
@@ -451,7 +451,8 @@ function GenerationIdentity({ props }: { props: ConsumerGenerationPanelProps }) 
       {/* Existing apps retain family identity and credentials while accepting a new version. */}
       {existing ? <dl className="min-w-0 text-sm">
         <dt className="text-xs text-slate-500">App</dt><dd className="break-words font-medium text-slate-900">{existing.name}</dd>
-        <dt className="mt-2 text-xs text-slate-500">Credentials</dt><dd className="break-words text-slate-700">{existing.bucket}</dd>
+        {/* Agent-only families can omit the provider binding entirely. */}
+        {existing.bucket && <><dt className="mt-2 text-xs text-slate-500">Credentials</dt><dd className="break-words text-slate-700">{existing.bucket}</dd></>}
       </dl> : <NameField {...props} />}
       <VersionField {...props} />
     </div>
@@ -466,14 +467,17 @@ function GenerationIdentity({ props }: { props: ConsumerGenerationPanelProps }) 
       {/* A description is required for MCP discovery. */}
       {(props.generationMode === "mcp" || props.generationMode === "app") && <McpDescriptionField {...props} />}
       <LanguageSelector {...props} />
-      <AppOwnerControls ownerTeams={props.ownerTeams} ownerTeamId={props.ownerTeamId} buckets={props.availableBuckets} bucketId={props.bucketId} onOwnerTeamChange={props.setOwnerTeamId} onBucketChange={props.setBucketId} onCreateCredential={props.onCreateCredential} />
+      {/* Team ownership is independent of the selected services' credential route. */}
+      <AppOwnerControls needsBucket={props.totalSelectedServices > 0} ownerTeams={props.ownerTeams} ownerTeamId={props.ownerTeamId} buckets={props.availableBuckets} bucketId={props.bucketId} onOwnerTeamChange={props.setOwnerTeamId} onBucketChange={props.setBucketId} onCreateCredential={props.onCreateCredential} />
     </>}
   </div>;
 }
 
 /** One shared gate prevents pending, empty, or conflicting capability selections from being submitted. */
 function generationSubmitDisabled(props: ConsumerGenerationPanelProps) {
-  return [props.selectionError, props.selectionPending, props.generating, props.totalSelected === 0, !props.sdkName.trim(), !props.bucketId, props.totalSelectedServices > 10, props.unactivatedSelectedServiceIds.length > 0].some(Boolean);
+  // Agents bring their own origin authentication. Services still need the owner's authorized bucket.
+  const missingBucket = props.totalSelectedServices > 0 && !props.bucketId;
+  return [props.selectionError, props.selectionPending, props.generating, props.totalSelected === 0, !props.sdkName.trim(), missingBucket, props.totalSelectedServices > 10, props.unactivatedSelectedServiceIds.length > 0].some(Boolean);
 }
 
 /** Names the authored description for the delivery the user is creating. */

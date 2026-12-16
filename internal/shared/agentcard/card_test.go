@@ -42,7 +42,7 @@ func TestCardProjectionAndBinding(t *testing.T) {
 	require.Error(t, ValidateRegistration(&value))
 }
 
-// TestCardAuthenticationRejectsUnsupportedRequirements prevents registering an origin the gateway cannot authenticate to.
+// TestCardAuthenticationRejectsUnsupportedRequirements distinguishes deferred bearer setup from unsupported schemes.
 func TestCardAuthenticationRejectsUnsupportedRequirements(t *testing.T) {
 	card := validCard(t)
 	card["securitySchemes"] = map[string]any{"origin": map[string]any{"httpAuthSecurityScheme": map[string]string{"scheme": "bearer"}}}
@@ -50,8 +50,13 @@ func TestCardAuthenticationRejectsUnsupportedRequirements(t *testing.T) {
 	raw, err := json.Marshal(card)
 	require.NoError(t, err)
 	value := models.AgentRegistration{Name: "billing", Environment: "production", Owner: "platform", Status: "active", Card: raw}
-	require.Error(t, ValidateRegistration(&value))
+	require.NoError(t, ValidateRegistration(&value))
+	decoded, err := Decode(value.Card)
+	require.NoError(t, err)
+	require.False(t, AuthenticationReady(decoded, false))
+	require.True(t, AuthenticationReady(decoded, true))
 	value.Upstream.BucketID = uuid.New()
+	require.Error(t, ValidateRegistration(&value), "a partial credential must never be saved")
 	value.Upstream.SecretRef = "${bucket.secrets.AGENT_TOKEN}"
 	require.NoError(t, ValidateRegistration(&value))
 	value.Upstream.SecretRef = "${bucket.env.AGENT_TOKEN}"

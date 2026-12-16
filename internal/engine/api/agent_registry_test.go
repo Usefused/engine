@@ -98,7 +98,7 @@ func issueFixtureAgentToken(t *testing.T, router http.Handler, ctx context.Conte
 	return result.Token, result.Metadata.ID
 }
 
-// TestRegisteredAgentBearerOriginPostgres proves a picker-authored reference resolves an encrypted origin credential after grant checks.
+// TestRegisteredAgentBearerOriginPostgres proves registration can precede setup while calls still require both credentials and grants.
 func TestRegisteredAgentBearerOriginPostgres(t *testing.T) {
 	ctx, s, configs, _, actor := agentPostgresFixture(t)
 	masterKey := bytes.Repeat([]byte{7}, 32)
@@ -124,6 +124,12 @@ func TestRegisteredAgentBearerOriginPostgres(t *testing.T) {
 	require.NoError(t, json.Unmarshal(agentFixtureCard(origin.URL, "Invoice questions"), &card))
 	card["securitySchemes"] = map[string]any{"origin": map[string]any{"httpAuthSecurityScheme": map[string]string{"scheme": "bearer"}}}
 	card["securityRequirements"] = []any{map[string]any{"schemes": map[string]any{"origin": map[string]any{"list": []string{}}}}}
+	// A bearer-only card can be catalogued before its owner supplies private credentials.
+	pending := agentHTTPRequest(t, router, ctx, "POST", "/agents", "", map[string]any{"name": "pending", "environment": "development", "owner": "demo", "card": card})
+	require.Equal(t, http.StatusOK, pending.Code, pending.Body.String())
+	var unconfigured models.AgentRegistration
+	require.NoError(t, json.Unmarshal(pending.Body.Bytes(), &unconfigured))
+	require.Equal(t, uuid.Nil, unconfigured.Upstream.BucketID)
 	registered := agentHTTPRequest(t, router, ctx, "POST", "/agents", "", map[string]any{"name": "billing", "environment": "development", "owner": "demo", "card": card, "upstream": map[string]any{"bucket_id": bucket.ID, "secret_ref": "${bucket.secrets.ORIGIN_TOKEN}"}})
 	require.Equal(t, 200, registered.Code, registered.Body.String())
 	var billing models.AgentRegistration
@@ -131,6 +137,16 @@ func TestRegisteredAgentBearerOriginPostgres(t *testing.T) {
 	support := registerFixtureAgent(t, router, ctx, "support", origin.URL)
 	token, _ := issueFixtureAgentToken(t, router, ctx, support.ID)
 	message := json.RawMessage(`{"message":{"messageId":"invoice-check","role":"ROLE_USER","parts":[{"text":"Invoice status?"}]}}`)
+	// Even an approved caller cannot discover or contact an unconfigured protected destination.
+	caller := models.AgentCaller{Kind: "agent", ID: support.ID, AccountID: actor.AccountID}
+	require.NoError(t, agentRepository(s).SetGrant(ctx, actor.AccountID, models.AgentGrant{Caller: caller, TargetID: unconfigured.ID, Active: true}, actor.SubjectID))
+	// Discovery must filter the pending destination even after the grant has been saved.
+	discovery := agentHTTPRequest(t, router, t.Context(), "GET", "/v1/agents/discover", token, nil)
+	require.Equal(t, http.StatusOK, discovery.Code)
+	require.JSONEq(t, `{"agents":[],"next_cursor":null}`, discovery.Body.String())
+	blocked := agentHTTPRequest(t, router, t.Context(), "POST", "/a2a/"+unconfigured.ID.String()+"/message:send", token, message)
+	require.Equal(t, http.StatusForbidden, blocked.Code)
+	require.Zero(t, calls.Load())
 	denied := agentHTTPRequest(t, router, t.Context(), "POST", "/a2a/"+billing.ID.String()+"/message:send", token, message)
 	require.Equal(t, 403, denied.Code)
 	require.Zero(t, calls.Load())
@@ -256,13 +272,13 @@ func TestRegisteredAgentsPostgresLifecycle(t *testing.T) {
 	require.Equal(t, 401, control.Code)
 }
 
-// testAgentConsumerPublication creates a fresh agent-only app, then proves grants remain separate from publication.
+// testAgentConsumerPublication proves bucket-free publication and independently authorized agent invocation.
 func testAgentConsumerPublication(t *testing.T, ctx context.Context, s store.Store, configs store.ConfigRepository, server *EngineGRPCServer, router http.Handler, actor accesscontrol.Actor, target models.AgentRegistration, message json.RawMessage, kind store.AppKind) {
 	t.Helper()
 	name := "agent-consumer-" + kind.String()
 	_, err := s.GetAppFamilyByIdentity(ctx, actor.AccountID, kind.String(), name)
 	require.ErrorIs(t, err, store.ErrAppFamilyNotFound)
-	doc := map[string]any{"apiVersion": "fused/v1", "kind": kind.String(), "name": name, "version": "1.0.0", "language": "typescript", "bucket": "default", "generate": false, "agents": map[string]models.AgentReference{"billing": {Agent: "billing", Environment: "production"}}}
+	doc := map[string]any{"apiVersion": "fused/v1", "kind": kind.String(), "name": name, "version": "1.0.0", "language": "typescript", "generate": false, "agents": map[string]models.AgentReference{"billing": {Agent: "billing", Environment: "production"}}}
 	// MCP consumers describe their transport without requesting a generated package.
 	if kind == store.AppKindMCP {
 		delete(doc, "language")
@@ -307,6 +323,8 @@ func testAgentConsumerPublication(t *testing.T, ctx context.Context, s store.Sto
 	plan, err := configs.GetConfigPlan(ctx, receipt.PlanID)
 	require.NoError(t, err)
 	require.Contains(t, string(plan.RequiredPermissions), "agent.read")
+	require.NotContains(t, string(plan.RequiredPermissions), "bucket.use")
+	require.NotContains(t, string(plan.DesiredState), "bucket")
 	applyBody, err := json.Marshal(map[string]any{"plan_id": plan.ID, "source_hash": plan.SourceHash})
 	require.NoError(t, err)
 	// Apply creates the family and runtime token atomically while keeping every agent unapproved.
@@ -315,6 +333,9 @@ func testAgentConsumerPublication(t *testing.T, ctx context.Context, s store.Sto
 	require.Equal(t, 200, appliedResponse.Code, appliedResponse.Body.String())
 	var applied bridgePostgresApplyResult
 	require.NoError(t, json.Unmarshal(appliedResponse.Body.Bytes(), &applied))
+	runtime, err := s.GetAppRuntime(ctx, applied.AppID)
+	require.NoError(t, err)
+	require.Equal(t, uuid.Nil, runtime.BucketID)
 	identity, err := server.tokenValidator.Validate(ctx, applied.AppID, applied.ExecutionToken)
 	require.NoError(t, err)
 	family, err := s.GetAppFamilyByIdentity(ctx, actor.AccountID, kind.String(), name)
@@ -408,4 +429,51 @@ func TestAgentOnlyPlanRejectsChangedRegistration(t *testing.T) {
 			require.Contains(t, applied.Body.String(), "agent_attachment_changed")
 		})
 	}
+}
+
+// TestAppBucketPolicy keeps mixed scopes on the same credential boundary as ordinary service apps.
+func TestAppBucketPolicy(t *testing.T) {
+	// Both adapters must accept an agent alone but reject the same draft once it includes a service.
+	for _, kind := range []string{"mcp", "sdk"} {
+		doc := sdkConfigDocument{APIVersion: "fused/v1", Kind: kind, Name: "support-test", Version: "1.0.0", Agents: map[string]models.AgentReference{"support": {Agent: "support", Environment: "development"}}}
+		validate := validateSDKConfigDocument
+		doc.Language = "typescript"
+		// MCP uses description metadata and its own hosted document validator.
+		if kind == "mcp" {
+			doc.Language = ""
+			doc.Description = "Contact support"
+			validate = func(config sdkConfigDocument) error {
+				// Exercise the same kind-specific validator used for hosted plan requests.
+				return validateAppConfigDocument(config, kind)
+			}
+		}
+		require.NoError(t, validate(doc))
+		// The first service adds a provider credential requirement independent of the agent.
+		doc.Services = map[string]sdkConfigServiceDoc{"invoices": {Version: "v1", Operations: []string{"getInvoice"}}}
+		require.ErrorContains(t, validate(doc), "exactly one bucket")
+		// The same mixed scope becomes valid once it declares a credential route.
+		doc.Bucket = "services"
+		require.NoError(t, validate(doc))
+	}
+}
+
+// TestAppBucketPolicyAtRuntime protects REST and gRPC callers from missing or corrupt provider bindings.
+func TestAppBucketPolicyAtRuntime(t *testing.T) {
+	scope := &store.AppRuntime{Kind: store.AppKindSDK, ScopeSchemaVersion: models.AppScopeSchemaVersion, Selections: []byte("[]")}
+	require.True(t, validProviderScope(scope))
+	// An absent or unreadable scope cannot substitute for an explicit empty selection.
+	scope.Selections = []byte("null")
+	require.False(t, validProviderScope(scope))
+	// Recheck the persisted service list even when planning already approved the app.
+	physical, err := json.Marshal([]models.SDKSelection{{
+		ServiceID: uuid.New(), ServiceVersionID: uuid.New(), SchemaVersion: models.AppSelectionSchemaVersion,
+	}})
+	require.NoError(t, err)
+	scope.Selections = physical
+	require.False(t, validProviderScope(scope))
+	// A real binding admits this service without making a corrupt scope acceptable.
+	scope.BucketID = uuid.New()
+	require.True(t, validProviderScope(scope))
+	scope.Selections = nil
+	require.False(t, validProviderScope(scope))
 }

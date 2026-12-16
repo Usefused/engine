@@ -240,6 +240,10 @@ test("deployment uses card endpoints, selects stored secrets, and creates bucket
     );
     assert.equal(form.querySelector('input[type="url"]'), null);
     assert.equal(form.querySelector('[name="accept"]'), null);
+    // A protected card can be saved before setup, with visible guidance about runtime availability.
+    assert.equal(form.querySelector('select[id$="-bucket"]').required, false);
+    assert.match(form.textContent, /You can register now/);
+    assert.equal(form.checkValidity(), true);
     await change('select[id$="-bucket"]', "one");
     await change('select[id$="-bucket"]', "two");
     await act(async () => {

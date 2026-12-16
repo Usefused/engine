@@ -133,12 +133,9 @@ export function agentUpstream(data: FormData, draft: AgentCardDraft) {
   // Routing must come from the current card, including after a file replacement.
   if (!connection.endpoints.includes(url))
     throw new Error("Choose an endpoint from the Agent Card.");
-  // Selecting a bucket is not sufficient to authorize an origin; its exact secret is also required.
-  if (
-    Boolean(bucket) !== Boolean(secret) ||
-    (connection.requiresSecret && !secret)
-  )
-    throw new Error("Choose a bucket and bearer token for this agent.");
-  // Empty authentication fields deliberately remove an old credential when the card allows anonymous access.
+  // Setup can be deferred even for protected cards, but a partial binding cannot identify a usable token.
+  if (Boolean(bucket) !== Boolean(secret))
+    throw new Error("Choose a bucket and bearer token together, or leave both empty.");
+  // Empty fields explicitly clear the old binding. The gateway blocks protected origins until configured.
   return { url, ...(bucket ? { bucket_id: bucket, secret_ref: secret } : {}) };
 }

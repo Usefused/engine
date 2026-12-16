@@ -87,6 +87,11 @@ func (g *Gateway) Authorize(ctx context.Context, caller models.AgentCaller, targ
 	if err != nil || target.Status != "active" || (bindingHash != "" && target.BindingHash != bindingHash) {
 		return models.AgentRegistration{}, store.ErrAgentUnavailable
 	}
+	card, err := agentcard.Decode(target.Card)
+	// A protected registration may be saved before setup, but a caller grant cannot make it anonymous.
+	if err != nil || !agentcard.AuthenticationReady(card, target.Upstream.SecretRef != "") {
+		return models.AgentRegistration{}, store.ErrAgentUnavailable
+	}
 	return target, nil
 }
 
