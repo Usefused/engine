@@ -14,7 +14,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// TestAgentOnlyControlAuthorization exercises the actual route middleware for fresh apps without service or caller grants.
+// TestAgentOnlyControlAuthorization retains authorization for legacy apps that explicitly request a bucket.
 func TestAgentOnlyControlAuthorization(t *testing.T) {
 	for _, kind := range []string{"sdk", "mcp"} {
 		// Both public creation routes must admit identical agent-only scope.
@@ -92,5 +92,57 @@ func TestAgentControlScopeRejectsUnsupportedPlans(t *testing.T) {
 		if !errors.Is(err, accesscontrol.ErrPolicyDenied) {
 			t.Fatalf("kind=%s count=%d error=%v", test.kind, test.count, err)
 		}
+	}
+}
+
+// TestBucketFreeAgentApply checks the public authorization middleware before the apply handler receives a plan.
+func TestBucketFreeAgentApply(t *testing.T) {
+	// Both transports must admit agent-only apps without provider bucket permissions.
+	for _, kind := range []string{"sdk", "mcp"} {
+		// Use an actor with no bucket grants so a spurious requirement cannot pass unnoticed.
+		t.Run(kind, func(t *testing.T) {
+			workspaceID, serviceID := uuid.New(), uuid.New()
+			workspace := accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}
+			actor := actorWithGrants(t, workspaceID,
+				accesscontrol.Grant{Permission: accesscontrol.Permission("app." + kind + ".create"), Resource: workspace},
+				accesscontrol.Grant{Permission: accesscontrol.PermissionAgentRead, Resource: workspace},
+				accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}},
+			)
+			plan := &store.ConfigPlan{
+				ID: uuid.New(), ConfigType: store.ConfigType(kind), Revision: 1, ConfigKey: kind + ":helpdesk:1.0.0",
+				DesiredState: []byte(`{"kind":"` + kind + `","agents":{"support":{"agent":"support","environment":"development"}}}`),
+			}
+			resolver := newControlRequirementResolver(&controlRequirementStoreStub{}, &controlConfigRepositoryStub{plan: plan})
+			// A successful authorization is the only path to the downstream response.
+			handler := controlAuthorizationMiddleware(accesscontrol.SnapshotAuthorizer{}, resolver)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			// Adding a real service must restore the bucket requirement even if service access is granted.
+			for _, scenario := range []struct {
+				selections []models.SDKSelection
+				status     int
+			}{
+				{[]models.SDKSelection{}, http.StatusNoContent},
+				{[]models.SDKSelection{{ServiceID: serviceID}}, http.StatusForbidden},
+			} {
+				raw, err := json.Marshal(map[string]any{
+					"agents":    []models.AgentBinding{{AgentID: uuid.New(), Alias: "support", Revision: 1, BindingHash: "reviewed"}},
+					"bucket_id": uuid.Nil, "selections": scenario.selections,
+				})
+				// Bad fixtures must not count as policy denials.
+				if err != nil {
+					t.Fatal(err)
+				}
+				plan.ResolvedPayload = raw
+				req := httptest.NewRequest(http.MethodPost, "/"+kind+"-config/apply", strings.NewReader(`{"plan_id":"`+plan.ID.String()+`"}`))
+				req = req.WithContext(accesscontrol.ContextWithActor(req.Context(), actor))
+				response := httptest.NewRecorder()
+				handler.ServeHTTP(response, req)
+				// The stored scope alone determines whether a provider bucket is mandatory.
+				if response.Code != scenario.status {
+					t.Fatalf("services=%d status=%d want=%d body=%s", len(scenario.selections), response.Code, scenario.status, response.Body.String())
+				}
+			}
+		})
 	}
 }

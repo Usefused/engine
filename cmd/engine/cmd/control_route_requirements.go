@@ -735,7 +735,7 @@ func (r *storeBackedControlRequirementResolver) desiredConfigDocumentRequirement
 		return nil, err
 	}
 	attachments = append(attachments, agents...)
-	// Attachment-only consumers retain bucket and dependency grants without invented provider scope.
+	// Attachment-only consumers need bucket authority only for an explicitly named binding.
 	if len(doc.Services) == 0 {
 		return r.appendDesiredConfigBucketRequirements(ctx, actor.WorkspaceID, attachments, doc.Bucket, doc.Services, bucketPermission)
 	}
@@ -823,8 +823,12 @@ func storedDesiredConfigSelectionRequirements(
 		Bridges     []models.BridgeBinding     `json:"bridges"`
 		Agents      []models.AgentBinding      `json:"agents"`
 	}
-	// The resolved bucket is required even when the authored app selects no provider services.
-	if json.Unmarshal(plan.ResolvedPayload, &payload) != nil || payload.BucketID == uuid.Nil {
+	// Never infer a service-free plan from an unreadable authorization snapshot.
+	if json.Unmarshal(plan.ResolvedPayload, &payload) != nil {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	// Use the same service boundary as planning and persistence before evaluating attachment grants.
+	if payload.BucketID == uuid.Nil && store.AppKind(plan.ConfigType).RequiresBucket(len(payload.Selections)) {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
 	// Saved agent and attachment scope permits publication while empty apps remain invalid.
@@ -851,6 +855,10 @@ func storedDesiredConfigSelectionRequirements(
 			Permission: servicePermission,
 			Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: selection.ServiceID},
 		})
+	}
+	// Service-free apps can omit a bucket. Explicit legacy bindings still require permission on that exact ID.
+	if payload.BucketID == uuid.Nil {
+		return requirements, nil
 	}
 	return append(requirements, accesscontrol.Requirement{
 		Permission: bucketPermission,
