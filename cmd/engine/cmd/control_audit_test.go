@@ -179,6 +179,30 @@ func TestApplyConnectBrandingAuditEvidenceUsesOnlyFixedBooleansAndCount(t *testi
 	}
 }
 
+// TestWorkspaceRegistryFailureAudit verifies a failed apply can be diagnosed without persisting Registry response text.
+func TestWorkspaceRegistryFailureAudit(t *testing.T) {
+	for _, tc := range []struct{ reason, want string }{
+		{"registry_timeout", "registry_timeout"},
+		{"registry_http_403", "registry_http_403"},
+		{"unexpected upstream body", "registry_error"},
+	} {
+		ctx := accesscontrol.ContextWithMutationAuditEvidence(context.Background())
+		accesscontrol.MarkWorkspaceRegistryFailure(ctx, tc.reason)
+		event := accesscontrol.AuditEvent{Outcome: accesscontrol.AuditFailed}
+		applyMutationAuditEvidence(ctx, &event)
+		// The bounded reason should distinguish a timeout from an actual rejection.
+		if event.ReasonCode != tc.want || event.Outcome != accesscontrol.AuditFailed {
+			t.Fatalf("unexpected Registry failure audit: %#v", event)
+		}
+		accesscontrol.MarkMutationAuditRolledBack(ctx)
+		applyMutationAuditEvidence(ctx, &event)
+		// A proven transaction rollback takes priority over a dependency failure.
+		if event.Outcome != accesscontrol.AuditRolledBack || event.ReasonCode != "transaction_rolled_back" {
+			t.Fatalf("lost rollback evidence: %#v", event)
+		}
+	}
+}
+
 func TestControlAuditRecordsRolledBackMutationOutcome(t *testing.T) {
 	workspaceID := uuid.New()
 	actor := actorWithGrants(t, workspaceID, accesscontrol.Grant{

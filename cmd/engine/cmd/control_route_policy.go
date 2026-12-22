@@ -675,6 +675,10 @@ func applyMutationAuditEvidence(ctx context.Context, event *accesscontrol.AuditE
 	}
 	applyConnectBrandingAuditEvidence(event, evidence.ConnectBrandingChanges)
 	applySecretExportAuditEvidence(event, evidence)
+	// Preserve cancellation, rollback, and audit infrastructure reasons ahead of a Registry diagnosis.
+	if event.Outcome == accesscontrol.AuditFailed && event.ReasonCode == "" && evidence.WorkspaceRegistryFailure != "" {
+		event.ReasonCode = evidence.WorkspaceRegistryFailure
+	}
 	if event.Outcome == accesscontrol.AuditFailed && evidence.Cancelled {
 		event.Outcome = accesscontrol.AuditCancelled
 		event.ReasonCode = "request_cancelled"

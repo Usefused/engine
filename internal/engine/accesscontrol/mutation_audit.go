@@ -13,6 +13,7 @@ type mutationAuditEvidence struct {
 	unchanged                   atomic.Bool
 	rolledBack                  atomic.Bool
 	cancelled                   atomic.Bool
+	workspaceRegistryFailure    atomic.Value
 	connectBrandingDisplayName  atomic.Bool
 	connectBrandingLogoURL      atomic.Bool
 	connectBrandingPrimaryColor atomic.Bool
@@ -23,12 +24,13 @@ type mutationAuditEvidence struct {
 }
 
 type MutationAuditEvidence struct {
-	SecretExportRecorded   bool
-	SecretExportable       bool
-	Unchanged              bool
-	RolledBack             bool
-	Cancelled              bool
-	ConnectBrandingChanges ConnectBrandingAuditChanges
+	SecretExportRecorded     bool
+	SecretExportable         bool
+	Unchanged                bool
+	RolledBack               bool
+	Cancelled                bool
+	WorkspaceRegistryFailure string
+	ConnectBrandingChanges   ConnectBrandingAuditChanges
 }
 
 // ConnectBrandingAuditChanges is the fixed, value-free branding mutation
@@ -43,7 +45,7 @@ type ConnectBrandingAuditChanges struct {
 	Count        int
 }
 
-// ContextWithMutationAuditEvidence gives a control mutation bounded boolean
+// ContextWithMutationAuditEvidence gives a control mutation bounded
 // result markers. The fixed shape prevents handlers from smuggling request or
 // response material into durable audit metadata.
 func ContextWithMutationAuditEvidence(ctx context.Context) context.Context {
@@ -91,6 +93,26 @@ func MarkMutationAuditCancelled(ctx context.Context) {
 	}
 }
 
+// MarkWorkspaceRegistryFailure allows only stable Registry failure classes into the durable audit event.
+func MarkWorkspaceRegistryFailure(ctx context.Context, reason string) {
+	evidence, ok := mutationAuditEvidenceFromContext(ctx)
+	// Only the control middleware can install the destination for audit facts.
+	if !ok {
+		return
+	}
+	// Never persist an upstream error message or an unrecognized response field.
+	switch reason {
+	case "registry_timeout", "registry_canceled", "registry_transport_error", "registry_graphql_error",
+		"registry_not_found_or_not_owned", "local_registry_unauthorized", "service_unavailable",
+		"visibility_rejected", "needs_reconciliation", "registry_http_401", "registry_http_403",
+		"registry_http_429", "registry_http_500", "registry_http_502", "registry_http_503", "registry_http_504":
+		evidence.workspaceRegistryFailure.Store(reason)
+	default:
+		// Unclassified failures still identify the failing dependency without exposing raw data.
+		evidence.workspaceRegistryFailure.Store("registry_error")
+	}
+}
+
 // MutationAuditEvidenceFromContext returns an immutable bounded snapshot for
 // final control-audit projection after the handler completes.
 func MutationAuditEvidenceFromContext(ctx context.Context) (MutationAuditEvidence, bool) {
@@ -99,8 +121,11 @@ func MutationAuditEvidenceFromContext(ctx context.Context) (MutationAuditEvidenc
 		// Callers without the middleware-owned container cannot invent evidence.
 		return MutationAuditEvidence{}, false
 	}
+	// Most mutations never touch Registry. An unset marker must leave their existing reason intact.
+	reason, _ := evidence.workspaceRegistryFailure.Load().(string)
 	return MutationAuditEvidence{
-		SecretExportRecorded: evidence.secretExportRecorded.Load(), SecretExportable: evidence.secretExportable.Load(),
+		WorkspaceRegistryFailure: reason,
+		SecretExportRecorded:     evidence.secretExportRecorded.Load(), SecretExportable: evidence.secretExportable.Load(),
 		Unchanged: evidence.unchanged.Load(), RolledBack: evidence.rolledBack.Load(), Cancelled: evidence.cancelled.Load(),
 		ConnectBrandingChanges: ConnectBrandingAuditChanges{
 			Present:     evidence.connectBrandingRecorded.Load(),

@@ -657,20 +657,25 @@ func (c *HTTPRegistryClient) FetchServiceVisibility(ctx context.Context, service
 // doAPIKeyGraphQL executes a Registry GraphQL operation authenticated via
 // X-API-Key and decodes its typed data payload with consistent error prefixes.
 func doAPIKeyGraphQL[T any](ctx context.Context, c *HTTPRegistryClient, opName string, reqBody graphqlQuery, apiKey string, requireStatusOK bool) (T, error) {
+	return sendAPIKeyGraphQL[T](ctx, c.endpoint, opName, reqBody, apiKey, requireStatusOK, c.do)
+}
+
+// sendAPIKeyGraphQL shares request encoding and error handling across the licensed transports with different time budgets.
+func sendAPIKeyGraphQL[T any](ctx context.Context, endpoint, opName string, reqBody graphqlQuery, apiKey string, requireStatusOK bool, send func(*http.Request) (*http.Response, error)) (T, error) {
 	var zero T
 	body, err := json.Marshal(reqBody)
 	// Query serialization must succeed before sending any request to Registry.
 	if err != nil {
 		return zero, fmt.Errorf("%s: marshal query: %w", opName, err)
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	// Reject invalid endpoint or context errors before invoking the HTTP client.
 	if err != nil {
 		return zero, fmt.Errorf("%s: create request: %w", opName, err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("X-API-Key", apiKey)
-	response, err := c.do(request)
+	response, err := send(request)
 	// Propagate transport errors tagged with the Registry operation name.
 	if err != nil {
 		return zero, fmt.Errorf("%s: request failed: %w", opName, err)
@@ -679,8 +684,18 @@ func doAPIKeyGraphQL[T any](ctx context.Context, c *HTTPRegistryClient, opName s
 	return decodeAPIKeyGraphQLResponse[T](response, opName, requireStatusOK)
 }
 
-// decodeAPIKeyGraphQLResponse validates the HTTP status and GraphQL envelope
-// for an X-API-Key Registry call and returns its typed data payload.
+// RegistryResponseError separates a safe response classification from private Registry diagnostics.
+type RegistryResponseError struct {
+	Status         int
+	NotOwned       bool
+	graphQLMessage string
+	diagnostic     string
+}
+
+// Error preserves existing server-side diagnostics for callers that log the failure.
+func (e *RegistryResponseError) Error() string { return e.diagnostic }
+
+// decodeAPIKeyGraphQLResponse distinguishes HTTP failures from GraphQL errors without requiring callers to parse error text.
 func decodeAPIKeyGraphQLResponse[T any](response *http.Response, opName string, requireStatusOK bool) (T, error) {
 	var zero T
 	// Reads require 200 OK while mutations accept any 2xx/3xx non-error status.
@@ -691,7 +706,7 @@ func decodeAPIKeyGraphQLResponse[T any](response *http.Response, opName string, 
 	// Preserve Registry's HTTP error body for caller diagnostics before JSON decoding.
 	if statusFailed {
 		body, _ := io.ReadAll(response.Body)
-		return zero, fmt.Errorf("%s: registry returned %d: %s", opName, response.StatusCode, string(body))
+		return zero, &RegistryResponseError{Status: response.StatusCode, diagnostic: fmt.Sprintf("%s: registry returned %d: %s", opName, response.StatusCode, string(body))}
 	}
 	var decoded struct {
 		Data   T `json:"data"`
@@ -705,20 +720,34 @@ func decodeAPIKeyGraphQLResponse[T any](response *http.Response, opName string, 
 	}
 	// GraphQL errors indicate the operation did not cleanly succeed even on HTTP 200.
 	if len(decoded.Errors) > 0 {
-		return zero, fmt.Errorf("%s: graphql error: %s", opName, decoded.Errors[0].Message)
+		message := decoded.Errors[0].Message
+		failure := &RegistryResponseError{diagnostic: fmt.Sprintf("%s: graphql error: %s", opName, message)}
+		// Several errors cannot prove a single rejected mutation.
+		if len(decoded.Errors) == 1 {
+			failure.graphQLMessage = message
+		}
+		return zero, failure
 	}
 	return decoded.Data, nil
 }
 
-// updateVisibilityGraphQL executes a boolean Registry visibility mutation and
-// fails if Registry reports that the target was not updated.
+// updateVisibilityGraphQL gives a single visibility mutation more time to return a definitive outcome without retrying it.
 func (c *HTTPRegistryClient) updateVisibilityGraphQL(ctx context.Context, opName, query string, variables map[string]interface{}, fieldName, notUpdatedMsg, apiKey string) error {
-	data, err := doAPIKeyGraphQL[map[string]bool](ctx, c, opName, graphqlQuery{
+	// Keep earlier caller deadlines while bounding even a background request independently of the shared read timeout.
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	data, err := sendAPIKeyGraphQL[map[string]bool](ctx, c.endpoint, opName, graphqlQuery{
 		Query:     query,
 		Variables: variables,
-	}, apiKey, false)
-	// Propagate HTTP or GraphQL errors before inspecting the boolean mutation flag.
+	}, apiKey, false, c.doWithCallerDeadline)
+	// Match the Registry's exact zero-row errors only for the requested target.
 	if err != nil {
+		var response *RegistryResponseError
+		// Do not infer a rejected write from a timeout, arbitrary GraphQL prose, or another version's diagnostic.
+		if errors.As(err, &response) {
+			response.NotOwned = fieldName == "updateServicePublic" && response.graphQLMessage == "service not found or not owned by caller" ||
+				fieldName == "updateServiceVersionPublic" && response.graphQLMessage == fmt.Sprintf("version %q not found or not owned by caller", variables["version"])
+		}
 		return err
 	}
 	// Registry returns false when the visibility change could not be applied.
@@ -1037,8 +1066,7 @@ func (c *HTTPRegistryClient) doWithCallerDeadline(request *http.Request) (*http.
 		return c.do(request)
 	}
 	client := *c.httpClient
-	// Import replay already has an earlier finite context deadline; removing the
-	// generic ten-second client cap prevents it from winning unexpectedly.
+	// The workflow already has a finite context deadline. A second shorter timeout could obscure a successful write.
 	client.Timeout = 0
 	return c.doWithClient(request, &client)
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 
+	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/engine/workspaceplan"
 	"github.com/google/uuid"
@@ -19,12 +20,20 @@ import (
 // workspacePartialApplyError carries confirmed per-service outcomes through the existing apply endpoint.
 type workspacePartialApplyError struct {
 	Results []store.WorkspaceApplyProgress
+	Failure workspaceConfigHTTPError
 }
 
 // Error keeps partial apply failures safe for legacy clients and logs.
 func (e *workspacePartialApplyError) Error() string {
+	// A failed Registry action needs different guidance from a proven local rollback.
+	if e.Failure.phase != "" {
+		return e.Failure.message
+	}
 	return "workspace partially applied; retry the same plan to resume eligible unfinished services"
 }
+
+// Unwrap keeps the original cause available for cancellation and transport checks without rendering it.
+func (e *workspacePartialApplyError) Unwrap() error { return e.Failure.cause }
 
 // executeWorkspacePartialApply uses the reviewed plan as the recovery identity and keeps independent service commits separate.
 func executeWorkspacePartialApply(ctx context.Context, configStore store.ConfigRepository, s store.Store, verifier ServiceVerifier, call workspaceApplyCall, progress store.WorkspaceApplyProgressStore) ([]appliedWorkspaceWebhook, error) {
@@ -85,11 +94,45 @@ func executeWorkspacePartialApply(ctx context.Context, configStore store.ConfigR
 			states[key] = store.WorkspaceApplyProgress{Key: key, Status: "pending"}
 		}
 	}
-	// An external dispatch without its completion receipt is never automatically replayed.
-	if states["registry"].Status == "running" {
-		return nil, workspacePartialResults(states)
+	// Keep the ordered list because older plans can reuse an action ID for different effects on one target.
+	actions, err := workspacePlanActionsByType(plan.Actions, workspaceplan.ActionDeprecateService, workspaceplan.ActionDeprecateVersion,
+		workspaceplan.ActionPublishServiceExecutionPolicy, workspaceplan.ActionPublishServiceVersionExecutionPolicy, workspaceplan.ActionPublishConnectionProfile,
+		workspaceplan.ActionSetServicePublic, workspaceplan.ActionSetServicePrivate, workspaceplan.ActionSetServiceVersionPublic, workspaceplan.ActionSetServiceVersionPrivate)
+	// No receipt can be interpreted without the reviewed action scope.
+	if err != nil {
+		return nil, err
 	}
 	base := store.WorkspaceApplyStep{PlanID: plan.ID, Revision: call.planRevision, LeaseID: lease.ID}
+	// A rejected group can include earlier successful changes. Only a fresh reviewed diff can retry the remainder.
+	if states["registry"].Status == "failed" {
+		return nil, workspaceRegistryPartialResults(states, workspaceConfigHTTPError{
+			phase: "registry", message: "correct the Registry rejection and create a new workspace plan",
+			details: map[string]any{"reason": "visibility_rejected"},
+		})
+	}
+	// A prior dispatch authorizes only a readback. No local or external work may replay on this path.
+	if states["registry"].Status == "running" {
+		step := base
+		step.Key = "registry"
+		// Missing shared group receipts must not allow a late secret or removal write after external dispatch.
+		if (len(desired.BucketSecrets) > 0 && states["buckets"].Status != "succeeded") ||
+			((len(preparedRemovals.wholeServices) > 0 || len(preparedRemovals.exactVersions) > 0) && states["removals"].Status != "succeeded") {
+			return nil, workspacePartialResults(states)
+		}
+		// Absent local receipts would contradict the prerequisites for external dispatch.
+		for key, state := range states {
+			// Do not turn inconsistent local progress into a successful Registry receipt.
+			if key != step.Key && state.Status != "succeeded" {
+				return nil, workspacePartialResults(states)
+			}
+		}
+		// Keep the dispatch marker unless the current Registry state proves every write.
+		if err := reconcileWorkspaceVisibility(applyCtx, progress, step, verifier, call, actions); err != nil {
+			return nil, workspaceRegistryPartialResults(states, err)
+		}
+		// A reconciled step goes directly to fenced finalization without entering any mutation loop.
+		return nil, persistWorkspaceConfigApply(applyCtx, configStore, call, plan, desired, previous, lease.ID)
+	}
 	// Generic secrets are shared prerequisites and commit once before service groups.
 	if len(desired.BucketSecrets) > 0 && states["buckets"].Status != "succeeded" {
 		secrets, prepErr := prepareWorkspaceBucketSecrets(applyCtx, s, desired, call.bucketSecretMats, call.masterKey)
@@ -112,11 +155,6 @@ func executeWorkspacePartialApply(ctx context.Context, configStore store.ConfigR
 			return nil, err
 		}
 		states[step.Key] = store.WorkspaceApplyProgress{Key: step.Key, Status: "succeeded"}
-	}
-	actions, err := parseWorkspacePlanActions(plan.Actions)
-	// A failed decode or lookup cannot supply safe input to any local removal or later Registry step.
-	if err != nil {
-		return nil, err
 	}
 	// Explicit removals commit before additions so a reviewed replacement can remain within the service limit.
 	removalIDs := map[uuid.UUID]bool{}
@@ -187,7 +225,7 @@ func executeWorkspacePartialApply(ctx context.Context, configStore store.ConfigR
 		}
 	}
 	// Local-only plans need no external dispatch, and confirmed publication must never repeat.
-	if workspaceHasRegistryActions(actions) && states["registry"].Status != "succeeded" {
+	if len(actions) > 0 && states["registry"].Status != "succeeded" {
 		step := base
 		step.Key = "registry"
 		// Persist uncertainty before the first external write so a crash cannot make replay look safe.
@@ -197,11 +235,18 @@ func executeWorkspacePartialApply(ctx context.Context, configStore store.ConfigR
 		states[step.Key] = store.WorkspaceApplyProgress{Key: step.Key, Status: "running", ErrorCode: "needs_reconciliation"}
 		// Registry writes are intentionally outside local transactions and are never automatically replayed.
 		if err := applyWorkspaceExternalSteps(applyCtx, s, verifier, call, plan, current, desired); err != nil {
-			return nil, workspacePartialResults(states)
+			// Only a definite rejection of a visibility-only group is safe to supersede with a fresh diff.
+			if workspaceVisibilityOnly(actions) && workspaceVisibilityRejected(err) {
+				// A failed receipt write must leave the original uncertain marker visible.
+				if recordErr := progress.RecordWorkspaceApplyStep(applyCtx, step, "failed", "visibility_rejected"); recordErr == nil {
+					states[step.Key] = store.WorkspaceApplyProgress{Key: step.Key, Status: "failed", ErrorCode: "visibility_rejected"}
+				}
+			}
+			return nil, workspaceRegistryPartialResults(states, err)
 		}
 		// An unrecorded external success remains uncertain and blocks automatic replay.
 		if err := progress.RecordWorkspaceApplyStep(applyCtx, step, "succeeded", ""); err != nil {
-			return nil, workspacePartialResults(states)
+			return nil, workspaceRegistryPartialResults(states, workspaceRegistryFailure(applyCtx, plan.ID, "registry_receipt", err))
 		}
 		states[step.Key] = store.WorkspaceApplyProgress{Key: step.Key, Status: "succeeded"}
 	}
@@ -213,7 +258,7 @@ func executeWorkspacePartialApply(ctx context.Context, configStore store.ConfigR
 }
 
 // workspacePartialResults keeps output deterministic and distinguishes uncertainty from a proven rollback.
-func workspacePartialResults(states map[string]store.WorkspaceApplyProgress) error {
+func workspacePartialResults(states map[string]store.WorkspaceApplyProgress) *workspacePartialApplyError {
 	result := &workspacePartialApplyError{}
 	for _, item := range states {
 		result.Results = append(result.Results, item)
@@ -402,19 +447,17 @@ func workspacePartialState(plan *store.ConfigPlan, current *store.ConfigState, s
 	return &store.UpsertConfigStateParams{ConfigKey: plan.ConfigKey, ConfigType: store.ConfigTypeWorkspace, SourceHash: fmt.Sprintf("sha256:%x", digest), DesiredState: encoded, ManagedResources: managedJSON, UpdatedBy: actor}, nil
 }
 
-// workspaceHasRegistryActions avoids an ambiguous external marker for local-only plans.
-func workspaceHasRegistryActions(actions map[string]workspacePlanAction) bool {
-	for _, action := range actions {
-		// These existing action types are the only external mutation stages in workspace apply.
-		switch action.Type {
-		case workspaceplan.ActionDeprecateService, workspaceplan.ActionDeprecateVersion, workspaceplan.ActionPublishServiceExecutionPolicy, workspaceplan.ActionPublishServiceVersionExecutionPolicy, workspaceplan.ActionPublishConnectionProfile, workspaceplan.ActionSetServicePublic, workspaceplan.ActionSetServicePrivate, workspaceplan.ActionSetServiceVersionPublic, workspaceplan.ActionSetServiceVersionPrivate:
-			return true
-		}
+// workspaceRegistryPartialResults retains bounded failure metadata alongside durable per-step outcomes.
+func workspaceRegistryPartialResults(states map[string]store.WorkspaceApplyProgress, err error) error {
+	result := workspacePartialResults(states)
+	// Only Engine-authored fields can cross the HTTP boundary.
+	if !errors.As(err, &result.Failure) {
+		result.Failure = workspaceConfigHTTPError{phase: "registry", message: "workspace Registry action failed", cause: err}
 	}
-	return false
+	return result
 }
 
-// applyWorkspaceExternalSteps retains the existing Registry ordering without repeating already committed local policy writes.
+// applyWorkspaceExternalSteps runs Registry stages without repeating already committed local policy writes.
 func applyWorkspaceExternalSteps(ctx context.Context, s store.Store, verifier ServiceVerifier, call workspaceApplyCall, plan *store.ConfigPlan, current *store.ConfigState, desired workspaceDesiredState) error {
 	// Stop after the first uncertain external stage without replaying earlier mutations.
 	if err := applyWorkspaceRegistryActions(ctx, verifier, call, plan, current); err != nil {
@@ -422,18 +465,33 @@ func applyWorkspaceExternalSteps(ctx context.Context, s store.Store, verifier Se
 	}
 	// Publication failures retain the pre-dispatch uncertainty marker for reconciliation.
 	if err := applyWorkspaceExecutionPolicyPublishActions(ctx, verifier, call, plan, desired); err != nil {
-		return err
+		return workspaceRegistryFailure(ctx, plan.ID, "publish_service_execution_policy", err)
 	}
 	// Version publication must be confirmed before later external stages run.
 	if err := applyWorkspaceVersionExecutionPolicyPublishActions(ctx, verifier, call, plan, desired); err != nil {
-		return err
+		return workspaceRegistryFailure(ctx, plan.ID, "publish_service_version_execution_policy", err)
 	}
-	return applyWorkspaceConnectionProfilePublishActions(ctx, verifier, s, call, plan, desired)
+	// A profile failure is distinct from an execution policy failure in the same group.
+	if err := applyWorkspaceConnectionProfilePublishActions(ctx, verifier, s, call, plan, desired); err != nil {
+		return workspaceRegistryFailure(ctx, plan.ID, "publish_connection_profile", err)
+	}
+	return nil
 }
 
 // writeWorkspacePartialApply returns a non-success HTTP status so older clients cannot report partial commits as complete.
-func writeWorkspacePartialApply(w http.ResponseWriter, planID uuid.UUID, result *workspacePartialApplyError) {
+func writeWorkspacePartialApply(ctx context.Context, w http.ResponseWriter, planID uuid.UUID, result *workspacePartialApplyError) {
+	// Local rollbacks have no Registry diagnosis. Keep raw errors and request material out of audit events.
+	if reason, ok := result.Failure.details["reason"].(string); ok {
+		accesscontrol.MarkWorkspaceRegistryFailure(ctx, reason)
+		recordControlMutationFailure(workspaceConfigHTTPError{code: reason, phase: result.Failure.phase, commitState: "unknown"}, []context.Context{ctx})
+	}
+	requestID, traceID := workspaceConfigErrorRequestID([]context.Context{ctx}), workspaceConfigErrorTraceID([]context.Context{ctx})
+	setWorkspaceConfigErrorHeaders(w, requestID, traceID)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusConflict)
-	_ = json.NewEncoder(w).Encode(map[string]any{"status": "partially_applied", "plan_id": planID.String(), "services": result.Results, "error": map[string]any{"code": "workspace_partially_applied", "message": result.Error(), "commit_state": "unknown"}})
+	body := workspaceConfigErrorBody{
+		Code: "workspace_partially_applied", Message: result.Error(), Category: "dependency", CommitState: "unknown",
+		Phase: result.Failure.phase, Details: result.Failure.details, RequestID: requestID, TraceID: traceID,
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"status": "partially_applied", "plan_id": planID.String(), "services": result.Results, "error": body})
 }

@@ -762,7 +762,7 @@ func WorkspaceConfigApplyHandler(configStore store.ConfigRepository, s store.Sto
 		// Partial outcomes contain confirmed local commits and must be inspectable by every client.
 		if errors.As(err, &partial) {
 			span.SetAttributes(attribute.String("outcome", "partially_applied"))
-			writeWorkspacePartialApply(w, planID, partial)
+			writeWorkspacePartialApply(ctx, w, planID, partial)
 			return
 		}
 		// Other failures retain the existing structured recovery metadata and private error causes.
@@ -942,20 +942,32 @@ func (guard *workspaceApplyLeaseGuard) release() {
 	}
 }
 
-// applyWorkspaceRegistryActions applies only explicit Registry policy and lifecycle directives, never membership-derived archival.
+// applyWorkspaceRegistryActions stages private versions before publication and hides services before widening version access.
 func applyWorkspaceRegistryActions(ctx context.Context, verifier ServiceVerifier, call workspaceApplyCall, plan *store.ConfigPlan, currentState *store.ConfigState) error {
-	// Workspace membership changes never imply Registry archival; archival belongs to a separate explicit lifecycle operation.
+	// Lifecycle failures must stop any dependent visibility changes.
 	if err := applyDeprecationActions(ctx, verifier, call, plan, currentState); err != nil {
-		slog.ErrorContext(ctx, "WorkspaceConfigApplyHandler: deprecation apply failed", slog.Any("error", err))
-		return workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to apply deprecation actions"}
+		return workspaceRegistryFailure(ctx, plan.ID, "deprecation", err)
 	}
-	if err := applyWorkspaceVisibilityActions(ctx, verifier, call, plan); err != nil {
-		slog.ErrorContext(ctx, "WorkspaceConfigApplyHandler: visibility apply failed", slog.Any("error", err))
-		return workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to apply workspace service visibility"}
+	actions, err := workspacePlanActionsByType(plan.Actions, workspaceplan.ActionSetServicePublic, workspaceplan.ActionSetServicePrivate,
+		workspaceplan.ActionSetServiceVersionPublic, workspaceplan.ActionSetServiceVersionPrivate)
+	// Corrupt plans cannot establish a safe publication order.
+	if err != nil {
+		return workspaceRegistryFailure(ctx, plan.ID, "visibility", err)
 	}
-	if err := applyWorkspaceVersionVisibilityActions(ctx, verifier, call, plan); err != nil {
-		slog.ErrorContext(ctx, "WorkspaceConfigApplyHandler: version visibility apply failed", slog.Any("error", err))
-		return workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to apply workspace service version visibility"}
+	// Narrow access first. A failed version change must leave the service behind its original publication gate.
+	for _, stage := range []struct {
+		scope  workspaceVisibilityScopeSpec
+		public bool
+	}{
+		{serviceVisibilityScopeSpec, false},
+		{versionVisibilityScopeSpec, false},
+		{versionVisibilityScopeSpec, true},
+		{serviceVisibilityScopeSpec, true},
+	} {
+		// Keep the failing scope and target available for safe partial-apply diagnostics.
+		if err := applyWorkspaceVisibilityScopeActions(ctx, verifier, call, actions, stage.scope, stage.public); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -4074,20 +4086,7 @@ func signaturePolicyVersion(policy *signaturepolicy.Config) int {
 	return policy.Version
 }
 
-// applyDeprecationActions pushes deprecation directives from the plan to the
-// Registry. Two action types are handled:
-//
-//   - "deprecate_version": marks a specific version deprecated.
-//   - "deprecate_service": an explicit sparse directive deprecates the service.
-//     We surface this at the version level in the Registry by deprecating every
-//     version listed in previousManaged. Service lifecycle is never inferred
-//     from omission or workspace membership removal.
-//
-// currentState carries the previously-applied desired_state. We diff the
-// incoming deprecations block against it so that re-running apply after a
-// partial failure doesn't re-send deprecation calls that already landed — the
-// Registry endpoint is idempotent too, but skipping avoids noisy OTEL spans
-// and unnecessary latency on large workspaces.
+// applyDeprecationActions sends explicit version directives only once per previously applied target.
 func applyDeprecationActions(
 	ctx context.Context,
 	deprecator any,
@@ -4095,52 +4094,39 @@ func applyDeprecationActions(
 	plan *store.ConfigPlan,
 	currentState *store.ConfigState,
 ) error {
-	var actions []workspacePlanAction
-	if len(plan.Actions) == 0 {
-		return nil
-	}
-	if err := json.Unmarshal(plan.Actions, &actions); err != nil {
+	actions, err := workspacePlanActionsByType(plan.Actions, workspaceplan.ActionDeprecateVersion)
+	// A visibility-only apply must not depend on deprecation support.
+	if err != nil || len(actions) == 0 {
 		return err
 	}
-
 	versionDeprecator, ok := deprecator.(ServiceVersionDeprecator)
+	// Require the capability only for an actual version deprecation.
 	if !ok {
 		return errors.New("service version deprecation is unavailable")
 	}
 
-	// Build a set of (serviceID, version) pairs that were already deprecated in
-	// the last-applied state so we can skip them. Parsing errors are ignored:
-	// a bad last state means nothing was previously applied and we proceed.
 	alreadyDeprecated := previouslyAppliedDeprecations(currentState)
-
 	for _, action := range actions {
 		serviceID, err := uuid.Parse(action.ServiceID)
-		if err != nil {
+		// Invalid identities cannot authorize a version change.
+		if err != nil || action.Version == "" {
 			continue
 		}
-		switch action.Type {
-		case workspaceplan.ActionDeprecateVersion:
-			if action.Version == "" {
-				continue
-			}
-			key := serviceID.String() + "|" + action.Version
-			if alreadyDeprecated[key] {
-				// This exact (service, version) deprecation was already applied and
-				// persisted to fused_config_states.desired_state — skip the Registry
-				// call to avoid redundant mutations on replay.
-				continue
-			}
-			if err := versionDeprecator.DeprecateServiceVersion(ctx, serviceID, action.Version, call.apiKey); err != nil {
-				return fmt.Errorf("applyDeprecationActions: deprecate version %s@%s: %w", serviceID, action.Version, err)
-			}
-			_, span := otel.Tracer("engine").Start(ctx, "engine.workspace_config.version_deprecated")
-			span.SetAttributes(
-				attribute.String("service_id", serviceID.String()),
-				attribute.String("version", action.Version),
-				attribute.String("outcome", "deprecated"),
-			)
-			span.End()
+		// Reuse prior confirmation for the same immutable service and provider version.
+		if alreadyDeprecated[serviceID.String()+"|"+action.Version] {
+			continue
 		}
+		// Stop before publication when a lifecycle prerequisite failed.
+		if err := versionDeprecator.DeprecateServiceVersion(ctx, serviceID, action.Version, call.apiKey); err != nil {
+			return fmt.Errorf("applyDeprecationActions: deprecate version %s@%s: %w", serviceID, action.Version, err)
+		}
+		_, span := otel.Tracer("engine").Start(ctx, "engine.workspace_config.version_deprecated")
+		span.SetAttributes(
+			attribute.String("service_id", serviceID.String()),
+			attribute.String("version", action.Version),
+			attribute.String("outcome", "deprecated"),
+		)
+		span.End()
 	}
 	return nil
 }
@@ -4204,57 +4190,42 @@ var (
 	}
 )
 
-// applyWorkspaceVisibilityScopeActions applies all approved visibility actions
-// matching spec against Registry using the shared ServiceVisibilityUpdater contract.
-func applyWorkspaceVisibilityScopeActions(
-	ctx context.Context,
-	updater any,
-	call workspaceApplyCall,
-	plan *store.ConfigPlan,
-	spec workspaceVisibilityScopeSpec,
-) error {
-	actions, err := workspaceVisibilityScopeActions(plan.Actions, spec.publicActionType, spec.privateActionType)
-	// Stop immediately if the persisted plan action list cannot be decoded.
-	if err != nil {
-		return err
+// workspaceVisibilityTarget preserves the approved boolean override on historical plans.
+func workspaceVisibilityTarget(action workspacePlanAction) bool {
+	// Explicit intent takes precedence over the action label for both dispatch and readback.
+	if action.Public != nil {
+		return *action.Public
 	}
-	// Avoid requiring a Registry updater when the plan contains no matching visibility changes.
-	if len(actions) == 0 {
-		return nil
-	}
-	visibilityUpdater, ok := updater.(ServiceVisibilityUpdater)
-	// Refuse to apply visibility mutations when the configured Registry client lacks support.
-	if !ok {
-		return errors.New(spec.unavailableErr)
-	}
+	return action.Type == workspaceplan.ActionSetServicePublic || action.Type == workspaceplan.ActionSetServiceVersionPublic
+}
+
+// applyWorkspaceVisibilityScopeActions applies one ordered stage and identifies the exact mutation on failure.
+func applyWorkspaceVisibilityScopeActions(ctx context.Context, verifier ServiceVerifier, call workspaceApplyCall, actions []workspacePlanAction, spec workspaceVisibilityScopeSpec, public bool) error {
 	for _, action := range actions {
-		// Halt on the first Registry rejection so callers observe the failing mutation.
-		if err := applyWorkspaceVisibilityScopeAction(ctx, visibilityUpdater, call, action, spec); err != nil {
-			return err
+		// Each action belongs to exactly one scope and one narrowing or widening pass.
+		if (action.Type != spec.publicActionType && action.Type != spec.privateActionType) || workspaceVisibilityTarget(action) != public {
+			continue
+		}
+		updater, ok := verifier.(ServiceVisibilityUpdater)
+		// Only require a writer when this stage actually changes visibility.
+		if !ok {
+			return workspaceRegistryFailure(ctx, call.planID, action.Type.String(), errors.New(spec.unavailableErr))
+		}
+		// Only canonical identifiers may accompany a failure, never upstream bodies or arbitrary version labels.
+		if err := applyWorkspaceVisibilityScopeAction(ctx, updater, call, action, spec); err != nil {
+			failure := workspaceRegistryFailure(ctx, call.planID, action.Type.String(), err)
+			// A malformed target cannot be presented as a verified service.
+			if id, parseErr := uuid.Parse(action.ServiceID); parseErr == nil {
+				failure.details["service_id"] = id.String()
+			}
+			// Service-level changes have no version ID.
+			if id, parseErr := uuid.Parse(action.ServiceVersionID); parseErr == nil {
+				failure.details["service_version_id"] = id.String()
+			}
+			return failure
 		}
 	}
 	return nil
-}
-
-// workspaceVisibilityScopeActions filters raw plan actions to the requested public/private pair.
-func workspaceVisibilityScopeActions(raw json.RawMessage, publicActionType, privateActionType workspaceplan.ActionType) ([]workspacePlanAction, error) {
-	var actions []workspacePlanAction
-	// Empty action blobs represent plans with no visibility work.
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	// Corrupted plan payloads must fail before any partial apply occurs.
-	if err := json.Unmarshal(raw, &actions); err != nil {
-		return nil, err
-	}
-	out := make([]workspacePlanAction, 0, len(actions))
-	for _, action := range actions {
-		// Retain only actions belonging to the requested visibility scope.
-		if action.Type == publicActionType || action.Type == privateActionType {
-			out = append(out, action)
-		}
-	}
-	return out, nil
 }
 
 // applyWorkspaceVisibilityScopeAction parses one visibility action, invokes the
@@ -4271,11 +4242,7 @@ func applyWorkspaceVisibilityScopeAction(
 	if err != nil {
 		return err
 	}
-	isPublic := action.Type == spec.publicActionType
-	// Explicit boolean overrides take precedence over the action-type default.
-	if action.Public != nil {
-		isPublic = *action.Public
-	}
+	isPublic := workspaceVisibilityTarget(action)
 	// Propagate Registry visibility update failures without emitting a success span.
 	if err := spec.applyUpdate(ctx, updater, serviceID, action, isPublic, call.apiKey); err != nil {
 		return err
@@ -4290,28 +4257,6 @@ func applyWorkspaceVisibilityScopeAction(
 	span.SetAttributes(attrs...)
 	span.End()
 	return nil
-}
-
-// applyWorkspaceVisibilityActions applies all service-level visibility changes in the plan.
-func applyWorkspaceVisibilityActions(
-	ctx context.Context,
-	updater any,
-	call workspaceApplyCall,
-	plan *store.ConfigPlan,
-) error {
-	return applyWorkspaceVisibilityScopeActions(ctx, updater, call, plan, serviceVisibilityScopeSpec)
-}
-
-// applyWorkspaceVersionVisibilityActions is applyWorkspaceVisibilityActions'
-// per-version sibling: it applies every set_service_version_public/private
-// action in the approved plan via UpdateServiceVersionPublic.
-func applyWorkspaceVersionVisibilityActions(
-	ctx context.Context,
-	updater any,
-	call workspaceApplyCall,
-	plan *store.ConfigPlan,
-) error {
-	return applyWorkspaceVisibilityScopeActions(ctx, updater, call, plan, versionVisibilityScopeSpec)
 }
 
 // applyWorkspaceVersionExecutionPolicyPublishActions is
