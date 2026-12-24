@@ -60,6 +60,8 @@ func DeleteAuthConnectionHandler(s store.Store) http.HandlerFunc {
 			return
 		}
 		span.SetAttributes(connectBucketAdminAttrs("auth_connection.delete", call, connectionID)...)
+		// Drain managed webhook subscriptions before deleting the connection (auth_connection_id uses ON DELETE SET NULL).
+		drainConnectionWebhookSubscriptionsOnDisconnect(ctx, s, call.bucketID, connectionID, time.Now().UTC())
 		// Known absence is safe to expose; unknown store failures remain opaque.
 		if err := s.DeleteAuthConnection(ctx, call.bucketID, connectionID); err != nil {
 			// A missing grant is caller-remediable and should not suggest a retryable outage.

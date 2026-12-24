@@ -122,6 +122,7 @@ func (rows *webhookBatchRows) Next() bool {
 	return true
 }
 
+// Scan simulates pgx row scanning for the full workspaceWebhookColumns projection.
 func (rows *webhookBatchRows) Scan(dest ...any) error {
 	webhook := rows.rows[rows.current]
 	*dest[0].(*uuid.UUID), *dest[1].(*uuid.UUID), *dest[2].(*uuid.UUID) = webhook.ID, webhook.ServiceID, webhook.ServiceVersionID
@@ -134,6 +135,10 @@ func (rows *webhookBatchRows) Scan(dest ...any) error {
 	*dest[14].(**uuid.UUID) = webhook.SecretBucketID
 	*dest[15].(*string) = webhook.OwningConfigKey
 	*dest[16].(*time.Time), *dest[17].(*time.Time) = webhook.CreatedAt, webhook.UpdatedAt
+	*dest[18].(*json.RawMessage) = webhook.RelayConfig
+	*dest[19].(*[]byte) = nil
+	*dest[20].(*[]byte) = nil
+	*dest[21].(**uuid.UUID) = webhook.ManagedBucketID
 	return nil
 }
 
@@ -277,4 +282,57 @@ func TestWorkspaceWebhookStore(t *testing.T) {
 
 func seedOwnedWorkspaceWebhooks(ctx context.Context, s Store, registrations []WorkspaceWebhook) ([]WorkspaceWebhook, error) {
 	return upsertWorkspaceWebhooks(ctx, s.(*postgresStore).db, registrations)
+}
+
+// TestUpsertWorkspaceWebhooksPreservesSlugInCallbackURL verifies that re-upserting an existing
+// webhook registration keeps the persisted slug inside callback_url even when the origin changes.
+func TestUpsertWorkspaceWebhooksPreservesSlugInCallbackURL(t *testing.T) {
+	dbURL := os.Getenv("DATABASE_URL")
+	// Skip Postgres integration test when DATABASE_URL is not configured.
+	if dbURL == "" {
+		t.Skip("Skipping callback_url slug preservation test: DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool, err := db.InitEnginePostgres(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect to DB: %v", err)
+	}
+	defer pool.Close()
+	serviceID := uuid.New()
+	versionID := uuid.New()
+	defer func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		_, _ = pool.Exec(cleanupCtx, "DELETE FROM fused_workspace_webhooks WHERE service_id = $1", serviceID)
+	}()
+	s := NewPostgresStore(pool)
+	originalSlug := "origslug1234567890123"
+	first, err := seedOwnedWorkspaceWebhooks(ctx, s, []WorkspaceWebhook{{
+		ServiceID: serviceID, ServiceVersionID: versionID, Label: "managed-drive", Slug: originalSlug,
+		CallbackURL:     "https://old.example.com/webhook/" + originalSlug,
+		OwningConfigKey: "webhook:managed-drive",
+	}})
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first upsert: %#v, %v", first, err)
+	}
+	// Re-apply with a fresh throwaway slug and a new origin to ensure callback_url rewrites onto the preserved slug.
+	newSlug := "newslug98765432109876"
+	second, err := seedOwnedWorkspaceWebhooks(ctx, s, []WorkspaceWebhook{{
+		ServiceID: serviceID, ServiceVersionID: versionID, Label: "managed-drive", Slug: newSlug,
+		CallbackURL:     "https://new.example.com/webhook/" + newSlug,
+		OwningConfigKey: "webhook:managed-drive",
+	}})
+	if err != nil || len(second) != 1 {
+		t.Fatalf("second upsert: %#v, %v", second, err)
+	}
+	wantURL := "https://new.example.com/webhook/" + originalSlug
+	// Both the returned row and the stored row must keep originalSlug in callback_url.
+	if second[0].Slug != originalSlug || second[0].CallbackURL != wantURL {
+		t.Fatalf("returned row = (slug=%q, callback_url=%q), want (%q, %q)", second[0].Slug, second[0].CallbackURL, originalSlug, wantURL)
+	}
+	persisted, err := s.GetWorkspaceWebhookBySlug(ctx, originalSlug)
+	if err != nil || persisted.CallbackURL != wantURL {
+		t.Fatalf("persisted row = (%#v, %v), want callback_url=%q", persisted, err, wantURL)
+	}
 }

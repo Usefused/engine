@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
+	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -36,6 +37,9 @@ type WorkspaceWebhook struct {
 	SignatureHeader     string
 	VerificationHeaders []string
 	SignaturePolicy     *signaturepolicy.Config
+	LifecyclePolicy     *webhooklifecycle.Config
+	ManagedConfig       *WebhookManagedConfig
+	ManagedBucketID     *uuid.UUID
 	CallbackURL         string
 	EventExtractionPath string
 	// SecretRef is a canonical "${bucket.<name>.secret.<key>}" reference (see
@@ -88,9 +92,12 @@ type workspaceWebhookBatchRow struct {
 	AuthKeyName         string                  `json:"auth_key_name"`
 	SignatureHeader     string                  `json:"signature_header"`
 	VerificationHeaders []string                `json:"verification_headers"`
-	EventExtractionPath string                  `json:"event_extraction_path"`
-	SignaturePolicy     *signaturepolicy.Config `json:"signature_policy"`
-	CallbackURL         string                  `json:"callback_url"`
+	EventExtractionPath string                   `json:"event_extraction_path"`
+	SignaturePolicy     *signaturepolicy.Config  `json:"signature_policy"`
+	LifecyclePolicy     *webhooklifecycle.Config `json:"lifecycle_policy"`
+	ManagedConfig       *WebhookManagedConfig    `json:"managed_config"`
+	ManagedBucketID     *uuid.UUID               `json:"managed_bucket_id"`
+	CallbackURL         string                   `json:"callback_url"`
 	SecretRef           string                  `json:"secret_ref"`
 	SecretBucketID      *uuid.UUID              `json:"secret_bucket_id"`
 	OwningConfigKey     string                  `json:"owning_config_key"`
@@ -148,7 +155,9 @@ func marshalWorkspaceWebhookBatch(registrations []WorkspaceWebhook) ([]byte, err
 			AuthType: registration.AuthType, AuthLocation: registration.AuthLocation,
 			AuthKeyName: registration.AuthKeyName, SignatureHeader: registration.SignatureHeader,
 			VerificationHeaders: headers, EventExtractionPath: registration.EventExtractionPath,
-			SignaturePolicy: registration.SignaturePolicy, CallbackURL: registration.CallbackURL,
+			SignaturePolicy: registration.SignaturePolicy, LifecyclePolicy: registration.LifecyclePolicy,
+			ManagedConfig: registration.ManagedConfig, ManagedBucketID: registration.ManagedBucketID,
+			CallbackURL: registration.CallbackURL,
 			SecretRef: registration.SecretRef, SecretBucketID: registration.SecretBucketID,
 			OwningConfigKey: registration.OwningConfigKey,
 		}
@@ -247,10 +256,10 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-// scanWorkspaceWebhookRows retains transport policy alongside the canonical ingress registration.
+// scanWorkspaceWebhookRows retains transport and managed lifecycle policy alongside the canonical ingress registration.
 func scanWorkspaceWebhookRows(row rowScanner) (WorkspaceWebhook, error) {
 	var w WorkspaceWebhook
-	var signaturePolicy []byte
+	var signaturePolicy, lifecyclePolicy, managedConfig []byte
 	err := row.Scan(
 		&w.ID, &w.ServiceID, &w.ServiceVersionID, &w.Label, &w.Slug,
 		&w.AuthType, &w.AuthLocation, &w.AuthKeyName,
@@ -258,31 +267,54 @@ func scanWorkspaceWebhookRows(row rowScanner) (WorkspaceWebhook, error) {
 		&signaturePolicy, &w.CallbackURL,
 		&w.SecretRef, &w.SecretBucketID, &w.OwningConfigKey,
 		&w.CreatedAt, &w.UpdatedAt, &w.RelayConfig,
+		&lifecyclePolicy, &managedConfig, &w.ManagedBucketID,
 	)
-	return w, scanSignaturePolicy(signaturePolicy, err, &w)
+	return w, decodeWorkspaceWebhookPolicies(signaturePolicy, lifecyclePolicy, managedConfig, err, &w)
 }
 
 // scanWorkspaceWebhookWithAccount scans the one extra trailing column
 // selectWorkspaceWebhookBySlugSQL adds on top of workspaceWebhookColumns.
 func scanWorkspaceWebhookWithAccount(row rowScanner) (WorkspaceWebhook, error) {
 	var w WorkspaceWebhook
-	var signaturePolicy []byte
+	var signaturePolicy, lifecyclePolicy, managedConfig []byte
 	err := row.Scan(
 		&w.ID, &w.ServiceID, &w.ServiceVersionID, &w.Label, &w.Slug,
 		&w.AuthType, &w.AuthLocation, &w.AuthKeyName,
 		&w.SignatureHeader, &w.VerificationHeaders, &w.EventExtractionPath,
 		&signaturePolicy, &w.CallbackURL,
 		&w.SecretRef, &w.SecretBucketID, &w.OwningConfigKey,
-		&w.CreatedAt, &w.UpdatedAt, &w.RelayConfig, &w.AccountID,
+		&w.CreatedAt, &w.UpdatedAt, &w.RelayConfig,
+		&lifecyclePolicy, &managedConfig, &w.ManagedBucketID,
+		&w.AccountID,
 	)
-	return w, scanSignaturePolicy(signaturePolicy, err, &w)
+	return w, decodeWorkspaceWebhookPolicies(signaturePolicy, lifecyclePolicy, managedConfig, err, &w)
 }
 
-func scanSignaturePolicy(raw []byte, scanErr error, webhook *WorkspaceWebhook) error {
-	if scanErr != nil || len(raw) == 0 || string(raw) == "null" {
+// decodeWorkspaceWebhookPolicies decodes nullable JSONB policy columns onto a scanned registration row.
+func decodeWorkspaceWebhookPolicies(signaturePolicy, lifecyclePolicy, managedConfig []byte, scanErr error, webhook *WorkspaceWebhook) error {
+	// Propagate scan errors immediately before inspecting uninitialized JSON buffers.
+	if scanErr != nil {
 		return scanErr
 	}
-	return json.Unmarshal(raw, &webhook.SignaturePolicy)
+	// Decode structured signature policy only when persisted as a non-null JSON object.
+	if len(signaturePolicy) > 0 && string(signaturePolicy) != "null" {
+		if err := json.Unmarshal(signaturePolicy, &webhook.SignaturePolicy); err != nil {
+			return err
+		}
+	}
+	// Decode managed lifecycle contract only when persisted as a non-null JSON object.
+	if len(lifecyclePolicy) > 0 && string(lifecyclePolicy) != "null" {
+		if err := json.Unmarshal(lifecyclePolicy, &webhook.LifecyclePolicy); err != nil {
+			return err
+		}
+	}
+	// Decode non-secret apply-time managed config only when persisted as a non-null JSON object.
+	if len(managedConfig) > 0 && string(managedConfig) != "null" {
+		if err := json.Unmarshal(managedConfig, &webhook.ManagedConfig); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const workspaceWebhookColumns = `
@@ -292,7 +324,8 @@ const workspaceWebhookColumns = `
 	signature_header, verification_headers, event_extraction_path,
 	signature_policy, callback_url,
 	secret_ref, secret_bucket_id, owning_config_key,
-	created_at, updated_at, relay_config`
+	created_at, updated_at, relay_config,
+	lifecycle_policy, managed_config, managed_bucket_id`
 
 const selectWorkspaceWebhookSQL = `SELECT` + workspaceWebhookColumns + ` FROM fused_workspace_webhooks`
 
@@ -310,6 +343,7 @@ const selectWorkspaceWebhookBySlugSQL = `SELECT
 		w.signature_policy, w.callback_url,
 		w.secret_ref, w.secret_bucket_id, w.owning_config_key,
 		w.created_at, w.updated_at, w.relay_config,
+		w.lifecycle_policy, w.managed_config, w.managed_bucket_id,
 		fused_workspaces.account_id
 	FROM fused_workspace_webhooks w
 	CROSS JOIN fused_workspaces
@@ -329,6 +363,7 @@ var selectWorkspaceWebhookByServiceAndLabelSQL = `WITH resolved_service AS (` +
 		w.signature_policy, w.callback_url,
 		w.secret_ref, w.secret_bucket_id, w.owning_config_key,
 		w.created_at, w.updated_at, w.relay_config,
+		w.lifecycle_policy, w.managed_config, w.managed_bucket_id,
 		fused_workspaces.account_id
 	FROM fused_workspace_webhooks w
 	CROSS JOIN fused_workspaces
@@ -356,7 +391,10 @@ const upsertWorkspaceWebhooksSQL = `
 			entry.value->>'secret_ref' AS secret_ref,
 			(entry.value->>'secret_bucket_id')::uuid AS secret_bucket_id,
 			entry.value->>'owning_config_key' AS owning_config_key,
-            entry.value->'relay_config' AS relay_config
+			entry.value->'relay_config' AS relay_config,
+			NULLIF(entry.value->'lifecycle_policy', 'null'::jsonb) AS lifecycle_policy,
+			NULLIF(entry.value->'managed_config', 'null'::jsonb) AS managed_config,
+			(entry.value->>'managed_bucket_id')::uuid AS managed_bucket_id
 		FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS entry(value, ordinality)
 	), ranked AS (
 		SELECT input.*,
@@ -384,12 +422,14 @@ const upsertWorkspaceWebhooksSQL = `
 			service_id, service_version_id, label, slug,
 			auth_type, auth_location, auth_key_name, signature_header, verification_headers, event_extraction_path,
 			signature_policy, callback_url,
-			secret_ref, secret_bucket_id, owning_config_key, relay_config
+			secret_ref, secret_bucket_id, owning_config_key, relay_config,
+			lifecycle_policy, managed_config, managed_bucket_id
 		)
 		SELECT service_id, service_version_id, label, first_slug,
 			auth_type, auth_location, auth_key_name, signature_header, verification_headers, event_extraction_path,
 			signature_policy, callback_url,
-			secret_ref, secret_bucket_id, owning_config_key, relay_config
+			secret_ref, secret_bucket_id, owning_config_key, relay_config,
+			lifecycle_policy, managed_config, managed_bucket_id
 		FROM candidates
 		WHERE NOT EXISTS (SELECT 1 FROM ownership_conflict)
 		ORDER BY ordinality
@@ -402,10 +442,18 @@ const upsertWorkspaceWebhooksSQL = `
 			verification_headers = EXCLUDED.verification_headers,
 			event_extraction_path = EXCLUDED.event_extraction_path,
 			signature_policy = EXCLUDED.signature_policy,
-			callback_url = EXCLUDED.callback_url,
+			-- Keep the existing slug in callback_url on conflict so provider registrations never point at a throwaway slug.
+			callback_url = CASE
+				WHEN EXCLUDED.callback_url <> '' AND right(EXCLUDED.callback_url, length(EXCLUDED.slug) + 1) = '/' || EXCLUDED.slug
+				THEN left(EXCLUDED.callback_url, length(EXCLUDED.callback_url) - length(EXCLUDED.slug)) || fused_workspace_webhooks.slug
+				ELSE EXCLUDED.callback_url
+			END,
 			secret_ref = EXCLUDED.secret_ref,
 			secret_bucket_id = EXCLUDED.secret_bucket_id,
-            relay_config = EXCLUDED.relay_config,
+			relay_config = EXCLUDED.relay_config,
+			lifecycle_policy = EXCLUDED.lifecycle_policy,
+			managed_config = EXCLUDED.managed_config,
+			managed_bucket_id = EXCLUDED.managed_bucket_id,
 			updated_at = NOW()
 		WHERE fused_workspace_webhooks.owning_config_key = EXCLUDED.owning_config_key
 		RETURNING ` + workspaceWebhookColumns + `
@@ -414,9 +462,10 @@ const upsertWorkspaceWebhooksSQL = `
 		input.label, upserted.slug,
 		input.auth_type, input.auth_location, input.auth_key_name,
 		input.signature_header, input.verification_headers, input.event_extraction_path,
-		input.signature_policy, input.callback_url,
+		input.signature_policy, upserted.callback_url,
 		input.secret_ref, input.secret_bucket_id, input.owning_config_key,
-		upserted.created_at, upserted.updated_at, input.relay_config
+		upserted.created_at, upserted.updated_at, input.relay_config,
+		upserted.lifecycle_policy, upserted.managed_config, upserted.managed_bucket_id
 	FROM upserted
 	JOIN input USING (service_id, label)
 	ORDER BY input.ordinality`

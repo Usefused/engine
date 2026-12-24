@@ -26,6 +26,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/webhookverify"
 	"github.com/Usefused/engine/internal/shared/observability"
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
+	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -68,6 +69,8 @@ type webhookConfig struct {
 	SignatureHeader     string
 	VerificationHeaders []string
 	SignaturePolicy     *signaturepolicy.Config
+	LifecyclePolicy     *webhooklifecycle.Config
+	ManagedConfig       *store.WebhookManagedConfig
 	CallbackURL         string
 	// SecretBucketID is the immutable apply-time binding used for runtime
 	// lookup; SecretRef supplies only its validated secret key.
@@ -211,16 +214,22 @@ func writeWebhookConfigFetchError(w http.ResponseWriter, span trace.Span, err er
 }
 
 // webhookConfigVerifiesSignature reports whether the resolved registration has
-// any signature verification configured (structured policy or legacy auth).
+// any signature or per-channel token verification configured.
 func webhookConfigVerifiesSignature(config *webhookConfig) bool {
+	// Structured signature policies always enforce explicit verification rules.
 	if config.SignaturePolicy != nil {
+		return true
+	}
+	// Per-subscription channel_token verification authenticates inbound deliveries in constant time.
+	if hasChannelTokenVerification(config) {
 		return true
 	}
 	return strings.TrimSpace(config.AuthType) != "" && config.AuthType != "none"
 }
 
 // ingestResolvedWebhook runs the shared post-resolution tail: attach identity
-// attributes, privately snapshot the original body, verify the signature, extract the event, and publish.
+// attributes, privately snapshot the original body, verify auth, handle ignored
+// handshake events or async hydration, and otherwise publish directly to NATS.
 func ingestResolvedWebhook(w http.ResponseWriter, r *http.Request, span trace.Span, ctx context.Context, config *webhookConfig, urlSlug string, rawBody, body []byte) {
 	// Delegated input is accepted only by the authenticated outbound pull adapter.
 	if config.AuthType == "fused_remote" {
@@ -236,7 +245,7 @@ func ingestResolvedWebhook(w http.ResponseWriter, r *http.Request, span trace.Sp
 	ctx = withWebhookDiagnosticCapture(ctx, r, rawBody)
 	r = r.WithContext(ctx)
 
-	authOutcome := validateWebhookAuth(ctx, w, r, rawBody, body, config)
+	authOutcome, verifiedSub := validateWebhookAuth(ctx, w, r, rawBody, body, config)
 	// Rejections already publish their receipt; challenges must not create message evidence.
 	if webhookAuthStopsIngress(span, authOutcome) {
 		return
@@ -251,8 +260,20 @@ func ingestResolvedWebhook(w http.ResponseWriter, r *http.Request, span trace.Sp
 		return
 	}
 
+	// Configured handshake events (for example, watch sync pings) return 200 without publishing or hydrating.
+	if shouldIgnoreLifecycleEvent(config, eventName) {
+		handleIgnoredWebhookEvent(ctx, w, span, eventName, len(rawBody), config)
+		return
+	}
+
+	// Thin-ping providers enqueue durable async hydration and ACK immediately without outbound provider I/O.
+	if shouldHydrateLifecycleWebhook(config) {
+		enqueueWebhookHydration(ctx, w, span, config, verifiedSub)
+		return
+	}
+
 	_, pubSpan := otel.Tracer("engine").Start(ctx, "engine.webhook.publish")
-	publishWebhookEvent(w, r, body, urlSlug, eventName, config)
+	publishWebhookEventWithSubscription(w, r, body, urlSlug, eventName, config, verifiedSub)
 	pubSpan.SetStatus(codes.Ok, "published")
 	pubSpan.End()
 
@@ -310,6 +331,11 @@ func parseWebhookPayload(r *http.Request, rawBody []byte) ([]byte, error) {
 	if len(rawBody) == 0 && len(r.URL.Query()) > 0 {
 		return queryOrFormToJSON(r.URL.Query())
 	}
+	// Normalize bodyless POST/PUT pings (such as header-only push notifications) to an empty JSON object
+	// while keeping rawBody untouched for exact-byte signature verification.
+	if len(rawBody) == 0 {
+		return []byte("{}"), nil
+	}
 
 	return rawBody, nil
 }
@@ -327,7 +353,7 @@ func fetchWebhookConfig(ctx context.Context, urlSlug string) (*webhookConfig, er
 	if err != nil {
 		return nil, err
 	}
-	return webhookConfigFromRow(ww), nil
+	return webhookConfigFromRow(ww)
 }
 
 // fetchWebhookConfigByServiceAndLabel resolves the predictable default
@@ -340,13 +366,20 @@ func fetchWebhookConfigByServiceAndLabel(ctx context.Context, serviceSlug, label
 	if err != nil {
 		return nil, err
 	}
-	return webhookConfigFromRow(ww), nil
+	return webhookConfigFromRow(ww)
 }
 
 // webhookConfigFromRow denormalizes one persisted registration row into the
-// runtime config used by verification and publish.
-func webhookConfigFromRow(ww *store.WorkspaceWebhook) *webhookConfig {
+// runtime config used by verification and publish, failing closed if its
+// persisted lifecycle policy violates the closed schema contract.
+func webhookConfigFromRow(ww *store.WorkspaceWebhook) (*webhookConfig, error) {
+	lifecyclePolicy, err := cloneAndValidateLifecyclePolicy(ww.LifecyclePolicy)
+	// Reject malformed persisted lifecycle contracts rather than bypassing verification rules.
+	if err != nil {
+		return nil, err
+	}
 	var secretBucketID uuid.UUID
+	// Copy immutable bucket identity only when bound to a manual bucket secret.
 	if ww.SecretBucketID != nil {
 		secretBucketID = *ww.SecretBucketID
 	}
@@ -362,11 +395,13 @@ func webhookConfigFromRow(ww *store.WorkspaceWebhook) *webhookConfig {
 		SignatureHeader:     ww.SignatureHeader,
 		VerificationHeaders: ww.VerificationHeaders,
 		SignaturePolicy:     ww.SignaturePolicy,
+		LifecyclePolicy:     lifecyclePolicy,
+		ManagedConfig:       ww.ManagedConfig,
 		CallbackURL:         ww.CallbackURL,
 		SecretBucketID:      secretBucketID,
 		SecretRef:           ww.SecretRef,
 		Label:               ww.Label,
-	}
+	}, nil
 }
 
 // validateWebhookAuth delegates signature verification to the webhookverify
@@ -382,27 +417,38 @@ const (
 	webhookAuthRejected webhookAuthOutcome = "rejected"
 )
 
-// validateWebhookAuth verifies signature/auth headers against rawBody and records allowlist-checked event metadata on rejection.
-func validateWebhookAuth(ctx context.Context, w http.ResponseWriter, r *http.Request, rawBody, parsedBody []byte, config *webhookConfig) webhookAuthOutcome {
+// validateWebhookAuth verifies per-channel tokens, structured policies, or legacy auth
+// against rawBody and returns any resolved managed subscription for downstream attribution.
+func validateWebhookAuth(ctx context.Context, w http.ResponseWriter, r *http.Request, rawBody, parsedBody []byte, config *webhookConfig) (webhookAuthOutcome, *store.WebhookSubscription) {
 	ctx, span := otel.Tracer("engine").Start(ctx, "engine.webhook.verify")
 	defer span.End()
+	// Per-subscription channel-token verification authenticates active and draining channels directly.
+	if hasChannelTokenVerification(config) {
+		return validateChannelTokenAuth(ctx, span, w, r, rawBody, parsedBody, config)
+	}
 	// Structured signature policies handle their own verification, challenge responses, and rejection codes.
 	if config.SignaturePolicy != nil {
 		return validateSignaturePolicy(ctx, span, w, r, rawBody, parsedBody, config)
 	}
 
 	var signingSecret string
+	var verifiedSub *store.WebhookSubscription
 	// Resolve the bound secret only when this registration enforces authentication.
 	if config.AuthType != "" && config.AuthType != "none" {
-		secret, err := globalSecretResolver.GetWebhookSecret(ctx, uuid.MustParse(config.AccountID), config.SecretBucketID, config.SecretRef)
+		secret, sub, errStatus, errCode, err := resolveLegacyAuthSecret(ctx, config)
 		// Fail closed if the signing secret cannot be loaded; never accept an unverified payload.
 		if err != nil {
 			span.SetStatus(codes.Error, "failed to resolve webhook secret")
-			publishRejection(ctx, config, extractRejectedEventName(ctx, r, parsedBody, config), "internal config error", len(rawBody))
-			writeError(w, http.StatusInternalServerError, "internal server error")
-			return webhookAuthRejected
+			publishRejection(ctx, config, extractRejectedEventName(ctx, r, parsedBody, config), errCode, len(rawBody))
+			if errStatus == http.StatusUnauthorized {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+			} else {
+				writeError(w, http.StatusInternalServerError, "internal server error")
+			}
+			return webhookAuthRejected, nil
 		}
 		signingSecret = secret
+		verifiedSub = sub
 	}
 
 	result := webhookverify.Verify(r, rawBody, webhookverify.Config{
@@ -420,7 +466,7 @@ func validateWebhookAuth(ctx context.Context, w http.ResponseWriter, r *http.Req
 	// Verified requests proceed to normal event extraction and broker publication.
 	if result.OK {
 		span.SetStatus(codes.Ok, "verified")
-		return webhookAuthAccepted
+		return webhookAuthAccepted, verifiedSub
 	}
 
 	// Keep telemetry dimensions bounded; the human-readable reason can include
@@ -429,26 +475,17 @@ func validateWebhookAuth(ctx context.Context, w http.ResponseWriter, r *http.Req
 	// Durable analytics accepts only the bounded verifier code and allowlisted catalog event names.
 	publishRejection(ctx, config, extractRejectedEventName(ctx, r, parsedBody, config), result.Code, len(rawBody))
 	writeError(w, http.StatusUnauthorized, result.Reason)
-	return webhookAuthRejected
+	return webhookAuthRejected, nil
 }
 
-// validateSignaturePolicy runs structured signature verification against rawBody while classifying rejections only against known catalog events.
-func validateSignaturePolicy(ctx context.Context, span trace.Span, w http.ResponseWriter, r *http.Request, rawBody, parsedBody []byte, config *webhookConfig) webhookAuthOutcome {
+// validateSignaturePolicy runs structured signature verification against rawBody while resolving
+// either managed workspace signing secrets or immutable bucket secrets and returning any matched subscription.
+func validateSignaturePolicy(ctx context.Context, span trace.Span, w http.ResponseWriter, r *http.Request, rawBody, parsedBody []byte, config *webhookConfig) (webhookAuthOutcome, *store.WebhookSubscription) {
+	var verifiedSub *store.WebhookSubscription
 	result := webhookverify.VerifyPolicy(ctx, config.SignaturePolicy, webhookverify.PolicyInput{
 		Request: r, RawBody: rawBody, CallbackURL: config.CallbackURL,
 		Resolve: func(resolveCtx context.Context, ref string) (string, error) {
-			resolvedRef := ref
-			// Resolve per-registration placeholder against the registration's own immutable bucket secret binding.
-			if ref == signaturepolicy.WebhookSecretPlaceholder {
-				resolvedRef = config.SecretRef
-			} else if ref != config.SecretRef {
-				// Pinned recipes may never read a different bucket binding than the immutable registration resolved at apply time.
-				return "", errors.New("signature secret reference does not match registration")
-			}
-			if resolvedRef == "" {
-				return "", errors.New("webhook registration has no signing secret")
-			}
-			return globalSecretResolver.GetWebhookSecret(resolveCtx, uuid.MustParse(config.AccountID), config.SecretBucketID, resolvedRef)
+			return resolveManagedSignatureSecret(resolveCtx, config, ref, &verifiedSub)
 		},
 	})
 	observability.WebhookVerify.Add(ctx, 1)
@@ -458,18 +495,18 @@ func validateSignaturePolicy(ctx context.Context, span trace.Span, w http.Respon
 		span.SetStatus(codes.Error, "verification rejected")
 		publishRejection(ctx, config, extractRejectedEventName(ctx, r, parsedBody, config), result.Code, len(rawBody))
 		writeError(w, http.StatusUnauthorized, result.Reason)
-		return webhookAuthRejected
+		return webhookAuthRejected, nil
 	}
 	// Ordinary verified payloads continue through ingress; challenge probes return directly to the provider.
 	if result.Code != webhookverify.CodeChallengeResponded {
 		span.SetStatus(codes.Ok, "verified")
-		return webhookAuthAccepted
+		return webhookAuthAccepted, verifiedSub
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(result.StatusCode)
 	_, _ = w.Write(result.ChallengeBody)
 	span.SetStatus(codes.Ok, "challenge responded")
-	return webhookAuthHandled
+	return webhookAuthHandled, verifiedSub
 }
 
 const maxRejectedEventNameBytes = 256
@@ -540,10 +577,14 @@ func extractEventGroup(r *http.Request, body []byte, group string) string {
 	return strings.Join(parts, ".")
 }
 
+// extractSegmentValue resolves one header, body, or query segment from the inbound request.
 func extractSegmentValue(r *http.Request, body []byte, seg string) string {
 	seg = strings.TrimSpace(seg)
+	// Support both dot and colon header prefixes so overlays using either spelling resolve identically.
 	switch {
 	case strings.HasPrefix(seg, "header."):
+		return r.Header.Get(seg[7:])
+	case strings.HasPrefix(seg, "header:"):
 		return r.Header.Get(seg[7:])
 	case strings.HasPrefix(seg, "body."):
 		return gjson.GetBytes(body, seg[5:]).String()
@@ -563,9 +604,19 @@ var webhookPublishFunc = func(msg *nats.Msg) error {
 	return err
 }
 
-// publishWebhookEvent builds the NATS payload and publishes it synchronously.
+// publishWebhookEvent builds the NATS payload and publishes it synchronously without subscription metadata.
 func publishWebhookEvent(w http.ResponseWriter, r *http.Request, body []byte, urlSlug, eventName string, config *webhookConfig) {
+	publishWebhookEventWithSubscription(w, r, body, urlSlug, eventName, config, nil)
+}
+
+// publishWebhookEventWithSubscription builds the NATS payload, attaches optional managed subscription
+// attribution headers and metadata, and publishes synchronously to JetStream.
+func publishWebhookEventWithSubscription(w http.ResponseWriter, r *http.Request, body []byte, urlSlug, eventName string, config *webhookConfig, verifiedSub *store.WebhookSubscription) {
 	downstreamPayload := buildDownstreamPayload(r, body, urlSlug, eventName)
+	// Embed non-secret fused_connection metadata whenever a managed subscription authenticated this delivery.
+	if fusedConn := buildFusedConnectionMetadata(verifiedSub); fusedConn != nil {
+		downstreamPayload["fused_connection"] = fusedConn
+	}
 	eventData, _ := json.Marshal(downstreamPayload)
 
 	msgID := uuid.New().String()
@@ -581,6 +632,7 @@ func publishWebhookEvent(w http.ResponseWriter, r *http.Request, body []byte, ur
 	natsMsg.Header.Set("X-Webhook-Start-Time", time.Now().Format(time.RFC3339Nano))
 	natsMsg.Header.Set("X-Fused-Service-Version-ID", config.ServiceVersionID.String())
 	natsMsg.Header.Set("X-Fused-Webhook-ID", config.RegistrationID.String())
+	applySubscriptionNATSHeaders(natsMsg, verifiedSub)
 
 	// Synchronous wait for NATS JetStream ACK to ensure delivery.
 	if err := webhookPublishFunc(natsMsg); err != nil {

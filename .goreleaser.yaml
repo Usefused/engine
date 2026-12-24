@@ -50,8 +50,6 @@ dockers:
     goos: linux
     goarch: amd64
     image_templates:
-      - "ghcr.io/usefused/engine:{{ .Tag }}"
-      - "ghcr.io/usefused/engine:latest"
       - "ghcr.io/usefused/engine:{{ .Tag }}-amd64"
     ids:
       - fused-engine
@@ -101,8 +99,6 @@ dockers:
     goos: linux
     goarch: amd64
     image_templates:
-      - "ghcr.io/usefused/engine:{{ .Tag }}-headless"
-      - "ghcr.io/usefused/engine:headless"
       - "ghcr.io/usefused/engine:{{ .Tag }}-headless-amd64"
     ids:
       - fused-engine-headless
@@ -154,6 +150,8 @@ docker_manifests:
       - "ghcr.io/usefused/engine:{{ .Tag }}-amd64"
       - "ghcr.io/usefused/engine:{{ .Tag }}-arm64"
   - name_template: "ghcr.io/usefused/engine:latest"
+    # Keep pre-release tags (for example -alpha.1) off the :latest Docker manifest.
+    skip_push: auto
     image_templates:
       - "ghcr.io/usefused/engine:{{ .Tag }}-amd64"
       - "ghcr.io/usefused/engine:{{ .Tag }}-arm64"
@@ -162,6 +160,8 @@ docker_manifests:
       - "ghcr.io/usefused/engine:{{ .Tag }}-headless-amd64"
       - "ghcr.io/usefused/engine:{{ .Tag }}-headless-arm64"
   - name_template: "ghcr.io/usefused/engine:headless"
+    # Keep pre-release tags (for example -alpha.1) off the :headless Docker manifest.
+    skip_push: auto
     image_templates:
       - "ghcr.io/usefused/engine:{{ .Tag }}-headless-amd64"
       - "ghcr.io/usefused/engine:{{ .Tag }}-headless-arm64"
@@ -217,6 +217,8 @@ archives:
           - zip
 
 release:
+  # Mark pre-release semver tags (for example v0.74.0-alpha.1) as GitHub Pre-releases instead of Latest.
+  prerelease: auto
   extra_files:
     - glob: agent-release/runtime-*.tar.gz
   # Retrying a release on the same tag (e.g. a CI re-run after a partial

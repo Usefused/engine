@@ -51,9 +51,19 @@ func workspaceWebhookGraphQLField(s store.Store) *graphql.Field {
 			if len(rows) == 0 {
 				return nil, nil
 			}
+			summaries, err := loadPageWebhookSubscriptionSummaries(ctx, s, rows[:1])
+			// Propagate subscription summary lookup failures rather than showing misleading zero counts.
+			if err != nil {
+				return nil, err
+			}
 			row := rows[0]
 			item := projectGraphQLWorkspaceWebhooks([]store.WorkspaceWebhook{row.WorkspaceWebhook}, ctx)[0]
 			item["service_id"], item["service_name"], item["service_ref"] = row.ServiceID.String(), row.ServiceName, row.ServiceRef
+			item["lifecycle_mode"] = webhookLifecycleMode(row.WorkspaceWebhook)
+			// Only managed webhooks populate the non-secret subscription summary; manual and relay remain null.
+			if isManagedWorkspaceWebhook(row.WorkspaceWebhook) {
+				item["subscriptions"] = projectGraphQLWebhookSubscriptionSummary(summaries[row.ID])
+			}
 			return item, nil
 		},
 	}

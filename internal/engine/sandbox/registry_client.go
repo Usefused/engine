@@ -1495,7 +1495,7 @@ func (c *HTTPRegistryClient) buildServiceMetadataBatchRequest(ctx context.Contex
 	payload, err := json.Marshal(graphqlQuery{Query: `query WebhookMetadata($refs: [ServiceVersionRefInput!]!) {
 		serviceWebhookMetadata(refs: $refs) {
 			service_id version service_version_id name event_extraction_path
-			incoming_webhook_config { auth_type auth_location auth_key_name signature_header verification_headers signature_policy {` + registrySignaturePolicyGraphQLFields + `} }
+			incoming_webhook_config { auth_type auth_location auth_key_name signature_header verification_headers signature_policy {` + registrySignaturePolicyGraphQLFields + `} lifecycle }
 		}
 	}`, Variables: map[string]interface{}{"refs": versionRefs}})
 	if err != nil {
@@ -2377,6 +2377,7 @@ func (c *HTTPRegistryClient) buildServiceMetadataRequest(ctx context.Context, se
 					signature_header
 					verification_headers
 					signature_policy {` + registrySignaturePolicyGraphQLFields + `}
+					lifecycle
 				}
 				documentation
 			}

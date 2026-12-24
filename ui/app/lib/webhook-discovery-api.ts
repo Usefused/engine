@@ -1,12 +1,15 @@
 import { api, type ActivatedService } from "./api";
 import { readAllBoundedPages } from "./bounded-pages";
-import { webhookConfiguration, type WebhookCatalogueItem, type WebhookDraft } from "./webhook-discovery-contract";
+import { normalizeWebhookRegistration, webhookConfiguration, type WebhookCatalogueItem, type WebhookDraft } from "./webhook-discovery-contract";
 import type { AppPlanResponse } from "./app-builder-contract";
 
 export const WEBHOOK_REGISTRATIONS_QUERY = `query WorkspaceWebhookPage($limit: Int, $offset: Int, $serviceId: String, $search: String) {
   workspaceWebhookPage(limit: $limit, offset: $offset, service_id: $serviceId, search: $search) {
     total
-    items { id service_id service_name service_ref label slug delivery_mode signature created_at }
+    items {
+      id service_id service_name service_ref label slug delivery_mode signature created_at lifecycle_mode
+      subscriptions { active pending rotating renew_failed reconnect_required draining next_renew_at last_error_code }
+    }
   }
 }`;
 
@@ -30,7 +33,10 @@ export async function webhookListings(filters: { limit: number; offset: number; 
     const data = await api.mcpGraphql<{ workspaceWebhookPage: WebhookPage }>(
       WEBHOOK_REGISTRATIONS_QUERY, filters, { signal: requestSignal }
     );
-    return data.workspaceWebhookPage;
+    const page = data.workspaceWebhookPage;
+    // Normalize each row so older responses without lifecycle_mode or subscriptions retain safe defaults.
+    const items = Array.isArray(page.items) ? page.items.map((item) => normalizeWebhookRegistration(item)) : [];
+    return { ...page, items };
   } catch (error) {
     // Navigation aborts stay silent at the route; timeouts provide an actionable retry state.
     if (deadline.aborted) throw new Error("Loading webhook URLs timed out. Refresh to try again.");
