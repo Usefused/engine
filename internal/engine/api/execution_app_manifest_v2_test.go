@@ -10,8 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/canonicaljson"
+	"github.com/google/uuid"
 )
 
 type manifestV2FixtureManifest struct {
@@ -206,34 +208,54 @@ func TestApprovalRecordSealAndVerifyTamperRejection(t *testing.T) {
 	}
 }
 
-// TestUnifiedAppV2NotServablePhase0Gate proves stored v2 manifests are validated without being live-invoked in Phase 0.
+// TestUnifiedAppV2NotServablePhase0Gate verifies Phase 1 per-entry enforcement replaces
+// the Phase 0 501 gate: private/unknown names return 404, restricted tokens return 403,
+// and malformed v2 manifests fail closed with 503 bundle_invalid.
 func TestUnifiedAppV2NotServablePhase0Gate(t *testing.T) {
 	v2Raw, err := os.ReadFile(filepath.Join("testdata", "app-v2", "positive_minimal.json"))
 	if err != nil {
 		t.Fatalf("read positive_minimal.json: %v", err)
 	}
-	router, fixture, familyID := newCapabilityRouteFixture(&restRuntimeTestDouble{}, nil)
+	runtime := &restRuntimeTestDouble{}
+	router, fixture, familyID := newCapabilityRouteFixture(runtime, nil)
 	fixture.bundle.Manifest = v2Raw
 	fixture.bundle.BundleJS = "globalThis.FusedUnifiedAppV2={};"
 
-	response := performRESTExecution(t, fixture.server, familyID, "fsk_test", `{"operation":"execute","input":{"id":"1"}}`, "")
-	// Valid v2 manifest must return 501 Not Implemented rather than executing or falling through to raw execute.
-	if response.Code != http.StatusNotImplemented || !strings.Contains(response.Body.String(), "unified_app_v2_not_servable") {
-		t.Fatalf("valid v2 response status=%d body=%s, want 501 unified_app_v2_not_servable", response.Code, response.Body.String())
+	// Unexported names (including legacy "execute" and internal entry IDs) must return 404 without raw fallback.
+	for _, hidden := range []string{"execute", "entry_get_order", "getOrder"} {
+		resp := performRESTExecution(t, fixture.server, familyID, "fsk_test", `{"operation":"`+hidden+`","input":{"id":"1"}}`, "")
+		if resp.Code != http.StatusNotFound || !strings.Contains(resp.Body.String(), "operation_not_found") {
+			t.Fatalf("hidden v2 op %q status=%d body=%s, want 404 operation_not_found", hidden, resp.Code, resp.Body.String())
+		}
+	}
+	if runtime.connects != 0 {
+		t.Fatalf("hidden v2 ops must never connect raw runtime, got connects=%d", runtime.connects)
 	}
 
-	// An invalid v2 manifest must still fail closed as bundle_invalid rather than 501.
+	// Valid public export denied by a restricted token must return 403 operation_not_allowed.
+	base := fixture.Store.(*grpcRuntimeStore)
+	fixture.server.tokenValidator = appTestValidator{identity: auth.RuntimeIdentity{
+		AccountID: base.accountID, AppFamilyID: familyID, AppID: fixture.bundle.AppID,
+		TokenID: uuid.New(), AppVersion: "1.0.0", Kind: store.AppKindUnifiedApp, Status: store.AppStatusActive,
+		TokenPolicy: store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{"other.export"}},
+	}}
+	deniedResp := performRESTExecution(t, fixture.server, familyID, "fsk_test", `{"operation":"orders.get","input":{"id":"1"}}`, "")
+	if deniedResp.Code != http.StatusForbidden || !strings.Contains(deniedResp.Body.String(), "operation_not_allowed") {
+		t.Fatalf("restricted token v2 response status=%d body=%s, want 403 operation_not_allowed", deniedResp.Code, deniedResp.Body.String())
+	}
+
+	// An invalid v2 manifest must still fail closed as bundle_invalid.
 	invalidV2, err := os.ReadFile(filepath.Join("testdata", "app-v2", "negative_dangling_operation_id.json"))
 	if err != nil {
 		t.Fatalf("read negative_dangling_operation_id.json: %v", err)
 	}
 	fixture.bundle.Manifest = invalidV2
-	invalidResp := performRESTExecution(t, fixture.server, familyID, "fsk_test", `{"operation":"execute","input":{"id":"1"}}`, "")
+	invalidResp := performRESTExecution(t, fixture.server, familyID, "fsk_test", `{"operation":"orders.get","input":{"id":"1"}}`, "")
 	if invalidResp.Code != http.StatusServiceUnavailable || !strings.Contains(invalidResp.Body.String(), "bundle_invalid") {
 		t.Fatalf("invalid v2 response status=%d body=%s, want 503 bundle_invalid", invalidResp.Code, invalidResp.Body.String())
 	}
 	// Verify the mounted chi route fails closed with 503 for invalid v2 manifests.
-	req := httptest.NewRequest(http.MethodPost, "/v1/apps/"+familyID.String()+"/executions", strings.NewReader(`{"operation":"execute","input":{"id":"1"}}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/apps/"+familyID.String()+"/executions", strings.NewReader(`{"operation":"orders.get","input":{"id":"1"}}`))
 	req.Header.Set("Authorization", "Bearer fsk_test")
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()

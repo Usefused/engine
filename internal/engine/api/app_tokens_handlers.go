@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -89,6 +90,12 @@ func GenerateAppTokenHandler(s store.Store) http.HandlerFunc {
 		span.SetAttributes(
 			attribute.String("app.family_id", familyID.String()),
 		)
+
+		// Unified App restricted tokens may only reference public export keys.
+		if err := validateUnifiedAppTokenAllow(ctx, s, familyID, payload.Allow); err != nil {
+			writeAppTokenGenerationError(w, ctx, span, err)
+			return
+		}
 
 		tokenVal, tok, err := applifecycle.New(s).GenerateToken(ctx, applifecycle.GenerateTokenParams{
 			AppFamilyID: familyID, Name: payload.Name, Allow: payload.Allow, ExpiresIn: expiresIn,
@@ -240,6 +247,68 @@ func setTokenMutationActor(span trace.Span, ctx context.Context) {
 	if actor, ok := accesscontrol.ActorFromContext(ctx); ok {
 		span.SetAttributes(attribute.String("actor.type", string(actor.Kind)))
 	}
+}
+
+// unifiedAppTokenSurfaceStore exposes the minimal family/bundle reads needed to
+// validate restricted Unified App token allowlists without affecting SDK/MCP doubles.
+type unifiedAppTokenSurfaceStore interface {
+	GetAppFamily(context.Context, uuid.UUID) (*store.AppFamily, error)
+	UnifiedAppTrafficTarget(context.Context, uuid.UUID) (uuid.UUID, error)
+	GetUnifiedAppBundle(context.Context, uuid.UUID) (*store.UnifiedAppBundle, error)
+}
+
+// validateUnifiedAppTokenAllow rejects restricted token entries that are not public
+// exports on the active Unified App version while leaving SDK/MCP and wildcard tokens intact.
+func validateUnifiedAppTokenAllow(ctx context.Context, s store.Store, familyID uuid.UUID, allow []string) error {
+	// Wildcard or empty allowlists are handled by applifecycle; wildcard permits only the current public surface at runtime.
+	if len(allow) == 0 || (len(allow) == 1 && strings.TrimSpace(allow[0]) == store.AppTokenAllowAllWildcard) {
+		return nil
+	}
+	surface, ok := s.(unifiedAppTokenSurfaceStore)
+	// Narrow stores that do not expose Unified App bundles cannot be a Unified App token target.
+	if !ok {
+		return nil
+	}
+	family, err := surface.GetAppFamily(ctx, familyID)
+	// Missing families fall through to applifecycle's not-found handling; real DB errors fail closed.
+	if errors.Is(err, store.ErrAppFamilyNotFound) {
+		return nil
+	}
+	// Propagate storage errors so a transient failure cannot bypass Unified App export validation.
+	if err != nil {
+		return err
+	}
+	// Keep kind: sdk and kind: mcp token policies completely unchanged.
+	if family == nil || family.Kind != store.AppKindUnifiedApp {
+		return nil
+	}
+	targetAppID, err := surface.UnifiedAppTrafficTarget(ctx, familyID)
+	// Fail closed when a Unified App has no active version to define its public export surface.
+	if err != nil || targetAppID == uuid.Nil {
+		return fmt.Errorf("%w: unified app has no active public export surface", applifecycle.ErrTokenPolicyInvalid)
+	}
+	bundle, err := surface.GetUnifiedAppBundle(ctx, targetAppID)
+	// Reject restricted tokens when the active bundle cannot be loaded to verify exports.
+	if err != nil || bundle == nil {
+		return fmt.Errorf("%w: unified app bundle unavailable", applifecycle.ErrTokenPolicyInvalid)
+	}
+	_, exports, err := resolveUnifiedAppPublicSurface(bundle.Manifest)
+	// Invalid manifests cannot vouch for any public export allowlist.
+	if err != nil {
+		return fmt.Errorf("%w: unified app manifest invalid", applifecycle.ErrTokenPolicyInvalid)
+	}
+	allowedSet := make(map[string]struct{}, len(exports))
+	for _, exportPath := range exports {
+		allowedSet[exportPath] = struct{}{}
+	}
+	for _, raw := range allow {
+		op := strings.TrimSpace(raw)
+		// Reject private entry IDs, private provider operations, or mixed wildcards on Unified Apps.
+		if _, exported := allowedSet[op]; !exported {
+			return fmt.Errorf("%w: operation %q is not a public export", applifecycle.ErrTokenPolicyInvalid, op)
+		}
+	}
+	return nil
 }
 
 func recordTokenMutationError(span trace.Span, outcome applifecycle.LifecycleOutcome) {

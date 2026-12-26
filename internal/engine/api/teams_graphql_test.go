@@ -671,3 +671,34 @@ func testGraphQLTeam() store.Team {
 	now := time.Now().UTC()
 	return store.Team{ID: uuid.New(), Name: "Platform", Slug: "platform", Status: store.TeamStatusActive, CreatedAt: now, UpdatedAt: now}
 }
+
+// TestTeamMutationSurfacesSSONotEnabled verifies teamMutationField preserves errTeamSSONotEnabled instead of masking it.
+func TestTeamMutationSurfacesSSONotEnabled(t *testing.T) {
+	entitlement.LiveEntitlement.Store(models.RuntimeEntitlement{SSOEnabled: false})
+	defer entitlement.LiveEntitlement.Reset()
+
+	storeFake := &teamGraphQLTestStore{}
+	actor := actorWithTeamPermissions(t, accesscontrol.PermissionAccessManage)
+	schema, err := newMCPGraphQLSchema(&mockConfigStore{}, storeFake, &mockVerifier{}, &mockRegistryClient{}, []byte("12345678901234567890123456789012"), nil, nil)
+	// Fail immediately if the GraphQL test schema cannot initialize.
+	if err != nil {
+		t.Fatalf("new schema: %v", err)
+	}
+	body, _ := json.Marshal(map[string]interface{}{
+		"query": `mutation { createTeam(input: { name: "Platform", slug: "platform" }) { changed } }`,
+	})
+	request := httptest.NewRequest(http.MethodPost, "/engine/graphql", strings.NewReader(string(body)))
+	request.Header.Set("Content-Type", "application/json")
+	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
+	response := httptest.NewRecorder()
+	mcpGraphQLHandler(schema, graphQLAuthorizationResources{store: storeFake})(response, request)
+
+	// Confirm the explicit SSO denial message reaches the caller rather than the generic fallback.
+	if !strings.Contains(response.Body.String(), errTeamSSONotEnabled.Error()) {
+		t.Fatalf("expected error %q, got %s", errTeamSSONotEnabled.Error(), response.Body.String())
+	}
+	// Guard against regressing back to the opaque fallback error message.
+	if strings.Contains(response.Body.String(), "team operation failed") {
+		t.Fatalf("unexpected generic team error in response: %s", response.Body.String())
+	}
+}

@@ -121,9 +121,22 @@ func (s *EngineGRPCServer) scheduledRunSpec(ctx context.Context, item store.Unif
 	if requestErr != nil || !found {
 		return capabilityRunSpec{}, store.ErrUnifiedAppBundleNotFound
 	}
-	// Engine-owned triggers have no caller token to narrow scope; immutable app selections still fence every provider call.
-	return capabilityRunSpec{identity: auth.RuntimeIdentity{AccountID: item.AccountID, AppFamilyID: item.FamilyID, AppID: id, AppVersion: app.Version, Kind: store.AppKindUnifiedApp, TokenPolicy: store.AppTokenPolicy{AllowAll: true}},
-		version: app.Version, bundle: bundle, manifest: manifest, input: item.Input, mode: "live", transport: "schedule", schedule: &item}, nil
+	// Engine-owned schedule triggers scope synthetic identity strictly to the admitted export
+	// instead of granting AllowAll authority; runAdmittedCapability binds its Go-only entry context.
+	targetExport := "execute"
+	return capabilityRunSpec{
+		identity: auth.RuntimeIdentity{
+			AccountID:   item.AccountID,
+			AppFamilyID: item.FamilyID,
+			AppID:       id,
+			AppVersion:  app.Version,
+			Kind:        store.AppKindUnifiedApp,
+			TokenPolicy: store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{targetExport}},
+		},
+		version: app.Version, bundle: bundle, manifest: manifest,
+		EntryID: targetExport, PublicOperation: targetExport,
+		input: item.Input, mode: "live", transport: "schedule", schedule: &item,
+	}, nil
 }
 
 // runScheduledApp reserves once and never automatically retries a potentially effectful execution.

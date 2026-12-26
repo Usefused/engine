@@ -34,6 +34,18 @@ type AppRuntimeInvalidator interface {
 	InvalidateAppRuntime(uuid.UUID) int
 }
 
+// AppFamilyRuntimeInvalidator evicts cached token identities bound to one archived app family.
+type AppFamilyRuntimeInvalidator interface {
+	InvalidateAppFamilyRuntime(uuid.UUID) int
+}
+
+// WorkspaceServiceInvalidator propagates workspace-service removal and re-enablement
+// to in-memory execution caches without adding hot-path RBAC database queries.
+type WorkspaceServiceInvalidator interface {
+	InvalidateWorkspaceService(uuid.UUID)
+	ClearWorkspaceServiceDisabled(uuid.UUID)
+}
+
 // NewCachedStore builds the runtime cache without optional volatile-consumer teardown.
 func NewCachedStore(delegate Store, nc *messaging.NATSClient) Store {
 	return NewCachedStoreWithAppRuntimeInvalidator(delegate, nc, nil)
@@ -208,15 +220,53 @@ func (s *cachedStore) UpsertSecrets(ctx context.Context, secrets []WorkspaceSecr
 	return nil
 }
 
-// RemoveWorkspaceServices forwards atomic membership removal because the
-// cache wrapper does not retain workspace-service rows itself.
+// RemoveWorkspaceService removes one enabled workspace service and immediately
+// notifies local and peer execution caches after the delete commits.
+func (s *cachedStore) RemoveWorkspaceService(ctx context.Context, serviceID uuid.UUID) error {
+	err := s.Store.RemoveWorkspaceService(ctx, serviceID)
+	// Publish disabled status only after durable deletion succeeds so failed deletes never break live traffic.
+	if err == nil {
+		s.notifyWorkspaceServiceRemoved(ctx, serviceID)
+	}
+	return err
+}
+
+// RemoveWorkspaceServices forwards atomic membership removal and notifies local
+// and peer execution caches for every removed service after commit.
 func (s *cachedStore) RemoveWorkspaceServices(ctx context.Context, serviceIDs []uuid.UUID) error {
 	repository, ok := s.Store.(WorkspaceServiceBatchRemovalStore)
 	// Composite removal cannot safely fall back to order-dependent single deletes.
 	if !ok {
 		return errors.New("store does not support workspace service batch removal")
 	}
-	return repository.RemoveWorkspaceServices(ctx, serviceIDs)
+	err := repository.RemoveWorkspaceServices(ctx, serviceIDs)
+	// Notify caches only after the composite delete transaction commits.
+	if err == nil {
+		for _, serviceID := range serviceIDs {
+			s.notifyWorkspaceServiceRemoved(ctx, serviceID)
+		}
+	}
+	return err
+}
+
+// AddWorkspaceServiceVersion clears any in-memory disabled marker once a service is re-added.
+func (s *cachedStore) AddWorkspaceServiceVersion(ctx context.Context, serviceID uuid.UUID, serviceSlug, version string, serviceVersionID uuid.UUID, serviceName string, addedBy uuid.UUID) error {
+	err := s.Store.AddWorkspaceServiceVersion(ctx, serviceID, serviceSlug, version, serviceVersionID, serviceName, addedBy)
+	// Clear disabled state only after persistence succeeds.
+	if err == nil {
+		s.notifyWorkspaceServiceEnabled(ctx, serviceID)
+	}
+	return err
+}
+
+// EnableWorkspaceServiceVersion clears any in-memory disabled marker once a service version is enabled.
+func (s *cachedStore) EnableWorkspaceServiceVersion(ctx context.Context, serviceID uuid.UUID, version string, serviceVersionID, enabledBy uuid.UUID) error {
+	err := s.Store.EnableWorkspaceServiceVersion(ctx, serviceID, version, serviceVersionID, enabledBy)
+	// Clear disabled state only after persistence succeeds.
+	if err == nil {
+		s.notifyWorkspaceServiceEnabled(ctx, serviceID)
+	}
+	return err
 }
 
 // invalidateSecretCaches clears exact keys plus bucket list caches because

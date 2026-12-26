@@ -54,13 +54,14 @@ func MountUnifiedAppRoutes(router chi.Router, server *EngineGRPCServer) {
 	router.Post("/v1/apps/{app_id}/executions/{execution_id}/replay", server.handleCapabilityReplay)
 }
 
-// tryUnifiedAppRun uses the existing SDK POST when the exact app version has an authored execute bundle.
+// tryUnifiedAppRun resolves and invokes a Unified App operation strictly through its
+// immutable Manifest v1 ("execute") or Manifest v2 (manifest.Exports) contract.
 func (s *EngineGRPCServer) tryUnifiedAppRun(writer http.ResponseWriter, request *http.Request, scope *store.AppRuntime, identity auth.RuntimeIdentity, decoded restExecutionRequest) bool {
 	ctx, span := otel.Tracer("engine").Start(request.Context(), "engine.unified_app.execute")
 	defer span.End()
 	span.SetAttributes(attribute.String("execution.trigger", "caller"), attribute.String("execution.mode", "live"))
-	bundle, manifest, found, requestErr := s.findUnifiedAppBundle(ctx, identity.AppID)
-	// Without a bundle the existing raw operation named execute remains available.
+	bundle, manifest, resolvedEntry, found, requestErr := s.findUnifiedAppBundleForOperation(ctx, identity, scope.Version, decoded.Operation)
+	// Without a bundle no authored operation can execute on this app version.
 	if !found && requestErr == nil {
 		return false
 	}
@@ -77,9 +78,17 @@ func (s *EngineGRPCServer) tryUnifiedAppRun(writer http.ResponseWriter, request 
 		writeCapabilityError(writer, span, requestErr)
 		return true
 	}
+	entryID, publicOp := "execute", "execute"
+	// Use the Engine-resolved v2 entry identity and public export path when present.
+	if resolvedEntry != nil {
+		entryID, publicOp = resolvedEntry.EntryID, resolvedEntry.PublicPath
+		manifest = synthesizeV2RunManifest(resolvedEntry)
+	}
 	spec := capabilityRunSpec{
 		identity: identity, version: scope.Version, bundle: bundle,
-		manifest: manifest, input: decoded.Input, mode: "live", bucketID: decoded.BucketID,
+		manifest: manifest, resolvedEntry: resolvedEntry,
+		EntryID: entryID, PublicOperation: publicOp,
+		input: decoded.Input, mode: "live", bucketID: decoded.BucketID,
 	}
 	wait, requested, requestErr := capabilityWaitBudget(request)
 	if requestErr != nil {
@@ -125,37 +134,91 @@ func validateUnifiedAppRESTControls(request restExecutionRequest) *restExecution
 	return nil
 }
 
-// findUnifiedAppBundle pins one optional authored bundle to the exact authenticated app version.
-func (s *EngineGRPCServer) findUnifiedAppBundle(ctx context.Context, appID uuid.UUID) (*store.UnifiedAppBundle, *unifiedAppManifest, bool, *restExecutionError) {
+// findUnifiedAppBundleForOperation loads and verifies an app bundle and resolves
+// Manifest v2 operations strictly through manifest.Exports with token enforcement.
+func (s *EngineGRPCServer) findUnifiedAppBundleForOperation(ctx context.Context, identity auth.RuntimeIdentity, version string, publicPath string) (*store.UnifiedAppBundle, *unifiedAppManifest, *resolvedUnifiedAppEntry, bool, *restExecutionError) {
+	bundle, manifestVersion, found, requestErr := s.loadVerifiedUnifiedAppBundle(ctx, identity.AppID)
+	if requestErr != nil || !found {
+		return nil, nil, nil, found, requestErr
+	}
+	// Manifest v2 enforces strict public export lookup and per-entry pin isolation.
+	if manifestVersion == UnifiedAppManifestV2SchemaVersion {
+		resolved, err := resolveUnifiedAppEntry(bundle.Manifest, publicPath)
+		// Unknown or private entry names fail closed with HTTP 404 before any execution or fallback.
+		if errors.Is(err, ErrUnifiedAppExportNotFound) {
+			return nil, nil, nil, true, newRESTExecutionError(http.StatusNotFound, "operation_not_found", "operation is not exported by this unified app")
+		}
+		// Reject corrupt or inconsistent v2 bundles before admitting any execution.
+		if err != nil {
+			return nil, nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
+		}
+		// Enforce restricted token allowlist strictly against the resolved public export path.
+		if !identity.AllowsOperation(resolved.PublicPath) {
+			return nil, nil, nil, true, newRESTExecutionError(http.StatusForbidden, "operation_not_allowed", "token does not allow this operation")
+		}
+		resolved.AppID = identity.AppID
+		resolved.AppFamilyID = identity.AppFamilyID
+		resolved.Version = version
+		return bundle, nil, resolved, true, nil
+	}
+	// Legacy Manifest v1 exposes only the single "execute" operation.
+	if publicPath != "execute" {
+		return nil, nil, nil, true, newRESTExecutionError(http.StatusNotFound, "operation_not_found", "operation is not exported by this unified app")
+	}
+	manifest, err := parseUnifiedAppManifest(bundle.Manifest)
+	// Corrupt descriptors fail closed before any execution record or provider call.
+	if err != nil {
+		return nil, nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
+	}
+	// Enforce restricted token allowlist against "execute" on legacy v1 bundles too.
+	if !identity.AllowsOperation("execute") {
+		return nil, nil, nil, true, newRESTExecutionError(http.StatusForbidden, "operation_not_allowed", "token does not allow this operation")
+	}
+	return bundle, manifest, nil, true, nil
+}
+
+// loadVerifiedUnifiedAppBundle fetches one bundle, verifies source/digest binding, and validates its schemaVersion header.
+func (s *EngineGRPCServer) loadVerifiedUnifiedAppBundle(ctx context.Context, appID uuid.UUID) (*store.UnifiedAppBundle, int, bool, *restExecutionError) {
 	bundles, ok := s.store.(store.UnifiedAppBundleStore)
 	// Without bundle storage, ordinary SDK versions can still run raw operations.
 	if !ok {
-		return s.missingUnifiedAppBundle(ctx, appID)
+		_, _, found, reqErr := s.missingUnifiedAppBundle(ctx, appID)
+		return nil, 0, found, reqErr
 	}
 	bundle, err := bundles.GetUnifiedAppBundle(ctx, appID)
 	// A planned but unattached bundle may never fall through to an unrelated raw execute operation.
 	if errors.Is(err, store.ErrUnifiedAppBundleNotFound) {
-		return s.missingUnifiedAppBundle(ctx, appID)
+		_, _, found, reqErr := s.missingUnifiedAppBundle(ctx, appID)
+		return nil, 0, found, reqErr
 	}
 	if err != nil {
-		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable")
+		return nil, 0, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable")
 	}
 	app, err := s.store.GetApp(ctx, appID)
 	// A bundle attached to the wrong source identity cannot gain execution authority.
 	if err != nil || app == nil || app.SourceHash != bundle.SourceHash || app.BundleDigest != store.UnifiedAppBundleDigest([]byte(bundle.BundleJS)) {
-		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
+		return nil, 0, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
 	}
 	version, err := parseUnifiedAppManifestVersionHeader(bundle.Manifest)
 	// Malformed or oversized version headers fail closed before any execution record or provider call.
 	if err != nil {
-		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
+		return nil, 0, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
 	}
-	// Phase 0 validates stored v2 manifests without serving live v2 invocations before Phase 1 per-entry enforcement.
+	return bundle, version, true, nil
+}
+
+// findUnifiedAppBundle pins one optional authored bundle to the exact authenticated app version.
+func (s *EngineGRPCServer) findUnifiedAppBundle(ctx context.Context, appID uuid.UUID) (*store.UnifiedAppBundle, *unifiedAppManifest, bool, *restExecutionError) {
+	bundle, version, found, requestErr := s.loadVerifiedUnifiedAppBundle(ctx, appID)
+	if requestErr != nil || !found {
+		return nil, nil, found, requestErr
+	}
+	// Callers lacking an explicit export path cannot invoke multi-entry v2 manifests directly.
 	if version == UnifiedAppManifestV2SchemaVersion {
 		if _, err := ParseUnifiedAppManifestV2(bundle.Manifest); err != nil {
 			return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
 		}
-		return nil, nil, true, newRESTExecutionError(http.StatusNotImplemented, "unified_app_v2_not_servable", ErrUnifiedAppV2NotServable.Error())
+		return nil, nil, true, newRESTExecutionError(http.StatusNotFound, "operation_not_found", "explicit exported operation name is required for manifest v2")
 	}
 	manifest, err := parseUnifiedAppManifest(bundle.Manifest)
 	// Corrupt descriptors fail closed before any execution record or provider call.

@@ -461,13 +461,18 @@ func engineExecuteCore(
 		auditCtx := context.WithoutCancel(ctx)
 		recordEngineExecutionAudit(auditCtx, span, auditState, err)
 	}()
-	if !identity.AllowsOperation(endpointName) {
+	// Unified Apps can never expose raw provider endpoints directly by display name or UUID.
+	var unifiedInvocation InternalEntryInvocation
+	if identity.Kind == store.AppKindUnifiedApp {
+		unifiedInvocation, err = authorizeUnifiedAppInvocation(ctx, identity, span)
+		// Fail closed before endpoint resolution when the entry invocation or token export check fails.
+		if err != nil {
+			return err
+		}
+	} else if !identity.AllowsOperation(endpointName) {
 		// Fixture filtering improves MCP discovery, but this shared boundary is
 		// the authoritative authorization decision for both SDK and MCP calls.
-		span.SetAttributes(attribute.String("authorization.outcome", "denied"))
-		err = errors.New("ScopeError: operation not allowed by token")
-		span.SetStatus(codes.Error, err.Error())
-		return err
+		return denyOperation(span)
 	}
 	span.SetAttributes(attribute.String("authorization.outcome", "allowed"))
 
@@ -481,6 +486,13 @@ func engineExecuteCore(
 	match, err := resolveExecutionContractScopedEndpoint(ctx, cache, span, appID, endpointName)
 	if err != nil {
 		return err
+	}
+	// Re-check exact pinned operation membership after endpoint resolution for Unified Apps.
+	if identity.Kind == store.AppKindUnifiedApp {
+		// Ensure the resolved physical endpoint matches one of this entry's approved pins.
+		if err = authorizeUnifiedAppBinding(unifiedInvocation, match, span); err != nil {
+			return err
+		}
 	}
 	auditState.match = match
 	request := PhysicalExecutionRequest{Params: params, Credentials: credentials, Environment: environment}

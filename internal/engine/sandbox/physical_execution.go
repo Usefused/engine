@@ -112,7 +112,13 @@ func executeResolvedPhysicalBoundary(
 	defer decrement()
 	auditState := executionAuditState{identity: identity, endpointName: match.endpoint.Name, startedAt: executionStarted, match: match}
 	defer finalizePhysicalExecution(ctx, span, &auditState, &err)
-	if err = authorizePhysicalOperation(identity, match.endpoint.Name, span); err != nil {
+	// Enforce active workspace service status in memory so removed services stop without hot-path RBAC DB queries.
+	if checker, ok := globalObjectCache.(interface{ IsServiceDisabled(uuid.UUID) bool }); ok && checker.IsServiceDisabled(match.service.ID) {
+		span.SetAttributes(attribute.String("authorization.outcome", "service_disabled"))
+		span.SetStatus(codes.Error, store.ErrServiceDeleted.Error())
+		return store.ErrServiceDeleted
+	}
+	if err = authorizePhysicalOperation(ctx, identity, match, span); err != nil {
 		return err
 	}
 	recordExecutionContractNegotiation(span, match.service.ExecutionContractEnvelope, nil)
@@ -174,16 +180,29 @@ func startPhysicalExecutionSpan(ctx context.Context, identity auth.RuntimeIdenti
 	))
 }
 
-// authorizePhysicalOperation enforces token policy before the physical provider call begins.
-func authorizePhysicalOperation(identity auth.RuntimeIdentity, endpointName string, span trace.Span) error {
-	if identity.AllowsOperation(endpointName) {
+// authorizePhysicalOperation enforces token policy and Unified App per-entry
+// pin isolation before the physical provider call begins.
+func authorizePhysicalOperation(ctx context.Context, identity auth.RuntimeIdentity, match *scopedEndpoint, span trace.Span) error {
+	// Unified Apps must execute physical operations strictly through an Engine-issued entry invocation.
+	if identity.Kind == store.AppKindUnifiedApp {
+		invocation, err := authorizeUnifiedAppInvocation(ctx, identity, span)
+		// Fail closed when the Go-only entry invocation context is absent or denied by token policy.
+		if err != nil {
+			return err
+		}
+		// Reject endpoints outside the active entry's exact pinned service/version/endpoint binding.
+		if err := authorizeUnifiedAppBinding(invocation, match, span); err != nil {
+			return err
+		}
 		span.SetAttributes(attribute.String("authorization.outcome", "allowed"))
 		return nil
 	}
-	span.SetAttributes(attribute.String("authorization.outcome", "denied"))
-	err := ErrPhysicalOperationNotAllowed
-	span.SetStatus(codes.Error, err.Error())
-	return err
+	// Non-Unified Apps authorize directly against the physical endpoint name.
+	if identity.AllowsOperation(match.endpoint.Name) {
+		span.SetAttributes(attribute.String("authorization.outcome", "allowed"))
+		return nil
+	}
+	return denyOperation(span)
 }
 
 // finalizePhysicalExecution publishes one durable receipt even if the caller disconnects.

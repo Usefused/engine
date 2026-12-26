@@ -120,26 +120,36 @@ type CachedTokenValidator struct {
 	store AppAuthorizer
 	now   func() time.Time
 
-	mu             sync.Mutex
-	entries        map[tokenCacheKey]tokenCacheEntry
-	keysByToken    map[uuid.UUID]map[tokenCacheKey]struct{}
-	loads          map[tokenCacheKey]*tokenLoad
-	expiries       tokenCacheExpiryHeap
-	cacheID        uint64
-	invalidationID uint64
-	invalidations  map[uuid.UUID]uint64
+	mu                  sync.Mutex
+	entries             map[tokenCacheKey]tokenCacheEntry
+	keysByToken         map[uuid.UUID]map[tokenCacheKey]struct{}
+	keysByApp           map[uuid.UUID]map[tokenCacheKey]struct{}
+	keysByFamily        map[uuid.UUID]map[tokenCacheKey]struct{}
+	loads               map[tokenCacheKey]*tokenLoad
+	expiries            tokenCacheExpiryHeap
+	cacheID             uint64
+	invalidationID      uint64
+	invalidations       map[uuid.UUID]uint64
+	appInvalidations    map[uuid.UUID]uint64
+	familyInvalidations map[uuid.UUID]uint64
 }
 
+// NewTokenValidator constructs a runtime token cache backed by the wall clock.
 func NewTokenValidator(s AppAuthorizer) *CachedTokenValidator {
 	return newTokenValidator(s, time.Now)
 }
 
+// newTokenValidator initializes cache maps and invalidation epoch trackers with an injectable clock.
 func newTokenValidator(s AppAuthorizer, now func() time.Time) *CachedTokenValidator {
 	return &CachedTokenValidator{
 		store: s, now: now, entries: make(map[tokenCacheKey]tokenCacheEntry),
-		keysByToken:   make(map[uuid.UUID]map[tokenCacheKey]struct{}),
-		loads:         make(map[tokenCacheKey]*tokenLoad),
-		invalidations: make(map[uuid.UUID]uint64),
+		keysByToken:         make(map[uuid.UUID]map[tokenCacheKey]struct{}),
+		keysByApp:           make(map[uuid.UUID]map[tokenCacheKey]struct{}),
+		keysByFamily:        make(map[uuid.UUID]map[tokenCacheKey]struct{}),
+		loads:               make(map[tokenCacheKey]*tokenLoad),
+		invalidations:       make(map[uuid.UUID]uint64),
+		appInvalidations:    make(map[uuid.UUID]uint64),
+		familyInvalidations: make(map[uuid.UUID]uint64),
 	}
 }
 
@@ -186,11 +196,12 @@ func (v *CachedTokenValidator) acquire(key tokenCacheKey) tokenCacheLookup {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.sweepExpiredLocked(now)
+	// Return a cloned cached identity only while its expiry remains in the future.
 	if entry, ok := v.entries[key]; ok {
 		if now.Before(entry.expiresAt) {
 			return tokenCacheLookup{identity: cloneRuntimeIdentity(entry.identity), hit: true}
 		}
-		v.removeEntryLocked(key, entry.identity.TokenID)
+		v.removeEntryLocked(key, entry.identity)
 	}
 	if load, ok := v.loads[key]; ok {
 		return tokenCacheLookup{load: load}
@@ -239,22 +250,42 @@ func (v *CachedTokenValidator) load(ctx context.Context, key tokenCacheKey) (Run
 	return identity, expiresAt, nil
 }
 
+// finishLoad commits or poisons a coalesced authorization load against token, app, and family epochs.
 func (v *CachedTokenValidator) finishLoad(key tokenCacheKey, load *tokenLoad, identity RuntimeIdentity, expiresAt time.Time, err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	// A DELETE that committed after this lookup began makes its snapshot stale.
-	// Poison only that token's shared result; unrelated revocations do not make
-	// valid callers retry PostgreSQL.
-	if v.invalidations[identity.TokenID] > load.generation {
+	// Any token, app-version, or family invalidation committed after this lookup
+	// began makes its snapshot stale. Poison only matching results so unrelated
+	// callers do not retry PostgreSQL.
+	if v.isStaleLoadLocked(identity, load.generation) {
 		identity, err = RuntimeIdentity{}, ErrUnauthorized
 	}
 	load.identity, load.err = cloneRuntimeIdentity(identity), err
+	// Never cache failed or zero-token projections.
 	if err == nil && identity.TokenID != uuid.Nil {
 		v.addEntryLocked(key, tokenCacheEntry{identity: cloneRuntimeIdentity(identity), expiresAt: expiresAt})
 	}
 	delete(v.loads, key)
 	v.cleanupInvalidationsLocked()
 	close(load.done)
+}
+
+// isStaleLoadLocked reports whether any token, app-version, or family invalidation
+// epoch advanced after a concurrent database snapshot started.
+func (v *CachedTokenValidator) isStaleLoadLocked(identity RuntimeIdentity, loadGeneration uint64) bool {
+	// Token-level revocation supersedes any in-flight authorization read for that token.
+	if identity.TokenID != uuid.Nil && v.invalidations[identity.TokenID] > loadGeneration {
+		return true
+	}
+	// Version deactivation supersedes in-flight reads pinned to that exact app version.
+	if identity.AppID != uuid.Nil && v.appInvalidations[identity.AppID] > loadGeneration {
+		return true
+	}
+	// Family archive supersedes in-flight reads belonging to any version in that family.
+	if identity.AppFamilyID != uuid.Nil && v.familyInvalidations[identity.AppFamilyID] > loadGeneration {
+		return true
+	}
+	return false
 }
 
 func waitForTokenLoad(ctx context.Context, load *tokenLoad, result tokenCacheResult) (RuntimeIdentity, tokenCacheResult, error) {
@@ -266,17 +297,75 @@ func waitForTokenLoad(ctx context.Context, load *tokenLoad, result tokenCacheRes
 	}
 }
 
+// addEntryLocked stores a cached entry and registers reverse indexes for token, app, and family eviction.
 func (v *CachedTokenValidator) addEntryLocked(key tokenCacheKey, entry tokenCacheEntry) {
+	// Replace any existing index memberships before overwriting so reverse maps never leak stale keys.
+	if existing, ok := v.entries[key]; ok {
+		v.removeEntryLocked(key, existing.identity)
+	}
 	v.cacheID++
 	entry.cacheID = v.cacheID
 	v.entries[key] = entry
 	heap.Push(&v.expiries, tokenCacheExpiry{key: key, expiresAt: entry.expiresAt, cacheID: entry.cacheID})
-	keys := v.keysByToken[entry.identity.TokenID]
+	addKeyIndexEntry(v.keysByToken, entry.identity.TokenID, key)
+	addKeyIndexEntry(v.keysByApp, entry.identity.AppID, key)
+	addKeyIndexEntry(v.keysByFamily, entry.identity.AppFamilyID, key)
+}
+
+// addKeyIndexEntry adds one cache key to a reverse index when the owner ID is populated.
+func addKeyIndexEntry(index map[uuid.UUID]map[tokenCacheKey]struct{}, ownerID uuid.UUID, key tokenCacheKey) {
+	// Skip zero UUIDs so unpopulated optional fields never collide into one bucket.
+	if ownerID == uuid.Nil {
+		return
+	}
+	keys := index[ownerID]
+	// Allocate the reverse-index bucket lazily on the first cached entry for this owner.
 	if keys == nil {
 		keys = make(map[tokenCacheKey]struct{})
-		v.keysByToken[entry.identity.TokenID] = keys
+		index[ownerID] = keys
 	}
 	keys[key] = struct{}{}
+}
+
+// removeKeyIndexEntry deletes one cache key from a reverse index and prunes empty sets.
+func removeKeyIndexEntry(index map[uuid.UUID]map[tokenCacheKey]struct{}, ownerID uuid.UUID, key tokenCacheKey) {
+	// Skip zero UUIDs matching addKeyIndexEntry.
+	if ownerID == uuid.Nil {
+		return
+	}
+	keys := index[ownerID]
+	delete(keys, key)
+	// Prune empty sets so revoked owners do not retain map allocations.
+	if len(keys) == 0 {
+		delete(index, ownerID)
+	}
+}
+
+// evictIndexLocked evicts every cached entry currently indexed under ownerID and records its epoch.
+func (v *CachedTokenValidator) evictIndexLocked(index map[uuid.UUID]map[tokenCacheKey]struct{}, epochs map[uuid.UUID]uint64, ownerID uuid.UUID) int {
+	v.invalidationID++
+	// Record the new epoch even if no entry is cached so in-flight loads cannot repopulate stale rows.
+	if ownerID != uuid.Nil {
+		epochs[ownerID] = v.invalidationID
+	}
+	keys := index[ownerID]
+	invalidated := len(keys)
+	// Snapshot keys before removing each entry from all three reverse indexes cleanly.
+	toRemove := make([]tokenCacheKey, 0, invalidated)
+	for key := range keys {
+		toRemove = append(toRemove, key)
+	}
+	for _, key := range toRemove {
+		// Remove full entry links when present, or drop orphaned index keys if already swept.
+		if entry, ok := v.entries[key]; ok {
+			v.removeEntryLocked(key, entry.identity)
+		} else {
+			delete(keys, key)
+		}
+	}
+	delete(index, ownerID)
+	v.cleanupInvalidationsLocked()
+	return invalidated
 }
 
 // InvalidateToken evicts only the revoked token across every immutable app
@@ -284,17 +373,26 @@ func (v *CachedTokenValidator) addEntryLocked(key tokenCacheKey, entry tokenCach
 func (v *CachedTokenValidator) InvalidateToken(tokenID uuid.UUID) int {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.invalidationID++
-	v.invalidations[tokenID] = v.invalidationID
-	invalidated := len(v.keysByToken[tokenID])
-	for key := range v.keysByToken[tokenID] {
-		delete(v.entries, key)
-	}
-	delete(v.keysByToken, tokenID)
-	v.cleanupInvalidationsLocked()
-	return invalidated
+	return v.evictIndexLocked(v.keysByToken, v.invalidations, tokenID)
 }
 
+// InvalidateApp evicts every cached token identity bound to a deactivated app
+// version and advances its epoch so concurrent in-flight loads cannot repopulate it.
+func (v *CachedTokenValidator) InvalidateApp(appID uuid.UUID) int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.evictIndexLocked(v.keysByApp, v.appInvalidations, appID)
+}
+
+// InvalidateAppFamily evicts every cached token identity bound to an archived app
+// family and advances its epoch so concurrent in-flight loads cannot repopulate it.
+func (v *CachedTokenValidator) InvalidateAppFamily(familyID uuid.UUID) int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.evictIndexLocked(v.keysByFamily, v.familyInvalidations, familyID)
+}
+
+// sweepExpiredLocked pops entries whose TTL elapsed and removes matching reverse-index links.
 func (v *CachedTokenValidator) sweepExpiredLocked(now time.Time) {
 	for len(v.expiries) > 0 && !now.Before(v.expiries[0].expiresAt) {
 		expired := heap.Pop(&v.expiries).(tokenCacheExpiry)
@@ -302,36 +400,48 @@ func (v *CachedTokenValidator) sweepExpiredLocked(now time.Time) {
 		// Exact invalidation leaves a harmless heap tombstone. The insertion ID
 		// prevents it from removing a newer replacement with the same expiry.
 		if ok && entry.cacheID == expired.cacheID {
-			v.removeEntryLocked(expired.key, entry.identity.TokenID)
+			v.removeEntryLocked(expired.key, entry.identity)
 		}
 	}
 }
 
+// cleanupInvalidationsLocked drops epoch markers no longer needed by any active in-flight load.
 func (v *CachedTokenValidator) cleanupInvalidationsLocked() {
+	// With no active loads, no in-flight snapshot can observe prior epochs.
 	if len(v.loads) == 0 {
 		clear(v.invalidations)
+		clear(v.appInvalidations)
+		clear(v.familyInvalidations)
 		return
 	}
 	oldest := v.invalidationID
 	for _, load := range v.loads {
+		// Retain epochs back to the earliest in-flight load so racing commits stay fenced.
 		if load.generation < oldest {
 			oldest = load.generation
 		}
 	}
-	for tokenID, generation := range v.invalidations {
+	pruneEpochsLocked(v.invalidations, oldest)
+	pruneEpochsLocked(v.appInvalidations, oldest)
+	pruneEpochsLocked(v.familyInvalidations, oldest)
+}
+
+// pruneEpochsLocked deletes invalidation epochs older than or equal to the oldest active load.
+func pruneEpochsLocked(epochs map[uuid.UUID]uint64, oldest uint64) {
+	for id, generation := range epochs {
+		// Any epoch at or before the oldest active load can no longer affect in-flight writes.
 		if generation <= oldest {
-			delete(v.invalidations, tokenID)
+			delete(epochs, id)
 		}
 	}
 }
 
-func (v *CachedTokenValidator) removeEntryLocked(key tokenCacheKey, tokenID uuid.UUID) {
+// removeEntryLocked removes one cache entry and cleans all three reverse indexes.
+func (v *CachedTokenValidator) removeEntryLocked(key tokenCacheKey, identity RuntimeIdentity) {
 	delete(v.entries, key)
-	keys := v.keysByToken[tokenID]
-	delete(keys, key)
-	if len(keys) == 0 {
-		delete(v.keysByToken, tokenID)
-	}
+	removeKeyIndexEntry(v.keysByToken, identity.TokenID, key)
+	removeKeyIndexEntry(v.keysByApp, identity.AppID, key)
+	removeKeyIndexEntry(v.keysByFamily, identity.AppFamilyID, key)
 }
 
 func cloneRuntimeIdentity(identity RuntimeIdentity) RuntimeIdentity {

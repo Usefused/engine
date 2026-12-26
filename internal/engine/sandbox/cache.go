@@ -37,6 +37,7 @@ type LocalObjectCache struct {
 	sdkVersions           map[string]map[string]string
 	scopeRefCounts        map[string]int
 	objectRefCounts       map[string]int
+	disabledServices      map[uuid.UUID]struct{}
 }
 
 // NewLocalObjectCache accepts only the Engine store because execution must
@@ -50,9 +51,14 @@ func NewLocalObjectCache(db store.Store) *LocalObjectCache {
 		sdkVersions:           make(map[string]map[string]string),
 		scopeRefCounts:        make(map[string]int),
 		objectRefCounts:       make(map[string]int),
+		disabledServices:      make(map[uuid.UUID]struct{}),
 	}
 }
 
+// ConnectSDK ensures the immutable scope and pinned service metadata for appID
+// are warm in the local cache and increments its active reference count. Warm
+// reuse evicts the scope instead of serving stale metadata if any pinned
+// service is disabled; cold loads commit only after all snapshot reads succeed.
 func (c *LocalObjectCache) ConnectSDK(ctx context.Context, appID string) error {
 	started := time.Now()
 	sdkUUID, err := uuid.Parse(appID)
@@ -65,12 +71,21 @@ func (c *LocalObjectCache) ConnectSDK(ctx context.Context, appID string) error {
 
 	if _, exists := c.scopes[appID]; exists {
 		err := c.reuseCachedSDK(ctx, appID)
+		// Reject warm reuse when any service in the cached scope has been disabled.
+		if err != nil {
+			slog.InfoContext(ctx, "SDK connect cache timing",
+				slog.String("app.id", appID),
+				slog.String("cache_status", "invalidated_disabled_service"),
+				slog.Float64("duration_ms", float64(time.Since(started).Microseconds())/1000),
+			)
+			return err
+		}
 		slog.InfoContext(ctx, "SDK connect cache timing",
 			slog.String("app.id", appID),
 			slog.String("cache_status", "reused"),
 			slog.Float64("duration_ms", float64(time.Since(started).Microseconds())/1000),
 		)
-		return err
+		return nil
 	}
 
 	scopeStarted := time.Now()
@@ -98,17 +113,47 @@ func (c *LocalObjectCache) ConnectSDK(ctx context.Context, appID string) error {
 	return nil
 }
 
-func (c *LocalObjectCache) reuseCachedSDK(ctx context.Context, appID string) error {
-	c.scopeRefCounts[appID]++
+// scopeSelectionKey pairs a decoded service UUID with its cached metadata key
+// so locked scope walks avoid repeating JSON decoding and key formatting.
+type scopeSelectionKey struct {
+	serviceID uuid.UUID
+	version   string
+	cacheKey  string
+}
 
+// scopeSelectionKeysLocked resolves an app's cached scope selections into the
+// serviceID:version keys tracked by sdkVersions. Callers must hold c.mu.
+func (c *LocalObjectCache) scopeSelectionKeysLocked(appID string) []scopeSelectionKey {
 	var selections []models.SDKSelection
 	_ = json.Unmarshal(c.scopes[appID], &selections)
 	versions := c.sdkVersions[appID]
+	keys := make([]scopeSelectionKey, 0, len(selections))
 	for _, sel := range selections {
 		svcID := sel.ServiceID.String()
 		version := versions[svcID]
-		cacheKey := svcID + ":" + version
-		c.objectRefCounts[cacheKey]++
+		keys = append(keys, scopeSelectionKey{
+			serviceID: sel.ServiceID,
+			version:   version,
+			cacheKey:  svcID + ":" + version,
+		})
+	}
+	return keys
+}
+
+// reuseCachedSDK bumps refcounts for an already-cached app scope unless any
+// referenced service is disabled, in which case the stale scope is evicted.
+func (c *LocalObjectCache) reuseCachedSDK(ctx context.Context, appID string) error {
+	keys := c.scopeSelectionKeysLocked(appID)
+	for _, entry := range keys {
+		// Refuse to reuse a warm scope if any pinned service was disabled since caching.
+		if _, disabled := c.disabledServices[entry.serviceID]; disabled {
+			c.evictScopeLocked(appID, "Evicted ServiceMetadata from cache (disabled service)", "SDK Scope evicted from cache (disabled service)")
+			return store.ErrServiceDeleted
+		}
+	}
+	c.scopeRefCounts[appID]++
+	for _, entry := range keys {
+		c.objectRefCounts[entry.cacheKey]++
 	}
 	slog.InfoContext(ctx, "SDK connected (re-used cache)", slog.String("appID", appID))
 	return nil
@@ -182,6 +227,10 @@ func (c *LocalObjectCache) planSDKSelectionCache(selections []models.SDKSelectio
 			return sdkSelectionCachePlan{}, err
 		}
 		serviceID := selection.ServiceID.String()
+		// Reject disabled or removed workspace services immediately from memory without querying DB.
+		if _, disabled := c.disabledServices[selection.ServiceID]; disabled {
+			return sdkSelectionCachePlan{}, store.ErrServiceDeleted
+		}
 		cacheKey := serviceID + ":" + version
 		ref := store.ServiceContractMetadataRef{ServiceID: selection.ServiceID, ServiceVersionID: selection.ServiceVersionID}
 		plan.entries = append(plan.entries, sdkSelectionCacheEntry{selection: selection, ref: ref, cacheKey: cacheKey})
@@ -367,44 +416,30 @@ func (c *LocalObjectCache) DisconnectSDK(appID string) {
 		c.evictScopeLocked(appID, "Evicted ServiceMetadata from cache", "SDK disconnected (evicted from cache)")
 		return
 	}
-	var selections []models.SDKSelection
-	_ = json.Unmarshal(c.scopes[appID], &selections)
-	versions := c.sdkVersions[appID]
-	for _, sel := range selections {
-		svcID := sel.ServiceID.String()
-		version := versions[svcID]
-		cacheKey := svcID + ":" + version
-		c.objectRefCounts[cacheKey]--
+	for _, entry := range c.scopeSelectionKeysLocked(appID) {
+		c.objectRefCounts[entry.cacheKey]--
 	}
 	slog.Info("SDK disconnected (decremented refcount)", slog.String("appID", appID))
 }
 
 // evictScopeLocked decrements object reference counts for every service pinned
-// by appID, purges zero-ref metadata and endpoints, and removes the scope entry.
-// Callers must hold c.mu.
+// by appID by its remaining scope refcount, purges zero-ref metadata and
+// endpoints, and removes the scope entry. Callers must hold c.mu.
 func (c *LocalObjectCache) evictScopeLocked(appID, serviceEvictMsg, scopeEvictMsg string) {
-	var selections []models.SDKSelection
-	_ = json.Unmarshal(c.scopes[appID], &selections)
-	versions := c.sdkVersions[appID]
-	for _, sel := range selections {
-		svcID := sel.ServiceID.String()
-		version := versions[svcID]
-		cacheKey := svcID + ":" + version
-
-		c.objectRefCounts[cacheKey]--
+	refs := c.scopeRefCounts[appID]
+	// DisconnectSDK decrements scopeRefCounts to 0 before calling eviction, so
+	// release one reference there while forced evictions release all active refs.
+	if refs <= 0 {
+		refs = 1
+	}
+	for _, entry := range c.scopeSelectionKeysLocked(appID) {
+		c.objectRefCounts[entry.cacheKey] -= refs
 		// Purge cached service and endpoint metadata once no active app references this version.
-		if c.objectRefCounts[cacheKey] <= 0 {
-			delete(c.serviceMetadataCache, cacheKey)
-			delete(c.objectRefCounts, cacheKey)
-
-			prefix := cacheKey + ":"
-			for k := range c.endpointMetadataCache {
-				// Evict all endpoints scoped under this service:version prefix.
-				if len(k) > len(prefix) && k[:len(prefix)] == prefix {
-					delete(c.endpointMetadataCache, k)
-				}
-			}
-			slog.Info(serviceEvictMsg, slog.String("serviceID", svcID), slog.String("version", version))
+		if c.objectRefCounts[entry.cacheKey] <= 0 {
+			delete(c.serviceMetadataCache, entry.cacheKey)
+			delete(c.objectRefCounts, entry.cacheKey)
+			c.deleteEndpointsByPrefixLocked(entry.cacheKey + ":")
+			slog.Info(serviceEvictMsg, slog.String("serviceID", entry.serviceID.String()), slog.String("version", entry.version))
 		}
 	}
 	delete(c.scopes, appID)
@@ -509,7 +544,15 @@ func (c *LocalObjectCache) GetEndpoint(ctx context.Context, appID string, servic
 	}
 
 	c.mu.Lock()
-	c.endpointMetadataCache[cacheKey] = ep
+	// Refuse to serve or re-cache an endpoint if its service was disabled while the fetch was in flight.
+	if _, disabled := c.disabledServices[svcUUID]; disabled {
+		c.mu.Unlock()
+		return nil, store.ErrServiceDeleted
+	}
+	// Only cache the fetched endpoint if its parent service metadata is still resident (not evicted mid-flight).
+	if _, stillCached := c.serviceMetadataCache[svcCacheKey]; stillCached {
+		c.endpointMetadataCache[cacheKey] = ep
+	}
 	c.mu.Unlock()
 	slog.InfoContext(ctx, "Endpoint metadata fetched for SDK cache",
 		slog.String("service_id", serviceID),
@@ -731,22 +774,72 @@ func (c *LocalObjectCache) InvalidateAppRuntime(appID string) {
 	c.evictScopeLocked(appID, "Evicted ServiceMetadata from cache (SDK scope invalidated)", "SDK Scope invalidated and evicted from cache")
 }
 
-func (c *LocalObjectCache) Invalidate(serviceID string) {
-	c.mu.Lock()
-	prefix := serviceID + ":"
-
-	for k := range c.serviceMetadataCache {
-		if len(k) > len(prefix) && k[:len(prefix)] == prefix {
-			delete(c.serviceMetadataCache, k)
-		}
+// MarkServiceDisabled records a removed or disabled workspace service in memory
+// and immediately evicts its cached metadata and endpoints.
+func (c *LocalObjectCache) MarkServiceDisabled(serviceID uuid.UUID) {
+	// Ignore nil UUIDs so malformed inputs cannot pollute the disabled set.
+	if serviceID == uuid.Nil {
+		return
 	}
+	c.mu.Lock()
+	c.disabledServices[serviceID] = struct{}{}
+	c.evictServiceLocked(serviceID.String())
+	c.mu.Unlock()
+	slog.Info("Marked workspace service disabled and evicted local cache", slog.String("serviceID", serviceID.String()))
+}
 
-	// Invalidate endpoints too
+// ClearServiceDisabled removes a workspace service from the in-memory disabled set
+// when the service is re-added or re-enabled.
+func (c *LocalObjectCache) ClearServiceDisabled(serviceID uuid.UUID) {
+	// Ignore nil UUIDs matching MarkServiceDisabled.
+	if serviceID == uuid.Nil {
+		return
+	}
+	c.mu.Lock()
+	delete(c.disabledServices, serviceID)
+	c.mu.Unlock()
+}
+
+// IsServiceDisabled reports whether a workspace service is currently known disabled
+// in memory, allowing hot-path admission without control-plane Postgres queries.
+func (c *LocalObjectCache) IsServiceDisabled(serviceID uuid.UUID) bool {
+	// Nil UUIDs are never tracked in the disabled set.
+	if serviceID == uuid.Nil {
+		return false
+	}
+	c.mu.RLock()
+	_, disabled := c.disabledServices[serviceID]
+	c.mu.RUnlock()
+	return disabled
+}
+
+// deleteEndpointsByPrefixLocked removes all cached endpoints scoped under prefix. Callers must hold c.mu.
+func (c *LocalObjectCache) deleteEndpointsByPrefixLocked(prefix string) {
 	for k := range c.endpointMetadataCache {
+		// Strict length check ensures only keys carrying a suffix after the delimiter are evicted.
 		if len(k) > len(prefix) && k[:len(prefix)] == prefix {
 			delete(c.endpointMetadataCache, k)
 		}
 	}
+}
+
+// evictServiceLocked deletes cached metadata and endpoints for one service ID. Callers must hold c.mu.
+func (c *LocalObjectCache) evictServiceLocked(serviceID string) {
+	prefix := serviceID + ":"
+	for k := range c.serviceMetadataCache {
+		// Match exact serviceID:version keys so neighboring service IDs are never evicted.
+		if len(k) > len(prefix) && k[:len(prefix)] == prefix {
+			delete(c.serviceMetadataCache, k)
+		}
+	}
+	// Invalidate endpoints too
+	c.deleteEndpointsByPrefixLocked(prefix)
+}
+
+// Invalidate evicts cached service and endpoint metadata for one service ID.
+func (c *LocalObjectCache) Invalidate(serviceID string) {
+	c.mu.Lock()
+	c.evictServiceLocked(serviceID)
 	c.mu.Unlock()
 	slog.Info("Invalidated local ServiceMetadata cache", slog.String("serviceID", serviceID))
 }
@@ -763,26 +856,30 @@ func (c *LocalObjectCache) GetAppRuntime(ctx context.Context, appID string) (str
 	return "", nil, fmt.Errorf("scope not found in connection cache")
 }
 
-// checkServiceLifecycle evicts definition payloads when durable state no longer permits execution.
+// checkServiceLifecycle rejects disabled services from memory first, then verifies durable deletion state.
 func (c *LocalObjectCache) checkServiceLifecycle(ctx context.Context, id string) error {
+	serviceID, err := uuid.Parse(id)
+	// Malformed identities cannot be used to skip the disabled or durable authority check.
+	if err != nil {
+		return err
+	}
+	// Fast in-memory rejection avoids any DB round-trip once removal invalidation arrives.
+	if c.IsServiceDisabled(serviceID) {
+		return store.ErrServiceDeleted
+	}
 	lifecycle, ok := c.db.(store.ServiceLifecycleStore)
 	// Production stores provide this capability; legacy test caches remain independent of lifecycle persistence.
 	if !ok {
 		return nil
-	}
-	serviceID, err := uuid.Parse(id)
-	// Malformed identities cannot be used to skip the durable authority check.
-	if err != nil {
-		return err
 	}
 	deleted, err := lifecycle.IsServiceDeleted(ctx, serviceID)
 	// Unavailable lifecycle authority fails closed rather than executing a potentially removed service.
 	if err != nil {
 		return err
 	}
-	// Eviction releases the full cached payload as soon as any live consumer observes removal.
+	// Eviction releases the full cached payload and records disabled status as soon as removal is observed.
 	if deleted {
-		c.Invalidate(id)
+		c.MarkServiceDisabled(serviceID)
 		return store.ErrServiceDeleted
 	}
 	return nil

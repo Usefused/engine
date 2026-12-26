@@ -16,10 +16,13 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
-// appRuntimeInvalidatorCapture records exact-app teardown without depending on the gRPC stream registry package.
+// appRuntimeInvalidatorCapture records exact-app, family, and workspace-service teardown.
 type appRuntimeInvalidatorCapture struct {
-	mu     sync.Mutex
-	appIDs []uuid.UUID
+	mu               sync.Mutex
+	appIDs           []uuid.UUID
+	familyIDs        []uuid.UUID
+	disabledServices []uuid.UUID
+	enabledServices  []uuid.UUID
 }
 
 // InvalidateAppRuntime implements the narrow volatile-consumer invalidation boundary.
@@ -28,6 +31,28 @@ func (capture *appRuntimeInvalidatorCapture) InvalidateAppRuntime(appID uuid.UUI
 	defer capture.mu.Unlock()
 	capture.appIDs = append(capture.appIDs, appID)
 	return 1
+}
+
+// InvalidateAppFamilyRuntime records family-scoped token invalidation calls.
+func (capture *appRuntimeInvalidatorCapture) InvalidateAppFamilyRuntime(familyID uuid.UUID) int {
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	capture.familyIDs = append(capture.familyIDs, familyID)
+	return 1
+}
+
+// InvalidateWorkspaceService records removed workspace services marked disabled in memory.
+func (capture *appRuntimeInvalidatorCapture) InvalidateWorkspaceService(serviceID uuid.UUID) {
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	capture.disabledServices = append(capture.disabledServices, serviceID)
+}
+
+// ClearWorkspaceServiceDisabled records re-enabled workspace services cleared from memory.
+func (capture *appRuntimeInvalidatorCapture) ClearWorkspaceServiceDisabled(serviceID uuid.UUID) {
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	capture.enabledServices = append(capture.enabledServices, serviceID)
 }
 
 // calls returns a defensive snapshot for commit-order assertions.
@@ -415,6 +440,66 @@ func TestCachedStoreAppFamilyServiceBucketMutationInvalidates(t *testing.T) {
 	}
 }
 
+// TestCachedStoreArchiveAppFamilyInvalidatesAfterCommit proves family archival evicts
+// cached family tokens only after durable commit succeeds.
+func TestCachedStoreArchiveAppFamilyInvalidatesAfterCommit(t *testing.T) {
+	accountID, familyID := uuid.New(), uuid.New()
+	delegate := newRuntimeCacheDelegate(AppRuntime{AppID: uuid.New(), Version: "v1"})
+	invalidator := &appRuntimeInvalidatorCapture{}
+	cached := NewCachedStoreWithAppRuntimeInvalidator(delegate, nil, invalidator).(*cachedStore)
+
+	delegate.setDeactivateError(errors.New("archive rolled back"))
+	if err := cached.ArchiveAppFamily(context.Background(), accountID, familyID); err == nil {
+		t.Fatal("expected archive error")
+	}
+	// Rollback must leave cached family tokens untouched.
+	if len(invalidator.familyIDs) != 0 {
+		t.Fatalf("unexpected family invalidations on rollback: %v", invalidator.familyIDs)
+	}
+
+	delegate.setDeactivateError(nil)
+	if err := cached.ArchiveAppFamily(context.Background(), accountID, familyID); err != nil {
+		t.Fatalf("ArchiveAppFamily: %v", err)
+	}
+	if len(invalidator.familyIDs) != 1 || invalidator.familyIDs[0] != familyID {
+		t.Fatalf("family invalidations = %v, want [%s]", invalidator.familyIDs, familyID)
+	}
+}
+
+// TestCachedStoreRemoveWorkspaceServiceInvalidatesAndMarksDisabled proves single and batch
+// removals notify in-memory disabled tracking only after commit, and re-adding clears it.
+func TestCachedStoreRemoveWorkspaceServiceInvalidatesAndMarksDisabled(t *testing.T) {
+	svc1, svc2 := uuid.New(), uuid.New()
+	delegate := newRuntimeCacheDelegate(AppRuntime{AppID: uuid.New(), Version: "v1"})
+	invalidator := &appRuntimeInvalidatorCapture{}
+	cached := NewCachedStoreWithAppRuntimeInvalidator(delegate, nil, invalidator).(*cachedStore)
+
+	delegate.setDeactivateError(errors.New("delete rolled back"))
+	if err := cached.RemoveWorkspaceService(context.Background(), svc1); err == nil {
+		t.Fatal("expected remove error")
+	}
+	if len(invalidator.disabledServices) != 0 {
+		t.Fatalf("rollback unexpectedly disabled services: %v", invalidator.disabledServices)
+	}
+
+	delegate.setDeactivateError(nil)
+	if err := cached.RemoveWorkspaceService(context.Background(), svc1); err != nil {
+		t.Fatalf("RemoveWorkspaceService: %v", err)
+	}
+	if err := cached.RemoveWorkspaceServices(context.Background(), []uuid.UUID{svc2}); err != nil {
+		t.Fatalf("RemoveWorkspaceServices: %v", err)
+	}
+	if len(invalidator.disabledServices) != 2 || invalidator.disabledServices[0] != svc1 || invalidator.disabledServices[1] != svc2 {
+		t.Fatalf("disabledServices = %v, want [%s %s]", invalidator.disabledServices, svc1, svc2)
+	}
+	if err := cached.AddWorkspaceServiceVersion(context.Background(), svc1, "svc", "1.0.0", uuid.New(), "Svc", uuid.Nil); err != nil {
+		t.Fatalf("AddWorkspaceServiceVersion: %v", err)
+	}
+	if len(invalidator.enabledServices) != 1 || invalidator.enabledServices[0] != svc1 {
+		t.Fatalf("enabledServices = %v, want [%s]", invalidator.enabledServices, svc1)
+	}
+}
+
 func TestCachedStoreSuccessfulMutationRecordsBoundedInvalidationEvent(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
@@ -548,6 +633,41 @@ func (d *runtimeCacheDelegate) DeactivateAppVersion(context.Context, uuid.UUID, 
 		return d.deactivateErr
 	}
 	d.runtimeErr = ErrAppRuntimeNotFound
+	return nil
+}
+
+// ArchiveAppFamily models commit-ordered family archival using deactivateErr to simulate rollbacks.
+func (d *runtimeCacheDelegate) ArchiveAppFamily(context.Context, uuid.UUID, uuid.UUID) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.deactivateErr != nil {
+		return d.deactivateErr
+	}
+	return nil
+}
+
+// RemoveWorkspaceService models single-service removal using deactivateErr to simulate rollbacks.
+func (d *runtimeCacheDelegate) RemoveWorkspaceService(context.Context, uuid.UUID) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.deactivateErr != nil {
+		return d.deactivateErr
+	}
+	return nil
+}
+
+// RemoveWorkspaceServices models batch service removal using deactivateErr to simulate rollbacks.
+func (d *runtimeCacheDelegate) RemoveWorkspaceServices(context.Context, []uuid.UUID) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.deactivateErr != nil {
+		return d.deactivateErr
+	}
+	return nil
+}
+
+// AddWorkspaceServiceVersion models service re-addition for clearing disabled markers.
+func (d *runtimeCacheDelegate) AddWorkspaceServiceVersion(context.Context, uuid.UUID, string, string, uuid.UUID, string, uuid.UUID) error {
 	return nil
 }
 

@@ -382,3 +382,117 @@ func cacheResultsFromSpans(t *testing.T, spans []sdktrace.ReadOnlySpan, prohibit
 	}
 	return results
 }
+
+// TestTokenValidatorInvalidateAppEvictsAndPoisonsInflightLoad verifies app-version
+// deactivation clears cached entries only for that version and blocks stale repopulation.
+func TestTokenValidatorInvalidateAppEvictsAndPoisonsInflightLoad(t *testing.T) {
+	familyID := uuid.New()
+	targetAppID, siblingAppID := uuid.New(), uuid.New()
+	tokenID := uuid.New()
+	started, release := make(chan struct{}), make(chan struct{})
+	var targetCalls atomic.Int32
+	validator := NewTokenValidator(&mockStore{authorizeAppFn: func(_ context.Context, appID uuid.UUID, _ string) (*store.AuthProjection, error) {
+		// Return sibling projection immediately to confirm isolation.
+		if appID == siblingAppID {
+			p := tokenProjection(siblingAppID, tokenID, nil)
+			p.AppFamilyID = familyID
+			return p, nil
+		}
+		// Block first lookup for targetAppID to test in-flight poisoning.
+		if targetCalls.Add(1) == 1 {
+			close(started)
+			<-release
+			p := tokenProjection(targetAppID, tokenID, nil)
+			p.AppFamilyID = familyID
+			return p, nil
+		}
+		return nil, errors.New("app deactivated")
+	}})
+	// Warm sibling cache entry first.
+	if _, err := validator.Validate(context.Background(), siblingAppID, "tok"); err != nil {
+		t.Fatalf("warm sibling: %v", err)
+	}
+	res := make(chan error, 1)
+	go func() {
+		_, err := validator.Validate(context.Background(), targetAppID, "tok")
+		res <- err
+	}()
+	<-started
+	validator.InvalidateApp(targetAppID)
+	close(release)
+	// In-flight load for deactivated app must be rejected.
+	if err := <-res; !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("in-flight deactivated app err = %v, want ErrUnauthorized", err)
+	}
+	// Sibling version in the same family remains cached on version-scoped invalidation.
+	if _, err := validator.Validate(context.Background(), siblingAppID, "tok"); err != nil {
+		t.Fatalf("sibling unexpectedly invalidated: %v", err)
+	}
+	// Subsequent call must miss cache and observe backend denial.
+	if _, err := validator.Validate(context.Background(), targetAppID, "tok"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("post-invalidate target err = %v, want ErrUnauthorized", err)
+	}
+	if targetCalls.Load() != 2 {
+		t.Fatalf("target AuthorizeApp calls = %d, want 2", targetCalls.Load())
+	}
+}
+
+// TestTokenValidatorInvalidateAppFamilyEvictsAllVersionsAndPoisonsInflightLoad verifies
+// family archiving clears every cached version belonging to that family without touching others.
+func TestTokenValidatorInvalidateAppFamilyEvictsAllVersionsAndPoisonsInflightLoad(t *testing.T) {
+	familyID, otherFamilyID := uuid.New(), uuid.New()
+	appV1, appV2, otherApp := uuid.New(), uuid.New(), uuid.New()
+	tok1, tok2, tokOther := uuid.New(), uuid.New(), uuid.New()
+	started, release := make(chan struct{}), make(chan struct{})
+	var v2Calls atomic.Int32
+	validator := NewTokenValidator(&mockStore{authorizeAppFn: func(_ context.Context, appID uuid.UUID, _ string) (*store.AuthProjection, error) {
+		switch appID {
+		case appV1:
+			p := tokenProjection(appV1, tok1, nil)
+			p.AppFamilyID = familyID
+			return p, nil
+		case otherApp:
+			p := tokenProjection(otherApp, tokOther, nil)
+			p.AppFamilyID = otherFamilyID
+			return p, nil
+		default:
+			if v2Calls.Add(1) == 1 {
+				close(started)
+				<-release
+				p := tokenProjection(appV2, tok2, nil)
+				p.AppFamilyID = familyID
+				return p, nil
+			}
+			return nil, errors.New("family archived")
+		}
+	}})
+	if _, err := validator.Validate(context.Background(), appV1, "tok1"); err != nil {
+		t.Fatalf("warm v1: %v", err)
+	}
+	if _, err := validator.Validate(context.Background(), otherApp, "tokOther"); err != nil {
+		t.Fatalf("warm other: %v", err)
+	}
+	v2Result := make(chan error, 1)
+	go func() {
+		_, err := validator.Validate(context.Background(), appV2, "tok2")
+		v2Result <- err
+	}()
+	<-started
+	evicted := validator.InvalidateAppFamily(familyID)
+	// Exactly the cached v1 entry belonged to familyID at invalidation time.
+	if evicted != 1 {
+		t.Fatalf("evicted = %d, want 1", evicted)
+	}
+	close(release)
+	if err := <-v2Result; !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("in-flight archived family v2 err = %v, want ErrUnauthorized", err)
+	}
+	// Unrelated family remains cached.
+	if _, err := validator.Validate(context.Background(), otherApp, "tokOther"); err != nil {
+		t.Fatalf("unrelated family invalidated: %v", err)
+	}
+	// Confirm v1 was evicted from cache and re-fetches.
+	if _, err := validator.Validate(context.Background(), appV1, "tok1"); err != nil {
+		t.Fatalf("v1 reload err = %v", err)
+	}
+}

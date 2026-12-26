@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -202,6 +203,79 @@ func loadAuthorizedConfigPlanForApply(ctx context.Context, configStore store.Con
 	return plan, nil
 }
 
+// OperationGrantDenialDetail identifies one entry operation that failed authorization
+// alongside which principal lacked access and its authored source location.
+type OperationGrantDenialDetail struct {
+	EntryID            string `json:"entry_id"`
+	OperationID        string `json:"operation_id"`
+	ServiceID          string `json:"service_id"`
+	StableOperationKey string `json:"stable_operation_key"`
+	MissingOn          string `json:"missing_on"`
+	SourceSpan         string `json:"source_span,omitempty"`
+}
+
+// OperationGrantDenialHTTPError reports structured per-entry denials at the HTTP boundary
+// without emitting a plan or receipt, distinct from store.OperationGrantDeniedError.
+type OperationGrantDenialHTTPError struct {
+	Missing []OperationGrantDenialDetail
+}
+
+// Error formats a concise summary while keeping full attribution on Missing.
+func (e *OperationGrantDenialHTTPError) Error() string {
+	return fmt.Sprintf("operation grant denied for %d entry operation(s)", len(e.Missing))
+}
+
+// Unwrap allows authorization helpers to classify operation-grant denials as policy denials.
+func (e *OperationGrantDenialHTTPError) Unwrap() error {
+	return accesscontrol.ErrPolicyDenied
+}
+
+// newOperationGrantDeniedError converts store-level missing grants into the API wire error.
+func newOperationGrantDeniedError(missing []store.MissingOperationGrant) *OperationGrantDenialHTTPError {
+	details := make([]OperationGrantDenialDetail, 0, len(missing))
+	for _, item := range missing {
+		details = append(details, OperationGrantDenialDetail{
+			EntryID:            item.EntryID,
+			OperationID:        item.OperationID,
+			ServiceID:          item.ServiceID.String(),
+			StableOperationKey: item.StableOperationKey,
+			MissingOn:          item.MissingOn,
+			SourceSpan:         item.SourceSpan,
+		})
+	}
+	return &OperationGrantDenialHTTPError{Missing: details}
+}
+
+// preflightOperationGrants evaluates live two-tier operation grants for Manifest v2 Unified Apps
+// and returns the observed authorization revision for pinning on the stored plan.
+func preflightOperationGrants(
+	ctx context.Context,
+	s store.Store,
+	actor accesscontrol.Actor,
+	owner configOwner,
+	reqs []store.OperationGrantRequirement,
+) (int64, error) {
+	// Require an authenticated subject before evaluating actor vs. owner operation grants.
+	if actor.SubjectID == uuid.Nil {
+		return 0, accesscontrol.ErrAuthenticationRequired
+	}
+	checker, ok := s.(store.OperationGrantChecker)
+	// Fail closed when the configured store cannot run live operation-grant checks.
+	if !ok {
+		return 0, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "operation grant authorization is unavailable"}
+	}
+	result, err := checker.CheckOperationGrants(ctx, actor.AccountID, actor.SubjectID, owner.teamID, owner.subjectID, reqs)
+	// Surface evaluation failures as internal server errors rather than permitting planning.
+	if err != nil {
+		return 0, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to evaluate operation grants"}
+	}
+	// Reject with structured attribution covering every denied entry operation.
+	if !result.Allowed {
+		return 0, newOperationGrantDeniedError(result.Missing)
+	}
+	return result.ApprovalRevision, nil
+}
+
 func loadAuthorizedSDKAppPlanForApply(ctx context.Context, configStore store.ConfigRepository, s store.Store, call sdkApplyCall) (*store.ConfigPlan, error) {
 	plan, current, err := loadSDKPlanForApply(ctx, configStore, call)
 	if err != nil {
@@ -209,6 +283,28 @@ func loadAuthorizedSDKAppPlanForApply(ctx context.Context, configStore store.Con
 	}
 	if err := preflightStoredConfigPlan(ctx, s, call.actor, plan, current); err != nil {
 		return nil, err
+	}
+	// Re-verify per-entry operation grants for Manifest v2 Unified Apps before reserving an apply lease.
+	payload, err := appPayloadFromJSON(plan.ResolvedPayload)
+	// Fail closed if the stored plan payload cannot decode cleanly instead of skipping grant checks.
+	if err != nil {
+		return nil, err
+	}
+	// Only bundled Unified Apps carry a Manifest v2 contract requiring per-entry grant verification.
+	if payload.ExecutionBundle != nil {
+		_, reqs, isV2, err := extractManifestV2OperationGrantRequirements(payload.ExecutionBundle.Manifest)
+		// Reject malformed v2 manifests before mutating any state or leasing the plan.
+		if err != nil {
+			return nil, workspaceConfigHTTPError{status: http.StatusConflict, message: "invalid manifest v2 operation requirements"}
+		}
+		// Evaluate live two-tier grants only when the bundle declares Manifest v2.
+		if isV2 {
+			owner := configOwner{subjectID: plan.OwnerSubjectID, teamID: plan.OwnerTeamID}
+			// Abort lease reservation when actor or owner lacks any required operation grant.
+			if _, err := preflightOperationGrants(ctx, s, call.actor, owner, reqs); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return plan, nil
 }
@@ -228,5 +324,6 @@ func deduplicateConfigRequirements(requirements []accesscontrol.Requirement) []a
 
 func isConfigAuthorizationError(err error) bool {
 	var denied *accesscontrol.PermissionDeniedError
-	return errors.As(err, &denied) || errors.Is(err, accesscontrol.ErrAuthenticationRequired) || errors.Is(err, accesscontrol.ErrPolicyDenied)
+	var opDenied *OperationGrantDenialHTTPError
+	return errors.As(err, &denied) || errors.As(err, &opDenied) || errors.Is(err, accesscontrol.ErrAuthenticationRequired) || errors.Is(err, accesscontrol.ErrPolicyDenied)
 }

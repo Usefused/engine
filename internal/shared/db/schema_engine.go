@@ -878,10 +878,25 @@ func engineSchemaQueries() []string {
 			method          text NOT NULL DEFAULT '',
 			path            text NOT NULL DEFAULT '',
 			normalized_path text NOT NULL DEFAULT '',
+			stable_key      text,
 			operation_json  jsonb NOT NULL,
 			PRIMARY KEY (snapshot_id, endpoint_id),
 			UNIQUE (snapshot_id, name)
 		);`,
+		// Existing Engines add stable_key in place and backfill from operation_json;
+		// large production databases should run the batched backfill script per the migration tracker.
+		`DO $$
+		BEGIN
+			-- Serialize column convergence across concurrent Engine startups.
+			LOCK TABLE fused_service_contract_endpoints IN SHARE ROW EXCLUSIVE MODE;
+			ALTER TABLE fused_service_contract_endpoints ADD COLUMN IF NOT EXISTS stable_key text;
+			UPDATE fused_service_contract_endpoints
+			SET stable_key = NULLIF(operation_json->>'stable_key', '')
+			WHERE stable_key IS NULL AND operation_json ? 'stable_key' AND operation_json->>'stable_key' <> '';
+		END $$;`,
+		`CREATE INDEX IF NOT EXISTS idx_fused_service_contract_endpoints_stable_key
+		ON fused_service_contract_endpoints(stable_key)
+		WHERE stable_key IS NOT NULL;`,
 		// Admission and deletion share a service-scoped transaction lock so stale refreshes cannot restore purged content.
 		`CREATE OR REPLACE FUNCTION fused_guard_deleted_service_contract() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
@@ -2117,6 +2132,8 @@ func engineSchemaQueries() []string {
 	}
 	// Existing credentials remain private until an administrator explicitly opts in.
 	queries = append(queries, `ALTER TABLE fused_workspace_secrets ADD COLUMN IF NOT EXISTS exportable boolean NOT NULL DEFAULT false;`)
+	// Operation grants extend core RBAC and app publication tables in the Engine lifecycle.
+	queries = append(queries, operationGrantsSchemaQueries()...)
 	queries = append(queries, oauthProviderSchemaQueries()...)
 	queries = append(queries, managedAuthBrokerSchemaQueries()...)
 	// Bridge durability shares the Engine schema lifecycle and backup boundary.
@@ -2335,5 +2352,65 @@ func managedAuthBrokerSchemaQueries() []string {
  created_at timestamptz NOT NULL DEFAULT NOW(),
  PRIMARY KEY(service_id,auth_name)
  );`,
+	}
+}
+
+// operationGrantsSchemaQueries declares fine-grained per-operation authorization grants
+// and immutable app-entry audit bindings alongside core RBAC and app tables.
+func operationGrantsSchemaQueries() []string {
+	return []string{
+		// Operation grants allow fine-grained per-operation authorization on a service
+		// without granting wildcard service.consume access to the entire service.
+		`CREATE TABLE IF NOT EXISTS fused_operation_grants (
+			grant_id              uuid PRIMARY KEY,
+			account_id            uuid NOT NULL,
+			team_id               uuid NULL REFERENCES fused_teams(id),
+			subject_id            uuid NULL,
+			service_id            uuid NOT NULL,
+			stable_operation_key  text NOT NULL CHECK (btrim(stable_operation_key) <> ''),
+			service_version_id    uuid NULL,
+			created_revision      bigint NOT NULL CHECK (created_revision > 0),
+			revoked_revision      bigint NULL CHECK (revoked_revision IS NULL OR revoked_revision >= created_revision),
+			created_by_subject_id uuid NOT NULL,
+			revoked_by_subject_id uuid NULL,
+			created_at            timestamptz NOT NULL DEFAULT NOW(),
+			revoked_at            timestamptz NULL,
+			CONSTRAINT chk_fused_operation_grants_principal
+				CHECK ((team_id IS NOT NULL) <> (subject_id IS NOT NULL)),
+			CONSTRAINT chk_fused_operation_grants_revocation_pair
+				CHECK ((revoked_at IS NULL) = (revoked_revision IS NULL))
+		);`,
+		// Partial unique indexes prevent duplicate active grants per principal and exact tuple while preserving revoked history.
+		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_operation_grants_active_team
+		ON fused_operation_grants (account_id, team_id, service_id, stable_operation_key, COALESCE(service_version_id, '00000000-0000-0000-0000-000000000000'::uuid))
+		WHERE team_id IS NOT NULL AND revoked_at IS NULL;`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_operation_grants_active_subject
+		ON fused_operation_grants (account_id, subject_id, service_id, stable_operation_key, COALESCE(service_version_id, '00000000-0000-0000-0000-000000000000'::uuid))
+		WHERE subject_id IS NOT NULL AND revoked_at IS NULL;`,
+		// Reverse-lookup index accelerates service/operation impact previews and grant checks.
+		`CREATE INDEX IF NOT EXISTS idx_fused_operation_grants_service_op
+		ON fused_operation_grants (account_id, service_id, stable_operation_key)
+		WHERE revoked_at IS NULL;`,
+
+		// Immutable audit records binding each published app entry operation to the exact grant authorizing publication.
+		`CREATE TABLE IF NOT EXISTS fused_app_entry_grants (
+			app_id               uuid NOT NULL REFERENCES fused_apps(app_id) ON DELETE CASCADE,
+			entry_id             text NOT NULL CHECK (btrim(entry_id) <> ''),
+			operation_id         text NOT NULL CHECK (btrim(operation_id) <> ''),
+			service_id           uuid NOT NULL,
+			stable_operation_key text NOT NULL CHECK (btrim(stable_operation_key) <> ''),
+			grant_source         text NOT NULL CHECK (grant_source IN ('service_consume', 'operation_grant')),
+			grant_id             uuid NULL REFERENCES fused_operation_grants(grant_id),
+			approval_revision    bigint NOT NULL CHECK (approval_revision > 0),
+			manifest_digest      text NOT NULL CHECK (manifest_digest ~ '^sha256:[0-9a-f]{64}$'),
+			created_at           timestamptz NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (app_id, entry_id, operation_id),
+			CONSTRAINT chk_fused_app_entry_grants_source_id
+				CHECK ((grant_source = 'operation_grant') = (grant_id IS NOT NULL))
+		);`,
+		// Partial index supports impact previews for revoked or expiring operation grants.
+		`CREATE INDEX IF NOT EXISTS idx_fused_app_entry_grants_grant_id
+		ON fused_app_entry_grants (grant_id)
+		WHERE grant_id IS NOT NULL;`,
 	}
 }

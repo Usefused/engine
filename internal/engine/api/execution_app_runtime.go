@@ -72,6 +72,8 @@ type executionCapabilityHost struct {
 	runtime           *sandbox.EngineGRPCServer
 	identity          auth.RuntimeIdentity
 	executionID       uuid.UUID
+	entryID           string
+	publicOperation   string
 	bindings          map[string]sandbox.ExactOperationBinding
 	mu                sync.Mutex
 	callCount         int
@@ -341,6 +343,10 @@ func (host *executionCapabilityHost) fetchWorkspaceOperation(ctx context.Context
 	// Retention belongs to the logical run, independently of its individual attempt IDs.
 	if host.automaticSnapshot {
 		ctx = sandbox.WithIdempotencyRun(ctx, host.snapshotRunID)
+	}
+	// Fail closed when physical dispatch lacks an Engine-issued entry invocation context.
+	if _, hasInvocation := internalEntryInvocationFromContext(ctx); !hasInvocation {
+		return nil, errors.New("missing trusted entry invocation context")
 	}
 	result, callErr := host.runtime.ExecuteCapabilityWorkspaceOperation(ctx, host.identity, sandbox.CapabilityWorkspaceOperationRequest{
 		Binding: binding, Input: request.Input, Selectors: selectors, Pagination: pagination,

@@ -18,11 +18,14 @@ import (
 )
 
 const (
-	runtimeCacheTTL                  = 30 * time.Second
-	runtimeCacheLoadTimeout          = 5 * time.Second
-	runtimeInvalidationSubject       = "engine.cache.invalidate.runtime_config"
-	sdkScopeInvalidationSubject      = "engine.cache.invalidate.sdk_scope."
-	secretInvalidationSubjectPattern = "engine.cache.invalidate.secrets.>"
+	runtimeCacheTTL                        = 30 * time.Second
+	runtimeCacheLoadTimeout                = 5 * time.Second
+	runtimeInvalidationSubject             = "engine.cache.invalidate.runtime_config"
+	sdkScopeInvalidationSubject            = "engine.cache.invalidate.sdk_scope."
+	appFamilyInvalidationSubject           = "engine.cache.invalidate.app_family."
+	workspaceServiceRemovedSubject         = "engine.cache.invalidate.workspace_service."
+	workspaceServiceEnabledSubject         = "engine.cache.invalidate.workspace_service_enabled."
+	secretInvalidationSubjectPattern       = "engine.cache.invalidate.secrets.>"
 )
 
 type runtimeCacheState struct {
@@ -126,6 +129,47 @@ func (s *cachedStore) DeactivateAppVersion(ctx context.Context, appID, deactivat
 		s.appRuntimeInvalidator.InvalidateAppRuntime(appID)
 	}
 	return err
+}
+
+// ArchiveAppFamily evicts cached runtime configuration and family token identities
+// only after the archive transaction commits durably.
+func (s *cachedStore) ArchiveAppFamily(ctx context.Context, accountID, appFamilyID uuid.UUID) error {
+	err := s.Store.ArchiveAppFamily(ctx, accountID, appFamilyID)
+	// Failed archives must not evict live tokens or runtime caches.
+	if err != nil {
+		return err
+	}
+	s.invalidateRuntimeConfiguration(ctx)
+	// Evict family token cache entries locally before relying on best-effort peer delivery.
+	if inv, ok := s.appRuntimeInvalidator.(AppFamilyRuntimeInvalidator); ok {
+		inv.InvalidateAppFamilyRuntime(appFamilyID)
+	}
+	propagation := s.publishCacheInvalidation(appFamilyInvalidationSubject + appFamilyID.String())
+	recordRuntimeCacheInvalidation(ctx, "app_family", propagation)
+	return nil
+}
+
+// notifyWorkspaceServiceRemoved marks a removed workspace service disabled locally
+// and broadcasts eviction to peers so live traffic stops without hot-path RBAC DB queries.
+func (s *cachedStore) notifyWorkspaceServiceRemoved(ctx context.Context, serviceID uuid.UUID) {
+	s.invalidateRuntimeCacheLocal()
+	// Evict local object cache and mark service disabled synchronously after commit.
+	if inv, ok := s.appRuntimeInvalidator.(WorkspaceServiceInvalidator); ok {
+		inv.InvalidateWorkspaceService(serviceID)
+	}
+	propagation := s.publishCacheInvalidation(workspaceServiceRemovedSubject + serviceID.String())
+	recordRuntimeCacheInvalidation(ctx, "workspace_service_removed", propagation)
+}
+
+// notifyWorkspaceServiceEnabled clears any disabled marker locally and across peers
+// after a service is re-added or re-enabled.
+func (s *cachedStore) notifyWorkspaceServiceEnabled(ctx context.Context, serviceID uuid.UUID) {
+	// Clear disabled flag locally before broadcasting to peers.
+	if inv, ok := s.appRuntimeInvalidator.(WorkspaceServiceInvalidator); ok {
+		inv.ClearWorkspaceServiceDisabled(serviceID)
+	}
+	propagation := s.publishCacheInvalidation(workspaceServiceEnabledSubject + serviceID.String())
+	recordRuntimeCacheInvalidation(ctx, "workspace_service_enabled", propagation)
 }
 
 // SetAppFamilyServiceBucket broadly invalidates runtime rows because a

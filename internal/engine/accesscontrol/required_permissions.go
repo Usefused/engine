@@ -9,8 +9,54 @@ import (
 	"sync"
 	"unicode"
 
+	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/google/uuid"
 )
+
+// OperationRequirement captures a typed per-operation authorization requirement
+// bound to a compiled app entry, kept distinct from coarse service.consume UUID checks.
+type OperationRequirement struct {
+	ServiceID          uuid.UUID  `json:"service_id"`
+	ServiceVersionID   *uuid.UUID `json:"service_version_id,omitempty"`
+	StableOperationKey string     `json:"stable_operation_key"`
+	EntryID            string     `json:"entry_id"`
+	OperationID        string     `json:"operation_id"`
+	SourceSpan         string     `json:"source_span,omitempty"`
+}
+
+// ValidateOperationRequirement verifies that an entry-level operation requirement
+// carries non-empty identity fields, a non-nil service UUID, an optional non-nil
+// version pin, and a canonical stable operation key.
+func ValidateOperationRequirement(req OperationRequirement) error {
+	// Reject nil service UUIDs because operation grants are always scoped to one service.
+	if req.ServiceID == uuid.Nil {
+		return fmt.Errorf("%w: operation requirement service_id is required", ErrInvalidRequirement)
+	}
+	// Reject explicit nil UUID pointers so wildcard version matching uses a nil pointer only.
+	if req.ServiceVersionID != nil && *req.ServiceVersionID == uuid.Nil {
+		return fmt.Errorf("%w: operation requirement service_version_id must be non-nil when set", ErrInvalidRequirement)
+	}
+	// Reject missing entry or operation IDs so denials always attribute back to one compiled entry.
+	if strings.TrimSpace(req.EntryID) == "" || strings.TrimSpace(req.OperationID) == "" {
+		return fmt.Errorf("%w: operation requirement entry_id and operation_id are required", ErrInvalidRequirement)
+	}
+	// Enforce the shared canonical stable operation key grammar used by Engine and Registry.
+	if err := fusedobject.ValidateStableOperationKey(req.StableOperationKey); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRequirement, err)
+	}
+	return nil
+}
+
+// ValidateOperationRequirements validates a slice of typed operation requirements.
+func ValidateOperationRequirements(reqs []OperationRequirement) error {
+	for i, req := range reqs {
+		// Fail on the first malformed requirement with its slice index for diagnostic clarity.
+		if err := ValidateOperationRequirement(req); err != nil {
+			return fmt.Errorf("operation requirement[%d]: %w", i, err)
+		}
+	}
+	return nil
+}
 
 type RequiredPermission struct {
 	Permission   Permission   `json:"permission"`

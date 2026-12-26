@@ -69,10 +69,31 @@ func (s *EngineGRPCServer) ExecuteAttachedUnifiedApp(ctx context.Context, identi
 	if err != nil {
 		return nil, err
 	}
-	// Plan-time app.use delegates the target's selected provider scope; the caller's token ID retains attribution.
+	// Plan-time app.use delegates only the target's admitted export; the caller's token ID retains attribution.
 	origin := attachedRecoveryOrigin(identity, alias, scope.AppID)
-	delegated := auth.RuntimeIdentity{RecoveryOrigin: origin, AccountID: identity.AccountID, AppFamilyID: scope.AppFamilyID, AppID: scope.AppID, TokenID: identity.TokenID, AppVersion: scope.Version, Kind: scope.Kind, Status: scope.Status, TokenPolicy: store.AppTokenPolicy{AllowAll: true}}
-	result, requestErr := s.executeCapabilityRun(ctx, capabilityRunSpec{transport: string(identity.Kind), identity: delegated, version: scope.Version, bundle: bundle, manifest: manifest, input: input, mode: "live"})
+	targetExport := "execute"
+	pins, err := unifiedAppBindings(manifest)
+	// Refuse to delegate when target operation pins cannot be established.
+	if err != nil {
+		return nil, errors.New("attached Unified App execution unavailable")
+	}
+	delegated := auth.RuntimeIdentity{
+		RecoveryOrigin: origin,
+		AccountID:      identity.AccountID,
+		AppFamilyID:    scope.AppFamilyID,
+		AppID:          scope.AppID,
+		TokenID:        identity.TokenID,
+		AppVersion:     scope.Version,
+		Kind:           scope.Kind,
+		Status:         scope.Status,
+		TokenPolicy:    store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{targetExport}},
+	}
+	ctx = withInternalEntryInvocation(ctx, newInternalEntryInvocation(targetExport, targetExport, identity.TokenID.String(), pins))
+	result, requestErr := s.executeCapabilityRun(ctx, capabilityRunSpec{
+		transport: string(identity.Kind), identity: delegated, version: scope.Version,
+		bundle: bundle, manifest: manifest, EntryID: targetExport, PublicOperation: targetExport,
+		input: input, mode: "live",
+	})
 	// Control-plane details stay private when durable child execution cannot start.
 	if requestErr != nil {
 		return nil, errors.New("attached Unified App execution unavailable")

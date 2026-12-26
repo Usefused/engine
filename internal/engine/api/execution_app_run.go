@@ -23,6 +23,9 @@ type capabilityRunSpec struct {
 	version            string
 	bundle             *store.UnifiedAppBundle
 	manifest           *unifiedAppManifest
+	resolvedEntry      *resolvedUnifiedAppEntry
+	EntryID            string
+	PublicOperation    string
 	input              json.RawMessage
 	mode               string
 	transport          string
@@ -33,11 +36,13 @@ type capabilityRunSpec struct {
 }
 
 type admittedCapabilityRun struct {
-	results    store.ExecutionResultStore
-	bindings   map[string]sandbox.ExactOperationBinding
-	id         uuid.UUID
-	readHandle string
-	created    bool
+	results         store.ExecutionResultStore
+	bindings        map[string]sandbox.ExactOperationBinding
+	entryID         string
+	publicOperation string
+	id              uuid.UUID
+	readHandle      string
+	created         bool
 }
 
 // executeCapabilityRun records and executes one live or rerun invocation against an exact app bundle.
@@ -86,9 +91,19 @@ func (s *EngineGRPCServer) runAdmittedCapability(ctx context.Context, spec capab
 		return capabilityExecutionEnvelope{}, newRESTExecutionError(http.StatusServiceUnavailable, "result_unavailable", "execution result is unavailable")
 	}
 	spec.identity = capabilityOriginIdentity(spec)
+	// Attach the verified Go-only entry invocation carrying ONLY this entry's approved pins.
+	ctx = withInternalEntryInvocation(ctx, newInternalEntryInvocation(admitted.entryID, admitted.publicOperation, spec.identity.TokenID.String(), admitted.bindings))
+	// Keep spec metadata consistent with the admitted entry for receipts and telemetry.
+	if spec.EntryID == "" {
+		spec.EntryID = admitted.entryID
+	}
+	if spec.PublicOperation == "" {
+		spec.PublicOperation = admitted.publicOperation
+	}
 	host := &executionCapabilityHost{
 		apps: s, runtime: s.runtime, identity: spec.identity,
-		executionID: admitted.id, bindings: admitted.bindings, automaticSnapshot: spec.manifest.Snapshot, snapshotRunID: runID,
+		executionID: admitted.id, entryID: admitted.entryID, publicOperation: admitted.publicOperation,
+		bindings: admitted.bindings, automaticSnapshot: spec.manifest.Snapshot, snapshotRunID: runID,
 	}
 	s.prepareAttemptHost(spec, host, cancelAttempt)
 	// Buffering the JSON document keeps the final state and output in one terminal SQL update.
@@ -158,7 +173,11 @@ func (s *EngineGRPCServer) admitCapabilityRun(ctx context.Context, spec capabili
 		}
 		return admittedCapabilityRun{}, newRESTExecutionError(http.StatusServiceUnavailable, "result_unavailable", "execution result is unavailable")
 	}
-	return admittedCapabilityRun{results: results, bindings: bindings, id: id, readHandle: handle, created: created}, nil
+	return admittedCapabilityRun{
+		results: results, bindings: bindings,
+		entryID: prepared.entryID, publicOperation: prepared.publicOperation,
+		id: id, readHandle: handle, created: created,
+	}, nil
 }
 
 // prepareCapabilityRun checks live authority and runtime dependencies before reserving durable work.
@@ -177,7 +196,8 @@ func (s *EngineGRPCServer) prepareCapabilityRun(ctx context.Context, spec capabi
 	if !ok || spec.bundle == nil || spec.manifest == nil {
 		return admittedCapabilityRun{}, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "unified app runtime is unavailable")
 	}
-	bindings, err := unifiedAppBindings(spec.manifest)
+	bindings, entryID, publicOperation, err := resolveCapabilityRunBindings(spec)
+	// Fail closed before reserving durable work when the app bundle pins cannot be resolved.
 	if err != nil {
 		return admittedCapabilityRun{}, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
 	}
@@ -185,7 +205,45 @@ func (s *EngineGRPCServer) prepareCapabilityRun(ctx context.Context, spec capabi
 	if len(bindings) > 0 && (s.runtime == nil || s.restRuntime == nil) {
 		return admittedCapabilityRun{}, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "unified app runtime is unavailable")
 	}
-	return admittedCapabilityRun{results: results, bindings: bindings}, nil
+	return admittedCapabilityRun{
+		results: results, bindings: bindings,
+		entryID: entryID, publicOperation: publicOperation,
+	}, nil
+}
+
+// defaultExecuteName maps empty legacy v1 entry or public export names to "execute".
+func defaultExecuteName(name string) string {
+	// Legacy v1 single-execute bundles omit explicit entry and export identifiers.
+	if name == "" {
+		return "execute"
+	}
+	return name
+}
+
+// newInternalEntryInvocation constructs a verified Go-only entry invocation with
+// canonical legacy "execute" defaults applied to blank identifiers.
+func newInternalEntryInvocation(entryID, publicPath, callerAttribution string, pins map[string]sandbox.ExactOperationBinding) internalEntryInvocation {
+	return internalEntryInvocation{
+		EntryID:              defaultExecuteName(entryID),
+		PublicPath:           defaultExecuteName(publicPath),
+		CallerAttribution:    callerAttribution,
+		AllowedOperationPins: pins,
+	}
+}
+
+// resolveCapabilityRunBindings isolates per-entry pins for Manifest v2 and defaults
+// legacy v1 single-execute bundles cleanly to entry "execute".
+func resolveCapabilityRunBindings(spec capabilityRunSpec) (map[string]sandbox.ExactOperationBinding, string, string, error) {
+	// Manifest v2 executions must strictly use the single resolved entry's approved pins.
+	if spec.resolvedEntry != nil {
+		return sandbox.CloneExactOperationBindings(spec.resolvedEntry.AllowedOperationPins), spec.resolvedEntry.EntryID, spec.resolvedEntry.PublicPath, nil
+	}
+	bindings, err := unifiedAppBindings(spec.manifest)
+	// Reject manifests whose physical operation bindings cannot be constructed cleanly.
+	if err != nil {
+		return nil, "", "", err
+	}
+	return bindings, defaultExecuteName(spec.EntryID), defaultExecuteName(spec.PublicOperation), nil
 }
 
 // failCapabilityRuntimeStart preserves the accepted ID when no worker cache can be acquired.

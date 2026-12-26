@@ -381,6 +381,9 @@ func buildTracedGraphQLMutationField[Svc, Actor any](resultType graphql.Output, 
 	}}
 }
 
+// errTeamSSONotEnabled indicates a team-scoped GraphQL mutation requires an active SSO entitlement.
+var errTeamSSONotEnabled = errors.New("team management (SSO) not enabled on current plan")
+
 // teamMutationField builds an SSO-gated, traced GraphQL mutation for team management.
 func teamMutationField(resultType graphql.Output, args graphql.FieldConfigArgument, action string, s store.Store, resolve teamMutationResolver) *graphql.Field {
 	return buildTracedGraphQLMutationField(resultType, args, graphQLMutationConfig[store.TeamRepository, store.MutationActor]{
@@ -390,7 +393,7 @@ func teamMutationField(resultType graphql.Output, args graphql.FieldConfigArgume
 			// Team mutations require an active SSO entitlement on the current plan.
 			if !entitlement.LiveEntitlement.Load().SSOEnabled {
 				slog.InfoContext(ctx, "team mutation denied: sso not enabled on current plan")
-				return teamGraphQLError(errors.New("team management (SSO) not enabled on current plan"))
+				return teamGraphQLError(errTeamSSONotEnabled)
 			}
 			return nil
 		},
@@ -568,20 +571,37 @@ func graphQLTeamTime(value time.Time) string {
 	return value.UTC().Format(time.RFC3339Nano)
 }
 
-func teamGraphQLError(err error) error {
+// commonTeamGraphQLError maps team and reference sentinels shared by team and operation-grant GraphQL resolvers.
+func commonTeamGraphQLError(err error) (error, bool) {
+	// Classify shared sentinels once so team and operation-grant mutations return consistent messages.
 	switch {
 	case errors.Is(err, store.ErrResourceReferenceNotFound):
-		return resourceReferenceGraphQLError(err)
+		return resourceReferenceGraphQLError(err), true
+	case errors.Is(err, store.ErrTeamNotFound):
+		return errors.New("team not found"), true
+	case errors.Is(err, store.ErrTeamArchived):
+		return errors.New("archived team cannot be changed"), true
+	case errors.Is(err, errTeamSSONotEnabled):
+		// Surface the SSO entitlement denial explicitly instead of masking it behind a generic failure.
+		return errTeamSSONotEnabled, true
+	default:
+		return nil, false
+	}
+}
+
+// teamGraphQLError maps team store and entitlement sentinels into safe GraphQL error messages.
+func teamGraphQLError(err error) error {
+	// Reuse shared sentinel mappings so team and operation-grant errors stay aligned.
+	if mapped, ok := commonTeamGraphQLError(err); ok {
+		return mapped
+	}
+	switch {
 	case errors.Is(err, errEmptyTeamPatch):
 		return errEmptyTeamPatch
-	case errors.Is(err, store.ErrTeamNotFound):
-		return errors.New("team not found")
 	case errors.Is(err, store.ErrTeamSlugConflict):
 		return errors.New("team slug already exists")
 	case errors.Is(err, store.ErrTeamArchiveConflict):
 		return errors.New("team cannot be archived while it has active access")
-	case errors.Is(err, store.ErrTeamArchived):
-		return errors.New("archived team cannot be changed")
 	case errors.Is(err, store.ErrOwnerManagementForbidden):
 		return errors.New("only a workspace Owner can change an Owner team")
 	case errors.Is(err, store.ErrInvalidTeam), errors.Is(err, store.ErrInvalidTeamBinding):

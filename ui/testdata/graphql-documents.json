@@ -1,6 +1,6 @@
 {
-  "call_count": 128,
-  "document_count": 146,
+  "call_count": 133,
+  "document_count": 151,
   "calls": [
     {
       "endpoint": "engine",
@@ -468,6 +468,36 @@
       "endpoint": "engine",
       "file": "app/lib/oauth-clients.ts",
       "call": 4,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/operation-grants-api.ts",
+      "call": 1,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/operation-grants-api.ts",
+      "call": 2,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/operation-grants-api.ts",
+      "call": 3,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/operation-grants-api.ts",
+      "call": 4,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/operation-grants-api.ts",
+      "call": 5,
       "document_count": 1
     },
     {
@@ -1317,6 +1347,41 @@
       "call": 4,
       "variant": 1,
       "document": "\n    mutation RevokeOAuthClient($id: ID!) {\n      revokeOAuthClient(id: $id)\n    }\n  "
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/operation-grants-api.ts",
+      "call": 1,
+      "variant": 1,
+      "document": "\n    query OperationGrants($teamId: ID, $subjectId: ID, $serviceId: ID, $stableOperationKey: String, $includeRevoked: Boolean) {\n      operationGrants(\n        team_id: $teamId,\n        subject_id: $subjectId,\n        service_id: $serviceId,\n        stable_operation_key: $stableOperationKey,\n        include_revoked: $includeRevoked\n      ) { \n  grant_id account_id team_id subject_id service_id stable_operation_key\n  service_version_id created_revision revoked_revision created_by_subject_id\n  revoked_by_subject_id created_at revoked_at\n }\n    }\n  "
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/operation-grants-api.ts",
+      "call": 2,
+      "variant": 1,
+      "document": "\n    query OperationGrantImpact($grantId: ID!) {\n      operationGrantImpact(grant_id: $grantId) {\n        app_id app_family_id canonical_name display_name kind version status\n        promoted entry_id operation_id service_id stable_operation_key approval_revision\n      }\n    }\n  "
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/operation-grants-api.ts",
+      "call": 3,
+      "variant": 1,
+      "document": "\n    mutation GrantOperationAccess($input: GrantOperationAccessInput!) {\n      grantOperationAccess(input: $input) {\n        grant { \n  grant_id account_id team_id subject_id service_id stable_operation_key\n  service_version_id created_revision revoked_revision created_by_subject_id\n  revoked_by_subject_id created_at revoked_at\n }\n        authorization_revision changed\n      }\n    }\n  "
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/operation-grants-api.ts",
+      "call": 4,
+      "variant": 1,
+      "document": "\n    mutation RevokeOperationAccess($grantId: ID!) {\n      revokeOperationAccess(grant_id: $grantId) {\n        grant { \n  grant_id account_id team_id subject_id service_id stable_operation_key\n  service_version_id created_revision revoked_revision created_by_subject_id\n  revoked_by_subject_id created_at revoked_at\n }\n        authorization_revision changed\n      }\n    }\n  "
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/operation-grants-api.ts",
+      "call": 5,
+      "variant": 1,
+      "document": "\n    mutation DeactivateAppFromGrantImpact($appId: String!) {\n      deactivateApp(app_id: $appId)\n    }\n  "
     },
     {
       "endpoint": "engine",

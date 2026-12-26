@@ -254,6 +254,8 @@ type appResolvedPayload struct {
 	ContractBindings           []sdkContractBinding               `json:"contract_bindings,omitempty"`
 	CredentialSourceBindings   []sdkContractBinding               `json:"credential_source_bindings,omitempty"`
 	ExecutionBundle            *executionPlanArtifact             `json:"execution_bundle,omitempty"`
+	// ApprovalRevision pins the authorization revision verified at plan time for Manifest v2 operation grants.
+	ApprovalRevision int64 `json:"approval_revision,omitempty"`
 	// MCPSkill pins the served Agent Skill's scope and optional AI prose to the reviewed MCP plan.
 	MCPSkill *mcpskill.Snapshot `json:"mcp_skill,omitempty"`
 }
@@ -1187,25 +1189,41 @@ func createSDKConfigPlan(
 		return sdkPlanResult{}, err
 	}
 	notifications := sdkPlanNotifications(ctx, configStore, registryClient, call, definition.resolvedServices, definition.noop)
-	requiredPermissions, requiredCount, err := configPlanRequiredPermissionsWithBuckets(
-		ctx, s, appPermissionState(authorizationState, authorizationID), serviceNamesFromResolved(definition.resolvedServices), definition.buckets.distinct(), call.document.Name, appConfigPermissionType(call.document), call.document.MCP != nil,
-	)
-	// A retained contract grants no additional control-plane permissions.
-	if err != nil {
-		return sdkPlanResult{}, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to compute required permissions"}
-	}
 	var attachmentPayload appResolvedPayload
 	// Locally produced payload must decode before dependency authority is granted.
 	if err := json.Unmarshal(definition.resolvedPayload, &attachmentPayload); err != nil {
 		return sdkPlanResult{}, err
 	}
+	// Detect Manifest v2 Unified Apps so per-entry operation grants replace coarse service.consume while keeping bucket.use.
+	var opGrantReqs []store.OperationGrantRequirement
+	var isManifestV2 bool
+	if attachmentPayload.ExecutionBundle != nil {
+		_, opGrantReqs, isManifestV2, err = extractManifestV2OperationGrantRequirements(attachmentPayload.ExecutionBundle.Manifest)
+		// Reject invalid v2 manifests instead of falling back to coarse permissions.
+		if err != nil {
+			return sdkPlanResult{}, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+		}
+	}
+	var requiredPermissions json.RawMessage
+	var requiredCount int
+	if isManifestV2 {
+		requiredPermissions, requiredCount, err = configPlanRequiredPermissionsWithoutServiceConsume(
+			ctx, s, appPermissionState(authorizationState, authorizationID), definition.buckets.distinct(), call.document.Name, appConfigPermissionType(call.document), call.document.MCP != nil,
+		)
+	} else {
+		requiredPermissions, requiredCount, err = configPlanRequiredPermissionsWithBuckets(
+			ctx, s, appPermissionState(authorizationState, authorizationID), serviceNamesFromResolved(definition.resolvedServices), definition.buckets.distinct(), call.document.Name, appConfigPermissionType(call.document), call.document.MCP != nil,
+		)
+	}
+	// A retained contract grants no additional control-plane permissions.
+	if err != nil {
+		return sdkPlanResult{}, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to compute required permissions"}
+	}
+	payloadChanged := false
 	// Persist the approved family anchor for apply-time ownership checks without reusing its version ID.
 	if call.authorizationAppID != uuid.Nil {
 		attachmentPayload.AuthorizationAppID = authorizationID
-		definition.resolvedPayload, err = json.Marshal(attachmentPayload)
-		if err != nil {
-			return sdkPlanResult{}, err
-		}
+		payloadChanged = true
 	}
 	requiredPermissions, requiredCount, err = attachmentPermissions(requiredPermissions, attachmentPayload.UnifiedApps, attachmentPayload.Bridges)
 	if err != nil {
@@ -1219,6 +1237,24 @@ func createSDKConfigPlan(
 	// Planning must prove the same ownership that apply will enforce again.
 	if err := preflightConfigOwnership(ctx, s, call.actor, owner, optionalActorID(authorizationID), requiredPermissions); err != nil {
 		return sdkPlanResult{}, err
+	}
+	// Enforce exact per-entry operation grants for Manifest v2 Unified Apps and pin the verified authorization revision.
+	if isManifestV2 {
+		approvalRev, err := preflightOperationGrants(ctx, s, call.actor, owner, opGrantReqs)
+		// Refuse to persist a plan when any required entry operation lacks authorization.
+		if err != nil {
+			return sdkPlanResult{}, err
+		}
+		attachmentPayload.ApprovalRevision = approvalRev
+		payloadChanged = true
+	}
+	// Re-encode resolvedPayload only when authorization fields were injected into the payload.
+	if payloadChanged {
+		definition.resolvedPayload, err = json.Marshal(attachmentPayload)
+		// Abort plan persistence if the updated payload fails serialization.
+		if err != nil {
+			return sdkPlanResult{}, err
+		}
 	}
 	plan, err := configStore.CreateConfigPlan(ctx, store.CreateConfigPlanParams{
 		ConfigKey:           call.request.ConfigKey,
@@ -4392,7 +4428,8 @@ type persistAppRuntimeParams struct {
 	// not part of the immutable runtime selection contract.
 	generationJobID  string
 	generationStatus string
-	executionBundle  *store.UnifiedAppBundle
+	executionBundle     *store.UnifiedAppBundle
+	operationGrantCheck *store.OperationGrantApplyInput
 }
 
 // appRuntimeForApply copies admitted provider and Bridge scope into the immutable runtime record.
@@ -4508,6 +4545,11 @@ func applyGeneratedAppRuntime(
 	if err != nil {
 		return "", uuid.Nil, uuid.Nil, false, err
 	}
+	operationGrantCheck, err := buildOperationGrantApplyInput(call, payload, executionBundle)
+	// Reject invalid Manifest v2 grant inputs before opening the publication transaction.
+	if err != nil {
+		return "", uuid.Nil, uuid.Nil, false, err
+	}
 	return applyAppConfigPlan(ctx, configStore, s, call, plan, persistAppRuntimeParams{
 		accountID:                  call.accountID,
 		appID:                      result.AppID,
@@ -4535,6 +4577,7 @@ func applyGeneratedAppRuntime(
 		generationJobID:            result.JobID,
 		generationStatus:           appGenerationStatusForApply(doc, result),
 		executionBundle:            executionBundle,
+		operationGrantCheck:        operationGrantCheck,
 	})
 }
 
@@ -4545,14 +4588,89 @@ func applyAppConfigPlan(ctx context.Context, configStore store.ConfigRepository,
 		return "", uuid.Nil, uuid.Nil, false, err
 	}
 	return applyAppConfigRuntime(ctx, configStore, s, call, plan, scope, params.bucketName, params.serviceBuckets, params.targetLanguage, params.generatorVersion, sdkApplyGenerationState{
-		jobID: params.generationJobID, status: params.generationStatus, executionBundle: params.executionBundle,
+		jobID: params.generationJobID, status: params.generationStatus, executionBundle: params.executionBundle, operationGrantCheck: params.operationGrantCheck,
 	})
 }
 
 type sdkApplyGenerationState struct {
-	jobID           string
-	status          string
-	executionBundle *store.UnifiedAppBundle
+	jobID               string
+	status              string
+	executionBundle     *store.UnifiedAppBundle
+	operationGrantCheck *store.OperationGrantApplyInput
+}
+
+// buildOperationGrantApplyInput prepares transactional grant re-verification and approval sealing
+// for Manifest v2 Unified App bundles without recompiling user source during apply.
+func buildOperationGrantApplyInput(call sdkApplyCall, payload appResolvedPayload, bundle *store.UnifiedAppBundle) (*store.OperationGrantApplyInput, error) {
+	// Non-bundle apps (SDK/MCP) and legacy v1 bundles skip per-operation grant checks.
+	if bundle == nil || len(bundle.Manifest) == 0 {
+		return nil, nil
+	}
+	manifest, reqs, isV2, err := extractManifestV2OperationGrantRequirements(bundle.Manifest)
+	// Reject malformed v2 manifests before entering the apply transaction.
+	if err != nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusConflict, message: "invalid manifest v2 operation requirements"}
+	}
+	// Skip per-entry grant verification for legacy v1 bundles that rely on coarse service.consume checks.
+	if !isV2 {
+		return nil, nil
+	}
+	manifestDigest, err := CanonicalManifestV2Digest(bundle.Manifest)
+	// Digest computation must succeed so approval records and audit rows bind to canonical bytes.
+	if err != nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusConflict, message: "failed to compute manifest v2 digest"}
+	}
+	bundleDigest := store.UnifiedAppBundleDigest([]byte(bundle.BundleJS))
+	lockDigest := manifest.Delivery.PublicContractDigest
+	// Fall back to the source hash only when publicContractDigest is absent.
+	if strings.TrimSpace(lockDigest) == "" {
+		lockDigest = bundle.SourceHash
+	}
+	return &store.OperationGrantApplyInput{
+		ActorSubjectID:   call.actor.SubjectID,
+		Requirements:     reqs,
+		ManifestDigest:   manifestDigest,
+		ApprovalRevision: payload.ApprovalRevision,
+		SealApproval: func(checkResult *store.OperationGrantCheckResult, ownerTeamID, ownerSubjectID *uuid.UUID) (json.RawMessage, string, error) {
+			ownerType := "subject"
+			ownerID := ""
+			// Match the immutable owner resolved from the locked plan row.
+			if ownerTeamID != nil {
+				ownerType = "team"
+				ownerID = ownerTeamID.String()
+			} else if ownerSubjectID != nil {
+				ownerID = ownerSubjectID.String()
+			}
+			grants := make([]UnifiedAppApprovalGrant, 0, len(checkResult.AuditEntries))
+			for _, entry := range checkResult.AuditEntries {
+				var grantID string
+				// Retain the exact operation_grant UUID when authorization relied on a narrow grant.
+				if entry.GrantID != nil {
+					grantID = entry.GrantID.String()
+				}
+				grants = append(grants, UnifiedAppApprovalGrant{
+					EntryID:            entry.EntryID,
+					OperationID:        entry.OperationID,
+					ServiceID:          entry.ServiceID.String(),
+					StableOperationKey: entry.StableOperationKey,
+					GrantSource:        entry.GrantSource,
+					GrantID:            grantID,
+				})
+			}
+			return SealUnifiedAppApprovalRecord(UnifiedAppApprovalRecord{
+				SchemaVersion:    UnifiedAppManifestV2SchemaVersion,
+				ManifestDigest:   manifestDigest,
+				BundleDigest:     bundleDigest,
+				SourceSetDigest:  manifest.App.SourceSetDigest,
+				LockDigest:       lockDigest,
+				CompilerRevision: manifest.App.CompilerRevision,
+				OwnerType:        ownerType,
+				OwnerID:          ownerID,
+				ApprovalRevision: int(checkResult.ApprovalRevision),
+				Grants:           grants,
+			})
+		},
+	}, nil
 }
 
 // applyAppConfigRuntime atomically publishes app scope, plan state, and the
@@ -4599,10 +4717,14 @@ func applyAppConfigRuntime(ctx context.Context, configStore store.ConfigReposito
 		SDKGenerationJobID:  generation.jobID,
 		SDKGenerationStatus: generation.status,
 		ExecutionBundle:     generation.executionBundle,
+		OperationGrantCheck: generation.operationGrantCheck,
 	})
 	if err != nil {
 		return "", uuid.Nil, uuid.Nil, false, appApplyPersistenceError(ctx, err, scope.AppID)
 	}
+	// Sync the process-local authenticator cache when apply committed with an authorization revision,
+	// reusing the shared GraphQL revision-sink helper.
+	invalidateAuthorizationRevision(ctx, result.ApprovalRevision, result.ApprovalRevision > 0, nil)
 	notifyAppRuntimeChanged(ctx, s, scope.AppID)
 	if !result.TokenCreated {
 		return "", result.AppFamilyID, result.AppID, result.VersionCreated, nil
@@ -4665,6 +4787,19 @@ func appApplyPersistenceError(ctx context.Context, err error, appID uuid.UUID) e
 			status: http.StatusConflict, code: "app_delivery_mode_immutable", category: "conflict",
 			message:     "App delivery mode is immutable within an app family.",
 			remediation: "Choose a different app name for the API or generated SDK, then retry.",
+		}
+	}
+	// A live operation-grant denial inside the apply transaction must return exact per-entry attribution.
+	var opDenied *store.OperationGrantDeniedError
+	if errors.As(err, &opDenied) {
+		return newOperationGrantDeniedError(opDenied.Missing)
+	}
+	// A stale authorization revision requires re-running plan so approval matches current grants.
+	if errors.Is(err, store.ErrOperationGrantRevisionMismatch) {
+		return workspaceConfigHTTPError{
+			status: http.StatusConflict, code: "operation_grant_revision_changed", category: "conflict",
+			message:     "Authorization state changed after this plan was created.",
+			remediation: "Re-run plan to review and approve the current operation grants, then apply the new plan.",
 		}
 	}
 	// Missing or superseded plans require creating a new reviewed plan before another apply.
@@ -4948,9 +5083,41 @@ func sameSDKServiceVersion(a, b models.SDKSelection) bool {
 	return a.ServiceVersionID == b.ServiceVersionID
 }
 
+// applyWorkspaceConfigErrorMetadata copies caller-supplied mutation phase and correlation
+// metadata from a wrapping workspaceConfigHTTPError onto a converted response envelope.
+func applyWorkspaceConfigErrorMetadata(target *workspaceConfigHTTPError, err error) {
+	var metadata workspaceConfigHTTPError
+	// Preserve phase/commit proof only when err wraps a workspaceConfigHTTPError.
+	if errors.As(err, &metadata) {
+		target.phase = metadata.phase
+		target.operationID = metadata.operationID
+		target.requestID = metadata.requestID
+		target.commitState = metadata.commitState
+		target.recovery = metadata.recovery
+		target.traceID = metadata.traceID
+	}
+}
+
 // writeSDKConfigError preserves safe Registry classification while converging
 // SDK failures on the shared control-plane response envelope.
 func writeSDKConfigError(w http.ResponseWriter, err error, contexts ...context.Context) {
+	// Per-entry operation-grant denials retain full entry/operation/service/span attribution.
+	var opDenied *OperationGrantDenialHTTPError
+	if errors.As(err, &opDenied) {
+		recordControlMutationFailure(err, contexts)
+		converted := workspaceConfigHTTPError{
+			status:      http.StatusForbidden,
+			code:        "operation_grant_denied",
+			message:     opDenied.Error(),
+			category:    "authorization",
+			retryable:   false,
+			details:     map[string]any{"missing": opDenied.Missing},
+			remediation: "Grant the missing operation access (or service.consume) to both actor and app owner, then re-run plan.",
+		}
+		applyWorkspaceConfigErrorMetadata(&converted, err)
+		writeWorkspaceConfigError(w, converted, contexts...)
+		return
+	}
 	// Authorization errors retain their reviewed permission details and correlation.
 	if isConfigAuthorizationError(err) {
 		recordControlMutationFailure(err, contexts)
@@ -4974,17 +5141,7 @@ func writeSDKConfigError(w http.ResponseWriter, err error, contexts ...context.C
 			retryable: proxyErr.status >= http.StatusInternalServerError,
 			details:   map[string]any{"stage": "registry_generation", "http_status": proxyErr.status},
 		}
-		var metadata workspaceConfigHTTPError
-		// A metadata wrapper may surround the proxy cause; retain its mutation
-		// proof while replacing only the safe Registry diagnostic fields.
-		if errors.As(err, &metadata) {
-			converted.phase = metadata.phase
-			converted.operationID = metadata.operationID
-			converted.requestID = metadata.requestID
-			converted.commitState = metadata.commitState
-			converted.recovery = metadata.recovery
-			converted.traceID = metadata.traceID
-		}
+		applyWorkspaceConfigErrorMetadata(&converted, err)
 		writeWorkspaceConfigError(w, converted, contexts...)
 		return
 	}

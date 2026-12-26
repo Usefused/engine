@@ -59,13 +59,26 @@ func promoteCapabilityFixture(fixture *capabilityRouteStore) {
 	fixture.server.tokenValidator = validator
 }
 
-// TestUnifiedAppFamilyURLFollowsPromotion proves one URL and token resolve new code identities per request.
+// TestUnifiedAppFamilyURLFollowsPromotion proves one URL and token resolve new code identities per request
+// strictly through the Unified App's exported operation (never raw physical fall-through).
 func TestUnifiedAppFamilyURLFollowsPromotion(t *testing.T) {
+	requireCapabilityWorkerForDarwin(t)
 	runtime := &restRuntimeTestDouble{physicalFound: true}
 	router, fixture, familyID := newCapabilityRouteFixture(runtime, nil)
 	first := fixture.activeAppID
 	for _, version := range []string{"1.0.0", "2.0.0"} {
-		req := httptest.NewRequest(http.MethodPost, "/v1/apps/"+familyID.String()+"/executions", strings.NewReader(`{"operation":"issues.get","input":{"id":7}}`))
+		// Unexported raw provider names must fail closed across both promoted versions.
+		rawReq := httptest.NewRequest(http.MethodPost, "/v1/apps/"+familyID.String()+"/executions", strings.NewReader(`{"operation":"issues.get","input":{"id":7}}`))
+		rawReq.Header.Set("Authorization", "Bearer fsk_test")
+		rawReq.Header.Set("Content-Type", "application/json")
+		rawRes := httptest.NewRecorder()
+		router.ServeHTTP(rawRes, rawReq)
+		if rawRes.Code != http.StatusNotFound {
+			t.Fatalf("version %s raw op status=%d body=%s, want 404", version, rawRes.Code, rawRes.Body.String())
+		}
+
+		// The exported authored operation must follow promotion under the same URL and token.
+		req := httptest.NewRequest(http.MethodPost, "/v1/apps/"+familyID.String()+"/executions", strings.NewReader(`{"operation":"execute","input":{"value":"`+version+`"}}`))
 		req.Header.Set("Authorization", "Bearer fsk_test")
 		req.Header.Set("Content-Type", "application/json")
 		res := httptest.NewRecorder()

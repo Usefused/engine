@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -163,8 +164,10 @@ func runEngine(cmd *cobra.Command) {
 		os.Exit(1)
 	}
 	webhookStreams := webhookstream.NewRegistry()
-	engineStore := store.NewCachedStoreWithAppRuntimeInvalidator(postgresStore, natsClient, webhookStreams)
+	lifecycleInvalidator := &runtimeLifecycleInvalidator{streams: webhookStreams}
+	engineStore := store.NewCachedStoreWithAppRuntimeInvalidator(postgresStore, natsClient, lifecycleInvalidator)
 	tokenValidator := auth.NewTokenValidator(engineStore)
+	lifecycleInvalidator.tokens.Store(tokenValidator)
 	runtimeTokenInvalidator := apptokeninvalidation.NewFanoutInvalidator(
 		tokenValidator, sandbox.MCPSessionTokenInvalidator{}, webhookStreams,
 	)
@@ -248,9 +251,10 @@ func runEngine(cmd *cobra.Command) {
 	sandbox.StartServiceChangelogPoller(ctx, engineStore, configStore, registryClient, envLicense)
 
 	localObjectCache := sandbox.NewLocalObjectCache(engineStore)
+	lifecycleInvalidator.objects.Store(localObjectCache)
 	// Idle SDK sessions must release removed service schemas as well as rejecting subsequent calls.
 	localObjectCache.StartLifecycleEviction(ctx)
-	subscribeCacheInvalidation(natsClient, localObjectCache, webhookStreams)
+	subscribeCacheInvalidation(natsClient, localObjectCache, lifecycleInvalidator)
 
 	// Billing returns use the configured Engine origin, never the browser Host or Referer.
 	cloudRegistryProxy := api.NewRegistryProxy(cloudRegistryEndpoint, envLicense, cfg.Engine.PublicURL)
@@ -997,37 +1001,136 @@ func engineIntFromEnv(name string, fallback int) int {
 	return parsed
 }
 
-// subscribeCacheInvalidation evicts execution objects and live webhook authorization from one peer signal.
+// runtimeLifecycleInvalidator fans out durable app, family, and workspace-service
+// lifecycle transitions to token caches, object caches, webhook streams, and MCP sessions.
+type runtimeLifecycleInvalidator struct {
+	streams *webhookstream.Registry
+	tokens  atomic.Pointer[auth.CachedTokenValidator]
+	objects atomic.Pointer[sandbox.LocalObjectCache]
+}
+
+// InvalidateAppRuntime evicts all volatile state bound to one deactivated app version.
+func (r *runtimeLifecycleInvalidator) InvalidateAppRuntime(appID uuid.UUID) int {
+	total := 0
+	// Evict cached tokens first so racing requests fail authorization immediately.
+	if validator := r.tokens.Load(); validator != nil {
+		total += validator.InvalidateApp(appID)
+	}
+	// Close live webhook receivers bound to the deactivated app version.
+	if r.streams != nil {
+		total += r.streams.InvalidateAppRuntime(appID)
+	}
+	// Purge cached scope and service metadata for this app version.
+	if cache := r.objects.Load(); cache != nil {
+		cache.InvalidateAppRuntime(appID.String())
+	}
+	// Terminate hosted MCP sessions regardless of whether the app also generated an SDK.
+	total += sandbox.TerminateMCPSessionsForApp(appID.String())
+	return total
+}
+
+// InvalidateAppFamilyRuntime evicts cached token identities bound to an archived family.
+func (r *runtimeLifecycleInvalidator) InvalidateAppFamilyRuntime(familyID uuid.UUID) int {
+	validator := r.tokens.Load()
+	// Validator may not be wired during partial startup or tests.
+	if validator == nil {
+		return 0
+	}
+	return validator.InvalidateAppFamily(familyID)
+}
+
+// InvalidateWorkspaceService marks a removed workspace service disabled in memory and evicts its cache.
+func (r *runtimeLifecycleInvalidator) InvalidateWorkspaceService(serviceID uuid.UUID) {
+	// Guard nil cache during startup or partial test harnesses.
+	if cache := r.objects.Load(); cache != nil {
+		cache.MarkServiceDisabled(serviceID)
+	}
+}
+
+// ClearWorkspaceServiceDisabled clears the in-memory disabled marker when a service is re-added or re-enabled.
+func (r *runtimeLifecycleInvalidator) ClearWorkspaceServiceDisabled(serviceID uuid.UUID) {
+	// Guard nil cache during startup or partial test harnesses.
+	if cache := r.objects.Load(); cache != nil {
+		cache.ClearServiceDisabled(serviceID)
+	}
+}
+
+// subscribeCacheInvalidation evicts execution objects, token caches, MCP sessions,
+// and live webhook authorization from peer invalidation signals.
 func subscribeCacheInvalidation(natsClient *messaging.NATSClient, localObjectCache *sandbox.LocalObjectCache, streamInvalidator store.AppRuntimeInvalidator) {
 	// Missing core NATS leaves cache TTL plus webhook periodic revalidation as the bounded recovery path.
 	if natsClient == nil || natsClient.Conn == nil {
 		return
 	}
 	_, _ = natsClient.Conn.Subscribe("engine.cache.invalidate.sdk_scope.>", func(message *nats.Msg) {
-		handleSDKScopeInvalidation(message, localObjectCache, streamInvalidator)
+		handleSDKScopeInvalidation(message, streamInvalidator)
+	})
+	_, _ = natsClient.Conn.Subscribe("engine.cache.invalidate.app_family.>", func(message *nats.Msg) {
+		handleAppFamilyInvalidation(message, streamInvalidator)
+	})
+	_, _ = natsClient.Conn.Subscribe("engine.cache.invalidate.workspace_service.>", func(message *nats.Msg) {
+		handleWorkspaceServiceInvalidation(message, localObjectCache, true)
+	})
+	_, _ = natsClient.Conn.Subscribe("engine.cache.invalidate.workspace_service_enabled.>", func(message *nats.Msg) {
+		handleWorkspaceServiceInvalidation(message, localObjectCache, false)
 	})
 }
 
-// handleSDKScopeInvalidation validates one exact app subject before touching either volatile runtime surface.
-func handleSDKScopeInvalidation(message *nats.Msg, localObjectCache *sandbox.LocalObjectCache, streamInvalidator store.AppRuntimeInvalidator) {
-	parts := strings.Split(message.Subject, ".")
-	// The exact five-segment subject and UUID prevent malformed peer input from broad invalidation.
-	if len(parts) != 5 {
-		return
-	}
-	appID, err := uuid.Parse(parts[4])
+// handleSDKScopeInvalidation validates one exact app subject before delegating
+// to the runtime invalidator, which fans out to caches, receivers, and MCP sessions.
+func handleSDKScopeInvalidation(message *nats.Msg, streamInvalidator store.AppRuntimeInvalidator) {
+	appID, ok := parseInvalidationSubjectUUID(message.Subject, 5)
 	// Invalid app identities cannot be forwarded into exact-app caches or receiver indexes.
-	if err != nil {
+	if !ok {
 		return
 	}
-	// Object-cache invalidation retains the existing string contract after UUID admission.
-	if localObjectCache != nil {
-		localObjectCache.InvalidateAppRuntime(appID.String())
-	}
-	// Live receivers close on every immutable runtime change and must reauthorize before reconnecting.
+	// runtimeLifecycleInvalidator already invalidates token caches, webhook receivers, localObjectCache, and MCP sessions.
 	if streamInvalidator != nil {
 		streamInvalidator.InvalidateAppRuntime(appID)
 	}
+}
+
+// handleAppFamilyInvalidation evicts cached token identities on peer replicas after family archival.
+func handleAppFamilyInvalidation(message *nats.Msg, invalidator store.AppRuntimeInvalidator) {
+	familyID, ok := parseInvalidationSubjectUUID(message.Subject, 5)
+	// Reject malformed subjects so peers never touch unintended family caches.
+	if !ok {
+		return
+	}
+	// Only fan out when the configured invalidator implements family-level eviction.
+	if familyInvalidator, supported := invalidator.(store.AppFamilyRuntimeInvalidator); supported {
+		familyInvalidator.InvalidateAppFamilyRuntime(familyID)
+	}
+}
+
+// handleWorkspaceServiceInvalidation updates the peer replica's in-memory disabled service set.
+func handleWorkspaceServiceInvalidation(message *nats.Msg, localObjectCache *sandbox.LocalObjectCache, disabled bool) {
+	serviceID, ok := parseInvalidationSubjectUUID(message.Subject, 5)
+	// Ignore malformed subjects or harnesses without a local object cache.
+	if !ok || localObjectCache == nil {
+		return
+	}
+	// Removal subjects mark the service disabled immediately; re-enable subjects clear the marker.
+	if disabled {
+		localObjectCache.MarkServiceDisabled(serviceID)
+		return
+	}
+	localObjectCache.ClearServiceDisabled(serviceID)
+}
+
+// parseInvalidationSubjectUUID parses the trailing UUID from a fixed-depth cache invalidation subject.
+func parseInvalidationSubjectUUID(subject string, segments int) (uuid.UUID, bool) {
+	parts := strings.Split(subject, ".")
+	// Exact segment count prevents malformed subjects from causing broad invalidation.
+	if len(parts) != segments {
+		return uuid.Nil, false
+	}
+	id, err := uuid.Parse(parts[segments-1])
+	// Reject nil or malformed UUIDs before mutating any cache or session index.
+	if err != nil || id == uuid.Nil {
+		return uuid.Nil, false
+	}
+	return id, true
 }
 
 func loadMasterKey(ctx context.Context) []byte {

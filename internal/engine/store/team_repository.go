@@ -108,11 +108,17 @@ type TeamBindingMutationResult struct {
 }
 
 type TeamArchiveConflictError struct {
-	BindingCount   int
-	ActiveAppCount int
+	BindingCount        int
+	ActiveAppCount      int
+	OperationGrantCount int
 }
 
+// Error formats the active resource and grant blockers preventing a team archive.
 func (e *TeamArchiveConflictError) Error() string {
+	// Include operation grants only when present to keep existing conflict messages concise.
+	if e.OperationGrantCount > 0 {
+		return fmt.Sprintf("%v: %d binding(s), %d active app(s), %d operation grant(s)", ErrTeamArchiveConflict, e.BindingCount, e.ActiveAppCount, e.OperationGrantCount)
+	}
 	return fmt.Sprintf("%v: %d binding(s), %d active app(s)", ErrTeamArchiveConflict, e.BindingCount, e.ActiveAppCount)
 }
 

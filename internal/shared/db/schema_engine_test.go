@@ -277,3 +277,52 @@ func TestEngineSchemaCreatesMCPAfterIdentityTargets(t *testing.T) {
 		"app_token_id uuid REFERENCES fused_app_token_history(id) ON DELETE SET NULL",
 	})
 }
+
+// TestEngineSchemaDefinesOperationGrantsAndStableKey protects operation-grant constraints, partial unique indexes, and FK ordering.
+func TestEngineSchemaDefinesOperationGrantsAndStableKey(t *testing.T) {
+	queries := engineSchemaQueries()
+	schema := strings.Join(queries, "\n")
+	endpoints := engineSchemaTable(t, "fused_service_contract_endpoints")
+	assertSchemaContainsAll(t, endpoints, "contract endpoints schema missing %q", []string{
+		"stable_key      text",
+	})
+	assertSchemaContainsAll(t, schema, "stable_key convergence missing %q", []string{
+		"ALTER TABLE fused_service_contract_endpoints ADD COLUMN IF NOT EXISTS stable_key text",
+		"idx_fused_service_contract_endpoints_stable_key",
+		"WHERE stable_key IS NOT NULL",
+	})
+
+	grants := engineSchemaTable(t, "fused_operation_grants")
+	assertSchemaContainsAll(t, grants, "operation grants schema missing %q", []string{
+		"grant_id              uuid PRIMARY KEY",
+		"team_id               uuid NULL REFERENCES fused_teams(id)",
+		"chk_fused_operation_grants_principal",
+		"CHECK ((team_id IS NOT NULL) <> (subject_id IS NOT NULL))",
+		"chk_fused_operation_grants_revocation_pair",
+		"CHECK ((revoked_at IS NULL) = (revoked_revision IS NULL))",
+	})
+	assertSchemaContainsAll(t, schema, "operation grants index missing %q", []string{
+		"uq_fused_operation_grants_active_team",
+		"uq_fused_operation_grants_active_subject",
+		"idx_fused_operation_grants_service_op",
+	})
+
+	entryGrants := engineSchemaTable(t, "fused_app_entry_grants")
+	assertSchemaContainsAll(t, entryGrants, "app entry grants schema missing %q", []string{
+		"app_id               uuid NOT NULL REFERENCES fused_apps(app_id) ON DELETE CASCADE",
+		"grant_source         text NOT NULL CHECK (grant_source IN ('service_consume', 'operation_grant'))",
+		"grant_id             uuid NULL REFERENCES fused_operation_grants(grant_id)",
+		"manifest_digest      text NOT NULL CHECK (manifest_digest ~ '^sha256:[0-9a-f]{64}$')",
+		"PRIMARY KEY (app_id, entry_id, operation_id)",
+		"chk_fused_app_entry_grants_source_id",
+	})
+
+	teamsIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_teams")
+	appsIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_apps")
+	grantsIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_operation_grants")
+	entryGrantsIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_app_entry_grants")
+	// Referenced parent tables must appear before child tables during clean bootstrap.
+	if teamsIdx < 0 || appsIdx < 0 || grantsIdx <= teamsIdx || entryGrantsIdx <= appsIdx || entryGrantsIdx <= grantsIdx {
+		t.Fatalf("operation grant table order = teams:%d apps:%d grants:%d entry_grants:%d", teamsIdx, appsIdx, grantsIdx, entryGrantsIdx)
+	}
+}

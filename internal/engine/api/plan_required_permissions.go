@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -47,6 +50,36 @@ func configPlanRequiredPermissionsWithBuckets(
 	appType string,
 	hostedMCP ...bool,
 ) (json.RawMessage, int, error) {
+	return configPlanRequiredPermissionsInternal(ctx, s, current, serviceNames, buckets, configName, appType, true, hostedMCP...)
+}
+
+// configPlanRequiredPermissionsWithoutServiceConsume preserves app, hosted MCP, and bucket.use
+// prerequisites for Manifest v2 Unified Apps whose operation authority is checked via operation grants.
+func configPlanRequiredPermissionsWithoutServiceConsume(
+	ctx context.Context,
+	s store.Store,
+	current *store.ConfigState,
+	buckets []store.Bucket,
+	configName string,
+	appType string,
+	hostedMCP ...bool,
+) (json.RawMessage, int, error) {
+	return configPlanRequiredPermissionsInternal(ctx, s, current, nil, buckets, configName, appType, false, hostedMCP...)
+}
+
+// configPlanRequiredPermissionsInternal builds the persisted plan permission snapshot,
+// optionally omitting coarse service.consume when per-operation grants govern access.
+func configPlanRequiredPermissionsInternal(
+	ctx context.Context,
+	s store.Store,
+	current *store.ConfigState,
+	serviceNames map[uuid.UUID]string,
+	buckets []store.Bucket,
+	configName string,
+	appType string,
+	includeServiceConsume bool,
+	hostedMCP ...bool,
+) (json.RawMessage, int, error) {
 	workspaceID, err := requiredPermissionWorkspaceID(ctx)
 	if err != nil {
 		return nil, 0, errRequiredPermissionContext
@@ -66,12 +99,15 @@ func configPlanRequiredPermissionsWithBuckets(
 	displayNames := map[accesscontrol.ResourceRef]string{
 		{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}: "workspace",
 	}
-	serviceRequirements, serviceDisplayNames, err := configServiceRequirements(serviceNames)
-	if err != nil {
-		return nil, 0, err
+	// Only coarse v1/SDK/MCP plans require wildcard service.consume; Manifest v2 apps evaluate per-operation grants.
+	if includeServiceConsume {
+		serviceRequirements, serviceDisplayNames, err := configServiceRequirements(serviceNames)
+		if err != nil {
+			return nil, 0, err
+		}
+		requirements = append(requirements, serviceRequirements...)
+		mergeResourceDisplayNames(displayNames, serviceDisplayNames)
 	}
-	requirements = append(requirements, serviceRequirements...)
-	mergeResourceDisplayNames(displayNames, serviceDisplayNames)
 	// A durable family keeps management scoped across immutable versions.
 	if familyID != uuid.Nil {
 		displayNames[accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID}] = configName
@@ -83,6 +119,110 @@ func configPlanRequiredPermissionsWithBuckets(
 	requirements = append(requirements, bucketRequirement...)
 	mergeResourceDisplayNames(displayNames, bucketDisplayNames)
 	return marshalPlanRequiredPermissions(requirements, displayNames, nil)
+}
+
+// extractManifestV2OperationGrantRequirements parses a Manifest v2 contract once and expands
+// every entry's directOperationIds ∪ transitiveOperationIds into deterministic store grant requirements.
+// Non-v2 or empty manifests return (nil, nil, false, nil) so legacy v1/SDK/MCP paths stay unchanged.
+func extractManifestV2OperationGrantRequirements(raw json.RawMessage) (*UnifiedAppManifestV2, []store.OperationGrantRequirement, bool, error) {
+	// Empty manifests cannot declare v2 per-entry operation requirements.
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil, nil, false, nil
+	}
+	version, err := parseRawSchemaVersion(raw)
+	// Non-v2 manifests remain governed by coarse service.consume; parse errors are returned only for v2.
+	if err != nil || version != UnifiedAppManifestV2SchemaVersion {
+		return nil, nil, false, nil
+	}
+	manifest, err := ParseUnifiedAppManifestV2(raw)
+	// Reject invalid v2 manifests instead of silently skipping per-operation checks.
+	if err != nil {
+		return nil, nil, true, err
+	}
+	opsByID := make(map[string]ManifestV2OperationPin, len(manifest.Operations))
+	for _, op := range manifest.Operations {
+		opsByID[op.ID] = op
+	}
+	reqs := make([]store.OperationGrantRequirement, 0)
+	for _, entry := range manifest.Entries {
+		sourceSpan := formatManifestV2SourceSpan(entry.SourceSpan)
+		seen := make(map[string]struct{}, len(entry.DirectOperationIds)+len(entry.TransitiveOperationIds))
+		combined := make([]string, 0, len(entry.DirectOperationIds)+len(entry.TransitiveOperationIds))
+		for _, opID := range entry.DirectOperationIds {
+			// Deduplicate operations shared across direct and transitive lists for the same entry.
+			if _, ok := seen[opID]; !ok {
+				seen[opID] = struct{}{}
+				combined = append(combined, opID)
+			}
+		}
+		for _, opID := range entry.TransitiveOperationIds {
+			// Union transitive calls so indirect dependencies receive independent grant checks.
+			if _, ok := seen[opID]; !ok {
+				seen[opID] = struct{}{}
+				combined = append(combined, opID)
+			}
+		}
+		sort.Strings(combined)
+		for _, opID := range combined {
+			op, ok := opsByID[opID]
+			// Fail closed if an entry references an operation absent from the pinned table.
+			if !ok {
+				return nil, nil, true, fmt.Errorf("manifest v2 entry %q references unknown operation %q", entry.ID, opID)
+			}
+			serviceID, err := uuid.Parse(op.ServiceID)
+			// Pin lookups require valid UUID identities before querying grants.
+			if err != nil || serviceID == uuid.Nil {
+				return nil, nil, true, fmt.Errorf("manifest v2 operation %q has invalid serviceId", opID)
+			}
+			var versionID *uuid.UUID
+			// Preserve explicit version pins when declared; leave nil for wildcard matching.
+			if strings.TrimSpace(op.ServiceVersionID) != "" {
+				parsedVersion, err := uuid.Parse(op.ServiceVersionID)
+				// Reject malformed or nil version pins so versioned grants never fall back to wildcard checks.
+				if err != nil || parsedVersion == uuid.Nil {
+					return nil, nil, true, fmt.Errorf("manifest v2 operation %q has invalid serviceVersionId", opID)
+				}
+				versionID = &parsedVersion
+			}
+			req := accesscontrol.OperationRequirement{
+				ServiceID:          serviceID,
+				ServiceVersionID:   versionID,
+				StableOperationKey: op.StableKey,
+				EntryID:            entry.ID,
+				OperationID:        op.ID,
+				SourceSpan:         sourceSpan,
+			}
+			// Reuse the typed validator to reject malformed keys or empty identifiers before DB checks.
+			if err := accesscontrol.ValidateOperationRequirement(req); err != nil {
+				return nil, nil, true, err
+			}
+			reqs = append(reqs, store.OperationGrantRequirement{
+				EntryID:            req.EntryID,
+				OperationID:        req.OperationID,
+				ServiceID:          req.ServiceID,
+				ServiceVersionID:   req.ServiceVersionID,
+				StableOperationKey: req.StableOperationKey,
+				SourceSpan:         req.SourceSpan,
+			})
+		}
+	}
+	// Deterministic ordering ensures diagnostics and audit snapshots are reproducible.
+	sort.Slice(reqs, func(i, j int) bool {
+		if reqs[i].EntryID != reqs[j].EntryID {
+			return reqs[i].EntryID < reqs[j].EntryID
+		}
+		return reqs[i].OperationID < reqs[j].OperationID
+	})
+	return manifest, reqs, true, nil
+}
+
+// formatManifestV2SourceSpan renders a compact file:line:column reference when available.
+func formatManifestV2SourceSpan(span ManifestV2SourceSpan) string {
+	// Omit source span when the compiler did not record a file path.
+	if strings.TrimSpace(span.File) == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d:%d", span.File, span.Line, span.Column)
 }
 
 func requiredPermissionWorkspaceID(ctx context.Context) (uuid.UUID, error) {

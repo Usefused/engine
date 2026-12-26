@@ -127,8 +127,9 @@ func (s *EngineGRPCServer) handleRESTExecution(writer http.ResponseWriter, reque
 		writeRESTExecutionError(writer, requestErr)
 		return
 	}
-	// Only Unified Apps can publish authored execute; every selected raw operation retains the existing path.
-	if isAuthoredUnifiedAppExecution(scope, decoded) {
+	// Unified Apps execute strictly through their immutable entry resolver and never
+	// fall through to raw physical operation, attachment, bridge, or agent dispatch.
+	if scope.Kind == store.AppKindUnifiedApp {
 		if !s.tryUnifiedAppRun(writer, request, scope, identity, decoded) {
 			writeRESTExecutionError(writer, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable"))
 		}
@@ -176,10 +177,6 @@ func (s *EngineGRPCServer) handleRawRESTExecution(writer http.ResponseWriter, re
 	if requestErr != nil {
 		writeRESTExecutionError(writer, requestErr)
 		return
-	}
-	// Unified App callers keep stable family identity even when dispatching a selected physical operation.
-	if scope.Kind == store.AppKindUnifiedApp {
-		response.AppID, response.AppFamilyID = "", identity.AppFamilyID.String()
 	}
 	writeRESTExecutionJSON(writer, http.StatusOK, response)
 }

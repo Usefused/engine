@@ -41,14 +41,15 @@ func TestUnifiedAppRejectsUnboundOperation(t *testing.T) {
 	}
 }
 
-// TestUnifiedAppKeepsSelectedRawRESTOperation proves authored execute does not replace physical access.
-func TestUnifiedAppKeepsSelectedRawRESTOperation(t *testing.T) {
+// TestUnifiedAppRejectsRawRESTOperation proves Unified Apps cannot fall through
+// to private physical operations by display name or UUID.
+func TestUnifiedAppRejectsRawRESTOperation(t *testing.T) {
 	runtime := &restRuntimeTestDouble{physicalFound: true}
 	_, fixture, familyID := newCapabilityRouteFixture(runtime, nil)
 	response := performRESTExecution(t, fixture.server, familyID, "fsk_test", `{"operation":"issues.get","input":{"id":7}}`, "")
-	// Selected physical calls still use the Engine dispatcher and its request-scoped cache.
-	if response.Code != http.StatusOK || runtime.connects != 1 || runtime.resolvedOperation != "issues.get" {
-		t.Fatalf("raw execution status=%d connects=%d operation=%q body=%s", response.Code, runtime.connects, runtime.resolvedOperation, response.Body.String())
+	// Raw physical names must fail closed without acquiring the raw provider cache.
+	if response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), "operation_not_found") || runtime.connects != 0 {
+		t.Fatalf("raw execution on unified app status=%d connects=%d body=%s", response.Code, runtime.connects, response.Body.String())
 	}
 }
 

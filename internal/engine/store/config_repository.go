@@ -109,7 +109,38 @@ var (
 	// 'dismissed' -- Phase 4 (plans/plan-service-changelog.md) has no
 	// "undismiss" path, dismissed is a terminal state.
 	ErrWorkspaceNotificationImmutable = errors.New("workspace notification is dismissed and cannot be changed")
+	// ErrOperationGrantDenied indicates live apply-time operation grant verification denied one or more entries.
+	ErrOperationGrantDenied = errors.New("operation grant denied")
+	// ErrOperationGrantRevisionMismatch indicates authorization state changed between plan and apply.
+	ErrOperationGrantRevisionMismatch = errors.New("operation grant authorization revision changed")
 )
+
+// OperationGrantDeniedError carries the exact per-entry denials produced inside an apply transaction.
+type OperationGrantDeniedError struct {
+	Missing []MissingOperationGrant
+}
+
+// Error formats a concise summary while leaving full per-entry details on Missing.
+func (e *OperationGrantDeniedError) Error() string {
+	return fmt.Sprintf("%s: %d missing operation grant(s)", ErrOperationGrantDenied.Error(), len(e.Missing))
+}
+
+// Unwrap lets callers match with errors.Is(err, ErrOperationGrantDenied).
+func (e *OperationGrantDeniedError) Unwrap() error {
+	return ErrOperationGrantDenied
+}
+
+// OperationGrantApplyInput enables atomic apply-time re-checking, revision enforcement,
+// approval sealing, and entry-grant audit persistence inside ApplyAppConfigPlan.
+type OperationGrantApplyInput struct {
+	ActorSubjectID   uuid.UUID
+	Requirements     []OperationGrantRequirement
+	ManifestDigest   string
+	ApprovalRevision int64
+	// SealApproval builds the canonical approval record and digest from the live
+	// transaction check result so sealed metadata matches persisted audit rows.
+	SealApproval func(result *OperationGrantCheckResult, ownerTeamID, ownerSubjectID *uuid.UUID) (json.RawMessage, string, error)
+}
 
 // ConfigPlanApplyInProgressError preserves the database-owned lease expiry so
 // control clients can make a bounded retry decision instead of treating a 409
@@ -279,14 +310,18 @@ type ApplyAppConfigPlanParams struct {
 	SDKGenerationStatus string
 	// ExecutionBundle is published with app identity so a failed activation rolls back the version and plan together.
 	ExecutionBundle *UnifiedAppBundle
+	// OperationGrantCheck re-runs live CheckOperationGrantsTx inside the apply transaction
+	// and atomically persists fused_app_entry_grants alongside bundle promotion.
+	OperationGrantCheck *OperationGrantApplyInput
 }
 
 type ApplyAppConfigPlanResult struct {
-	State          *ConfigState
-	AppFamilyID    uuid.UUID
-	AppID          uuid.UUID
-	VersionCreated bool
-	TokenCreated   bool
+	State            *ConfigState
+	AppFamilyID      uuid.UUID
+	AppID            uuid.UUID
+	VersionCreated   bool
+	TokenCreated     bool
+	ApprovalRevision int64
 }
 
 // AppServiceBucketBinding pairs a resolved bucket ID with the authored bucket
@@ -678,6 +713,7 @@ func (r *postgresConfigRepository) ApplyAppConfigPlan(ctx context.Context, param
 		return nil, fmt.Errorf("ApplyAppConfigPlan: begin: %w", err)
 	}
 	defer tx.Rollback(ctx)
+	// Serialize app apply transactions with grant/role mutations so live checks stay linearizable.
 	if _, err := lockAuthorizationState(ctx, tx); err != nil {
 		return nil, rollbackConfigMutation(ctx, tx, err)
 	}
@@ -710,7 +746,7 @@ func applyAppConfigPlanTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfig
 	if err := prepareAppApplyTx(ctx, tx, params); err != nil {
 		return nil, err
 	}
-	familyID, appID, versionCreated, tokenCreated, err := persistAppRuntimeTx(ctx, tx, params)
+	familyID, appID, versionCreated, tokenCreated, grantCheck, err := persistAppRuntimeTx(ctx, tx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -723,6 +759,12 @@ func applyAppConfigPlanTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfig
 			return nil, err
 		}
 	}
+	// Persist immutable entry-grant audit rows inside the same commit boundary as bundle promotion.
+	if params.OperationGrantCheck != nil && grantCheck != nil {
+		if err := InsertAppEntryGrantsTx(ctx, tx, appID, grantCheck.ApprovalRevision, params.OperationGrantCheck.ManifestDigest, grantCheck.AuditEntries); err != nil {
+			return nil, err
+		}
+	}
 	state, err := upsertConfigState(ctx, tx, params.Plan.State)
 	if err != nil {
 		return nil, err
@@ -730,9 +772,15 @@ func applyAppConfigPlanTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfig
 	if err := markConfigPlanApplied(ctx, tx, params.Plan); err != nil {
 		return nil, err
 	}
+	var approvalRevision int64
+	// Expose the exact revision verified during apply so callers can sync caches.
+	if grantCheck != nil {
+		approvalRevision = grantCheck.ApprovalRevision
+	}
 	return &ApplyAppConfigPlanResult{
 		State: state, AppFamilyID: familyID, AppID: appID,
 		VersionCreated: versionCreated, TokenCreated: tokenCreated,
+		ApprovalRevision: approvalRevision,
 	}, nil
 }
 
@@ -784,43 +832,86 @@ func verifyAuthorizedAppBucketTx(ctx context.Context, tx pgx.Tx, bucketID uuid.U
 }
 
 // persistAppRuntimeTx binds family ownership, bucket, activation quota, immutable version, and first token inside one transaction.
-func persistAppRuntimeTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfigPlanParams) (uuid.UUID, uuid.UUID, bool, bool, error) {
+func persistAppRuntimeTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfigPlanParams) (uuid.UUID, uuid.UUID, bool, bool, *OperationGrantCheckResult, error) {
 	familyID, err := upsertAppFamilyTx(ctx, tx, *params)
 	// Family identity must be durable before ownership, bucket, or quota state can bind to it.
 	if err != nil {
-		return uuid.Nil, uuid.Nil, false, false, err
+		return uuid.Nil, uuid.Nil, false, false, nil, err
+	}
+	// Re-verify live operation grants after acquiring locks (authorization state -> config generation -> plan -> app family)
+	// and before ensureAppFamilyOwnerBindingTx can bump authorization revision for a brand-new family binding.
+	grantCheck, err := verifyAndSealOperationGrantsTx(ctx, tx, params)
+	if err != nil {
+		return uuid.Nil, uuid.Nil, false, false, nil, err
 	}
 	// Every version inherits the same explicit family owner.
 	if err := ensureAppFamilyOwnerBindingTx(ctx, tx, familyID, params.Scope); err != nil {
-		return uuid.Nil, uuid.Nil, false, false, err
+		return uuid.Nil, uuid.Nil, false, false, nil, err
 	}
 	// An attachment-only release must not create a default or clear overrides used by older service versions.
 	if params.Scope.BucketID != uuid.Nil {
 		// A family can acquire its first bucket when services are added but cannot replace an existing default.
 		if err := bindAppFamilyBucketTx(ctx, tx, familyID, params.Scope.BucketID); err != nil {
-			return uuid.Nil, uuid.Nil, false, false, err
+			return uuid.Nil, uuid.Nil, false, false, nil, err
 		}
 		// Keep service overrides atomic with their authorized default.
 		if err := bindAppFamilyServiceBucketsTx(ctx, tx, familyID, params.AuthorizedServiceBuckets); err != nil {
-			return uuid.Nil, uuid.Nil, false, false, err
+			return uuid.Nil, uuid.Nil, false, false, nil, err
 		}
 	}
 	// The entitlement lock is shared by every path that can activate this version.
 	if err := admitConfiguredAppActivation(ctx, tx, familyID, *params); err != nil {
-		return uuid.Nil, uuid.Nil, false, false, err
+		return uuid.Nil, uuid.Nil, false, false, nil, err
 	}
 	appID, versionCreated, err := publishConfigAppTx(ctx, tx, familyID, *params)
 	// Publication failure rolls back quota admission and every preceding family binding.
 	if err != nil {
-		return uuid.Nil, uuid.Nil, false, false, err
+		return uuid.Nil, uuid.Nil, false, false, nil, err
 	}
 	params.Plan.State.LatestResourceID = &appID
 	tokenCreated, err := ensureAppFamilyTokenTx(ctx, tx, familyID, *params)
 	// Token issue remains in the same transaction so no runnable app can exist without family authentication.
 	if err != nil {
-		return uuid.Nil, uuid.Nil, false, false, err
+		return uuid.Nil, uuid.Nil, false, false, nil, err
 	}
-	return familyID, appID, versionCreated, tokenCreated, nil
+	return familyID, appID, versionCreated, tokenCreated, grantCheck, nil
+}
+
+// verifyAndSealOperationGrantsTx enforces live operation grants and approval revision freshness
+// inside the apply transaction before any family binding or version row is persisted.
+func verifyAndSealOperationGrantsTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfigPlanParams) (*OperationGrantCheckResult, error) {
+	// Legacy apps and non-v2 bundles skip operation-grant verification.
+	if params.OperationGrantCheck == nil {
+		return nil, nil
+	}
+	input := params.OperationGrantCheck
+	result, err := CheckOperationGrantsTx(
+		ctx, tx, params.Scope.AccountID, input.ActorSubjectID,
+		params.Plan.State.OwnerTeamID, params.Plan.State.OwnerSubjectID, input.Requirements,
+	)
+	// Abort the transaction on evaluation errors so authorization never fails open.
+	if err != nil {
+		return nil, err
+	}
+	// Reject revocations or principal suspensions that happened between plan and apply.
+	if !result.Allowed {
+		return nil, &OperationGrantDeniedError{Missing: result.Missing}
+	}
+	// Require a fresh plan when authorization revision moved since planning approved this build.
+	if input.ApprovalRevision > 0 && result.ApprovalRevision != input.ApprovalRevision {
+		return nil, ErrOperationGrantRevisionMismatch
+	}
+	// Seal the bundle approval record using the exact live authorization result when configured.
+	if input.SealApproval != nil && params.ExecutionBundle != nil {
+		record, digest, err := input.SealApproval(result, params.Plan.State.OwnerTeamID, params.Plan.State.OwnerSubjectID)
+		// Abort publication if approval sealing fails so no unsealed v2 bundle commits.
+		if err != nil {
+			return nil, fmt.Errorf("seal unified app approval: %w", err)
+		}
+		params.ExecutionBundle.ApprovalRecord = record
+		params.ExecutionBundle.ApprovalDigest = digest
+	}
+	return result, nil
 }
 
 // admitConfiguredAppActivation reserves the applicable package-free, SDK, and hosted MCP quotas atomically.
@@ -1162,6 +1253,10 @@ func validateAppApplyParams(params ApplyAppConfigPlanParams) error {
 	if err := validatePlannedExecutionBundle(params); err != nil {
 		return err
 	}
+	// Validate optional operation-grant verification metadata before opening a DB transaction.
+	if err := validateOperationGrantApplyInput(params.OperationGrantCheck); err != nil {
+		return err
+	}
 	// Adapter kind cannot be inferred from generation metadata or config key text.
 	if !appKindMatchesConfigType(params.Scope.Kind, params.Plan.State.ConfigType) {
 		return ErrAppKindInvalid
@@ -1183,6 +1278,23 @@ func validateAppApplyParams(params ApplyAppConfigPlanParams) error {
 		return err
 	}
 	return validateAppGenerationState(params)
+}
+
+// validateOperationGrantApplyInput validates required identity and digest fields before starting apply tx.
+func validateOperationGrantApplyInput(input *OperationGrantApplyInput) error {
+	// Skip validation when callers do not request per-operation grant verification.
+	if input == nil {
+		return nil
+	}
+	// Actor subject and canonical manifest digest are required to evaluate and record entry grants.
+	if input.ActorSubjectID == uuid.Nil || !IsCanonicalUnifiedAppBundleDigest(input.ManifestDigest) {
+		return ErrInvalidOperationGrantRequest
+	}
+	// Negative approval revisions are invalid; zero means "no prior planned revision pin".
+	if input.ApprovalRevision < 0 {
+		return ErrInvalidOperationGrantRequest
+	}
+	return nil
 }
 
 // validatePlannedExecutionBundle binds the Engine-compiled artifact to one reviewed Unified App version.

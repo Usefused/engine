@@ -20,6 +20,7 @@ type ExactOperationBinding struct {
 	ServiceVersionID uuid.UUID
 	EndpointID       uuid.UUID
 	EndpointName     string
+	StableKey        string
 }
 
 // ResolvedPhysicalOperation is intentionally opaque outside this package so a

@@ -191,18 +191,22 @@ func decodeAppDeprecationRequest(r *http.Request) (appDeprecationRequest, *time.
 	return request, &plannedAt, nil
 }
 
+// cleanupDeactivatedAppRuntime deletes any generated package and always terminates
+// local MCP sessions bound to the deactivated app version.
 func cleanupDeactivatedAppRuntime(ctx context.Context, app *store.App, proxy Forwarder) {
+	// Guard nil app pointers defensively during partial test wiring.
 	if app == nil {
 		return
 	}
+	// External package cleanup applies only to generated SDKs and must never skip session teardown.
 	if app.GeneratorVersion != "" {
 		if err := deleteRegistryPackage(ctx, proxy, app.AppID); err != nil {
 			// Engine authorization is already permanently denied. Package deletion
 			// is external cleanup and must never roll the executable state back.
 			slog.WarnContext(ctx, "app package cleanup pending", slog.Any("error", err), slog.String("app_id", app.AppID.String()))
 		}
-		return
 	}
+	// Always terminate hosted MCP sessions, including for generated SDKs with hosted_mcp enabled.
 	sandbox.TerminateMCPSessionsForApp(app.AppID.String())
 }
 

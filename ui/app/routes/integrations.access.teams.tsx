@@ -1,4 +1,5 @@
 import { FieldLabel } from "~/components/forms/FieldLabel";
+import { Select } from "~/components/forms/Select";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import type { MetaFunction } from "@remix-run/react";
 import { Users, Plus, Archive } from "lucide-react";
@@ -35,6 +36,16 @@ import {
   type TeamWorkspaceRole,
 } from "~/lib/teams";
 import { AccessTabs } from "~/components/access/AccessTabs";
+import {
+  deactivateImpactedApp,
+  grantOperationAccess,
+  listOperationGrants,
+  operationGrantAppHref,
+  previewOperationGrantImpact,
+  revokeOperationAccess,
+  type OperationGrant,
+  type OperationGrantImpact,
+} from "~/lib/operation-grants-api";
 
 export const meta: MetaFunction = () => [{ title: "Teams - Fused" }];
 
@@ -232,7 +243,212 @@ function TeamEditorPanel(props: { editor: TeamEditorData | null; members: TeamMe
   // transactional Owner-protection fence will reject.
   const canEditTeam = props.canManage && (props.canManageOwners || teamWorkspaceRole(props.editor.team) !== "OWNER");
   const disabled = !canEditTeam || teamEditorDisabled(props.saving, props.editor.team.status);
-  return <section className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm"><TeamEditorHeader team={props.editor.team} canManage={canEditTeam} saving={props.saving} onArchive={props.onArchive} /><TeamDetailsForm team={props.editor.team} name={props.name} description={props.description} saving={props.saving} canManage={canEditTeam} onName={props.onName} onDescription={props.onDescription} onUpdate={props.onUpdate} /><TeamAccessControls team={props.editor.team} services={props.editor.services} buckets={props.editor.buckets} disabled={disabled} canManageOwners={props.canManageOwners} onWorkspaceRoleChange={props.onWorkspaceRole} onResourceAccessChange={props.onResourceAccess} onAppAccessChange={props.onAppAccess} /><TeamMembersControls members={props.members} disabled={disabled} onAdd={props.onAddMember} onRemove={props.onRemoveMember} /></section>;
+  return <section className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm"><TeamEditorHeader team={props.editor.team} canManage={canEditTeam} saving={props.saving} onArchive={props.onArchive} /><TeamDetailsForm team={props.editor.team} name={props.name} description={props.description} saving={props.saving} canManage={canEditTeam} onName={props.onName} onDescription={props.onDescription} onUpdate={props.onUpdate} /><TeamAccessControls team={props.editor.team} services={props.editor.services} buckets={props.editor.buckets} disabled={disabled} canManageOwners={props.canManageOwners} onWorkspaceRoleChange={props.onWorkspaceRole} onResourceAccessChange={props.onResourceAccess} onAppAccessChange={props.onAppAccess} /><OperationGrantsPanel teamId={props.editor.team.id} services={props.editor.services} disabled={disabled} /><TeamMembersControls members={props.members} disabled={disabled} onAdd={props.onAddMember} onRemove={props.onRemoveMember} /></section>;
+}
+
+/** Manages narrow per-operation grants and impact previews for the selected team. */
+function OperationGrantsPanel({ teamId, services, disabled }: {
+  teamId: string;
+  services: Array<{ id: string; name: string }>;
+  disabled: boolean;
+}) {
+  const toast = useToast();
+  const [grants, setGrants] = useState<OperationGrant[]>([]);
+  const [includeRevoked, setIncludeRevoked] = useState(false);
+  const [serviceId, setServiceId] = useState("");
+  const [operationKey, setOperationKey] = useState("");
+  const [versionId, setVersionId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [selectedGrantId, setSelectedGrantId] = useState("");
+  const [impacts, setImpacts] = useState<OperationGrantImpact[]>([]);
+
+  /** Reloads operation grants for the selected team and revoked-row filter. */
+  const refreshGrants = useCallback(async () => {
+    const items = await listOperationGrants({ team_id: teamId, include_revoked: includeRevoked });
+    setGrants(items);
+  }, [includeRevoked, teamId]);
+
+  useEffect(() => {
+    setSelectedGrantId("");
+    setImpacts([]);
+    refreshGrants().catch((error: unknown) => toast.error(errorMessage(error)));
+  }, [refreshGrants]);
+
+  /** Handles grant form submission and refreshes the team's grant list on success. */
+  async function handleGrant(event: FormEvent) {
+    event.preventDefault();
+    const trimmedKey = operationKey.trim();
+    // Require a target service and canonical operation key before calling the Engine mutation.
+    if (!serviceId || !trimmedKey) return;
+    setBusy(true);
+    try {
+      const payload = await grantOperationAccess({
+        team_id: teamId,
+        service_id: serviceId,
+        stable_operation_key: trimmedKey,
+        service_version_id: versionId.trim() || undefined,
+      });
+      setOperationKey("");
+      setVersionId("");
+      await refreshGrants();
+      toast.success(payload.changed ? "Operation grant added." : "Operation grant already active.");
+    } catch (error: unknown) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Fetches and stores impact rows for grantId, letting callers own busy state and error handling. */
+  async function loadImpact(grantId: string) {
+    const rows = await previewOperationGrantImpact(grantId);
+    setSelectedGrantId(grantId);
+    setImpacts(rows);
+  }
+
+  /** Loads the impact preview for an operator-selected grant while managing panel busy state. */
+  async function handlePreviewImpact(grantId: string) {
+    setBusy(true);
+    try {
+      await loadImpact(grantId);
+    } catch (error: unknown) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Revokes a grant and distinguishes revocation errors from follow-up refresh failures. */
+  async function handleRevoke(grantId: string) {
+    // Confirm before revoking because subsequent plans/applies will be blocked immediately.
+    if (!window.confirm("Revoke this operation grant? Future plan/apply runs will be blocked. To cut off live traffic immediately, revoke app tokens or deactivate affected versions.")) return;
+    setBusy(true);
+    try {
+      await revokeOperationAccess(grantId);
+    } catch (error: unknown) {
+      toast.error(errorMessage(error));
+      setBusy(false);
+      return;
+    }
+    try {
+      await Promise.all([refreshGrants(), loadImpact(grantId)]);
+      toast.success("Operation grant revoked. Future plan/apply runs are blocked.");
+    } catch (error: unknown) {
+      // Surface partial refresh failure explicitly instead of masking it behind a success toast.
+      toast.error(`Operation grant revoked, but refreshing grants or impact preview failed: ${errorMessage(error)}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** Deactivates an impacted app version and refreshes its impact preview without toggling busy twice. */
+  async function handleDeactivate(appId: string, label: string) {
+    // Deactivation is irreversible so require explicit operator confirmation.
+    if (!window.confirm(`Deactivate ${label}? Live traffic to this version will stop immediately.`)) return;
+    setBusy(true);
+    try {
+      const deactivated = await deactivateImpactedApp(appId);
+      // Surface an error instead of claiming success when the mutation returns false.
+      if (!deactivated) {
+        toast.error("App version could not be deactivated.");
+        return;
+      }
+      // Reload impact only when a grant preview is currently open.
+      if (selectedGrantId) await loadImpact(selectedGrantId);
+      toast.success("App version deactivated.");
+    } catch (error: unknown) {
+      toast.error(errorMessage(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const serviceName = (id: string) => services.find((svc) => svc.id === id)?.name ?? id;
+
+  return (
+    <div className="mt-6 border-t border-slate-200 pt-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900">Operation grants</h3>
+          <p className="text-xs text-slate-500">Narrow single-operation access. Revoking blocks future plan/apply runs; revoke app tokens or deactivate affected versions for immediate traffic cutoff.</p>
+        </div>
+        <label className="text-xs text-slate-500 flex items-center gap-1.5">
+          <input type="checkbox" checked={includeRevoked} onChange={(event) => setIncludeRevoked(event.target.checked)} />
+          Show revoked
+        </label>
+      </div>
+
+      {!disabled && (
+        <form onSubmit={handleGrant} className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,11rem),1fr))] items-end gap-2">
+          <label className="flex flex-col gap-1 text-xs font-medium text-slate-700">
+            Service
+            <Select value={serviceId} onChange={(event) => setServiceId(event.target.value)} required className="rounded-lg border border-slate-300 px-2.5 py-2 text-sm">
+              <option value="">Select service</option>
+              {services.map((svc) => <option key={svc.id} value={svc.id}>{svc.name}</option>)}
+            </Select>
+          </label>
+          <label className="flex flex-col gap-1 text-xs font-medium text-slate-700">
+            Stable operation key
+            <input value={operationKey} onChange={(event) => setOperationKey(event.target.value)} required placeholder="rest:POST:/v1/charges" className="rounded-lg border border-slate-300 px-2.5 py-2 text-sm font-mono" />
+          </label>
+          <label className="flex flex-col gap-1 text-xs font-medium text-slate-700">
+            Version pin (optional)
+            <input value={versionId} onChange={(event) => setVersionId(event.target.value)} placeholder="UUID" className="rounded-lg border border-slate-300 px-2.5 py-2 text-sm font-mono" />
+          </label>
+          <button type="submit" disabled={busy} className="rounded-lg bg-slate-950 px-3 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50">Grant operation</button>
+        </form>
+      )}
+
+      {grants.length === 0 ? (
+        <p className="text-xs text-slate-500">No narrow operation grants for this team.</p>
+      ) : (
+        <div className="divide-y divide-slate-100 rounded-lg border border-slate-200">
+          {grants.map((grant) => (
+            <div key={grant.grant_id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+              <div className="min-w-0">
+                <p className="font-medium text-slate-900 truncate">{serviceName(grant.service_id)}</p>
+                <p className="font-mono text-slate-600 truncate">{grant.stable_operation_key}</p>
+                {grant.revoked_at && <p className="text-slate-500">Revoked</p>}
+              </div>
+              <div className="flex items-center gap-2">
+                <button type="button" disabled={busy} onClick={() => handlePreviewImpact(grant.grant_id)} className="rounded border border-slate-300 px-2 py-1 text-slate-700 hover:bg-slate-50 disabled:opacity-50">Preview impact</button>
+                {!disabled && !grant.revoked_at && (
+                  <button type="button" disabled={busy} onClick={() => handleRevoke(grant.grant_id)} className="rounded border border-slate-300 px-2 py-1 text-slate-900 hover:bg-slate-50 disabled:opacity-50">Revoke</button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {selectedGrantId && (
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+          <p className="text-xs font-semibold text-slate-900">Impact preview</p>
+          {impacts.length === 0 ? (
+            <p className="text-xs text-slate-600">No deployed app versions were approved under this grant.</p>
+          ) : (
+            <ul className="space-y-2">
+              {impacts.map((impact) => (
+                <li key={`${impact.app_id}:${impact.entry_id}:${impact.operation_id}`} className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-200 bg-white px-2.5 py-2 text-xs">
+                  <div>
+                    <p className="font-medium text-slate-900">{impact.display_name} ({impact.version}) · {impact.promoted ? "Promoted" : "Not promoted"}</p>
+                    <p className="font-mono text-slate-600">{impact.entry_id} → {impact.stable_operation_key}</p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <a href={operationGrantAppHref(impact)} className="rounded border border-slate-300 px-2 py-1 text-slate-700 hover:bg-slate-50">Revoke tokens / view app</a>
+                    {/* Offer immediate deactivation only to managers while the version is still active. */}
+                    {!disabled && impact.status !== "deactivated" && (
+                      <button type="button" disabled={busy} onClick={() => handleDeactivate(impact.app_id, `${impact.display_name} ${impact.version}`)} className="rounded border border-slate-900 px-2 py-1 font-medium text-slate-900 hover:bg-slate-100 disabled:opacity-50">Deactivate version</button>
+                    )}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** Presents permitted team lifecycle actions without borrowing status colors. */
