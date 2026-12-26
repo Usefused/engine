@@ -7,8 +7,9 @@ import path from "node:path";
 import test from "node:test";
 import { z } from "zod";
 import { analyzeProject, computePublicContractDigest, type ResolvedServiceContract } from "../src/analyze";
-import { lowerAuthPolicy, lowerServiceSourceAuth, splitAndValidateHeaders } from "../src/auth_headers";
+import { lowerAuthPolicy, lowerServiceSourceAuth, lowerUseServiceAuth, splitAndValidateHeaders } from "../src/auth_headers";
 import { buildVirtualExecutionBundle } from "../src/bundle";
+import { validateVirtualExecutionSource } from "../src/typecheck";
 import { parseGraphQLDocument } from "../src/graphql_ast";
 import { app, runUnifiedApp, useApp, useEvent, useFunction, useSdk } from "../src/index";
 import { ManifestV2ValidationError, manifestV2Digest, validateManifestV2 } from "../src/manifest_v2";
@@ -2490,4 +2491,229 @@ test("service factory .use() override, distinct same-ref useService handles, and
     },
   });
   assert.throws(() => executeBundleInVm(mismatchBundle.code, createMockHost(() => ({}))), /Unexported useFunction\(\) count mismatch/);
+});
+
+// Verify lowerUseServiceAuth lowers exact scheme selectors, mode shorthands, and full declarations while failing closed on invalid inputs.
+test("lowerUseServiceAuth lowers scheme selectors, modes, and full declarations while failing closed", () => {
+  // Exact scheme selectors (`{ type, name? }`, `{ ref }`, `{ type: "http", scheme }`, `{ type: "none" }`).
+  assert.deepEqual(lowerUseServiceAuth({ type: "oauth2", name: "acme_oauth" }), { type: "oauth2", name: "acme_oauth" });
+  assert.deepEqual(lowerUseServiceAuth({ type: "oauth2" }), { type: "oauth2" });
+  assert.deepEqual(lowerUseServiceAuth({ ref: "acme_oauth" }), { ref: "acme_oauth" });
+  assert.deepEqual(lowerUseServiceAuth({ type: "http", scheme: "bearer", name: "pat" }), { type: "http", scheme: "bearer", name: "pat" });
+  assert.deepEqual(lowerUseServiceAuth({ type: "bearer", name: "pat", scheme: "bearer" }), { type: "bearer", name: "pat" });
+  assert.deepEqual(lowerUseServiceAuth({ type: "basic", name: "creds" }), { type: "basic", name: "creds" });
+  assert.deepEqual(lowerUseServiceAuth({ type: "apiKey", name: "hdr" }), { type: "apiKey", name: "hdr" });
+  assert.deepEqual(lowerUseServiceAuth({ type: "oidc", name: "okta" }), { type: "oidc", name: "okta" });
+  assert.deepEqual(lowerUseServiceAuth({ type: "mtls", name: "cert" }), { type: "mtls", name: "cert" });
+  assert.deepEqual(lowerUseServiceAuth({ type: "none" }), { mode: "none" });
+  // Canonical mode shorthands matching Engine extractManifestAuthPolicy.
+  assert.deepEqual(lowerUseServiceAuth({ mode: "none" }), { mode: "none" });
+  assert.deepEqual(lowerUseServiceAuth({ mode: "oauth", name: "acme_oauth" }), { mode: "oauth", name: "acme_oauth" });
+  assert.deepEqual(lowerUseServiceAuth({ mode: "apiKey", in: "header", paramName: "X-Key" }), { mode: "apiKey", location: "header", keyName: "X-Key" });
+  // Full auth declarations continue to fall back cleanly to lowerServiceSourceAuth.
+  assert.deepEqual(lowerUseServiceAuth({ bearer: true }), {
+    authConfigs: [{ name: "bearer", type: "http", scheme: "bearer" }],
+    securityRequirements: [{ schemes: [{ scheme: "bearer", scopes: [] }] }],
+  });
+  assert.deepEqual(lowerUseServiceAuth({ type: "apiKey", name: "k", in: "header", paramName: "X-Key" }), {
+    authConfigs: [{ name: "k", type: "apiKey", location: "header", key_name: "X-Key" }],
+    securityRequirements: [{ schemes: [{ scheme: "k", scopes: [] }] }],
+  });
+
+  // Malformed, blank, unknown, unschemed, or forged selector inputs must all fail closed.
+  const invalidCases: Array<[unknown, unknown?]> = [
+    [{}],
+    [{ ref: "" }],
+    [{ ref: "   " }],
+    [{ ref: "acme_oauth", extra: true }],
+    [{ ref: "acme_oauth", type: "oauth2" }],
+    [{ type: "bogus" }],
+    [{ type: "oauth2", name: "   " }],
+    [{ type: "oauth2", forged: 1 }],
+    [{ type: "http" }],
+    [{ type: "http", scheme: "negotiate" }],
+    [{ type: "bearer", scheme: "basic" }],
+    [{ type: "oauth2", scheme: "bearer" }],
+    [{ type: "none", name: "acme_oauth" }],
+    [{ mode: "http" }],
+    [{ mode: "bogus" }],
+    [{ mode: "none", type: "oauth2" }],
+    [{ mode: "oauth", name: "a", authName: "b" }],
+    [{ mode: "oauth", forged: 1 }],
+    [{ type: "oauth2", name: "acme_oauth", flows: {} }],
+    [{ ref: "acme_oauth" }, [["acme_oauth"]]],
+  ];
+  // Verify every malformed selector throws synchronously rather than degrading to unconstrained auth.
+  for (const [rawAuth, rawSecurity] of invalidCases) {
+    assert.throws(() => lowerUseServiceAuth(rawAuth, rawSecurity));
+  }
+});
+
+// Verify useService auth selectors ({ type, name } and { ref }) pass Pass 1, Pass 2, Pass 3 typecheck/bundle, and runtime setup.
+test("useService auth selectors pass Pass 1, Pass 2, Pass 3, and runtime setup without flows", async () => {
+  const serviceFiles = {
+    "fused/services/acme-billing.ts": `
+      import { service, useService } from "@fused/services";
+      export default service("@acme/billing", { version: "1.0.0" }, () => {
+        const billing = useService("acme-billing@1.0.0", {
+          auth: { type: "oauth2", name: "acme_oauth" },
+        });
+        const billingByRef = useService("acme-billing@1.0.0", {
+          auth: { ref: "acme_oauth" },
+        });
+        return { billing, billingByRef };
+      });
+    `,
+  };
+  const discSvc = discoverProject({ files: serviceFiles, entryFile: "fused/services/acme-billing.ts" });
+  assert.deepEqual(discSvc.diagnostics, []);
+  assert.equal(discSvc.services.length, 2);
+  assert.deepEqual(discSvc.services[0].authPolicy, { type: "oauth2", name: "acme_oauth" });
+  assert.deepEqual(discSvc.services[1].authPolicy, { ref: "acme_oauth" });
+
+  // Verify Pass 1, Pass 2, Pass 3 strict typecheck, and Pass 3 bundle/VM execution on an app using both selectors.
+  const appFiles = {
+    "app.ts": `
+      import { useService } from "@fused/services";
+      import { app } from "@fused/unified-app";
+      export default app("acme-billing-app", { version: "1.0.0" }, () => {
+        const billing = useService("acme-billing@1.0.0", {
+          auth: { type: "oauth2", name: "acme_oauth" },
+        });
+        const refBilling = useService("acme-billing@1.0.0", {
+          auth: { ref: "acme_oauth" },
+        });
+        return {
+          invoices: { list: billing.listInvoices },
+          customers: { list: refBilling.listCustomers },
+        };
+      });
+    `,
+  };
+  const discApp = discoverProject({ files: appFiles, entryFile: "app.ts" });
+  assert.deepEqual(discApp.diagnostics, []);
+  assert.deepEqual(discApp.services[0].authPolicy, { type: "oauth2", name: "acme_oauth" });
+  assert.deepEqual(discApp.services[1].authPolicy, { ref: "acme_oauth" });
+
+  const billingContract: ResolvedServiceContract = {
+    localId: "svc_1",
+    serviceKey: "acme-billing",
+    serviceId: SVC_ID,
+    serviceVersionId: VER_ID,
+    contractDigest: "sha256:" + "a".repeat(64),
+    authPolicy: discApp.services[0].authPolicy as unknown as Record<string, unknown>,
+    operations: [
+      { id: "op_1", operation: "listInvoices", stableKey: "rest:GET:/invoices", endpointId: EP_LIST, protocol: "rest", contractDigest: "sha256:" + "b".repeat(64) },
+      { id: "op_2", operation: "listCustomers", stableKey: "rest:GET:/customers", endpointId: EP_CREATE, protocol: "rest", contractDigest: "sha256:" + "c".repeat(64) },
+    ],
+  };
+  const refContract: ResolvedServiceContract = {
+    ...billingContract,
+    localId: "svc_2",
+    authPolicy: discApp.services[1].authPolicy as unknown as Record<string, unknown>,
+  };
+  const analyzed = analyzeProject({
+    files: appFiles,
+    entryFile: "app.ts",
+    resolvedServices: [billingContract, refContract],
+  });
+  assert.deepEqual(analyzed.diagnostics, []);
+  assert.deepEqual(analyzed.manifest.services[0].authPolicy, { type: "oauth2", name: "acme_oauth" });
+  assert.deepEqual(analyzed.manifest.services[1].authPolicy, { ref: "acme_oauth" });
+  assert.doesNotThrow(() => validateManifestV2(analyzed.manifest));
+
+  // Pass 3 strict virtual typecheck and bundle execution must both accept selector syntax cleanly.
+  assert.doesNotThrow(() => validateVirtualExecutionSource({ files: serviceFiles, selectedOperations: [] }));
+  assert.doesNotThrow(() => validateVirtualExecutionSource({ files: appFiles, selectedOperations: [] }));
+  const bundled = await buildVirtualExecutionBundle({
+    files: appFiles,
+    entryFile: "app.ts",
+    selectedOperations: [],
+    manifest: analyzed.manifest,
+  });
+  const vmResult = executeBundleInVm(bundled.code, createMockHost(() => ({})));
+  // Round-trip VM manifest through JSON so cross-realm Object.prototype compares cleanly under deepStrictEqual.
+  const vmServices = JSON.parse(JSON.stringify(vmResult.manifest.services));
+  assert.deepEqual(vmServices[0].authPolicy, { type: "oauth2", name: "acme_oauth" });
+  assert.deepEqual(vmServices[1].authPolicy, { ref: "acme_oauth" });
+
+  // Runtime useService() accepts valid selectors and fails closed on invalid selectors.
+  assert.doesNotThrow(() =>
+    service("@acme/rt-ok", { version: "1.0.0" }, () => {
+      useService("acme-billing@1.0.0", { auth: { type: "oauth2", name: "acme_oauth" } });
+      useService("acme-billing@1.0.0", { auth: { ref: "acme_oauth" } });
+    }),
+  );
+  assert.throws(
+    () => service("@acme/rt-bad", { version: "1.0.0" }, () => useService("acme-billing@1.0.0", { auth: { ref: "" } })),
+    /non-empty string/,
+  );
+});
+
+// Verify invalid useService selectors emit invalid_auth while defineServiceSource still enforces full oauth2 flow definitions.
+test("Pass 1 rejects invalid useService auth selectors and keeps defineServiceSource auth strict", () => {
+  const invalidUseServiceSources = [
+    `useService("acme-billing@1.0.0", { auth: { ref: "" } });`,
+    `useService("acme-billing@1.0.0", { auth: { type: "bogus_scheme" } });`,
+    `useService("acme-billing@1.0.0", { auth: {} });`,
+    `useService("acme-billing@1.0.0", { auth: { type: "http" } });`,
+    `useService("acme-billing@1.0.0", { auth: { type: "oauth2", forged: true } });`,
+  ];
+  // Confirm every invalid useService selector fails Pass 1 with invalid_auth rather than passing silently.
+  for (const callSrc of invalidUseServiceSources) {
+    const disc = discoverProject({
+      files: {
+        "svc.ts": `
+          import { service, useService } from "@fused/services";
+          export default service("@acme/bad", { version: "1.0.0" }, () => { ${callSrc} });
+        `,
+      },
+    });
+    assert.ok(disc.diagnostics.some((d) => d.code === "invalid_auth"), `expected invalid_auth for: ${callSrc}`);
+  }
+
+  // defineServiceSource MUST remain strict and still reject oauth2 without flows at both Pass 1 and runtime.
+  const badSourceDisc = discoverProject({
+    files: {
+      "svc.ts": `
+        import { defineServiceSource, service } from "@fused/services";
+        export default service("@acme/strict", { version: "1.0.0" }, () => {
+          defineServiceSource("acme", {
+            from: { openapi: "./openapi.yaml" },
+            auth: { type: "oauth2", name: "acme_oauth" },
+          });
+        });
+      `,
+    },
+  });
+  const badAuthDiag = badSourceDisc.diagnostics.find((d) => d.code === "invalid_auth");
+  assert.ok(badAuthDiag, "expected invalid_auth diagnostic on defineServiceSource oauth2 without flows");
+  assert.match(badAuthDiag.message, /oauth2 auth requires at least one flow definition/);
+
+  assert.throws(
+    () =>
+      service("@acme/strict-rt", { version: "1.0.0" }, () =>
+        defineServiceSource("acme", {
+          from: { openapi: "./openapi.yaml" },
+          auth: { type: "oauth2", name: "acme_oauth" } as any,
+        }),
+      ),
+    /oauth2 auth requires at least one flow definition/,
+  );
+
+  // defineServiceSource must also reject useService-only `{ ref }` selectors with invalid_auth.
+  const refOnSourceDisc = discoverProject({
+    files: {
+      "svc.ts": `
+        import { defineServiceSource, service } from "@fused/services";
+        export default service("@acme/strict-ref", { version: "1.0.0" }, () => {
+          defineServiceSource("acme", {
+            from: { openapi: "./openapi.yaml" },
+            auth: { ref: "acme_oauth" },
+          });
+        });
+      `,
+    },
+  });
+  assert.ok(refOnSourceDisc.diagnostics.some((d) => d.code === "invalid_auth"));
 });

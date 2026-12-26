@@ -22,12 +22,13 @@ import {
   validateSearchablePathsWith,
 } from "./aliases";
 import {
-  lowerAuthPolicy,
   lowerServiceSourceAuth,
+  lowerUseServiceAuth,
   splitAndValidateHeaders,
   type CanonicalAuthConfig,
   type CanonicalSecurityRequirement,
   type LoweredAuthPolicy,
+  type LoweredServiceAuthPolicy,
 } from "./auth_headers";
 import {
   CUSTOM_WEBHOOK_VERIFIER_MESSAGE,
@@ -114,7 +115,7 @@ export interface DiscoveredServiceRef {
   parentRef?: string;
   version?: string;
   bucket?: string;
-  authPolicy?: LoweredAuthPolicy;
+  authPolicy?: LoweredServiceAuthPolicy;
   defaultHeaders?: Record<string, string>;
   dynamicHeaders?: Record<string, string>;
   policies: DiscoveredPolicy[];
@@ -422,24 +423,38 @@ function expectStaticString(
   return res.value;
 }
 
-// Extract and validate static auth and headers options attached to a service or source object literal.
+// Extract and validate static auth and headers options attached to a defineServiceSource or useService object literal.
 function extractAuthAndHeaders(
   source: ts.SourceFile,
   obj: ts.ObjectLiteralExpression,
   state: DiscoveryState,
-): { authPolicy?: LoweredAuthPolicy; defaultHeaders?: Record<string, string>; dynamicHeaders?: Record<string, string> } {
-  const out: { authPolicy?: LoweredAuthPolicy; defaultHeaders?: Record<string, string>; dynamicHeaders?: Record<string, string> } = {};
+  authContext: "serviceSource",
+): { authPolicy?: LoweredAuthPolicy; defaultHeaders?: Record<string, string>; dynamicHeaders?: Record<string, string> };
+function extractAuthAndHeaders(
+  source: ts.SourceFile,
+  obj: ts.ObjectLiteralExpression,
+  state: DiscoveryState,
+  authContext: "useService",
+): { authPolicy?: LoweredServiceAuthPolicy; defaultHeaders?: Record<string, string>; dynamicHeaders?: Record<string, string> };
+function extractAuthAndHeaders(
+  source: ts.SourceFile,
+  obj: ts.ObjectLiteralExpression,
+  state: DiscoveryState,
+  authContext: "serviceSource" | "useService",
+): { authPolicy?: LoweredServiceAuthPolicy; defaultHeaders?: Record<string, string>; dynamicHeaders?: Record<string, string> } {
+  const out: { authPolicy?: LoweredServiceAuthPolicy; defaultHeaders?: Record<string, string>; dynamicHeaders?: Record<string, string> } = {};
   const authProp = findObjectProp(obj, "auth");
   const secProp = findObjectProp(obj, "security");
-  // Lower declared auth schemes and optional OR-of-AND security matrix into canonical policy form.
+  // Lower declared auth schemes using strict source-definition rules or useService scheme-selector rules.
   if (authProp) {
     const authVal = evalStaticValue(authProp);
+    // Evaluate optional security matrix only when explicitly declared on the options object.
     const secVal = secProp ? evalStaticValue(secProp) : { ok: true as const, value: undefined };
     // Non-literal auth configs cannot be lowered deterministically at compile time.
     if (!authVal.ok || !secVal.ok) {
       state.diagnostics.push(diagAt(source, authProp, "non_literal_auth", "auth and security declarations must be static literals"));
     } else {
-      applyLoweredAuth(source, authProp, authVal.value, secVal.value, out, state);
+      applyLoweredAuth(source, authProp, authVal.value, secVal.value, authContext, out, state);
     }
   }
   const headersProp = findObjectProp(obj, "headers");
@@ -450,18 +465,23 @@ function extractAuthAndHeaders(
   return out;
 }
 
-// Apply lowerServiceSourceAuth while turning validation errors into source-span diagnostics.
+// Lower auth using strict defineServiceSource rules or useService scheme-selector rules, recording diagnostics on errors.
 function applyLoweredAuth(
   source: ts.SourceFile,
   node: ts.Node,
   authVal: unknown,
   secVal: unknown,
-  out: { authPolicy?: LoweredAuthPolicy },
+  authContext: "serviceSource" | "useService",
+  out: { authPolicy?: LoweredServiceAuthPolicy },
   state: DiscoveryState,
 ): void {
   try {
-    out.authPolicy = lowerServiceSourceAuth(authVal, secVal);
+    // Keep defineServiceSource strict (requiring full flows/apiKey metadata) while letting useService select existing contract schemes.
+    out.authPolicy = authContext === "useService"
+      ? lowerUseServiceAuth(authVal, secVal)
+      : lowerServiceSourceAuth(authVal, secVal);
   } catch (err) {
+    // Convert validation throws into source-anchored invalid_auth diagnostics for deterministic planning errors.
     state.diagnostics.push(diagAt(source, node, "invalid_auth", err instanceof Error ? err.message : String(err)));
   }
 }
@@ -724,7 +744,7 @@ function discoverServiceSource(source: ts.SourceFile, call: ts.CallExpression, s
   const parsedFrom = parseServiceSourceFrom(source, specExpr, call, state);
   // Abort source registration when the protocol/location descriptor failed validation.
   if (!parsedFrom) return;
-  const ah = extractAuthAndHeaders(source, specExpr, state);
+  const ah = extractAuthAndHeaders(source, specExpr, state, "serviceSource");
   // Reject dynamic ${bucket.*} or ${resource.*} templates on contract imports because dynamic bindings belong on useService().
   if (ah.dynamicHeaders && Object.keys(ah.dynamicHeaders).length > 0) {
     const headersNode = findObjectProp(specExpr, "headers") ?? specExpr;
@@ -818,7 +838,7 @@ function discoverUseService(source: ts.SourceFile, call: ts.CallExpression, stat
   // Extract optional auth, headers, and layer policies only when authored as a static object literal.
   if (optsExpr && ts.isObjectLiteralExpression(optsExpr)) {
     applyServiceLiteralOptions(optsExpr, entry);
-    Object.assign(entry, extractAuthAndHeaders(source, optsExpr, state));
+    Object.assign(entry, extractAuthAndHeaders(source, optsExpr, state, "useService"));
     extractServiceLayerPolicies(source, optsExpr, entry, state);
   }
   state.lastCreatedService = entry;

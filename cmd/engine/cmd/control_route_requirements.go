@@ -399,6 +399,7 @@ func (r *storeBackedControlRequirementResolver) desiredConfigPlanRequestRequirem
 	var envelope struct {
 		ConfigKey string          `json:"config_key"`
 		Config    json.RawMessage `json:"config"`
+		Project   json.RawMessage `json:"project"`
 	}
 	// Unreadable envelopes cannot establish a trustworthy authorization target.
 	if err := decodeAndRestoreAuthorizationBody(request, &envelope); err != nil {
@@ -408,6 +409,20 @@ func (r *storeBackedControlRequirementResolver) desiredConfigPlanRequestRequirem
 	// The public Unified App URL uses hyphens, but its stored config kind and permission namespace use an underscore.
 	if configType == "unified-app" {
 		configType = string(store.ConfigTypeUnifiedApp)
+	}
+	hasConfig := hasNonNullJSONValue(envelope.Config)
+	hasProject := hasNonNullJSONValue(envelope.Project)
+	// Reject ambiguous requests that mix a legacy config document with a Fused-as-Code v2 project envelope.
+	if hasConfig && hasProject {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	// Only Unified App planning accepts Fused-as-Code v2 multi-file project envelopes.
+	if hasProject {
+		// Fail closed when another config route receives a v2 project payload.
+		if configType != string(store.ConfigTypeUnifiedApp) {
+			return nil, accesscontrol.ErrPolicyDenied
+		}
+		return r.unifiedAppProjectPlanRequirements(ctx, actor, envelope.ConfigKey, envelope.Project)
 	}
 	appType, err := accesscontrol.AppTypeFromConfig(configType, envelope.Config)
 	// Reject mismatched route/document types before looking up resources.
@@ -421,6 +436,42 @@ func (r *storeBackedControlRequirementResolver) desiredConfigPlanRequestRequirem
 	}
 	selections, err := r.desiredConfigDocumentRequirements(ctx, actor, store.ConfigType(configType), envelope.Config, accesscontrol.PermissionServiceRead, accesscontrol.PermissionBucketRead)
 	return append(mutation, selections...), err
+}
+
+// hasNonNullJSONValue reports whether an optional JSON envelope field was provided with a non-null payload.
+func hasNonNullJSONValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	// Treat omitted fields and explicit JSON null identically so mutual-exclusivity checks match handler decoding.
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+// unifiedAppProjectPlanRequirements gates Fused-as-Code v2 Unified App project planning on create/manage authority
+// while delegating AST-discovered service, operation-grant, bucket, and useApp checks to UnifiedAppConfigPlanHandler.
+func (r *storeBackedControlRequirementResolver) unifiedAppProjectPlanRequirements(
+	ctx context.Context,
+	actor accesscontrol.Actor,
+	configKey string,
+	rawProject json.RawMessage,
+) ([]accesscontrol.Requirement, error) {
+	var project map[string]json.RawMessage
+	// Reject malformed, non-object, or empty project envelopes before admitting the compiler handler.
+	if json.Unmarshal(rawProject, &project) != nil || len(project) == 0 {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	// Fail closed immediately when the caller lacks an authenticated workspace scope before checking create or manage authority.
+	if actor.WorkspaceID == uuid.Nil {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	appType := string(store.ConfigTypeUnifiedApp)
+	// When the caller supplies config_key, resolve create vs. existing-family manage authority from Engine state.
+	if strings.TrimSpace(configKey) != "" {
+		return r.desiredConfigPlanMutationRequirement(ctx, actor.WorkspaceID, configKey, appType)
+	}
+	// When config_key is omitted, gate on workspace create authority; UnifiedAppConfigPlanHandler derives
+	// the authoritative config_key from app(...) and enforces full ownership and operation grants.
+	return []accesscontrol.Requirement{
+		workspaceAccessRequirement(actor.WorkspaceID, accesscontrol.AppPermission(appType, accesscontrol.PermissionAppCreate)),
+	}, nil
 }
 
 // desiredConfigPlanMutationRequirement derives concrete type-specific authority from the trusted app configuration or family.
@@ -803,7 +854,12 @@ func desiredConfigBucketNames(topLevel string, services map[string]struct {
 	return mapKeys(names), nil
 }
 
-// storedDesiredConfigSelectionRequirements authorizes every saved dependency, including agent-only scope, at apply time.
+// storedSelectionServiceRef projects only the resolved service identity needed to validate saved plan selections.
+type storedSelectionServiceRef struct {
+	ServiceID uuid.UUID `json:"service_id"`
+}
+
+// storedDesiredConfigSelectionRequirements authorizes every saved dependency, including agent-only scope and Manifest v2 Unified Apps, at apply time.
 func storedDesiredConfigSelectionRequirements(
 	plan *store.ConfigPlan,
 	workspaceID uuid.UUID,
@@ -815,17 +871,31 @@ func storedDesiredConfigSelectionRequirements(
 		return storedWebhookSelectionRequirements(plan, servicePermission, bucketPermission)
 	}
 	var payload struct {
-		BucketID   uuid.UUID `json:"bucket_id"`
-		Selections []struct {
-			ServiceID uuid.UUID `json:"service_id"`
-		} `json:"selections"`
-		UnifiedApps []models.UnifiedAppBinding `json:"unified_apps"`
-		Bridges     []models.BridgeBinding     `json:"bridges"`
-		Agents      []models.AgentBinding      `json:"agents"`
+		BucketID        uuid.UUID                   `json:"bucket_id"`
+		Selections      []storedSelectionServiceRef `json:"selections"`
+		UnifiedApps     []models.UnifiedAppBinding  `json:"unified_apps"`
+		Bridges         []models.BridgeBinding      `json:"bridges"`
+		Agents          []models.AgentBinding       `json:"agents"`
+		ExecutionBundle *struct {
+			Manifest json.RawMessage `json:"manifest"`
+		} `json:"execution_bundle"`
 	}
 	// Never infer a service-free plan from an unreadable authorization snapshot.
 	if json.Unmarshal(plan.ResolvedPayload, &payload) != nil {
 		return nil, accesscontrol.ErrPolicyDenied
+	}
+	// Manifest v2 Unified Apps authorize provider operations via live two-tier operation grants in the apply handler
+	// and allow pure-function or useApp-only apps without coarse service.consume or mandatory buckets.
+	if plan.ConfigType == store.ConfigTypeUnifiedApp && payload.ExecutionBundle != nil && hasNonNullJSONValue(payload.ExecutionBundle.Manifest) {
+		manifest, isV2, err := parseStoredUnifiedAppManifestV2(payload.ExecutionBundle.Manifest)
+		// Malformed or invalid Manifest v2 snapshots must fail closed rather than falling back to legacy rules.
+		if err != nil {
+			return nil, accesscontrol.ErrPolicyDenied
+		}
+		// Apply Manifest v2 dependency rules only when the persisted bundle strictly validates as schemaVersion 2.
+		if isV2 {
+			return storedUnifiedAppManifestV2SelectionRequirements(manifest, workspaceID, payload.BucketID, payload.Selections, payload.UnifiedApps, payload.Bridges, payload.Agents, bucketPermission)
+		}
 	}
 	// Use the same service boundary as planning and persistence before evaluating attachment grants.
 	if payload.BucketID == uuid.Nil && store.AppKind(plan.ConfigType).RequiresBucket(len(payload.Selections)) {
@@ -835,35 +905,144 @@ func storedDesiredConfigSelectionRequirements(
 	if !hasDesiredExecutionScope(len(payload.Selections), len(payload.UnifiedApps), len(payload.Bridges), len(payload.Agents)) {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
-	requirements, err := storedAppAttachmentRequirements(plan.ConfigType, payload.UnifiedApps, payload.Bridges)
-	// Invalid hosted identities cannot be skipped even when physical selections are also present.
+	requirements, err := storedPlanAttachmentAndAgentRequirements(plan.ConfigType, workspaceID, payload.UnifiedApps, payload.Bridges, payload.Agents)
+	// Invalid hosted, bridge, or agent attachments cannot be skipped even when physical selections are also present.
 	if err != nil {
 		return nil, err
 	}
-	agents, err := agentWorkspaceRequirements(plan.ConfigType, workspaceID, len(payload.Agents))
-	// Apply rechecks catalogue authority without granting runtime access to selected agents.
+	requirements, err = appendStoredSelectionServiceRequirements(requirements, payload.Selections, servicePermission)
+	// Unresolved physical service identities must fail closed before apply.
 	if err != nil {
 		return nil, err
 	}
-	requirements = append(requirements, agents...)
-	for _, selection := range payload.Selections {
-		// Every physical grant must target a real, already-resolved service identity.
+	return appendOptionalBucketRequirement(requirements, payload.BucketID, bucketPermission), nil
+}
+
+// storedPlanAttachmentAndAgentRequirements evaluates saved hosted-app, bridge, and agent attachment authority once across legacy and v2 plans.
+func storedPlanAttachmentAndAgentRequirements(
+	configType store.ConfigType,
+	workspaceID uuid.UUID,
+	unifiedApps []models.UnifiedAppBinding,
+	bridges []models.BridgeBinding,
+	agents []models.AgentBinding,
+) ([]accesscontrol.Requirement, error) {
+	requirements, err := storedAppAttachmentRequirements(configType, unifiedApps, bridges)
+	// Invalid hosted or bridge identities must fail closed regardless of plan schema version.
+	if err != nil {
+		return nil, err
+	}
+	agentRequirements, err := agentWorkspaceRequirements(configType, workspaceID, len(agents))
+	// Recheck catalogue visibility or reject unsupported agent attachments on every apply path.
+	if err != nil {
+		return nil, err
+	}
+	return append(requirements, agentRequirements...), nil
+}
+
+// appendStoredSelectionServiceRequirements validates that every saved provider selection names a real service UUID
+// and appends coarse servicePermission grants when requested (omitted for Manifest v2 per-operation grant plans).
+func appendStoredSelectionServiceRequirements(
+	requirements []accesscontrol.Requirement,
+	selections []storedSelectionServiceRef,
+	servicePermission accesscontrol.Permission,
+) ([]accesscontrol.Requirement, error) {
+	for _, selection := range selections {
+		// Every stored provider selection must target a real, already-resolved service identity.
 		if selection.ServiceID == uuid.Nil {
 			return nil, accesscontrol.ErrPolicyDenied
 		}
-		requirements = append(requirements, accesscontrol.Requirement{
-			Permission: servicePermission,
-			Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: selection.ServiceID},
-		})
+		// Emit coarse service grants only for plans not governed by Manifest v2 per-entry operation grants.
+		if servicePermission != "" {
+			requirements = append(requirements, accesscontrol.Requirement{
+				Permission: servicePermission,
+				Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: selection.ServiceID},
+			})
+		}
 	}
-	// Service-free apps can omit a bucket. Explicit legacy bindings still require permission on that exact ID.
-	if payload.BucketID == uuid.Nil {
-		return requirements, nil
+	return requirements, nil
+}
+
+// appendOptionalBucketRequirement appends bucketPermission when the stored plan binds an explicit bucket UUID.
+func appendOptionalBucketRequirement(
+	requirements []accesscontrol.Requirement,
+	bucketID uuid.UUID,
+	bucketPermission accesscontrol.Permission,
+) []accesscontrol.Requirement {
+	// Service-free plans may omit a bucket; explicit bindings always require permission on that exact ID.
+	if bucketID == uuid.Nil {
+		return requirements
 	}
 	return append(requirements, accesscontrol.Requirement{
 		Permission: bucketPermission,
-		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: payload.BucketID},
-	}), nil
+		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID},
+	})
+}
+
+// parseStoredUnifiedAppManifestV2 distinguishes valid Manifest v2 contracts from legacy v1 manifests while failing closed on malformed v2 snapshots.
+func parseStoredUnifiedAppManifestV2(raw json.RawMessage) (*api.UnifiedAppManifestV2, bool, error) {
+	manifest, err := api.ParseUnifiedAppManifestV2(raw)
+	// Valid Manifest v2 snapshots match the exact contract enforced during apply-time operation-grant checks.
+	if err == nil {
+		return manifest, true, nil
+	}
+	var validationErr *api.ManifestV2ValidationError
+	// Only non-v2 schemaVersion values fall back to legacy coarse service.consume rules; malformed v2 manifests fail closed.
+	if errors.As(err, &validationErr) && validationErr.Code == api.ManifestV2ErrUnsupportedSchema {
+		return nil, false, nil
+	}
+	return nil, false, err
+}
+
+// storedUnifiedAppManifestV2SelectionRequirements authorizes bucket and cross-app attachments for a Manifest v2 Unified App
+// without requiring coarse service.consume, because UnifiedAppConfigApplyHandler atomically enforces two-tier operation grants.
+func storedUnifiedAppManifestV2SelectionRequirements(
+	manifest *api.UnifiedAppManifestV2,
+	workspaceID uuid.UUID,
+	bucketID uuid.UUID,
+	selections []storedSelectionServiceRef,
+	unifiedApps []models.UnifiedAppBinding,
+	bridges []models.BridgeBinding,
+	agents []models.AgentBinding,
+	bucketPermission accesscontrol.Permission,
+) ([]accesscontrol.Requirement, error) {
+	// Service-backed Manifest v2 apps still require a resolved bucket ID; pure-function and useApp-only apps may omit one.
+	if bucketID == uuid.Nil && (len(selections) > 0 || len(manifest.Services) > 0 || len(manifest.Operations) > 0) {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	requirements, err := storedPlanAttachmentAndAgentRequirements(store.ConfigTypeUnifiedApp, workspaceID, unifiedApps, bridges, agents)
+	// Invalid hosted, bridge, or agent attachments must fail closed on Manifest v2 plans.
+	if err != nil {
+		return nil, err
+	}
+	// Validate every stored provider selection carries a real service identity without requiring coarse service.consume.
+	requirements, err = appendStoredSelectionServiceRequirements(requirements, selections, "")
+	if err != nil {
+		return nil, err
+	}
+	// Also enforce app.unified_app.use for every cross-app dependency pinned in manifest.Apps.
+	seenApps := make(map[uuid.UUID]bool, len(unifiedApps)+len(manifest.Apps))
+	for _, requirement := range requirements {
+		// Track families already required via payload.UnifiedApps to avoid emitting duplicate grants.
+		if requirement.Permission == accesscontrol.PermissionAppUnifiedAppUse && requirement.Resource.Type == accesscontrol.ResourceApp {
+			seenApps[requirement.Resource.ID] = true
+		}
+	}
+	for _, dep := range manifest.Apps {
+		familyID, parseErr := uuid.Parse(dep.TargetFamilyID)
+		// Malformed or zero cross-app family IDs in Manifest v2 must fail closed.
+		if parseErr != nil || familyID == uuid.Nil {
+			return nil, accesscontrol.ErrPolicyDenied
+		}
+		// Emit app.unified_app.use once per distinct dependency family referenced by manifest.Apps.
+		if !seenApps[familyID] {
+			requirements = append(requirements, accesscontrol.Requirement{
+				Permission: accesscontrol.PermissionAppUnifiedAppUse,
+				Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID},
+			})
+			seenApps[familyID] = true
+		}
+	}
+	return appendOptionalBucketRequirement(requirements, bucketID, bucketPermission), nil
 }
 
 func storedWebhookSelectionRequirements(plan *store.ConfigPlan, servicePermission, bucketPermission accesscontrol.Permission) ([]accesscontrol.Requirement, error) {

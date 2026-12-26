@@ -9,9 +9,19 @@ import {
 } from "./aliases";
 import {
   lowerServiceSourceAuth,
+  lowerUseServiceAuth,
   splitAndValidateHeaders,
   type LoweredAuthPolicy,
+  type LoweredServiceAuthPolicy,
+  type LoweredUseServiceAuthSelector,
+  type UseServiceAuthMode,
 } from "./auth_headers";
+export {
+  lowerUseServiceAuth,
+  type LoweredServiceAuthPolicy,
+  type LoweredUseServiceAuthSelector,
+  type UseServiceAuthMode,
+};
 
 export type ServiceSourceKind =
   | "openapi"
@@ -174,10 +184,31 @@ export interface ServiceOptions {
   description?: string;
 }
 
+// Exact scheme selector accepted by useService(ref, { auth }) to pin an existing contract scheme or mode without redefining flows.
+export type UseServiceAuthSelector =
+  | { ref: string }
+  | { type: "none" }
+  | { type: "http"; scheme: "bearer" | "basic" | "digest"; name?: string }
+  | { type: "bearer"; name?: string; scheme?: "bearer" }
+  | { type: "basic"; name?: string; scheme?: "basic" }
+  | { type: "oauth2" | "oidc" | "apiKey" | "mtls"; name?: string }
+  | { mode: "none" }
+  | {
+      mode: Exclude<UseServiceAuthMode, "none">;
+      name?: string;
+      authName?: string;
+      ref?: string;
+      location?: "header" | "query" | "cookie";
+      in?: "header" | "query" | "cookie";
+      key_name?: string;
+      keyName?: string;
+      paramName?: string;
+    };
+
 export interface UseServiceOptions {
   version?: string;
   bucket?: string;
-  auth?: AuthDeclaration | readonly TaggedAuthDeclaration[];
+  auth?: UseServiceAuthSelector | AuthDeclaration | readonly TaggedAuthDeclaration[];
   headers?: Readonly<Record<string, string>>;
   policies?: readonly ServicePolicy[];
 }
@@ -809,6 +840,10 @@ export function useService(ref: string | ServiceRef, opts: UseServiceOptions = {
   const parsed = resolveServiceRefWith(rawTarget, opts, (_kind, message) => {
     throw new Error(message);
   })!;
+  // Validate optional useService auth selector or full auth declaration so runtime setup matches Pass 1 rules.
+  if (opts.auth !== undefined) {
+    lowerUseServiceAuth(opts.auth);
+  }
   // Inherit version and bucket defaults from a parent ServiceRef handle when not overridden by inline or explicit options.
   const version = parsed.version ?? (typeof ref === "object" ? ref?.version : undefined);
   const bucket = opts.bucket ?? (typeof ref === "object" ? ref?.bucket : undefined);

@@ -37,6 +37,43 @@ export interface LoweredAuthPolicy {
   securityRequirements: CanonicalSecurityRequirement[];
 }
 
+export type UseServiceAuthMode =
+  | "none"
+  | "oauth"
+  | "oauth2"
+  | "bearer"
+  | "basic"
+  | "apiKey"
+  | "api_key"
+  | "oidc"
+  | "openIdConnect"
+  | "mtls"
+  | "mutualTLS";
+
+export interface LoweredUseServiceAuthRef {
+  ref: string;
+}
+
+export interface LoweredUseServiceAuthScheme {
+  type: "oauth2" | "oidc" | "bearer" | "basic" | "apiKey" | "mtls" | "http";
+  scheme?: "bearer" | "basic" | "digest";
+  name?: string;
+}
+
+export interface LoweredUseServiceAuthMode {
+  mode: UseServiceAuthMode;
+  name?: string;
+  location?: "header" | "query" | "cookie";
+  keyName?: string;
+}
+
+export type LoweredUseServiceAuthSelector =
+  | LoweredUseServiceAuthRef
+  | LoweredUseServiceAuthScheme
+  | LoweredUseServiceAuthMode;
+
+export type LoweredServiceAuthPolicy = LoweredAuthPolicy | LoweredUseServiceAuthSelector;
+
 export interface SplitHeadersResult {
   defaultHeaders: Record<string, string>;
   dynamicHeaders: Record<string, string>;
@@ -118,11 +155,14 @@ function lowerHttpAuth(name: string, type: string, spec: Record<string, unknown>
   return cfg;
 }
 
+// Closed set of API key transport locations shared by full declarations and mode selectors.
+const SUPPORTED_API_KEY_LOCATIONS = new Set<string>(["header", "query", "cookie"]);
+
 // Lower an apiKey auth declaration with validated location and key_name matching models.AuthConfig.
 function lowerApiKeyAuth(name: string, spec: Record<string, unknown>): CanonicalAuthConfig {
   const loc = spec.in ?? spec.location;
-  // Restrict API key transport to standard header, query, or cookie locations.
-  if (loc !== "header" && loc !== "query" && loc !== "cookie") {
+  // Restrict API key transport to the shared standard header, query, or cookie allowlist.
+  if (typeof loc !== "string" || !SUPPORTED_API_KEY_LOCATIONS.has(loc)) {
     throw new Error(`apiKey auth "${name}" requires in: "header" | "query" | "cookie"`);
   }
   const keyName = spec.paramName ?? spec.keyName;
@@ -130,7 +170,7 @@ function lowerApiKeyAuth(name: string, spec: Record<string, unknown>): Canonical
   if (!isNonEmptyString(keyName)) {
     throw new Error(`apiKey auth "${name}" requires a non-empty paramName`);
   }
-  return { name, type: "apiKey", location: loc, key_name: keyName };
+  return { name, type: "apiKey", location: loc as "header" | "query" | "cookie", key_name: keyName };
 }
 
 // Lower an oauth2 auth declaration while preserving token endpoint, metadata URL, and PKCE settings.
@@ -279,6 +319,283 @@ export function lowerAuthPolicy(rawAuth: unknown, rawSecurity?: unknown): Lowere
 // Deterministically lower ergonomic TypeScript defineServiceSource auth + security into canonical Registry ImportOverlay v2 metadata.
 export function lowerServiceSourceAuth(rawAuth: unknown, rawSecurity?: unknown): LoweredAuthPolicy {
   return lowerAuthPolicy(rawAuth, rawSecurity);
+}
+
+// Closed set of auth mode shorthands accepted by Engine's extractManifestAuthPolicy (excluding "none" and unschemed "http").
+const SUPPORTED_USE_SERVICE_MODES = new Set<string>([
+  "oauth",
+  "oauth2",
+  "bearer",
+  "basic",
+  "apiKey",
+  "api_key",
+  "oidc",
+  "openIdConnect",
+  "mtls",
+  "mutualTLS",
+]);
+
+// Closed set of scheme types accepted by useService({ auth: { type, ... } }) selectors.
+const SUPPORTED_USE_SERVICE_SELECTOR_TYPES = new Set<string>([
+  "oauth2",
+  "oidc",
+  "bearer",
+  "basic",
+  "apiKey",
+  "mtls",
+  "http",
+  "none",
+]);
+
+// Closed set of HTTP auth schemes accepted alongside type: "http" matching Engine's isValidManifestAuthFamily.
+const SUPPORTED_HTTP_AUTH_SCHEMES = new Set<string>(["bearer", "basic", "digest"]);
+
+// Definition-only properties that identify a full service-source auth declaration rather than a useService scheme selector.
+const DEFINITION_ONLY_AUTH_KEYS = new Set<string>([
+  "flows",
+  "in",
+  "location",
+  "paramName",
+  "keyName",
+  "openIdConnectUrl",
+  "issuerUrl",
+  "oauth2MetadataUrl",
+  "tokenEndpointAuthMethod",
+  "pkceRequired",
+  "scopesDelimiter",
+  "bearerFormat",
+  "emptyPassword",
+]);
+
+// Keys allowed on a pure `{ type, name?, scheme? }` useService auth selector.
+const USE_SERVICE_TYPE_SELECTOR_KEYS = new Set<string>(["type", "name", "scheme"]);
+const MODE_NAME_KEYS = new Set<string>(["name", "authName", "ref"]);
+const MODE_LOCATION_KEYS = new Set<string>(["location", "in"]);
+const MODE_KEY_NAME_KEYS = new Set<string>(["key_name", "keyName", "paramName"]);
+
+// Reject an explicit security matrix when paired with a single-scheme useService selector.
+function assertNoSelectorSecurity(rawSecurity: unknown): void {
+  // Single-scheme selectors cannot express OR-of-AND security matrices.
+  if (rawSecurity !== undefined) {
+    throw new Error("useService auth selector cannot be combined with security");
+  }
+}
+
+// Merge one optional string alias alongside a mode selector, rejecting blanks and conflicting alias values.
+function mergeModeAlias(current: string | undefined, rawVal: unknown, key: string, groupLabel: string): string {
+  // Reject nil, non-string, or blank optional selector values fail-closed.
+  if (!isNonEmptyString(rawVal)) {
+    throw new Error(`useService auth "${key}" must be a non-empty string`);
+  }
+  const trimmed = rawVal.trim();
+  // Reject contradictory values when multiple aliases for the same field are supplied.
+  if (current !== undefined && current !== trimmed) {
+    throw new Error(`useService auth contains conflicting ${groupLabel} fields`);
+  }
+  return trimmed;
+}
+
+// Apply one optional selector field onto a mode accumulator, rejecting unknown or conflicting keys fail-closed.
+function applyModeOptionField(
+  acc: { name?: string; location?: "header" | "query" | "cookie"; keyName?: string },
+  key: string,
+  val: unknown,
+): void {
+  // Route auth name aliases ("name", "authName", "ref") into one conflict-checked field.
+  if (MODE_NAME_KEYS.has(key)) {
+    acc.name = mergeModeAlias(acc.name, val, key, "auth name");
+    return;
+  }
+  // Route API key location aliases ("location", "in") and enforce standard transport locations.
+  if (MODE_LOCATION_KEYS.has(key)) {
+    const loc = mergeModeAlias(acc.location, val, key, "location");
+    // Restrict location values to header, query, or cookie matching apiKey auth contracts.
+    if (!SUPPORTED_API_KEY_LOCATIONS.has(loc)) {
+      throw new Error(`useService auth "${key}" must be "header" | "query" | "cookie"`);
+    }
+    acc.location = loc as "header" | "query" | "cookie";
+    return;
+  }
+  // Route API key parameter name aliases ("key_name", "keyName", "paramName") into one conflict-checked field.
+  if (MODE_KEY_NAME_KEYS.has(key)) {
+    acc.keyName = mergeModeAlias(acc.keyName, val, key, "key name");
+    return;
+  }
+  throw new Error(`Unsupported useService auth field "${key}" alongside mode`);
+}
+
+// Lower a `{ mode: ... }` useService auth selector into the canonical Engine mode-shorthand wire shape.
+function lowerUseServiceAuthMode(rawAuth: Record<string, unknown>): LoweredUseServiceAuthMode {
+  // Non-string or blank mode values fail closed rather than silently loosening auth routing.
+  if (!isNonEmptyString(rawAuth.mode)) {
+    throw new Error("useService auth mode must be a non-empty string");
+  }
+  const mode = rawAuth.mode.trim();
+  const keys = Object.keys(rawAuth);
+  // Explicit `mode: "none"` leaves auth unconstrained only when it is the sole declared property.
+  if (mode.toLowerCase() === "none") {
+    // Reject extra or forged fields alongside `mode: "none"` to match Engine's fail-closed parser.
+    if (keys.length > 1) {
+      throw new Error('useService auth mode "none" cannot be combined with other fields');
+    }
+    return { mode: "none" };
+  }
+  // Enforce Engine's closed mode allowlist so unknown modes and bare "http" fail at compile time.
+  if (!SUPPORTED_USE_SERVICE_MODES.has(mode)) {
+    throw new Error(`Unsupported useService auth mode "${mode}"`);
+  }
+  const opts: { name?: string; location?: "header" | "query" | "cookie"; keyName?: string } = {};
+  // Validate every additional property against the closed Engine mode-option allowlist.
+  for (const key of keys) {
+    // Skip the primary mode discriminator already validated above.
+    if (key === "mode") continue;
+    applyModeOptionField(opts, key, rawAuth[key]);
+  }
+  return { mode: mode as UseServiceAuthMode, ...opts };
+}
+
+// Lower an exact `{ ref: "<scheme>" }` useService auth selector while rejecting blank refs and extra fields.
+function lowerUseServiceAuthRef(rawAuth: Record<string, unknown>): LoweredUseServiceAuthRef {
+  // Keep `{ ref }` unambiguous by rejecting any extra or forged keys alongside ref.
+  if (Object.keys(rawAuth).length !== 1) {
+    throw new Error("useService auth ref cannot be combined with other fields");
+  }
+  // Reject blank or non-string scheme references fail-closed.
+  if (!isNonEmptyString(rawAuth.ref)) {
+    throw new Error("useService auth ref must be a non-empty string");
+  }
+  return { ref: rawAuth.ref.trim() };
+}
+
+// Validate the required HTTP scheme ("bearer", "basic", or "digest") on a `{ type: "http" }` selector.
+function parseHttpAuthScheme(rawScheme: unknown): "bearer" | "basic" | "digest" {
+  // Reject missing or non-string HTTP auth schemes before checking the allowlist.
+  if (!isNonEmptyString(rawScheme)) {
+    throw new Error('useService auth type "http" requires scheme: "bearer" | "basic" | "digest"');
+  }
+  const scheme = rawScheme.trim().toLowerCase();
+  // Allow only HTTP schemes supported by Engine's isValidManifestAuthFamily.
+  if (!SUPPORTED_HTTP_AUTH_SCHEMES.has(scheme)) {
+    throw new Error('useService auth type "http" requires scheme: "bearer" | "basic" | "digest"');
+  }
+  return scheme as "bearer" | "basic" | "digest";
+}
+
+// Validate the optional scheme field on a useService type selector, enforcing HTTP scheme rules fail-closed.
+function validateSelectorScheme(type: string, rawAuth: Record<string, unknown>): "bearer" | "basic" | "digest" | undefined {
+  // OpenAPI "http" selectors require an explicit supported HTTP scheme so Engine never sees unschemed "http".
+  if (type === "http") return parseHttpAuthScheme(rawAuth.scheme);
+  // Omit scheme checks when no scheme property was provided on non-http selectors.
+  if (rawAuth.scheme === undefined) return undefined;
+  // Allow redundant matching scheme hints only on bearer/basic selectors while rejecting conflicts or non-HTTP schemes.
+  if ((type === "bearer" || type === "basic") && rawAuth.scheme === type) return undefined;
+  throw new Error(`useService auth type "${type}" does not accept scheme "${String(rawAuth.scheme)}"`);
+}
+
+// Parse an optional scheme name on a useService type selector, rejecting blank or non-string values.
+function parseOptionalSelectorName(rawAuth: Record<string, unknown>): string | undefined {
+  // Absent name leaves selection constrained by auth type alone.
+  if (!Object.prototype.hasOwnProperty.call(rawAuth, "name") || rawAuth.name === undefined) {
+    return undefined;
+  }
+  // Reject blank or non-string scheme names rather than silently degrading to type-only selection.
+  if (!isNonEmptyString(rawAuth.name)) {
+    throw new Error("useService auth name must be a non-empty string");
+  }
+  return rawAuth.name.trim();
+}
+
+// Build a canonical direct-selector object without emitting explicit undefined properties.
+function buildTypeSelectorOutput(
+  type: LoweredUseServiceAuthScheme["type"],
+  scheme: "bearer" | "basic" | "digest" | undefined,
+  name: string | undefined,
+): LoweredUseServiceAuthScheme {
+  const out: LoweredUseServiceAuthScheme = { type };
+  // Attach explicit HTTP scheme only when present (required for type: "http").
+  if (scheme !== undefined) out.scheme = scheme;
+  // Attach exact scheme name only when authored.
+  if (name !== undefined) out.name = name;
+  return out;
+}
+
+// Lower a `{ type, name?, scheme? }` useService auth selector into the canonical Engine direct-selector wire shape.
+function lowerUseServiceAuthTypeSelector(rawAuth: Record<string, unknown>): LoweredUseServiceAuthScheme | LoweredUseServiceAuthMode {
+  const keys = Object.keys(rawAuth);
+  // Reject unrecognized or forged fields on a type selector fail-closed.
+  for (const key of keys) {
+    // Only type, name, and scheme belong on a useService type selector.
+    if (!USE_SERVICE_TYPE_SELECTOR_KEYS.has(key)) {
+      throw new Error(`Unsupported useService auth selector field "${key}"`);
+    }
+  }
+  // Require a non-empty literal type discriminator before matching against the selector allowlist.
+  if (!isNonEmptyString(rawAuth.type)) {
+    throw new Error("useService auth type must be a non-empty string");
+  }
+  const type = rawAuth.type.trim();
+  // Enforce the closed set of recognized selector auth types so typos fail at compile time.
+  if (!SUPPORTED_USE_SERVICE_SELECTOR_TYPES.has(type)) {
+    throw new Error(`Unsupported auth type "${type}"`);
+  }
+  // Lower `{ type: "none" }` to Engine's canonical unconstrained `{ mode: "none" }` wire shape.
+  if (type === "none") {
+    // Reject extra fields such as name or scheme alongside `{ type: "none" }`.
+    if (keys.length > 1) {
+      throw new Error('useService auth type "none" cannot be combined with other fields');
+    }
+    return { mode: "none" };
+  }
+  return buildTypeSelectorOutput(
+    type as LoweredUseServiceAuthScheme["type"],
+    validateSelectorScheme(type, rawAuth),
+    parseOptionalSelectorName(rawAuth),
+  );
+}
+
+// Return whether a plain auth object carries any definition-only scheme properties (e.g. flows, in, issuerUrl).
+function hasDefinitionOnlyAuthFields(rawAuth: Record<string, unknown>): boolean {
+  return Object.keys(rawAuth).some((key) => DEFINITION_ONLY_AUTH_KEYS.has(key));
+}
+
+// Try lowering a plain useService auth object as a scheme selector (`mode`, `ref`, or selector-only `type`),
+// returning null when the input represents a full auth declaration (e.g. keyed map or definition with flows/in).
+function tryLowerUseServiceSelector(rawAuth: Record<string, unknown>, rawSecurity: unknown): LoweredUseServiceAuthSelector | null {
+  // Handle canonical mode shorthand (`{ mode: "none" | "oauth" | ... }`) first so mode conflicts cannot be shadowed.
+  if (Object.prototype.hasOwnProperty.call(rawAuth, "mode")) {
+    assertNoSelectorSecurity(rawSecurity);
+    return lowerUseServiceAuthMode(rawAuth);
+  }
+  // Handle exact scheme ref selection (`{ ref: "acme_oauth" }`).
+  if (Object.prototype.hasOwnProperty.call(rawAuth, "ref")) {
+    assertNoSelectorSecurity(rawSecurity);
+    return lowerUseServiceAuthRef(rawAuth);
+  }
+  // Handle `{ type, name?, scheme? }` selectors only when no definition-only fields or security matrix are present.
+  if (Object.prototype.hasOwnProperty.call(rawAuth, "type") && !hasDefinitionOnlyAuthFields(rawAuth) && rawSecurity === undefined) {
+    return lowerUseServiceAuthTypeSelector(rawAuth);
+  }
+  return null;
+}
+
+// Lower a useService(ref, { auth }) option supporting exact scheme selectors (`{ ref }`, `{ type, name? }`, `{ mode }`)
+// as well as full service-source auth declarations, failing closed on blank, unknown, or forged fields.
+export function lowerUseServiceAuth(rawAuth: unknown, rawSecurity?: unknown): LoweredServiceAuthPolicy {
+  // Arrays of tagged declarations always lower through the strict full-declaration pipeline.
+  if (Array.isArray(rawAuth)) {
+    return lowerServiceSourceAuth(rawAuth, rawSecurity);
+  }
+  // Reject primitives, null, and non-plain objects before inspecting selector keys.
+  if (!isPlainObject(rawAuth)) {
+    throw new Error("useService auth must be a plain selector or auth declaration object");
+  }
+  // Reject empty objects explicitly rather than treating them as unconstrained auth.
+  if (Object.keys(rawAuth).length === 0) {
+    throw new Error("auth declaration cannot be empty");
+  }
+  const selector = tryLowerUseServiceSelector(rawAuth, rawSecurity);
+  // Return canonical selector wire shape when matched; otherwise delegate to strict full declaration lowering.
+  return selector ?? lowerServiceSourceAuth(rawAuth, rawSecurity);
 }
 
 // Check whether a static header value looks like a hardcoded credential literal.
