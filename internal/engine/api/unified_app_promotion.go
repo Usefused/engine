@@ -70,9 +70,28 @@ func UnifiedAppTrafficHandler(s store.Store, masterKeys ...[]byte) http.HandlerF
 		// Reads never activate a version, including a family with no current target.
 		if r.Method == http.MethodPost {
 			expected, decodeErr := decodeUnifiedAppPromotion(w, r)
+			// Reject malformed or missing expected_active_app_id preconditions before reading or mutating bundles.
 			if decodeErr != nil {
 				writeSDKConfigError(w, decodeErr)
 				return
+			}
+			// Verify the target bundle's Manifest v2 and Engine-sealed ApprovalRecord before switching traffic.
+			if bundleStore, hasBundles := s.(store.UnifiedAppBundleStore); hasBundles {
+				bundle, bundleErr := bundleStore.GetUnifiedAppBundle(ctx, app.AppID)
+				// Missing or digest-corrupted bundles fail closed as 409 unready before mutating traffic pointers.
+				if bundleErr != nil || bundle == nil {
+					// Normalize nil bundle responses from test doubles to ErrUnifiedAppBundleNotFound.
+					if bundleErr == nil {
+						bundleErr = store.ErrUnifiedAppBundleNotFound
+					}
+					writeAppLifecycleError(w, span, unifiedAppPromotionError(bundleErr))
+					return
+				}
+				// Reject unsealed, tampered, or cross-version Manifest v2 bundles before promotion commits.
+				if _, _, verifyErr := verifyUnifiedAppRuntimeBundle(app, bundle); verifyErr != nil {
+					writeAppLifecycleError(w, span, unifiedAppPromotionError(store.ErrUnifiedAppBundleDigestMismatch))
+					return
+				}
 			}
 			err = repository.PromoteUnifiedAppVersion(ctx, app.AppFamilyID, app.AppID, expected)
 			// Readiness and concurrent traffic changes are reviewable conflicts, not successful promotions.
@@ -85,8 +104,8 @@ func UnifiedAppTrafficHandler(s store.Store, masterKeys ...[]byte) http.HandlerF
 				sandbox.TerminateMCPSessionsForApp(target.String())
 			}
 			target = app.AppID
-			// Validate enabled schedules against the newly promoted version and disable incompatible ones.
-			scheduleWarnings = validateSchedulesAfterPromotion(ctx, s, actor.AccountID, app.AppFamilyID, app.AppID, masterKey)
+			// Run shared post-promotion schedule validation and managed useWebhook provisioning/draining.
+			scheduleWarnings = runUnifiedAppPostPromotionHooks(ctx, s, actor.AccountID, app.AppFamilyID, app.AppID, masterKey)
 		}
 		span.SetAttributes(attribute.String("app.id", app.AppID.String()), attribute.String("app.family_id", app.AppFamilyID.String()), attribute.String("outcome", "succeeded"))
 		response := map[string]any{
@@ -101,6 +120,14 @@ func UnifiedAppTrafficHandler(s store.Store, masterKeys ...[]byte) http.HandlerF
 	}
 }
 
+// runUnifiedAppPostPromotionHooks reconciles schedule compatibility and managed useWebhook
+// subscriptions whenever a Unified App version becomes the active traffic target (via apply or promote).
+func runUnifiedAppPostPromotionHooks(ctx context.Context, s store.Store, accountID, familyID, appID uuid.UUID, masterKey []byte) []SchedulePromotionWarning {
+	warnings := validateSchedulesAfterPromotion(ctx, s, accountID, familyID, appID, masterKey)
+	reconcileUnifiedAppWebhookSubscriptionsAfterPromotion(ctx, s, familyID, appID)
+	return warnings
+}
+
 // validateSchedulesAfterPromotion inspects every enabled schedule for familyID against the newly
 // promoted appID's Manifest v2 entries and InputSchema, optimistically disabling incompatible rows.
 func validateSchedulesAfterPromotion(ctx context.Context, s store.Store, accountID, familyID, appID uuid.UUID, masterKey []byte) []SchedulePromotionWarning {
@@ -109,30 +136,26 @@ func validateSchedulesAfterPromotion(ctx context.Context, s store.Store, account
 		return nil
 	}
 	scheduleStore, ok := s.(store.UnifiedAppScheduleStore)
+	// Skip cleanly when minimal test store doubles do not implement schedule persistence.
 	if !ok {
 		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: schedule store unavailable", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
 		return nil
 	}
-	bundleStore, ok := s.(store.UnifiedAppBundleStore)
-	if !ok {
+	// Skip cleanly when minimal test store doubles do not implement Unified App bundle persistence.
+	if _, hasBundles := s.(store.UnifiedAppBundleStore); !hasBundles {
 		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: bundle store unavailable", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
 		return nil
 	}
 	disabler, hasDisabler := s.(store.UnifiedAppScheduleDisabler)
+	// Skip cleanly when minimal test store doubles do not implement optimistic schedule disabling.
 	if !hasDisabler {
 		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: schedule disabler unavailable", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
 		return nil
 	}
-	bundle, err := bundleStore.GetUnifiedAppBundle(ctx, appID)
-	// Emit a bounded warning without failing an already-committed promotion when bundle loading fails.
-	if err != nil || bundle == nil {
-		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: bundle unavailable", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
-		return nil
-	}
-	manifest, err := ParseUnifiedAppManifestV2(bundle.Manifest)
-	// Emit a bounded warning when the promoted bundle lacks a parseable Manifest v2 document.
+	_, _, manifest, _, err := loadAndVerifyUnifiedAppBundle(ctx, s, appID)
+	// Emit a bounded warning without failing an already-committed promotion when bundle or seal verification fails.
 	if err != nil || manifest == nil {
-		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: manifest invalid", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
+		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: verified bundle unavailable", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
 		return nil
 	}
 	schedules, err := scheduleStore.ListUnifiedAppSchedules(ctx, accountID, familyID, masterKey)

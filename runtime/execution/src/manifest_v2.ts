@@ -751,16 +751,20 @@ function validateEntries(raw: unknown, opIds: Set<string>, appExports: Set<strin
 
 // Validate one public export path key against syntax, prototype names, and reserved controls.
 function validateExportKey(key: string): void {
-  // Require identifier-safe dotted segments so generated SDK/MCP surfaces stay portable and injection-free.
-  if (!EXPORT_PATH_PATTERN.test(key)) fail("invalid_export_key", `exports.${key}`, "invalid export path");
+  // Reject empty keys or malformed leading/trailing/consecutive dot separators before inspecting segments.
+  if (!key || key.startsWith(".") || key.endsWith(".") || key.includes("..")) {
+    fail("invalid_export_key", `exports.${key}`, "invalid export path");
+  }
   for (const seg of key.split(".")) {
-    // Reuse shared segment validation so prototype and reserved-control checks stay aligned across passes.
+    // Run segment validation first so "__proto__" preserves its dedicated prototype_export_key error code.
     validateExportSegmentWith(seg, key, (kind, message) => {
       // Preserve the dedicated prototype_export_key error code expected by Engine and clients.
       const code = kind === "prototype" ? "prototype_export_key" : "invalid_export_key";
       fail(code, `exports.${key}`, message);
     });
   }
+  // Double-check the full dotted export path matches the shared v2 export path grammar.
+  if (!EXPORT_PATH_PATTERN.test(key)) fail("invalid_export_key", `exports.${key}`, "invalid export path");
 }
 
 // Validate exports map keys, targets, and absence of ambiguous prefix collisions.

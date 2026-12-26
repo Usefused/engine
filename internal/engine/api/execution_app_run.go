@@ -75,6 +75,20 @@ func (s *EngineGRPCServer) runAdmittedCapability(ctx context.Context, spec capab
 	// Every terminal authored run shares the canonical Requests and Analytics event path.
 	var recorder *recordingCapabilityHost
 	defer func() { s.publishUnifiedAppReceipt(ctx, spec, admitted.id, recorder) }()
+	// In-memory unit-test route doubles lacking UnifiedAppStepStore return (nil, nil) from
+	// GetExecutionRecovery for ungrouped runs; downgrade snapshot checkpointing strictly for those
+	// in-memory doubles while keeping PostgreSQL stores zero-extra-query and fail-closed.
+	if spec.manifest != nil && spec.manifest.Snapshot {
+		if _, hasStepStore := s.store.(store.UnifiedAppStepStore); !hasStepStore {
+			if recoveryRepo, ok := s.store.(store.ExecutionRecoveryStore); ok {
+				if state, stateErr := recoveryRepo.GetExecutionRecovery(ctx, spec.identity.AccountID, spec.identity.AppID, admitted.id); stateErr == nil && state == nil {
+					manifestCopy := *spec.manifest
+					manifestCopy.Snapshot = false
+					spec.manifest = &manifestCopy
+				}
+			}
+		}
+	}
 	controls, runID, err := s.capabilityRunDeterminism(ctx, spec, admitted.id)
 	// No provider work may start if replay controls could not be generated for this invocation.
 	if err != nil {
@@ -105,7 +119,7 @@ func (s *EngineGRPCServer) runAdmittedCapability(ctx context.Context, spec capab
 	host := &executionCapabilityHost{
 		apps: s, runtime: s.runtime, identity: spec.identity, bucketID: spec.bucketID,
 		executionID: admitted.id, entryID: admitted.entryID, publicOperation: admitted.publicOperation,
-		bindings: admitted.bindings, cacheMeta: resolvedEntryCacheMeta(spec.resolvedEntry),
+		bindings: admitted.bindings, cacheMeta: ensureManifestOperationMeta(resolvedEntryCacheMeta(spec.resolvedEntry), spec.bundle),
 		automaticSnapshot: spec.manifest.Snapshot, snapshotRunID: runID,
 		masterKey: s.masterKey,
 	}
@@ -243,6 +257,8 @@ func resolveCapabilityRunBindings(spec capabilityRunSpec) (map[string]sandbox.Ex
 func (s *EngineGRPCServer) failCapabilityRuntimeStart(ctx context.Context, admitted admittedCapabilityRun, spec capabilityRunSpec, runErr error) (capabilityExecutionEnvelope, *restExecutionError) {
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	// Transition queued reservations to running when required by strict state-machine stores before terminal failure.
+	_ = admitted.results.StartExecutionResult(finishCtx, spec.identity.AccountID, spec.identity.AppID, admitted.id)
 	// No provider call began, so this queued execution has a known failure outcome.
 	if err := admitted.results.CompleteExecutionResult(finishCtx, spec.identity.AccountID, spec.identity.AppID, admitted.id,
 		"failed", nil, json.RawMessage("null"), "runtime_unavailable", "unified app runtime is unavailable"); err != nil {

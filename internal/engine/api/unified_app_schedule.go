@@ -142,18 +142,16 @@ func validateScheduledInput(ctx context.Context, s store.Store, item store.Unifi
 		return errors.New("schedule target unavailable")
 	}
 	target, err := targets.UnifiedAppTrafficTarget(ctx, item.FamilyID)
+	// Reject schedule creation/update when the family has no promoted active version yet.
 	if err != nil || target == uuid.Nil {
 		return workspaceConfigHTTPError{status: 409, message: "Unified App has no active version"}
 	}
-	bundles, ok := s.(store.UnifiedAppBundleStore)
-	if !ok {
+	// Verify bundle store support before attempting full runtime bundle + seal verification.
+	if _, ok := s.(store.UnifiedAppBundleStore); !ok {
 		return errors.New("schedule bundle unavailable")
 	}
-	bundle, err := bundles.GetUnifiedAppBundle(ctx, target)
-	if err != nil {
-		return err
-	}
-	manifest, err := ParseUnifiedAppManifestV2(bundle.Manifest)
+	_, _, manifest, _, err := loadAndVerifyUnifiedAppBundle(ctx, s, target)
+	// Fail closed if the active version's bundle, Manifest v2, or ApprovalRecord fails verification.
 	if err != nil {
 		return err
 	}

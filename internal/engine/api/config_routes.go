@@ -33,10 +33,11 @@ func MountConfigRoutes(r chi.Router, configStore store.ConfigRepository, s store
 	// Hosted Unified Apps share plan and token lifecycle with SDKs; v2 projects declaring delivery.sdk.languages also stage per-language artifacts.
 	r.Route("/unified-app-config", func(r chi.Router) {
 		r.Post("/plan", UnifiedAppConfigPlanHandler(configStore, s, registryClient, enginePublicGRPCURL))
-		r.Post("/apply", authorizationRevisionSyncHandler(revisionLoader, revisionSink, UnifiedAppConfigApplyHandler(configStore, s, proxy, registryClient)))
+		r.Post("/apply", authorizationRevisionSyncHandler(revisionLoader, revisionSink, UnifiedAppConfigApplyHandler(configStore, s, proxy, registryClient, masterKey)))
 	})
 	// Cross-repo published service extensions expose immutable versioned defaults for service(...) authoring.
 	r.Route("/services", func(r chi.Router) {
+		r.Post("/plan", PlanServiceHandler(s))
 		r.Post("/publish", PublishServiceHandler(s))
 		r.Get("/published", ListPublishedServicesHandler(s))
 	})

@@ -77,20 +77,21 @@ type OperationCacheRequestContext struct {
 // OperationCacheKeyInput supplies all server-verified dimensions hashed into cache and scope keys.
 // Raw secrets and tokens are hashed strictly in memory and never stored in keys or cache entries.
 type OperationCacheKeyInput struct {
-	AccountID      uuid.UUID
-	AppFamilyID    uuid.UUID
-	AppID          uuid.UUID
-	ServiceID      uuid.UUID
-	EndpointID     uuid.UUID
-	ContractDigest string
-	Policy         *OperationCachePolicy
-	Identity       auth.RuntimeIdentity
-	AuthConfigs    fusedobject.AuthConfigs
-	Credentials    map[string]any
-	BucketValues   []store.BucketValue
-	Environment    string
-	Params         map[string]any
-	Pagination     *engine.PaginationIntent
+	AccountID       uuid.UUID
+	AppFamilyID     uuid.UUID
+	AppID           uuid.UUID
+	ServiceID       uuid.UUID
+	EndpointID      uuid.UUID
+	ContractDigest  string
+	Policy          *OperationCachePolicy
+	Identity        auth.RuntimeIdentity
+	CallerPrincipal string
+	AuthConfigs     fusedobject.AuthConfigs
+	Credentials     map[string]any
+	BucketValues    []store.BucketValue
+	Environment     string
+	Params          map[string]any
+	Pagination      *engine.PaginationIntent
 }
 
 type operationCacheMemEntry struct {
@@ -629,15 +630,54 @@ func digestBucketValues(values []store.BucketValue) (string, bool) {
 	return digest, true
 }
 
+// normalizeOperationCacheScope canonicalizes policy scope names and rejects unknown values.
+func normalizeOperationCacheScope(raw string) (string, bool) {
+	scope := strings.ToLower(strings.TrimSpace(raw))
+	// Default omitted scope to tenant isolation.
+	if scope == "" {
+		return "tenant", true
+	}
+	// Admit only the three reviewed cache partitioning scopes.
+	switch scope {
+	case "user", "tenant", "global":
+		return scope, true
+	default:
+		return "", false
+	}
+}
+
+// resolveOperationCacheCallerPrincipal derives a stable caller principal identifier from
+// RuntimeIdentity, explicit key input, or Engine-verified InternalEntryInvocation attribution.
+func resolveOperationCacheCallerPrincipal(ctx context.Context, identity auth.RuntimeIdentity, explicit string) string {
+	// Prefer the durable token/session principal UUID whenever present on RuntimeIdentity.
+	if identity.PrincipalID != uuid.Nil {
+		return identity.PrincipalID.String()
+	}
+	// Fall back to an explicit caller principal supplied on OperationCacheKeyInput.
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+	// Inspect Engine-verified internal entry invocation attribution when running inside a host frame.
+	if ctx != nil {
+		if inv, ok := InternalEntryInvocationFromContext(ctx); ok {
+			if attr := strings.TrimSpace(inv.CallerAttribution); attr != "" && attr != uuid.Nil.String() {
+				return attr
+			}
+		}
+	}
+	return ""
+}
+
 // ComputeOperationCachePolicyDigest hashes canonical cache policy attributes into SHA-256 hex.
 func ComputeOperationCachePolicyDigest(policy *OperationCachePolicy) (string, error) {
+	// Fail closed when callers pass a nil policy pointer.
 	if policy == nil {
 		return "", errors.New("operation cache policy is nil")
 	}
-	scope := strings.TrimSpace(policy.Scope)
-	// Default omitted scope to tenant isolation.
-	if scope == "" {
-		scope = "tenant"
+	scope, ok := normalizeOperationCacheScope(policy.Scope)
+	// Reject unrecognized cache scopes so malformed policies cannot alias valid digests.
+	if !ok {
+		return "", fmt.Errorf("invalid operation cache scope %q", policy.Scope)
 	}
 	keys := sortedCopy(policy.Key)
 	clearedBy := sortedCopy(policy.ClearedBy)
@@ -651,8 +691,11 @@ func ComputeOperationCachePolicyDigest(policy *OperationCachePolicy) (string, er
 }
 
 // ComputeOperationCacheConnScope derives the stable connection-scoped invalidation key shared
-// between a read operation and any mutating clearedBy operation on the same service and credential.
-// Raw secrets/tokens are digested in memory and never returned or persisted.
+// between a read operation and any mutating clearedBy operation on the same account, service,
+// and resolved credential. Connected-user dimensions (end_user_ref, connection_id, resource_id)
+// are always bound so generations and cache keys never cross user or account boundaries, while
+// app_family_id and app_id are partitioned in ComputeOperationCacheKey so clearedBy writes on a
+// shared workspace credential invalidate across global, tenant, and user read scopes.
 func ComputeOperationCacheConnScope(in OperationCacheKeyInput) (connScopeKey string, stable bool) {
 	connectionID := credentialString(in.Credentials, "fused_connection_id")
 	bucketID := credentialString(in.Credentials, "fused_bucket_id")
@@ -677,15 +720,13 @@ func ComputeOperationCacheConnScope(in OperationCacheKeyInput) (connScopeKey str
 	if connectionID == "" && bucketID == "" {
 		return "", false
 	}
-	// Require concrete tenant, family, app, and service UUIDs so scopes never collide across boundaries.
+	// Require concrete tenant, family, app, and service UUIDs so persisted attribution never violates store invariants.
 	if in.AccountID == uuid.Nil || in.AppFamilyID == uuid.Nil || in.AppID == uuid.Nil || in.ServiceID == uuid.Nil {
 		return "", false
 	}
 
 	digest, err := canonicaljson.SHA256Hex(map[string]any{
 		"account_id":                 in.AccountID.String(),
-		"app_family_id":              in.AppFamilyID.String(),
-		"app_id":                     in.AppID.String(),
 		"service_id":                 in.ServiceID.String(),
 		"auth_type":                  authType,
 		"auth_name":                  authName,
@@ -712,6 +753,11 @@ func ComputeOperationCacheKey(in OperationCacheKeyInput) (keyDigest, policyDiges
 	if in.Policy == nil || in.Policy.TTL <= 0 {
 		return "", "", "", false
 	}
+	scope, validScope := normalizeOperationCacheScope(in.Policy.Scope)
+	// Fail closed on unknown scope labels rather than silently widening cache visibility.
+	if !validScope {
+		return "", "", "", false
+	}
 	contractDigest := in.Policy.ContractDigest
 	// Fall back to in.ContractDigest when policy.ContractDigest is missing or an all-zero placeholder.
 	if !isValidNonZeroDigest(contractDigest) {
@@ -729,10 +775,11 @@ func ComputeOperationCacheKey(in OperationCacheKeyInput) (keyDigest, policyDiges
 	if err != nil {
 		return "", "", "", false
 	}
-	scope := strings.TrimSpace(in.Policy.Scope)
-	// Default omitted policy scope to tenant isolation.
-	if scope == "" {
-		scope = "tenant"
+	endUserRef := strings.TrimSpace(connectedEndUserRef(in.Credentials))
+	callerPrincipal := resolveOperationCacheCallerPrincipal(nil, in.Identity, in.CallerPrincipal)
+	// Enforce user-level isolation on shared workspace credentials by requiring an identifiable caller principal.
+	if scope == "user" && endUserRef == "" && callerPrincipal == "" {
+		return "", "", "", false
 	}
 	filteredParams := filterCacheKeyParams(in.Params, in.Policy.Key)
 	varyingHeaders := extractVaryingHeaders(in.Params)
@@ -741,7 +788,7 @@ func ComputeOperationCacheKey(in OperationCacheKeyInput) (keyDigest, policyDiges
 	if in.Pagination != nil {
 		paginationMap = map[string]any{"max_pages": in.Pagination.MaxPages}
 	}
-	keyDigest, err = canonicaljson.SHA256Hex(map[string]any{
+	keyFields := map[string]any{
 		"conn_scope_key":  connScopeKey,
 		"endpoint_id":     in.EndpointID.String(),
 		"contract_digest": contractDigest,
@@ -750,7 +797,17 @@ func ComputeOperationCacheKey(in OperationCacheKeyInput) (keyDigest, policyDiges
 		"params":          filteredParams,
 		"pagination":      paginationMap,
 		"varying_headers": varyingHeaders,
-	})
+	}
+	// Omit app_family_id ONLY when scope is "global" on non-user workspace credentials; connected-user
+	// OAuth requests (endUserRef != "") and "tenant"/"user" scopes remain strictly isolated per app family.
+	if scope != "global" || endUserRef != "" {
+		keyFields["app_family_id"] = in.AppFamilyID.String()
+	}
+	// Partition shared workspace credentials by caller principal under "user" scope so distinct tokens never share hits.
+	if scope == "user" && endUserRef == "" {
+		keyFields["caller_principal_id"] = callerPrincipal
+	}
+	keyDigest, err = canonicaljson.SHA256Hex(keyFields)
 	if err != nil {
 		return "", "", "", false
 	}
@@ -1087,21 +1144,23 @@ func (oc *OperationCache) tryServeOrFetchOperationCache(
 	}
 	// Resolve the canonical server environment so implicit default reads match clearedBy writes.
 	canonicalEnv := canonicalOperationCacheEnvironment(match.service, environment)
+	callerPrincipal := resolveOperationCacheCallerPrincipal(ctx, identity, "")
 	keyDigest, policyDigest, connScopeKey, cacheable := ComputeOperationCacheKey(OperationCacheKeyInput{
-		AccountID:      identity.AccountID,
-		AppFamilyID:    identity.AppFamilyID,
-		AppID:          identity.AppID,
-		ServiceID:      match.service.ID,
-		EndpointID:     match.endpoint.ID,
-		ContractDigest: policy.ContractDigest,
-		Policy:         policy,
-		Identity:       identity,
-		AuthConfigs:    match.service.AuthConfigs,
-		Credentials:    credentials,
-		BucketValues:   bucketValues,
-		Environment:    canonicalEnv,
-		Params:         params,
-		Pagination:     pagination,
+		AccountID:       identity.AccountID,
+		AppFamilyID:     identity.AppFamilyID,
+		AppID:           identity.AppID,
+		ServiceID:       match.service.ID,
+		EndpointID:      match.endpoint.ID,
+		ContractDigest:  policy.ContractDigest,
+		Policy:          policy,
+		Identity:        identity,
+		CallerPrincipal: callerPrincipal,
+		AuthConfigs:     match.service.AuthConfigs,
+		Credentials:     credentials,
+		BucketValues:    bucketValues,
+		Environment:     canonicalEnv,
+		Params:          params,
+		Pagination:      pagination,
 	})
 	if !cacheable {
 		return false, nil
@@ -1564,21 +1623,23 @@ func (oc *OperationCache) maybeStartStaleRefresh(
 		}
 		// Recompute cache key and scope against freshly resolved credentials and bucket values so
 		// rotated tokens/secrets/resources never overwrite an entry belonging to the old identity.
+		callerPrincipal := resolveOperationCacheCallerPrincipal(refreshCtx, identity, "")
 		newKeyDigest, newPolicyDigest, newConnScopeKey, stillCacheable := ComputeOperationCacheKey(OperationCacheKeyInput{
-			AccountID:      identity.AccountID,
-			AppFamilyID:    identity.AppFamilyID,
-			AppID:          identity.AppID,
-			ServiceID:      match.service.ID,
-			EndpointID:     match.endpoint.ID,
-			ContractDigest: policy.ContractDigest,
-			Policy:         policy,
-			Identity:       identity,
-			AuthConfigs:    match.service.AuthConfigs,
-			Credentials:    freshCreds,
-			BucketValues:   freshVals,
-			Environment:    canonicalEnv,
-			Params:         params,
-			Pagination:     pagination,
+			AccountID:       identity.AccountID,
+			AppFamilyID:     identity.AppFamilyID,
+			AppID:           identity.AppID,
+			ServiceID:       match.service.ID,
+			EndpointID:      match.endpoint.ID,
+			ContractDigest:  policy.ContractDigest,
+			Policy:          policy,
+			Identity:        identity,
+			CallerPrincipal: callerPrincipal,
+			AuthConfigs:     match.service.AuthConfigs,
+			Credentials:     freshCreds,
+			BucketValues:    freshVals,
+			Environment:     canonicalEnv,
+			Params:          params,
+			Pagination:      pagination,
 		})
 		if !stillCacheable || newKeyDigest != keyDigest || newConnScopeKey != connScopeKey || newPolicyDigest != policyDigest {
 			return

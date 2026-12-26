@@ -6,11 +6,14 @@ import {
   IDEMPOTENCY_MODES,
   MAX_SEARCHABLE_PATHS,
   SINGLE_SEGMENT_PATTERN,
+  assertNonEmptyString,
   exportEntryId,
   hasDottedPrefixCollision,
   isNonEmptyString,
   isPlainObject,
+  normalizeAppLocalId,
   resolveAppRefWith,
+  resolveServiceRefWith,
   resolveStepRecoveryFlag,
   validateExportReservationWith,
   validateExportSegmentWith,
@@ -18,7 +21,14 @@ import {
   validateSdkLanguagesWith,
   validateSearchablePathsWith,
 } from "./aliases";
-import { lowerAuthPolicy, splitAndValidateHeaders, type LoweredAuthPolicy } from "./auth_headers";
+import {
+  lowerAuthPolicy,
+  lowerServiceSourceAuth,
+  splitAndValidateHeaders,
+  type CanonicalAuthConfig,
+  type CanonicalSecurityRequirement,
+  type LoweredAuthPolicy,
+} from "./auth_headers";
 import {
   CUSTOM_WEBHOOK_VERIFIER_MESSAGE,
   MAX_CACHE_TTL_MS,
@@ -26,6 +36,7 @@ import {
   SERVICE_REF_OWN_KEYS,
   SERVICE_REF_RESERVED_KEYS,
   isValidTriggerId,
+  normalizeServiceSourceFrom,
   parseDurationMs,
   validateCacheScope,
   validateRetryAttempts,
@@ -35,6 +46,7 @@ import {
 } from "./services";
 import {
   ALLOWED_PACKAGE_IMPORTS,
+  collectTopLevelFunctions,
   computeSourceSetDigest,
   createVirtualProgram,
   detectEntryFile,
@@ -88,6 +100,8 @@ export interface DiscoveredServiceSource {
   fromKind: ServiceSourceKind;
   location: string;
   authPolicy?: LoweredAuthPolicy;
+  authConfigs?: CanonicalAuthConfig[];
+  securityRequirements?: CanonicalSecurityRequirement[];
   defaultHeaders?: Record<string, string>;
   dynamicHeaders?: Record<string, string>;
   span: SourceSpan;
@@ -95,6 +109,7 @@ export interface DiscoveredServiceSource {
 
 export interface DiscoveredServiceRef {
   localName?: string;
+  boundFile?: string;
   ref: string;
   parentRef?: string;
   version?: string;
@@ -103,6 +118,7 @@ export interface DiscoveredServiceRef {
   defaultHeaders?: Record<string, string>;
   dynamicHeaders?: Record<string, string>;
   policies: DiscoveredPolicy[];
+  operationPolicies?: Record<string, DiscoveredPolicy[]>;
   span: SourceSpan;
 }
 
@@ -181,21 +197,21 @@ export interface DiscoverResult {
   diagnostics: CompilerDiagnostic[];
 }
 
-const SUPPORTED_SOURCE_KINDS = new Set<string>([
-  "openapi",
-  "swagger2",
-  "graphql",
-  "googleDiscovery",
-  "postman",
-  "asyncapi",
-]);
-const UNSUPPORTED_SOURCE_KINDS = new Set<string>(["mcp", "a2a"]);
+interface FactoryFunctionRecord {
+  id: string;
+  file: string;
+  source: ts.SourceFile;
+  node: ts.FunctionLikeDeclaration;
+  bindings: ImportBindingMap;
+}
 
 interface ImportBindingMap {
   // Maps local identifier -> { pkg, imported }
   named: Map<string, { pkg: string; imported: string }>;
   // Maps local namespace identifier -> pkg
   namespaces: Map<string, string>;
+  // Maps local identifier -> { targetFile, imported }
+  relative: Map<string, { targetFile: string; imported: string }>;
 }
 
 interface DiscoveryState {
@@ -207,6 +223,15 @@ interface DiscoveryState {
   serviceSources: DiscoveredServiceSource[];
   services: DiscoveredServiceRef[];
   serviceVarRefs: Map<string, string>;
+  serviceEntryByVar: Map<string, DiscoveredServiceRef>;
+  nativeOpByVar: Map<string, { entry: DiscoveredServiceRef; operation: string }>;
+  opPolicyLayers: WeakMap<DiscoveredServiceRef, Map<string, Set<string>>>;
+  factories: Map<string, FactoryFunctionRecord>;
+  exportedFactories: Map<string, Map<string, string>>;
+  expandingFactories: Set<string>;
+  activeLayerKey: string;
+  inAppSetup: boolean;
+  lastCreatedService?: DiscoveredServiceRef;
   apps: DiscoveredAppRef[];
   buckets: Array<{ localName?: string; name: string; span: SourceSpan }>;
   delivery: DiscoveredDelivery;
@@ -227,15 +252,16 @@ interface DiscoveryState {
 // Collect import bindings and reject disallowed packages or missing local modules.
 function collectFileImports(source: ts.SourceFile, state: DiscoveryState): ImportBindingMap {
   const rel = toLogicalPath(source.fileName);
-  const bindings: ImportBindingMap = { named: new Map(), namespaces: new Map() };
+  const bindings: ImportBindingMap = { named: new Map(), namespaces: new Map(), relative: new Map() };
   const list: string[] = [];
   for (const stmt of source.statements) {
     // Only static import declarations contribute to the virtual dependency and alias maps.
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
     const spec = stmt.moduleSpecifier.text;
     list.push(spec);
-    checkImportAllowed(source, stmt, spec, rel, state);
-    recordImportClause(stmt.importClause, spec, bindings);
+    const resolvedRel = checkImportAllowed(source, stmt, spec, rel, state);
+    if (resolvedRel) recordRelativeImportClause(stmt.importClause, resolvedRel, bindings);
+    else recordImportClause(stmt.importClause, spec, bindings);
   }
   state.imports[rel] = list;
   return bindings;
@@ -248,17 +274,33 @@ function checkImportAllowed(
   spec: string,
   rel: string,
   state: DiscoveryState,
-): void {
+): string | null {
   // Relative imports must resolve inside the virtual file set to avoid host filesystem leaks.
   if (spec.startsWith("./") || spec.startsWith("../")) {
-    if (!resolveRelativeProjectPath(spec, rel, state.files)) {
+    const resolved = resolveRelativeProjectPath(spec, rel, state.files);
+    if (!resolved) {
       state.diagnostics.push(diagAt(source, stmt.moduleSpecifier, "missing_import", `Cannot resolve relative import "${spec}"`));
     }
-    return;
+    return resolved;
   }
   // External imports outside the pinned Fused/Zod packages are forbidden in isolated compilation.
   if (!ALLOWED_PACKAGE_IMPORTS.has(spec)) {
     state.diagnostics.push(diagAt(source, stmt.moduleSpecifier, "disallowed_import", `Unified App source cannot import ${spec}`));
+  }
+  return null;
+}
+
+// Record relative named imports so shared service factory calls (e.g. useJira()) resolve across files.
+function recordRelativeImportClause(
+  clause: ts.ImportClause | undefined,
+  targetFile: string,
+  bindings: ImportBindingMap,
+): void {
+  // Side-effect-only or namespace relative imports do not bind direct factory identifiers.
+  if (!clause?.namedBindings || !ts.isNamedImports(clause.namedBindings)) return;
+  for (const el of clause.namedBindings.elements) {
+    const imported = (el.propertyName ?? el.name).text;
+    bindings.relative.set(el.name.text, { targetFile, imported });
   }
 }
 
@@ -408,7 +450,7 @@ function extractAuthAndHeaders(
   return out;
 }
 
-// Apply lowerAuthPolicy while turning validation errors into source-span diagnostics.
+// Apply lowerServiceSourceAuth while turning validation errors into source-span diagnostics.
 function applyLoweredAuth(
   source: ts.SourceFile,
   node: ts.Node,
@@ -418,7 +460,7 @@ function applyLoweredAuth(
   state: DiscoveryState,
 ): void {
   try {
-    out.authPolicy = lowerAuthPolicy(authVal, secVal);
+    out.authPolicy = lowerServiceSourceAuth(authVal, secVal);
   } catch (err) {
     state.diagnostics.push(diagAt(source, node, "invalid_auth", err instanceof Error ? err.message : String(err)));
   }
@@ -538,20 +580,76 @@ function parsePolicyArgs(
     // Dispatch to the matching bounded validator for each policy category.
     if (kind === "retry") return parseRetryPolicy(source, call, first.value);
     if (kind === "timeout") return { category: "timeout", durationMs: parseDurationMs(first.value as number | string, MAX_TIMEOUT_MS, "timeout"), span: spanOf(source, call) };
-    return parseCachePolicy(source, call, first.value);
+    return parseCachePolicy(source, call, first.value, state);
   } catch (err) {
     state.diagnostics.push(diagAt(source, call, "invalid_policy", err instanceof Error ? err.message : String(err)));
     return null;
   }
 }
 
-// Parse cache options object using shared runtime validators so malformed entries fail loudly.
-function parseCacheOptions(opts: Record<string, unknown>): { scope: string; key: string[]; clearedBy: string[]; staleMs?: number } {
-  const scope = validateCacheScope(opts.scope ?? "global");
-  const clearedBy = [...validateStringList(opts.clearedBy, "cache.clearedBy")];
-  const key = [...validateStringList(opts.key, "cache.key")];
-  // Validate optional stale-while-revalidate duration with the same ceiling as ttl; total max age is ttlMs + staleMs.
-  const staleMs = opts.stale !== undefined ? parseDurationMs(opts.stale as number | string, MAX_CACHE_TTL_MS, "cache stale") : undefined;
+// Extract an operation name from a clearedBy element supporting string literals and useService operation handles.
+function parseClearedByElement(el: ts.Expression, state: DiscoveryState): string {
+  const lit = evalStaticValue(el);
+  // Plain static string literals validate non-empty operation names directly.
+  if (lit.ok) return assertNonEmptyString(lit.value, "cache.clearedBy");
+  const unwrapped = unwrapExpression(el);
+  // Tracked aliased or destructured native operation identifiers resolve to their operation name.
+  if (ts.isIdentifier(unwrapped) && state.nativeOpByVar.has(unwrapped.text)) {
+    return state.nativeOpByVar.get(unwrapped.text)!.operation;
+  }
+  const chain = readMemberChain(unwrapped);
+  // Member references on a service variable (e.g. jira.editIssue) extract the trailing operation segment.
+  if (chain && chain.segments.length === 1 && isValidNativeOpName(chain.segments[0])) {
+    return chain.segments[0];
+  }
+  throw new Error("cache.clearedBy entries must be non-empty strings or native operation handles");
+}
+
+// Parse an optional clearedBy AST expression into validated operation invalidation names.
+function parseClearedByAst(expr: ts.Expression | undefined, state: DiscoveryState): string[] {
+  // Omitted clearedBy leaves the cache entry dependent on TTL/stale expiration alone.
+  if (!expr) return [];
+  const unwrapped = unwrapExpression(expr);
+  // Require a static array literal so every invalidation edge is inspectable at compile time.
+  if (!ts.isArrayLiteralExpression(unwrapped)) {
+    throw new Error("cache.clearedBy must be an array of non-empty strings or operation handles");
+  }
+  return unwrapped.elements.map((el) => parseClearedByElement(el, state));
+}
+
+// Read an optional static literal property from a cache options object or throw on dynamic expressions.
+function readStaticCacheProp(obj: ts.ObjectLiteralExpression, propName: string, errMessage: string): unknown {
+  const expr = findObjectProp(obj, propName);
+  // Absent optional properties return undefined without evaluating literals.
+  if (!expr) return undefined;
+  const res = evalStaticValue(expr);
+  // Reject dynamic expressions so cache configuration stays strictly compile-time inspectable.
+  if (!res.ok) throw new Error(errMessage);
+  return res.value;
+}
+
+// Parse static cache options AST supporting both string literals and native operation handles in clearedBy.
+function parseCacheOptionsAst(
+  optsExpr: ts.Expression | undefined,
+  state: DiscoveryState,
+): { scope: string; key: string[]; clearedBy: string[]; staleMs?: number } {
+  // Omitted options default to global scope with no custom key or invalidation edges.
+  if (!optsExpr) return { scope: "global", key: [], clearedBy: [] };
+  const unwrapped = unwrapExpression(optsExpr);
+  // Require a static object literal without spread properties so options remain deterministic.
+  if (!ts.isObjectLiteralExpression(unwrapped) || unwrapped.properties.some((p) => !ts.isPropertyAssignment(p))) {
+    throw new Error("cache() options must be a static object literal");
+  }
+  const rawScope = readStaticCacheProp(unwrapped, "scope", "cache scope must be a static string literal");
+  // Default omitted cache scope to "global" before validating against the closed scope vocabulary.
+  const scope = validateCacheScope(rawScope ?? "global");
+  const rawKey = readStaticCacheProp(unwrapped, "key", "cache.key must be a static string array");
+  const key = [...validateStringList(rawKey, "cache.key")];
+  const rawStale = readStaticCacheProp(unwrapped, "stale", "cache stale must be a static duration literal");
+  // Parse optional stale-while-revalidate duration only when explicitly supplied.
+  const staleMs = rawStale !== undefined ? parseDurationMs(rawStale as number | string, MAX_CACHE_TTL_MS, "cache stale") : undefined;
+  const clearedBy = parseClearedByAst(findObjectProp(unwrapped, "clearedBy"), state);
+  // Omit staleMs when unset so discovered policies never emit undefined properties.
   return { scope, key, clearedBy, ...(staleMs !== undefined ? { staleMs } : {}) };
 }
 
@@ -560,14 +658,10 @@ function parseCachePolicy(
   source: ts.SourceFile,
   call: ts.CallExpression,
   rawTtl: unknown,
+  state: DiscoveryState,
 ): DiscoveredPolicy {
   const ttlMs = parseDurationMs(rawTtl as number | string, MAX_CACHE_TTL_MS, "cache ttl");
-  const optsRes = call.arguments[1] ? evalStaticValue(call.arguments[1]) : { ok: true as const, value: {} };
-  // Require static cache options so invalidation dependencies remain analyzable.
-  if (!optsRes.ok || !isPlainObject(optsRes.value)) {
-    throw new Error("cache() options must be a static object literal");
-  }
-  const { scope, key, clearedBy, staleMs } = parseCacheOptions(optsRes.value);
+  const { scope, key, clearedBy, staleMs } = parseCacheOptionsAst(call.arguments[1], state);
   return {
     category: "cache",
     ttlMs,
@@ -622,39 +716,40 @@ function discoverServiceSource(source: ts.SourceFile, call: ts.CallExpression, s
   checkDeterministicExpr(source, call, state);
   const name = expectStaticString(source, call.arguments[0], "defineServiceSource name", state);
   const specExpr = call.arguments[1] ? unwrapExpression(call.arguments[1]) : undefined;
-  // Every service source requires a static object literal containing from.kind and from.location.
+  // Every service source requires a static object literal containing a literal from descriptor.
   if (!name || !specExpr || !ts.isObjectLiteralExpression(specExpr)) {
     state.diagnostics.push(diagAt(source, call, "invalid_service_source", "defineServiceSource requires a static options object"));
     return;
   }
   const parsedFrom = parseServiceSourceFrom(source, specExpr, call, state);
+  // Abort source registration when the protocol/location descriptor failed validation.
   if (!parsedFrom) return;
   const ah = extractAuthAndHeaders(source, specExpr, state);
-  state.serviceSources.push({ name, fromKind: parsedFrom.kind, location: parsedFrom.location, ...ah, span: spanOf(source, call) });
+  // Reject dynamic ${bucket.*} or ${resource.*} templates on contract imports because dynamic bindings belong on useService().
+  if (ah.dynamicHeaders && Object.keys(ah.dynamicHeaders).length > 0) {
+    const headersNode = findObjectProp(specExpr, "headers") ?? specExpr;
+    state.diagnostics.push(
+      diagAt(source, headersNode, "dynamic_service_source_header", "defineServiceSource headers must be static string literals; dynamic templates are only supported on useService()"),
+    );
+    delete ah.dynamicHeaders;
+  }
+  state.serviceSources.push({
+    name,
+    fromKind: parsedFrom.kind,
+    location: parsedFrom.location,
+    ...ah,
+    // Surface canonical lowered authConfigs and securityRequirements directly when auth is declared.
+    ...(ah.authPolicy
+      ? {
+          authConfigs: ah.authPolicy.authConfigs,
+          securityRequirements: ah.authPolicy.securityRequirements,
+        }
+      : {}),
+    span: spanOf(source, call),
+  });
 }
 
-// Validate a literal from.kind and from.location pair against enabled import adapters.
-function validateFromKindAndLocation(
-  source: ts.SourceFile,
-  target: ts.Node,
-  fromKind: string,
-  location: string,
-  state: DiscoveryState,
-): { kind: ServiceSourceKind; location: string } | null {
-  // Reject mcp/a2a source adapters with an explicit diagnostic noting they are not enabled on this branch.
-  if (UNSUPPORTED_SOURCE_KINDS.has(fromKind)) {
-    state.diagnostics.push(diagAt(source, target, "unsupported_source_adapter", `Service source adapter "${fromKind}" is not enabled on this branch`));
-    return null;
-  }
-  // Restrict supported source kinds to the implemented import adapter vocabulary.
-  if (!SUPPORTED_SOURCE_KINDS.has(fromKind) || location.trim().length === 0) {
-    state.diagnostics.push(diagAt(source, target, "invalid_service_source", `Unsupported or incomplete service source kind "${fromKind}"`));
-    return null;
-  }
-  return { kind: fromKind as ServiceSourceKind, location };
-}
-
-// Validate and extract { kind, location } from a defineServiceSource options literal.
+// Validate and extract { kind, location } from either { kind, location } or { openapi: "..." } shorthand.
 function parseServiceSourceFrom(
   source: ts.SourceFile,
   specExpr: ts.ObjectLiteralExpression,
@@ -668,26 +763,65 @@ function parseServiceSourceFrom(
     state.diagnostics.push(diagAt(source, fromExpr ?? call, "invalid_service_source", "defineServiceSource requires a literal from object"));
     return null;
   }
-  return validateFromKindAndLocation(source, fromExpr ?? call, String(fromVal.value.kind ?? ""), String(fromVal.value.location ?? ""), state);
+  try {
+    const normalized = normalizeServiceSourceFrom(fromVal.value);
+    // Respect optional environment feature gates when an adapter protocol is explicitly disabled.
+    if (!checkFeatureGate(source, fromExpr ?? call, normalized.kind, 2, state)) return null;
+    return normalized;
+  } catch (err) {
+    state.diagnostics.push(diagAt(source, fromExpr ?? call, "invalid_service_source", err instanceof Error ? err.message : String(err)));
+    return null;
+  }
 }
 
-// Discover useService(ref, opts?) declarations including parent extensions and layer policies.
+// Read an optional static version string from a useService options object literal.
+function readExplicitServiceVersion(optsExpr: ts.Expression | undefined): string | undefined {
+  // Non-object options carry no static version pin to compare against inline @version syntax.
+  if (!optsExpr || !ts.isObjectLiteralExpression(optsExpr)) return undefined;
+  const verProp = findObjectProp(optsExpr, "version");
+  const verVal = verProp ? evalStaticValue(verProp) : { ok: false as const };
+  // Ignore non-string or dynamic version properties so applyServiceLiteralOptions/determinism checks own them.
+  return verVal.ok && typeof verVal.value === "string" ? verVal.value : undefined;
+}
+
+// Discover useService(ref, opts?) declarations including inline @version pins, parent extensions, and layer policies.
 function discoverUseService(source: ts.SourceFile, call: ts.CallExpression, state: DiscoveryState): void {
   checkDeterministicExpr(source, call, state);
-  const { ref, parentRef } = resolveUseServiceRef(source, call.arguments[0], state);
+  const { ref: rawRef, parentRef } = resolveUseServiceRef(source, call.arguments[0], state);
   // Unresolved service references already emit diagnostics and cannot be indexed for lifecycle bindings.
-  if (!ref) return;
-  const localName = enclosingVarName(call);
-  // Track variable aliases so downstream useEvent/useWebhook/useService calls resolve parent refs.
-  if (localName) state.serviceVarRefs.set(localName, ref);
+  if (!rawRef) return;
   const optsExpr = call.arguments[1] ? unwrapExpression(call.arguments[1]) : undefined;
-  const entry: DiscoveredServiceRef = { localName, ref, parentRef, policies: [], span: spanOf(source, call) };
+  const explicitVersion = readExplicitServiceVersion(optsExpr);
+  const parsed = resolveServiceRefWith(rawRef, { version: explicitVersion }, (kind, message) => {
+    // Emit distinct diagnostic codes for malformed refs vs conflicting inline/options version pins.
+    const code = kind === "invalid" ? "invalid_service_ref" : "conflicting_service_version";
+    state.diagnostics.push(diagAt(source, call.arguments[0] ?? call, code, message));
+  });
+  // Abort service registration when inline ref syntax or version pin conflict failed.
+  if (!parsed) return;
+  const localName = enclosingVarName(call);
+  const entry: DiscoveredServiceRef = {
+    localName,
+    boundFile: toLogicalPath(source.fileName),
+    ref: parsed.ref,
+    parentRef,
+    // Attach version only when resolved from either inline "ref@version" or explicit options.
+    ...(parsed.version !== undefined ? { version: parsed.version } : {}),
+    policies: [],
+    span: spanOf(source, call),
+  };
+  // Track variable aliases so downstream .use(), useEvent, useWebhook, and exports resolve service entries.
+  if (localName) {
+    state.serviceVarRefs.set(localName, parsed.ref);
+    state.serviceEntryByVar.set(localName, entry);
+  }
   // Extract optional auth, headers, and layer policies only when authored as a static object literal.
   if (optsExpr && ts.isObjectLiteralExpression(optsExpr)) {
     applyServiceLiteralOptions(optsExpr, entry);
     Object.assign(entry, extractAuthAndHeaders(source, optsExpr, state));
     extractServiceLayerPolicies(source, optsExpr, entry, state);
   }
+  state.lastCreatedService = entry;
   state.services.push(entry);
 }
 
@@ -774,7 +908,10 @@ function discoverRootDeclaration(
   bindings: ImportBindingMap,
   state: DiscoveryState,
 ): void {
-  // Prevent conflicting multiple root declarations in one project.
+  const rel = toLogicalPath(source.fileName);
+  // Ignore standalone service(...) publications in imported helper modules when compiling a different entryFile.
+  if (rel !== state.entryFile) return;
+  // Prevent conflicting multiple root declarations in the entry file.
   if (state.identity) {
     state.diagnostics.push(diagAt(source, call, "duplicate_root", `Duplicate ${kind}() declaration; a project may define only one root`));
     return;
@@ -785,11 +922,21 @@ function discoverRootDeclaration(
   state.kind = kind;
   state.identity = identity;
   const setupFn = call.arguments[2] ? unwrapExpression(call.arguments[2]) : undefined;
-  // Only app() roots return a public function or native-operation namespace tree from their setup callback.
-  if (kind === "app" && setupFn && (ts.isArrowFunction(setupFn) || ts.isFunctionExpression(setupFn))) {
-    // Pre-discover named useFunction(), useService(), and native-op aliases before resolving export leaves.
-    const nativeBindings = preDiscoverSetupBindings(source, setupFn, bindings, state);
-    discoverSetupExports(source, setupFn, bindings, nativeBindings, state);
+  // Walk the setup callback body (expanding any called service factory helpers) before inspecting exports.
+  if (setupFn && (ts.isArrowFunction(setupFn) || ts.isFunctionExpression(setupFn))) {
+    const prevInAppSetup = state.inAppSetup;
+    // Mark app() setup active so useFunction() declarations outside app setup are rejected deterministically.
+    state.inAppSetup = kind === "app" ? true : prevInAppSetup;
+    try {
+      walkDiscoverySubtree(source, setupFn.body, bindings, state, `${rel}#root`);
+      // Only app() roots return a public function or native-operation namespace tree from their setup callback.
+      if (kind === "app") {
+        const nativeBindings = preDiscoverSetupBindings(source, setupFn, bindings, state);
+        discoverSetupExports(source, setupFn, bindings, nativeBindings, state);
+      }
+    } finally {
+      state.inAppSetup = prevInAppSetup;
+    }
   }
 }
 
@@ -822,12 +969,16 @@ function initSetupNativeBindings(bindings: ImportBindingMap, state: DiscoverySta
     // Capture namespace imports (`import * as ops from "@fused/operations"`).
     if (pkg === "@fused/operations") fusedNs.add(local);
   }
+  const nativeOpVars = new Map<string, NativeOpCandidate>();
+  for (const [varName, info] of state.nativeOpByVar.entries()) {
+    nativeOpVars.set(varName, { serviceRef: info.entry.ref, operation: info.operation });
+  }
   return {
     serviceVars: new Map(state.serviceVarRefs),
     fusedNames,
     fusedNs,
     fusedSvcVars: new Map(),
-    nativeOpVars: new Map(),
+    nativeOpVars,
   };
 }
 
@@ -885,9 +1036,18 @@ function resolveServiceMemberRef(chain: { root: string; segments: string[] }, na
   return null;
 }
 
+// Unwrap chained `.use(...)` calls to locate the underlying native operation reference expression.
+function unwrapOperationUseTarget(expr: ts.Expression): ts.Expression {
+  let cursor = unwrapExpression(expr);
+  while (ts.isCallExpression(cursor) && ts.isPropertyAccessExpression(cursor.expression) && cursor.expression.name.text === "use") {
+    cursor = unwrapExpression(cursor.expression.expression);
+  }
+  return cursor;
+}
+
 // Resolve an expression directly to a native service operation candidate, or null if not a service op.
 function resolveNativeExportRef(expr: ts.Expression, native: SetupNativeBindings): NativeOpCandidate | null {
-  const unwrapped = unwrapExpression(expr);
+  const unwrapped = unwrapOperationUseTarget(expr);
   // Reuse destructured or aliased native operation variables captured in setup().
   if (ts.isIdentifier(unwrapped)) return native.nativeOpVars.get(unwrapped.text) ?? null;
   const chain = readMemberChain(unwrapped);
@@ -914,8 +1074,11 @@ function recordPreDiscoveredServiceVar(decl: ts.VariableDeclaration, init: ts.Ca
     return;
   }
   const val = evalStaticValue(arg);
-  // Record only non-empty static literal service refs as pre-discovered bindings.
-  if (val.ok && isNonEmptyString(val.value)) native.serviceVars.set(decl.name.text, val.value);
+  // Strip inline "@version" pins so native exports carry the canonical service ref key.
+  if (val.ok && isNonEmptyString(val.value)) {
+    const clean = resolveServiceRefWith(val.value, undefined, () => undefined)?.ref ?? val.value;
+    native.serviceVars.set(decl.name.text, clean);
+  }
 }
 
 // Check whether a chain directly names a tracked fused root import.
@@ -982,9 +1145,9 @@ function preDiscoverSetupCall(
   native: SetupNativeBindings,
 ): boolean {
   const callee = resolveFusedCallee(init.expression, bindings);
-  // Register useFunction() entries before resolving return-object leaves.
+  // Register useFunction() entries without duplicating spans already discovered in setup().
   if (callee?.pkg === "@fused/unified-app" && callee.name === "useFunction") {
-    discoverUseFunction(source, init, state);
+    recordFunctionIfNew(source, init, state);
     return true;
   }
   // Track useService() bindings locally so native export leaves resolve prior to the outer walk.
@@ -1387,7 +1550,7 @@ function resolveExportTargetEntry(
     const callee = resolveFusedCallee(init.expression, bindings);
     // Confirm the inline call targets @fused/unified-app's useFunction() factory before binding.
     if (callee && callee.pkg === "@fused/unified-app" && callee.name === "useFunction") {
-      const fn = discoverUseFunction(source, init, state);
+      const fn = findOrDiscoverFunction(source, init, state);
       fn.id = exportEntryId(fullPath);
       return fn.id;
     }
@@ -1426,11 +1589,21 @@ function handleFusedCall(
   }
 }
 
-// Register an inline or standalone useFunction call if its exact span was not already captured.
-function recordFunctionIfNew(source: ts.SourceFile, call: ts.CallExpression, state: DiscoveryState): void {
+// Return an existing DiscoveredFunction matching the call span or discover it once.
+function findOrDiscoverFunction(source: ts.SourceFile, call: ts.CallExpression, state: DiscoveryState): DiscoveredFunction {
   const sp = spanOf(source, call);
-  const exists = state.functions.some((f) => f.span.file === sp.file && f.span.line === sp.line && f.span.column === sp.column);
-  if (!exists) discoverUseFunction(source, call, state);
+  const existing = state.functions.find((f) => f.span.file === sp.file && f.span.line === sp.line && f.span.column === sp.column);
+  return existing ?? discoverUseFunction(source, call, state);
+}
+
+// Register an inline or standalone useFunction call inside app() setup(), rejecting top-level declarations.
+function recordFunctionIfNew(source: ts.SourceFile, call: ts.CallExpression, state: DiscoveryState): void {
+  // Reject top-level or service()-scoped useFunction() declarations so manifest entries align 1:1 with app setup().
+  if (!state.inAppSetup) {
+    state.diagnostics.push(diagAt(source, call, "hook_outside_setup", "useFunction() must be called inside app() setup()"));
+    return;
+  }
+  findOrDiscoverFunction(source, call, state);
 }
 
 // Extract static language argument expressions from useSdk({ languages }) or useSdk(...languages).
@@ -1625,8 +1798,8 @@ function discoverUseApp(source: ts.SourceFile, call: ts.CallExpression, state: D
     return;
   }
   const fields = resolveUseAppFields(source, call, raw.rawName, raw.opts, state);
-  // Record the dependency only after ref syntax and version-pin conflict checks pass.
-  if (fields) state.apps.push({ localId: localName ?? fields.name, ...fields, span: spanOf(source, call) });
+  // Normalize localId into a valid lowercase Engine attachment alias when recording the dependency.
+  if (fields) state.apps.push({ localId: normalizeAppLocalId(localName ?? fields.name), ...fields, span: spanOf(source, call) });
 }
 
 // Extract and validate a static trigger id from the options literal of a 4-arg useEvent() call.
@@ -1785,6 +1958,242 @@ function discoverUseWebhook(source: ts.SourceFile, call: ts.CallExpression, stat
   appendOrderedWebhookHooks(matched, svcRef, state);
 }
 
+// Resolve a receiver expression to a (DiscoveredServiceRef, operationName) pair for `.use(...policies)` calls.
+function resolveOperationUseReceiver(
+  expr: ts.Expression,
+  state: DiscoveryState,
+): { entry: DiscoveredServiceRef; operation: string } | null {
+  const unwrapped = unwrapOperationUseTarget(expr);
+  // Support aliased or destructured operation variables such as `const { getIssue } = jira; getIssue.use(...)`.
+  if (ts.isIdentifier(unwrapped)) return state.nativeOpByVar.get(unwrapped.text) ?? null;
+  const chain = readMemberChain(unwrapped);
+  // Direct member access `jira.getIssue.use(...)` requires a tracked service variable and valid operation name.
+  if (!chain || chain.segments.length !== 1 || !isValidNativeOpName(chain.segments[0])) return null;
+  const entry = state.serviceEntryByVar.get(chain.root);
+  // Return null when the member chain root is not a known useService variable.
+  return entry ? { entry, operation: chain.segments[0] } : null;
+}
+
+// Merge or replace one parsed operation policy onto a service's operationPolicies[opName] list.
+function upsertOperationPolicy(entry: DiscoveredServiceRef, opName: string, policy: DiscoveredPolicy): void {
+  // Lazily allocate the per-operation policy table on first override.
+  if (!entry.operationPolicies) entry.operationPolicies = {};
+  const list = entry.operationPolicies[opName] ?? [];
+  const existingIdx = list.findIndex((item) => item.category === policy.category);
+  // Allow an app layer to override an imported service factory's earlier default for the same category.
+  if (existingIdx >= 0) list[existingIdx] = policy;
+  else list.push(policy);
+  entry.operationPolicies[opName] = list;
+}
+
+// Return the per-layer category set for a specific DiscoveredServiceRef instance and operation name.
+function getOperationPolicyLayer(
+  entry: DiscoveredServiceRef,
+  activeLayerKey: string,
+  operation: string,
+  state: DiscoveryState,
+): Set<string> {
+  let byLayer = state.opPolicyLayers.get(entry);
+  // Key by DiscoveredServiceRef object identity so two distinct useService() handles on the same ref never collide.
+  if (!byLayer) {
+    byLayer = new Map<string, Set<string>>();
+    state.opPolicyLayers.set(entry, byLayer);
+  }
+  const layerKey = `${activeLayerKey}:${operation}`;
+  let layer = byLayer.get(layerKey);
+  // Scope duplicate-category rejection to the current lexical factory or setup() layer.
+  if (!layer) {
+    layer = new Set<string>();
+    byLayer.set(layerKey, layer);
+  }
+  return layer;
+}
+
+// Discover `<service>.<operation>.use(...policies)` calls and keep their policy args out of global state.policies.
+function tryDiscoverOperationUseCall(source: ts.SourceFile, call: ts.CallExpression, state: DiscoveryState): boolean {
+  const callee = unwrapExpression(call.expression);
+  // Only `.use(...)` member calls can attach per-operation policy overrides.
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== "use") return false;
+  const target = resolveOperationUseReceiver(callee.expression, state);
+  // Ignore unrelated `.use(...)` methods on non-service objects.
+  if (!target) return false;
+  const layer = getOperationPolicyLayer(target.entry, state.activeLayerKey, target.operation, state);
+  for (const arg of call.arguments) {
+    const parsed = parseInlineServicePolicy(source, arg, layer, state);
+    // Record each valid policy override on the target service entry's operation map.
+    if (parsed) upsertOperationPolicy(target.entry, target.operation, parsed);
+  }
+  return true;
+}
+
+// Record destructured operation bindings (`const { getIssue, editIssue } = jira`) from a tracked service variable.
+function recordDestructuredServiceOps(
+  pattern: ts.ObjectBindingPattern,
+  svcEntry: DiscoveredServiceRef,
+  state: DiscoveryState,
+): void {
+  for (const el of pattern.elements) {
+    // Skip nested binding patterns that do not bind a flat local identifier.
+    if (!ts.isIdentifier(el.name)) continue;
+    // Resolve renamed destructuring (`{ getIssue: fetchIssue }`) back to the original provider property name.
+    const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
+    // Ignore reserved ServiceRef metadata keys so only real native operations enter nativeOpByVar.
+    if (isValidNativeOpName(prop)) state.nativeOpByVar.set(el.name.text, { entry: svcEntry, operation: prop });
+  }
+}
+
+// Record local aliases and destructured native operation bindings (`const { getIssue } = jira`) for `.use()` and clearedBy.
+function recordLocalServiceVarAliases(decl: ts.VariableDeclaration, state: DiscoveryState): void {
+  // Ignore uninitialized declarations because they introduce no service or operation alias.
+  if (!decl.initializer) return;
+  const init = unwrapOperationUseTarget(decl.initializer);
+  const baseSvc = ts.isIdentifier(init) ? state.serviceEntryByVar.get(init.text) : undefined;
+  // Handle object destructuring (`const { getIssue } = jira`) from a tracked service variable.
+  if (ts.isObjectBindingPattern(decl.name)) {
+    // Populate per-operation variable bindings only when destructuring from a known service handle.
+    if (baseSvc) recordDestructuredServiceOps(decl.name, baseSvc, state);
+    return;
+  }
+  // Handle direct identifier aliases to either a service variable (`const j = jira`) or operation (`const op = jira.getIssue`).
+  if (!ts.isIdentifier(decl.name)) return;
+  // Propagate whole-service variable aliases so `j.getIssue.use(...)` resolves identically to `jira.getIssue.use(...)`.
+  if (baseSvc) {
+    state.serviceEntryByVar.set(decl.name.text, baseSvc);
+    state.serviceVarRefs.set(decl.name.text, baseSvc.ref);
+    return;
+  }
+  const opTarget = resolveOperationUseReceiver(init, state);
+  // Track single-operation aliases (`const getIssue = jira.getIssue`) for downstream `.use(...)` or `clearedBy`.
+  if (opTarget) state.nativeOpByVar.set(decl.name.text, opTarget);
+}
+
+// Resolve a call expression targeting a local or imported service factory helper (`useJira()`) if registered.
+function resolveFactoryCallee(
+  source: ts.SourceFile,
+  call: ts.CallExpression,
+  bindings: ImportBindingMap,
+  state: DiscoveryState,
+): FactoryFunctionRecord | null {
+  const expr = unwrapExpression(call.expression);
+  // Only bare identifier calls (e.g. `useJira()`) can invoke local or named-imported factory helpers.
+  if (!ts.isIdentifier(expr)) return null;
+  const imported = bindings.relative.get(expr.text);
+  // Prefer relative named imports before checking same-file helper declarations.
+  if (imported) {
+    const targetId = state.exportedFactories.get(imported.targetFile)?.get(imported.imported);
+    // Unmatched exports return null so non-factory helper calls are ignored during Pass 1.
+    return targetId ? (state.factories.get(targetId) ?? null) : null;
+  }
+  const localId = `${toLogicalPath(source.fileName)}#${expr.text}`;
+  return state.factories.get(localId) ?? null;
+}
+
+// Determine which DiscoveredServiceRef a factory helper body returns to its caller.
+function findReturnedFactoryService(fn: ts.FunctionLikeDeclaration, state: DiscoveryState): DiscoveredServiceRef | undefined {
+  // Concise arrow factories (`const useJira = () => useService(...)`) return the last created service directly.
+  if (!fn.body || !ts.isBlock(fn.body)) return state.lastCreatedService;
+  for (const stmt of fn.body.statements) {
+    // Scan top-level return statements inside the factory block to match `return jira;`.
+    if (!ts.isReturnStatement(stmt) || !stmt.expression) continue;
+    const retExpr = unwrapExpression(stmt.expression);
+    // Match returned service identifiers directly against tracked service variables in the factory scope.
+    if (ts.isIdentifier(retExpr) && state.serviceEntryByVar.has(retExpr.text)) {
+      return state.serviceEntryByVar.get(retExpr.text);
+    }
+  }
+  return state.lastCreatedService;
+}
+
+// Expand a called service factory helper once and bind the caller's enclosing variable to its returned service ref.
+function tryExpandServiceFactoryCall(
+  callerSource: ts.SourceFile,
+  call: ts.CallExpression,
+  factory: FactoryFunctionRecord,
+  state: DiscoveryState,
+): void {
+  // Guard against mutual recursion between helper functions.
+  if (state.expandingFactories.has(factory.id) || !factory.node.body) return;
+  state.expandingFactories.add(factory.id);
+  const prevCreated = state.lastCreatedService;
+  state.lastCreatedService = undefined;
+  try {
+    walkDiscoverySubtree(factory.source, factory.node.body, factory.bindings, state, factory.id);
+    const returnedSvc = findReturnedFactoryService(factory.node, state);
+    const callerVar = enclosingVarName(call);
+    // Bind `const jira = useJira()` in the caller's file scope so `.use()`, `useEvent`, and exports resolve cleanly.
+    if (returnedSvc && callerVar) {
+      returnedSvc.localName = callerVar;
+      returnedSvc.boundFile = toLogicalPath(callerSource.fileName);
+      state.serviceVarRefs.set(callerVar, returnedSvc.ref);
+      state.serviceEntryByVar.set(callerVar, returnedSvc);
+    }
+  } finally {
+    state.lastCreatedService = prevCreated;
+    state.expandingFactories.delete(factory.id);
+  }
+}
+
+// Walk an AST subtree for Fused authoring calls, `.use()` policies, and called service factories.
+function walkDiscoverySubtree(
+  source: ts.SourceFile,
+  root: ts.Node,
+  bindings: ImportBindingMap,
+  state: DiscoveryState,
+  layerKey: string,
+): void {
+  const prevLayer = state.activeLayerKey;
+  state.activeLayerKey = layerKey;
+  // Traverse children while skipping root setup re-walks and uncalled top-level helper declarations.
+  function visit(node: ts.Node): void {
+    // Visit variable initializers before recording service/operation aliases on the left-hand binding.
+    if (ts.isVariableDeclaration(node)) {
+      if (node.initializer) visit(node.initializer);
+      recordLocalServiceVarAliases(node, state);
+      return;
+    }
+    // Dispatch Fused authoring calls, `.use(...)` operation overrides, and service factory invocations.
+    if (ts.isCallExpression(node)) {
+      // Claim per-operation `.use(...)` calls before recursing so inline policy args do not leak globally.
+      if (tryDiscoverOperationUseCall(source, node, state)) return;
+      const callee = resolveFusedCallee(node.expression, bindings);
+      // Route direct Fused SDK calls; otherwise check whether the call invokes a local/imported service factory.
+      if (callee) {
+        handleFusedCall(source, node, callee, bindings, state);
+        // Root `app()` / `service()` declarations manage their own `setup` callback traversal.
+        if (callee.name === "app" || callee.name === "service") return;
+      } else {
+        const factory = resolveFactoryCallee(source, node, bindings, state);
+        // Expand matched service factories inline so their useService() and `.use()` calls bind into this build.
+        if (factory) {
+          tryExpandServiceFactoryCall(source, node, factory, state);
+          return;
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  try {
+    visit(root);
+  } finally {
+    state.activeLayerKey = prevLayer;
+  }
+}
+
+// Index top-level helper function and arrow declarations so service factories expand on demand when called.
+function indexFileFactories(source: ts.SourceFile, bindings: ImportBindingMap, state: DiscoveryState): Set<ts.Node> {
+  const rel = toLogicalPath(source.fileName);
+  const exportsMap = new Map<string, string>();
+  const deferredNodes = new Set<ts.Node>();
+  for (const fn of collectTopLevelFunctions(source, rel)) {
+    state.factories.set(fn.id, { id: fn.id, file: rel, source, node: fn.node, bindings });
+    // Expose exported top-level helpers so cross-file relative imports resolve factory targets.
+    if (fn.isExported) exportsMap.set(fn.name, fn.id);
+    deferredNodes.add(fn.declNode);
+  }
+  state.exportedFactories.set(rel, exportsMap);
+  return deferredNodes;
+}
+
 // Pass 1: Discover v2 project identity, service sources, refs, exports, policies, and diagnostics with ZERO disk access.
 export function discoverProject(request: DiscoverRequest): DiscoverResult {
   const { program, normalizedFiles } = createVirtualProgram(request.files);
@@ -1798,6 +2207,14 @@ export function discoverProject(request: DiscoverRequest): DiscoverResult {
     serviceSources: [],
     services: [],
     serviceVarRefs: new Map(),
+    serviceEntryByVar: new Map(),
+    nativeOpByVar: new Map(),
+    opPolicyLayers: new WeakMap(),
+    factories: new Map(),
+    exportedFactories: new Map(),
+    expandingFactories: new Set(),
+    activeLayerKey: "global",
+    inAppSetup: false,
     apps: [],
     buckets: [],
     delivery: { rest: true },
@@ -1814,23 +2231,26 @@ export function discoverProject(request: DiscoverRequest): DiscoverResult {
     kind: "unknown",
   };
   const filesByOrder = Object.keys(normalizedFiles);
+  const perFile: Array<{ sf: ts.SourceFile; rel: string; bindings: ImportBindingMap; deferred: Set<ts.Node> }> = [];
   for (const rel of filesByOrder) {
     const sf = program.getSourceFile(toVirtualPath(rel));
     // Skip project entries absent from the parsed virtual program.
     if (!sf) continue;
     checkDisallowedSyntax(sf, state);
     const bindings = collectFileImports(sf, state);
-    // Walk top-down so variable bindings and root setup declarations register before nested leaves.
-    function visit(node: ts.Node): void {
-      // Inspect only call expressions whose callee resolves to a pinned Fused authoring package.
-      if (ts.isCallExpression(node)) {
-        const callee = resolveFusedCallee(node.expression, bindings);
-        // Dispatch recognized Fused API calls while ignoring unrelated user/library calls.
-        if (callee) handleFusedCall(sf!, node, callee, bindings, state);
-      }
-      ts.forEachChild(node, visit);
+    const deferred = indexFileFactories(sf, bindings, state);
+    perFile.push({ sf, rel, bindings, deferred });
+  }
+  // Discover top-level declarations across helper files first, then evaluate entryFile root setup last.
+  const ordered = [...perFile.filter((f) => f.rel !== entryFile), ...perFile.filter((f) => f.rel === entryFile)];
+  for (const { sf, rel, bindings, deferred } of ordered) {
+    for (const stmt of sf.statements) {
+      // Skip uncalled top-level helper functions; walk top-level variable statements whose decls are not factories.
+      if (deferred.has(stmt)) continue;
+      // Skip variable statements whose every declaration is an uncalled top-level arrow/function factory.
+      if (ts.isVariableStatement(stmt) && stmt.declarationList.declarations.every((d) => deferred.has(d))) continue;
+      walkDiscoverySubtree(sf, stmt, bindings, state, `${rel}#top`);
     }
-    visit(sf);
   }
   return {
     entryFile,

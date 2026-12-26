@@ -33,30 +33,33 @@ import (
 )
 
 // phase2JiraRecorder tracks every Jira HTTP attempt and header while simulating a transient 503
-// on the first getIssue call so the Go dispatcher retry policy can be verified end-to-end.
+// whenever failNextGet is armed (defaulting to true for the initial attempt) so Go retry policies
+// can be verified end-to-end across both initial and follow-up calls.
 type phase2JiraRecorder struct {
 	server           *httptest.Server
+	failNextGet      atomic.Bool
 	mu               sync.Mutex
 	getAttempts      int
 	atlassianHeaders []string
 }
 
-// newPhase2JiraRecorder starts a local Jira mock returning 503 on the first GET /issue attempt
-// and 200 on subsequent attempts while recording X-Atlassian-Token headers.
+// newPhase2JiraRecorder starts a local Jira mock with failNextGet initially armed so the first
+// GET /issue returns 503 and subsequent attempts return 200 (unless re-armed via failNextGet.Store(true))
+// while recording every X-Atlassian-Token header.
 func newPhase2JiraRecorder(t *testing.T) *phase2JiraRecorder {
 	t.Helper()
 	rec := &phase2JiraRecorder{}
+	rec.failNextGet.Store(true)
 	rec.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		// Record every attempt and injected header for the getIssue retry path.
 		if r.Method == http.MethodGet && r.URL.Path == "/issue" {
 			rec.mu.Lock()
 			rec.getAttempts++
-			attempt := rec.getAttempts
 			rec.atlassianHeaders = append(rec.atlassianHeaders, r.Header.Get("X-Atlassian-Token"))
 			rec.mu.Unlock()
-			// Simulate a transient upstream outage on attempt 1 so Go dispatcher retries without JS involvement.
-			if attempt == 1 {
+			// Simulate a single transient upstream 503 whenever armed so Go dispatcher retries without JS involvement.
+			if rec.failNextGet.CompareAndSwap(true, false) {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = w.Write([]byte(`{"error":"temporary outage"}`))
 				return
@@ -793,5 +796,439 @@ export default app("dynamic-bad", { version: "1.0.0", team: "incident-ops", buck
 	if immutOut, immutErr := runPhase2CLI(t, cliPath, projectDir, homeDir, engineHTTP.URL, ownerAPIKey,
 		"plan", "-f", "fused/apps/support.ts"); immutErr == nil || !strings.Contains(immutOut, "already exists with different source") {
 		t.Fatalf("expected same-version immutability rejection, got err=%v out=%s", immutErr, immutOut)
+	}
+
+	// Subtest: Prove the full plans/plan-fused-as-code.md:65-118 callable authoring contract
+	// end-to-end on real Postgres + QuickJS WASM with ZERO manual UpsertWorkspaceExecutionPolicyOverride seeding.
+	t.Run("CallableAuthoringContract", func(t *testing.T) {
+		runPhase2CallableAuthoringSubtest(t, baseDSN)
+	})
+}
+
+// runPhase2CallableAuthoringSubtest verifies the full plans/plan-fused-as-code.md:65-118 callable
+// authoring contract on an isolated Postgres database with ZERO workspace execution policy overrides:
+//  1. POST /services/plan + /services/publish compiles & publishes @acme/jira@1.0.0 declaring
+//     static headers ({ "X-Atlassian-Token": "no-check" }) and jira.getIssue.use(retry(2)).
+//  2. employee-directory@1.0.0 is planned, applied, and promoted; support@2.0.0 binds
+//     useService("@acme/jira@1") + useApp("employee-directory@1"), calls await jira.getIssue(...)
+//     and await directory.lookupOnCall(...), and exports { jira: { getIssue: jira.getIssue }, escalate }.
+//  3. Direct zero-JS native jira.getIssue and authored escalate both inject X-Atlassian-Token: no-check
+//     natively in Go, retry once on transient HTTP 503 via inherited retry(2), and support seamlessly
+//     follows employee-directory 1.0.0 -> 1.1.0 promotion without re-applying support.
+func runPhase2CallableAuthoringSubtest(t *testing.T, baseDSN string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	t.Cleanup(cancel)
+
+	dsn := newPhase1DisposableDatabase(t, baseDSN)
+	pool, err := db.InitEnginePostgres(ctx, dsn)
+	// Abort immediately if Engine schema initialization fails on the fresh disposable DB.
+	if err != nil {
+		t.Fatalf("db.InitEnginePostgres: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	baseStore := store.NewPostgresStore(pool)
+	configRepo := store.NewPostgresConfigRepository(pool)
+	masterKey := bytes.Repeat([]byte{9}, 32)
+	accountID := uuid.New()
+	ownerAPIKey := "fsk_p2call_" + hex.EncodeToString([]byte(uuid.NewString()[:8]))
+
+	ws := bootstrapE2EWorkspace(t, ctx, pool, baseStore, accountID,
+		"Phase 2 Callable E2E Workspace", "p2-call-owner", "Phase 2 Callable Owner",
+		"trace-p2call-", ownerAPIKey, "directory-bucket", "support-bucket")
+	owner := ws.owner
+	teamID := ws.teamID
+	mutActor := ws.mutActor
+	ownerSnapshot := ws.ownerSnapshot
+	ownerActor := ws.ownerActor
+
+	jira := newPhase2JiraRecorder(t)
+	slack := newTestSlackRecorder(t)
+	var directoryHits atomic.Int64
+	directoryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directoryHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"team":   r.URL.Query().Get("team"),
+			"onCall": "@oncall-eu-west",
+		})
+	}))
+	t.Cleanup(directoryServer.Close)
+
+	// Seed activated Jira, Slack, and Directory services with ZERO workspace execution policy overrides.
+	jsonResponses := fusedobject.Responses{
+		"200": {
+			Description:     "OK",
+			Representations: []fusedobject.ResponseRepresentation{{MediaType: "application/json"}},
+		},
+	}
+	jiraGetEpID := uuid.New()
+	jiraSvcID, jiraVerID := seedTestServiceWithEndpoints(t, ctx, pool, baseStore, "jira", "Jira", jira.server.URL, owner.SubjectID, []fusedobject.Endpoint{
+		{
+			ID: jiraGetEpID, Name: "getIssue", Method: http.MethodGet, Path: "/issue", NormalizedPath: "/issue", StableKey: "rest:GET:/issue",
+			Parameters:           fusedobject.Parameters{{Name: "issueKey", In: "query", Required: false, Type: "string"}},
+			Responses:            jsonResponses,
+			SecurityRequirements: authrouting.Requirements{{Schemes: []authrouting.Requirement{}}},
+		},
+	})
+	slackPostEpID := uuid.New()
+	slackReqRaw := json.RawMessage(`{"type":"object","properties":{"channel":{"type":"string"},"text":{"type":"string"}}}`)
+	slackReqHash, err := canonicaljson.HexSchemaSHA256(slackReqRaw)
+	// Abort if synthetic Slack request schema cannot be hashed canonically.
+	if err != nil {
+		t.Fatalf("HexSchemaSHA256(slack): %v", err)
+	}
+	slackSvcID, slackVerID := seedTestServiceWithEndpoints(t, ctx, pool, baseStore, "slack", "Slack", slack.server.URL, owner.SubjectID, []fusedobject.Endpoint{
+		{
+			ID: slackPostEpID, Name: "postMessage", Method: http.MethodPost, Path: "/chat.postMessage", NormalizedPath: "/chat.postMessage", StableKey: "rest:POST:/chat.postMessage",
+			RequestContent: &fusedobject.RequestContent{
+				Required: true,
+				Representations: []fusedobject.RequestRepresentation{{
+					MediaType:     "application/json",
+					Serialization: fusedobject.RequestSerializationJSON,
+					Schema: &fusedobject.SchemaContract{
+						Dialect:     "draft2020-12",
+						Raw:         slackReqRaw,
+						ContentHash: slackReqHash,
+					},
+				}},
+			},
+			Responses:            jsonResponses,
+			SecurityRequirements: authrouting.Requirements{{Schemes: []authrouting.Requirement{}}},
+		},
+	})
+	dirLookupEpID := uuid.New()
+	dirSvcID, dirVerID := seedTestServiceWithEndpoints(t, ctx, pool, baseStore, "dir-api", "Directory API", directoryServer.URL, owner.SubjectID, []fusedobject.Endpoint{
+		{
+			ID: dirLookupEpID, Name: "lookup", Method: http.MethodGet, Path: "/oncall", NormalizedPath: "/oncall", StableKey: "rest:GET:/oncall",
+			Parameters:           fusedobject.Parameters{{Name: "team", In: "query", Required: false, Type: "string"}},
+			Responses:            jsonResponses,
+			SecurityRequirements: authrouting.Requirements{{Schemes: []authrouting.Requirement{}}},
+		},
+	})
+
+	// Confirm ZERO workspace execution policy override rows exist on Jira before planning or execution.
+	if override := sandbox.LookupWorkspaceExecutionPolicyOverride(ctx, baseStore, jiraSvcID, jiraVerID.String()); override != nil {
+		t.Fatalf("expected ZERO workspace execution policy overrides on Jira, got %+v", override)
+	}
+
+	// Grant narrow operation access to both owner subject and incident-ops team.
+	grantRepo := baseStore.(store.OperationGrantRepository)
+	for _, g := range []struct {
+		svcID uuid.UUID
+		verID uuid.UUID
+		key   string
+	}{
+		{jiraSvcID, jiraVerID, "rest:GET:/issue"},
+		{slackSvcID, slackVerID, "rest:POST:/chat.postMessage"},
+		{dirSvcID, dirVerID, "rest:GET:/oncall"},
+	} {
+		// Grant narrow operation authority to the acting user subject.
+		if _, _, err := grantRepo.GrantOperationAccess(ctx, mutActor, store.OperationGrantInput{
+			AccountID: accountID, SubjectID: &owner.SubjectID, ServiceID: g.svcID, ServiceVersionID: &g.verID, StableOperationKey: g.key,
+		}); err != nil {
+			t.Fatalf("GrantOperationAccess(actor, %s): %v", g.key, err)
+		}
+		// Grant narrow operation authority to the owning incident-ops team.
+		if _, _, err := grantRepo.GrantOperationAccess(ctx, mutActor, store.OperationGrantInput{
+			AccountID: accountID, TeamID: &teamID, ServiceID: g.svcID, ServiceVersionID: &g.verID, StableOperationKey: g.key,
+		}); err != nil {
+			t.Fatalf("GrantOperationAccess(team, %s): %v", g.key, err)
+		}
+	}
+
+	// Stand up real HTTP Engine server backed by the fresh disposable Postgres DB.
+	validator := auth.NewTokenValidator(baseStore)
+	localCache := sandbox.NewLocalObjectCache(baseStore)
+	sandbox.InitSandbox(chi.NewRouter(), nil, &config.Config{}, localCache, validator, nil, nil, nil, sandbox.NewSecretResolver(baseStore, masterKey), nil, "", nil)
+	sandbox.SetIdempotencyStore(baseStore)
+	t.Cleanup(func() { sandbox.SetIdempotencyStore(nil) })
+
+	execServer := NewEngineGRPCServer(baseStore, nil, masterKey, configRepo, nil, validator, nil)
+	// Allow concurrent parent + attached child QuickJS workers during cross-app escalation.
+	if err := execServer.ConfigureUnifiedAppAdmission(config.UnifiedAppAdmissionConfig{
+		MaxWorkerConcurrency: 4,
+		MaxConcurrency:       4,
+		QueueCapacity:        16,
+		QueueTimeoutSeconds:  5,
+	}); err != nil {
+		t.Fatalf("ConfigureUnifiedAppAdmission: %v", err)
+	}
+	t.Cleanup(execServer.capabilityWorkerManager().Close)
+
+	rootRouter := chi.NewRouter()
+	MountAppExecutionRoute(rootRouter, execServer)
+	rootRouter.Group(func(mgmt chi.Router) {
+		mgmt.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// Enforce management API key authentication on control-plane routes.
+				if r.Header.Get("X-API-Key") != ownerAPIKey && r.Header.Get("Authorization") != "Bearer "+ownerAPIKey {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				ctxWithAuth := ContextWithAuthorizedPlanRevision(accesscontrol.ContextWithActor(r.Context(), ownerActor), int(ownerSnapshot.Revision))
+				next.ServeHTTP(w, r.WithContext(ctxWithAuth))
+			})
+		})
+		MountConfigRoutes(mgmt, configRepo, baseStore, nil, nil, nil, masterKey, "")
+	})
+	engineHTTP := httptest.NewServer(rootRouter)
+	t.Cleanup(engineHTTP.Close)
+	httpClient := engineHTTP.Client()
+
+	// 1. Plan & publish @acme/jira@1.0.0 via POST /services/plan + POST /services/publish
+	// declaring static headers ({ "X-Atlassian-Token": "no-check" }) and jira.getIssue.use(retry(2)).
+	jiraServiceSource := `import { retry, service, useService } from "@fused/services";
+
+export function useJira() {
+  const jira = useService("jira", {
+    headers: { "X-Atlassian-Token": "no-check" },
+  });
+  jira.getIssue.use(retry(2));
+  return jira;
+}
+
+export default service("@acme/jira", { team: "incident-ops", version: "1.0.0" }, () => useJira());
+`
+	jiraServiceEnv := buildPhase3ProjectEnvelope("fused/services/jira.ts", map[string]string{
+		"fused/services/jira.ts": jiraServiceSource,
+	})
+	svcPlanStatus, svcPlanBody := doTestJSON(t, httpClient, http.MethodPost, engineHTTP.URL+"/services/plan", ownerAPIKey, "", map[string]any{
+		"source_hash": jiraServiceEnv.SourceHash,
+		"project":     jiraServiceEnv,
+	})
+	// Abort if POST /services/plan fails to compile @acme/jira@1.0.0.
+	if svcPlanStatus != http.StatusOK {
+		t.Fatalf("POST /services/plan status=%d body=%s", svcPlanStatus, string(svcPlanBody))
+	}
+	var svcPlanResp struct {
+		PlanID            string                    `json:"plan_id"`
+		DefaultHeaders    map[string]string         `json:"default_headers"`
+		OperationPolicies map[string]map[string]any `json:"operation_policies"`
+	}
+	// Require compiled default_headers and getIssue retry(2) operation policy in the service plan preview.
+	if err := json.Unmarshal(svcPlanBody, &svcPlanResp); err != nil || svcPlanResp.PlanID == "" || svcPlanResp.DefaultHeaders["X-Atlassian-Token"] != "no-check" || svcPlanResp.OperationPolicies["getIssue"] == nil {
+		t.Fatalf("unexpected /services/plan response: err=%v body=%s", err, string(svcPlanBody))
+	}
+	svcPubStatus, svcPubBody := doTestJSON(t, httpClient, http.MethodPost, engineHTTP.URL+"/services/publish", ownerAPIKey, "", map[string]any{
+		"plan_id":     svcPlanResp.PlanID,
+		"source_hash": jiraServiceEnv.SourceHash,
+		"project":     jiraServiceEnv,
+	})
+	// Abort if POST /services/publish fails to persist @acme/jira@1.0.0.
+	if svcPubStatus != http.StatusOK {
+		t.Fatalf("POST /services/publish status=%d body=%s", svcPubStatus, string(svcPubBody))
+	}
+
+	// 2. Plan, apply, & promote employee-directory@1.0.0 (returning v1 handle "@oncall-eu-west-v1").
+	dirV100Source := `import * as z from "zod/mini";
+import { app, useBucket, useFunction } from "@fused/unified-app";
+import { useService } from "@fused/services";
+
+export default app("employee-directory", { version: "1.0.0", team: "incident-ops", bucket: "directory-bucket" }, () => {
+  const dir = useService("dir-api");
+  useBucket("directory-bucket");
+  const lookupOnCall = useFunction({
+    input: z.object({ team: z.string() }),
+    output: z.object({ handle: z.string() }),
+    async execute({ team }) {
+      const res = await dir.lookup({ team }) as { onCall?: string };
+      return { handle: String(res.onCall ?? "@unknown") + "-v1" };
+    },
+  });
+  return { lookupOnCall };
+});
+`
+	dirApplyStatus, _, dirApplyRaw := planAndApplyPhase3AppWithBucket(t, httpClient, engineHTTP.URL, ownerAPIKey, "directory-bucket", "fused/apps/directory.ts", dirV100Source)
+	// Abort if applying employee-directory@1.0.0 fails.
+	if dirApplyStatus != http.StatusOK {
+		t.Fatalf("apply employee-directory@1.0.0 status=%d body=%s", dirApplyStatus, string(dirApplyRaw))
+	}
+	_, dirApp100ID, _ := readPhase2ApplyResponse(t, string(dirApplyRaw))
+	promoteE2EApp(t, httpClient, engineHTTP.URL, ownerAPIKey, dirApp100ID, "")
+
+	// 3. Plan, apply, & promote support@2.0.0 consuming useService("@acme/jira@1"), useApp("employee-directory@1"),
+	// callable await jira.getIssue(...), callable await directory.lookupOnCall(...), and native jira.getIssue export.
+	supportV200Source := `import * as z from "zod/mini";
+import { app, useApp, useBucket, useFunction } from "@fused/unified-app";
+import { useService } from "@fused/services";
+
+export default app("support", { version: "2.0.0", team: "incident-ops", bucket: "support-bucket" }, () => {
+  const jira = useService("@acme/jira@1");
+  const slack = useService("slack");
+  const directory = useApp("employee-directory@1");
+  useBucket("support-bucket");
+
+  const escalate = useFunction({
+    input: z.object({ key: z.string() }),
+    output: z.object({ handle: z.string(), message: z.string(), slackOk: z.boolean() }),
+    async execute({ key }) {
+      const issue = await jira.getIssue({ issueKey: key }) as { key?: string; summary?: string };
+      const owner = await directory.lookupOnCall({ team: "support" }) as { handle?: string };
+      const handle = String(owner.handle ?? "");
+      const message = String(issue.key ?? key) + " (" + handle + "): " + String(issue.summary ?? "");
+      const sent = await slack.postMessage({ channel: "#incidents", text: message }) as { ok?: boolean };
+      return { handle, message, slackOk: Boolean(sent.ok) };
+    },
+  });
+
+  return { jira: { getIssue: jira.getIssue }, escalate };
+});
+`
+	supApplyStatus, _, supApplyRaw := planAndApplyPhase3AppWithBucket(t, httpClient, engineHTTP.URL, ownerAPIKey, "support-bucket", "fused/apps/support.ts", supportV200Source)
+	// Abort if applying support@2.0.0 fails.
+	if supApplyStatus != http.StatusOK {
+		t.Fatalf("apply support@2.0.0 status=%d body=%s", supApplyStatus, string(supApplyRaw))
+	}
+	supportFamilyID, supportAppID, supportToken := readPhase2ApplyResponse(t, string(supApplyRaw))
+	// Require an issued runtime bearer token to execute support@2.0.0 over HTTP.
+	if supportToken == "" {
+		t.Fatalf("expected execution_token from support@2.0.0 apply, got %s", string(supApplyRaw))
+	}
+	promoteE2EApp(t, httpClient, engineHTTP.URL, ownerAPIKey, supportAppID, "")
+
+	// 4. Execute zero-JS native jira.getIssue FIRST with a transient 503 armed on attempt 1:
+	// proves 0 JS/WASM workers spawned, native Go header injection ("X-Atlassian-Token": "no-check"),
+	// and native Go retry via inherited jira.getIssue.use(retry(2)) with ZERO workspace overrides.
+	jira.failNextGet.Store(true)
+	nativeStatus, nativeBody := doTestJSON(t, httpClient, http.MethodPost, engineHTTP.URL+"/v1/apps/"+supportFamilyID+"/executions", "", supportToken, map[string]any{
+		"operation": "jira.getIssue",
+		"input":     map[string]any{"issueKey": "SUP-200"},
+	})
+	// Native jira.getIssue must succeed over HTTP 200 after Go retries the transient 503 once.
+	if nativeStatus != http.StatusOK {
+		t.Fatalf("native jira.getIssue status=%d body=%s", nativeStatus, string(nativeBody))
+	}
+	// Native operation dispatch must execute entirely in Go without spawning any QuickJS WASM worker.
+	if workers := execServer.capabilityWorkerManager().WorkerCount(); workers != 0 {
+		t.Fatalf("expected 0 JS/WASM workers after native jira.getIssue, got %d", workers)
+	}
+	var nativeEnv struct {
+		Status string `json:"status"`
+		Output struct {
+			Key     string `json:"key"`
+			Summary string `json:"summary"`
+		} `json:"output"`
+	}
+	// Verify native output decoded cleanly with the expected Jira issue payload.
+	if err := json.Unmarshal(nativeBody, &nativeEnv); err != nil || nativeEnv.Status != "succeeded" || nativeEnv.Output.Key != "SUP-200" || nativeEnv.Output.Summary != "Database outage in eu-west" {
+		t.Fatalf("unexpected native jira.getIssue envelope: err=%v env=%+v raw=%s", err, nativeEnv, string(nativeBody))
+	}
+	attempts, headers := jira.snapshot()
+	// Native jira.getIssue must have made exactly 2 HTTP attempts (1 transient 503 + 1 native Go retry).
+	if attempts != 2 {
+		t.Fatalf("native jira.getIssue attempts = %d, want 2 (1 transient 503 + 1 retry)", attempts)
+	}
+	for i, h := range headers {
+		// Every native attempt must carry the static header inherited from @acme/jira@1.
+		if h != "no-check" {
+			t.Fatalf("native Jira attempt %d X-Atlassian-Token = %q, want %q", i+1, h, "no-check")
+		}
+	}
+
+	// 5. Execute escalate against employee-directory@1.0.0 with another transient 503 armed on Jira:
+	// proves callable await jira.getIssue(...) inherits static header + retry(2) and callable
+	// await directory.lookupOnCall(...) returns the employee-directory 1.0.0 handle.
+	jira.failNextGet.Store(true)
+	esc1Status, esc1Body := doTestJSON(t, httpClient, http.MethodPost, engineHTTP.URL+"/v1/apps/"+supportFamilyID+"/executions", "", supportToken, map[string]any{
+		"operation": "escalate",
+		"input":     map[string]any{"key": "SUP-201"},
+	})
+	// First escalate run against employee-directory@1.0.0 must succeed over HTTP 200.
+	if esc1Status != http.StatusOK {
+		t.Fatalf("escalate (directory 1.0.0) status=%d body=%s", esc1Status, string(esc1Body))
+	}
+	var escEnv struct {
+		Status string `json:"status"`
+		Output struct {
+			Handle  string `json:"handle"`
+			Message string `json:"message"`
+			SlackOk bool   `json:"slackOk"`
+		} `json:"output"`
+	}
+	// Confirm escalate returned employee-directory@1.0.0's handle and dispatched the Slack notification.
+	if err := json.Unmarshal(esc1Body, &escEnv); err != nil || escEnv.Status != "succeeded" || !escEnv.Output.SlackOk || escEnv.Output.Handle != "@oncall-eu-west-v1" {
+		t.Fatalf("unexpected escalate (1.0.0) envelope: err=%v env=%+v raw=%s", err, escEnv, string(esc1Body))
+	}
+	attempts, headers = jira.snapshot()
+	// Callable await jira.getIssue inside escalate must also retry once on 503 (2 native + 2 escalate = 4).
+	if attempts != 4 {
+		t.Fatalf("Jira attempts after escalate (1.0.0) = %d, want 4", attempts)
+	}
+	for i, h := range headers {
+		// Every attempt must still carry X-Atlassian-Token: no-check with ZERO workspace overrides.
+		if h != "no-check" {
+			t.Fatalf("Jira attempt %d X-Atlassian-Token = %q, want %q", i+1, h, "no-check")
+		}
+	}
+
+	// 6. Plan, apply, & promote compatible employee-directory@1.1.0 (optional region input, new handle)
+	// WITHOUT touching or re-applying support@2.0.0!
+	dirV110Source := `import * as z from "zod/mini";
+import { app, useBucket, useFunction } from "@fused/unified-app";
+import { useService } from "@fused/services";
+
+export default app("employee-directory", { version: "1.1.0", team: "incident-ops", bucket: "directory-bucket" }, () => {
+  const dir = useService("dir-api");
+  useBucket("directory-bucket");
+  const lookupOnCall = useFunction({
+    input: z.object({ team: z.string(), region: z.optional(z.string()) }),
+    output: z.object({ handle: z.string() }),
+    async execute({ team }) {
+      const res = await dir.lookup({ team }) as { onCall?: string };
+      return { handle: String(res.onCall ?? "@unknown") + "-v1.1" };
+    },
+  });
+  return { lookupOnCall };
+});
+`
+	dir110ApplyStatus, _, dir110ApplyRaw := planAndApplyPhase3AppWithBucket(t, httpClient, engineHTTP.URL, ownerAPIKey, "directory-bucket", "fused/apps/directory.ts", dirV110Source)
+	// Abort if applying compatible employee-directory@1.1.0 fails.
+	if dir110ApplyStatus != http.StatusOK {
+		t.Fatalf("apply employee-directory@1.1.0 status=%d body=%s", dir110ApplyStatus, string(dir110ApplyRaw))
+	}
+	_, dirApp110ID, _ := readPhase2ApplyResponse(t, string(dir110ApplyRaw))
+	promoteE2EApp(t, httpClient, engineHTTP.URL, ownerAPIKey, dirApp110ID, dirApp100ID)
+
+	// 7. Re-invoke escalate on unchanged support@2.0.0 and confirm it seamlessly routes to employee-directory@1.1.0!
+	esc2Status, esc2Body := doTestJSON(t, httpClient, http.MethodPost, engineHTTP.URL+"/v1/apps/"+supportFamilyID+"/executions", "", supportToken, map[string]any{
+		"operation": "escalate",
+		"input":     map[string]any{"key": "SUP-202"},
+	})
+	// Second escalate run must succeed against promoted employee-directory@1.1.0 without re-applying support.
+	if esc2Status != http.StatusOK {
+		t.Fatalf("escalate (directory 1.1.0) status=%d body=%s", esc2Status, string(esc2Body))
+	}
+	var esc2Env struct {
+		Status string `json:"status"`
+		Output struct {
+			Handle  string `json:"handle"`
+			Message string `json:"message"`
+			SlackOk bool   `json:"slackOk"`
+		} `json:"output"`
+	}
+	// Confirm support@2.0.0 seamlessly returned employee-directory@1.1.0's updated handle.
+	if err := json.Unmarshal(esc2Body, &esc2Env); err != nil || esc2Env.Status != "succeeded" || !esc2Env.Output.SlackOk || esc2Env.Output.Handle != "@oncall-eu-west-v1.1" {
+		t.Fatalf("expected support@2.0.0 to follow employee-directory@1.1.0 promotion, got err=%v env=%+v raw=%s", err, esc2Env, string(esc2Body))
+	}
+	// Confirm Jira received 5 total attempts (2 native + 2 first escalate + 1 second escalate) all with X-Atlassian-Token: no-check.
+	attempts, headers = jira.snapshot()
+	if attempts != 5 {
+		t.Fatalf("final Jira attempt count = %d, want 5", attempts)
+	}
+	for i, h := range headers {
+		// Every single Jira call across native and JS-callable executions must carry the inherited static header.
+		if h != "no-check" {
+			t.Fatalf("final Jira attempt %d X-Atlassian-Token = %q, want %q", i+1, h, "no-check")
+		}
+	}
+	// Confirm ZERO workspace execution policy overrides were ever persisted on Jira in Postgres.
+	if override := sandbox.LookupWorkspaceExecutionPolicyOverride(ctx, baseStore, jiraSvcID, jiraVerID.String()); override != nil {
+		t.Fatalf("unexpected workspace execution policy override on Jira after subtest: %+v", override)
+	}
+	// Confirm both escalate calls routed through directoryServer (once for 1.0.0, once for 1.1.0).
+	if directoryHits.Load() != 2 {
+		t.Fatalf("expected 2 directory backend hits across 1.0.0 and 1.1.0 escalations, got %d", directoryHits.Load())
 	}
 }

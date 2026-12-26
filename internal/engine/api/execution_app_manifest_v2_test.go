@@ -1,6 +1,10 @@
 package api
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -9,10 +13,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/canonicaljson"
+	"github.com/Usefused/engine/internal/shared/db"
+	"github.com/Usefused/engine/internal/shared/models"
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 )
 
@@ -469,4 +477,363 @@ func TestManifestV2StepRecoveryDecoding(t *testing.T) {
 	if disabled.Entries[0].Recovery != nil {
 		t.Fatalf("disabled Recovery = %+v, want nil", disabled.Entries[0].Recovery)
 	}
+}
+
+// sealTestManifestV2Bundle seals a valid Engine-owned UnifiedAppApprovalRecord for a test Manifest v2
+// and compiled bundle script, synchronizing app.SourceHash and app.BundleDigest when app is non-nil.
+func sealTestManifestV2Bundle(t *testing.T, app *store.App, sourceHash string, manifest json.RawMessage, bundleJS string) *store.UnifiedAppBundle {
+	t.Helper()
+	// Supply a minimal valid compiled runtime stub when a control-plane test omits script bytes.
+	if bundleJS == "" {
+		bundleJS = "globalThis.FusedExecutionManifest={schemaVersion:2};globalThis.FusedUnifiedApp={entries:{},exports:{}};"
+	}
+	manifestDigest, err := CanonicalManifestV2Digest(manifest)
+	// Fail immediately if the caller's test manifest is not valid Manifest v2 JSON.
+	if err != nil {
+		t.Fatalf("CanonicalManifestV2Digest: %v", err)
+	}
+	bundleDigest := store.UnifiedAppBundleDigest([]byte(bundleJS))
+	recordRaw, approvalDigest, err := SealUnifiedAppApprovalRecord(UnifiedAppApprovalRecord{
+		SchemaVersion:    store.UnifiedAppApprovalSchemaVersion,
+		ManifestDigest:   manifestDigest,
+		BundleDigest:     bundleDigest,
+		SourceSetDigest:  "sha256:" + strings.Repeat("a", 64),
+		LockDigest:       "sha256:" + strings.Repeat("b", 64),
+		CompilerRevision: "fused-compiler-v2.0.0",
+		OwnerType:        "team",
+		OwnerID:          "test-owner",
+		ApprovalRevision: 1,
+		Grants:           []UnifiedAppApprovalGrant{},
+	})
+	// Fail immediately if test approval record sealing fails unexpectedly.
+	if err != nil {
+		t.Fatalf("SealUnifiedAppApprovalRecord: %v", err)
+	}
+	var appID uuid.UUID
+	// Synchronize app identity, source hash, and pinned bundle digest when an owning app row is provided.
+	if app != nil {
+		appID = app.AppID
+		// Inherit app.SourceHash when the caller did not supply an override.
+		if sourceHash == "" {
+			sourceHash = app.SourceHash
+		}
+		// Keep app.SourceHash identical to the sealed bundle's source hash.
+		app.SourceHash = sourceHash
+		app.BundleDigest = bundleDigest
+	}
+	return &store.UnifiedAppBundle{
+		AppID:          appID,
+		SourceHash:     sourceHash,
+		Manifest:       manifest,
+		BundleJS:       bundleJS,
+		ApprovalRecord: recordRaw,
+		ApprovalDigest: approvalDigest,
+	}
+}
+
+// TestUnifiedAppApprovalRuntimeBundleVerification verifies verifyUnifiedAppRuntimeBundle and
+// DB-backed runtime HTTP execution fail closed on missing or tampered Manifest v2 approval seals.
+func TestUnifiedAppApprovalRuntimeBundleVerification(t *testing.T) {
+	manifest := makeTestManifestV2(t, testManifestV2Options{
+		Name:       "approval-runtime-guard",
+		Version:    "1.0.0",
+		ExportPath: "main.run",
+		EntryID:    "entry_run",
+	})
+	bundleJS := makeTestBundleV2(manifest, "approval-runtime-guard", "1.0.0", "main.run", "entry_run", "return {ok:true};")
+	base, _ := newUnifiedAppBundleControlFixture(t)
+	validBundle := sealTestManifestV2Bundle(t, &base.app, "sha256:"+strings.Repeat("d", 64), manifest, bundleJS)
+
+	// Valid sealed Manifest v2 bundle must verify cleanly.
+	if _, _, err := verifyUnifiedAppRuntimeBundle(&base.app, validBundle); err != nil {
+		t.Fatalf("verifyUnifiedAppRuntimeBundle(valid) failed: %v", err)
+	}
+
+	tamperedManifest := makeTestManifestV2(t, testManifestV2Options{
+		Name:       "approval-runtime-guard",
+		Version:    "9.9.9",
+		ExportPath: "main.run",
+		EntryID:    "entry_run",
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(*store.App, *store.UnifiedAppBundle)
+	}{
+		{
+			name: "missing_approval_record",
+			mutate: func(_ *store.App, b *store.UnifiedAppBundle) {
+				b.ApprovalRecord = nil
+				b.ApprovalDigest = ""
+			},
+		},
+		{
+			name: "tampered_approval_record",
+			mutate: func(_ *store.App, b *store.UnifiedAppBundle) {
+				b.ApprovalRecord = json.RawMessage(strings.Replace(string(b.ApprovalRecord), `"ownerId":"test-owner"`, `"ownerId":"attacker"`, 1))
+			},
+		},
+		{
+			name: "tampered_manifest_digest",
+			mutate: func(_ *store.App, b *store.UnifiedAppBundle) {
+				b.Manifest = tamperedManifest
+			},
+		},
+		{
+			name: "tampered_bundle_digest",
+			mutate: func(a *store.App, b *store.UnifiedAppBundle) {
+				b.BundleJS += "\n/* unapproved suffix */"
+				a.BundleDigest = store.UnifiedAppBundleDigest([]byte(b.BundleJS))
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		// Verify each negative tamper case fails closed in memory before reaching QuickJS.
+		t.Run(tc.name, func(t *testing.T) {
+			appCopy := base.app
+			bundleCopy := *validBundle
+			tc.mutate(&appCopy, &bundleCopy)
+			// Expect verifyUnifiedAppRuntimeBundle to reject every unsealed or digest-mismatched bundle.
+			if _, _, err := verifyUnifiedAppRuntimeBundle(&appCopy, &bundleCopy); err == nil {
+				t.Fatalf("expected verifyUnifiedAppRuntimeBundle(%s) to fail closed", tc.name)
+			}
+		})
+	}
+
+	databaseURL := os.Getenv("DATABASE_URL")
+	// Skip the live PostgreSQL runtime HTTP execution leg only when DATABASE_URL is unset locally.
+	if databaseURL == "" {
+		t.Skip("DATABASE_URL not set")
+	}
+	dsn := newPhase1DisposableDatabase(t, databaseURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	t.Cleanup(cancel)
+	pool, err := db.InitEnginePostgres(ctx, dsn)
+	// Abort if PostgreSQL bootstrap fails on the isolated disposable test database.
+	if err != nil {
+		t.Fatalf("InitEnginePostgres: %v", err)
+	}
+	t.Cleanup(pool.Close)
+
+	pgStore := store.NewPostgresStore(pool)
+	teamID := uuid.New()
+	accountID := uuid.New()
+	familyID := uuid.New()
+	appID := uuid.New()
+	tokenID := uuid.New()
+	rawToken := "fat_h4_runtime_" + uuid.NewString()
+	tokenHashSum := sha256.Sum256([]byte(rawToken))
+	tokenHash := hex.EncodeToString(tokenHashSum[:])
+
+	bucket, err := pgStore.CreateBucket(ctx, "h4-bucket-"+familyID.String()[:8], false)
+	// Abort if the test runtime bucket cannot be persisted in PostgreSQL.
+	if err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_unified_app_results WHERE app_family_id = $1`, familyID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_app_tokens WHERE id = $1`, tokenID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_app_family_buckets WHERE app_family_id = $1`, familyID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_unified_app_bundles WHERE app_id = $1`, appID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_apps WHERE app_id = $1`, appID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_app_families WHERE app_family_id = $1`, familyID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_buckets WHERE id = $1`, bucket.ID)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_teams WHERE id = $1`, teamID)
+	})
+
+	// Seed minimal team, family, bucket binding, app version, sealed bundle, active pointer, and runtime token in PostgreSQL.
+	if _, err := pool.Exec(ctx, `INSERT INTO fused_teams (id, name, slug) VALUES ($1, 'H4 Team', $2)`, teamID, "h4-team-"+teamID.String()[:8]); err != nil {
+		t.Fatalf("seed team: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO fused_app_families (app_family_id, account_id, kind, canonical_name, display_name, target_language, owner_team_id)
+		VALUES ($1, $2, 'unified_app', $3, 'H4 Runtime Guard', 'typescript', $4)
+	`, familyID, accountID, "h4-runtime-"+familyID.String()[:8], teamID); err != nil {
+		t.Fatalf("seed family: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO fused_app_family_buckets (app_family_id, service_id, bucket_id) VALUES ($1, NULL, $2)`, familyID, bucket.ID); err != nil {
+		t.Fatalf("seed family bucket: %v", err)
+	}
+	dbApp := store.App{AppID: appID, AppFamilyID: familyID, AccountID: accountID, SourceHash: "sha256:" + strings.Repeat("e", 64)}
+	sealedDBBundle := sealTestManifestV2Bundle(t, &dbApp, dbApp.SourceHash, manifest, bundleJS)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO fused_apps (app_id, app_family_id, account_id, version, config_key, source_hash, bundle_digest, status, scope_schema_version, selections)
+		VALUES ($1, $2, $3, '1.0.0', $4, $5, $6, 'active', $7, '[]')
+	`, appID, familyID, accountID, "unified_app:h4:"+appID.String(), dbApp.SourceHash, dbApp.BundleDigest, models.AppScopeSchemaVersion); err != nil {
+		t.Fatalf("seed app: %v", err)
+	}
+	if err := pgStore.(store.UnifiedAppBundleStore).CreateUnifiedAppBundle(ctx, *sealedDBBundle); err != nil {
+		t.Fatalf("CreateUnifiedAppBundle: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE fused_app_families SET unified_active_app_id = $2, unified_target_initialized = true WHERE app_family_id = $1`, familyID, appID); err != nil {
+		t.Fatalf("promote active app: %v", err)
+	}
+	if _, err := pgStore.CreateAppToken(ctx, store.AppTokenIssue{
+		ID:          tokenID,
+		AppFamilyID: familyID,
+		PrincipalID: uuid.New(),
+		TokenHash:   tokenHash,
+		Name:        "h4-runtime-token",
+		Policy:      store.AppTokenPolicy{AllowAll: true},
+		BindingMode: store.AppTokenBindingDynamic,
+	}); err != nil {
+		t.Fatalf("CreateAppToken: %v", err)
+	}
+
+	server := NewEngineGRPCServer(pgStore, nil, bytes.Repeat([]byte{9}, 32), nil, nil, auth.NewTokenValidator(pgStore), nil)
+	router := chi.NewRouter()
+	MountAppExecutionRoute(router, server)
+	MountUnifiedAppRoutes(router, server)
+
+	dbTamperCases := []struct {
+		name  string
+		apply func()
+	}{
+		{
+			name: "db_null_approval_record",
+			apply: func() {
+				_, execErr := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET approval_record = NULL, approval_digest = NULL WHERE app_id = $1`, appID)
+				// Fail immediately if the raw test SQL mutation fails.
+				if execErr != nil {
+					t.Fatalf("clear approval_record: %v", execErr)
+				}
+			},
+		},
+		{
+			name: "db_tampered_manifest",
+			apply: func() {
+				_, execErr := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET manifest = $2::jsonb WHERE app_id = $1`, appID, tamperedManifest)
+				// Fail immediately if the raw test SQL mutation fails.
+				if execErr != nil {
+					t.Fatalf("tamper manifest: %v", execErr)
+				}
+			},
+		},
+		{
+			name: "db_tampered_approval_record",
+			apply: func() {
+				mutatedRecord := strings.Replace(string(sealedDBBundle.ApprovalRecord), `"ownerId":"test-owner"`, `"ownerId":"tampered"`, 1)
+				_, execErr := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET approval_record = $2::jsonb WHERE app_id = $1`, appID, mutatedRecord)
+				// Fail immediately if the raw test SQL mutation fails.
+				if execErr != nil {
+					t.Fatalf("tamper approval_record: %v", execErr)
+				}
+			},
+		},
+		{
+			name: "db_tampered_bundle_js_and_app_digest",
+			apply: func() {
+				badJS := bundleJS + "\n/* tampered */"
+				badDigest := store.UnifiedAppBundleDigest([]byte(badJS))
+				_, err1 := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET bundle_js = $2 WHERE app_id = $1`, appID, badJS)
+				_, err2 := pool.Exec(ctx, `UPDATE fused_apps SET bundle_digest = $2 WHERE app_id = $1`, appID, badDigest)
+				// Fail immediately if either SQL mutation fails.
+				if err1 != nil || err2 != nil {
+					t.Fatalf("tamper bundle_js: %v / %v", err1, err2)
+				}
+			},
+		},
+	}
+
+	for _, tc := range dbTamperCases {
+		// Verify runtime HTTP execution fails closed with 503 whenever DB state violates the approval seal.
+		t.Run(tc.name, func(t *testing.T) {
+			// Restore valid sealed DB rows before applying the specific tamper under test.
+			if _, err := pool.Exec(ctx, `
+				UPDATE fused_unified_app_bundles
+				SET bundle_js = $2, manifest = $3::jsonb, approval_record = $4::jsonb, approval_digest = $5
+				WHERE app_id = $1
+			`, appID, sealedDBBundle.BundleJS, sealedDBBundle.Manifest, sealedDBBundle.ApprovalRecord, sealedDBBundle.ApprovalDigest); err != nil {
+				t.Fatalf("restore bundle: %v", err)
+			}
+			if _, err := pool.Exec(ctx, `UPDATE fused_apps SET bundle_digest = $2 WHERE app_id = $1`, appID, dbApp.BundleDigest); err != nil {
+				t.Fatalf("restore app digest: %v", err)
+			}
+			tc.apply()
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/apps/"+familyID.String()+"/executions", strings.NewReader(`{"operation":"main.run","input":{}}`))
+			req.Header.Set("Authorization", "Bearer "+rawToken)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			// Expect runtime start admission to fail closed with HTTP 503 before launching any worker.
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s: status = %d, want 503; body = %s", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+// TestManifestV2ExportGrammarAndCollisions verifies M2 export segment grammar, 52-word reserved vocabulary,
+// prototype diagnostic precedence, and Python _sync companion collision detection.
+func TestManifestV2ExportGrammarAndCollisions(t *testing.T) {
+	base, err := os.ReadFile(filepath.Join("testdata", "app-v2", "positive_minimal.json"))
+	// Fail immediately if the baseline positive Manifest v2 fixture cannot be loaded.
+	if err != nil {
+		t.Fatalf("read positive_minimal.json: %v", err)
+	}
+	entryID := "entry_get_order"
+
+	// Valid lowercase <=64-char segment export paths must pass cleanly.
+	valid64 := "a" + strings.Repeat("b", 63)
+	validDoc := mutateManifestJSON(t, base, func(doc map[string]any) {
+		doc["exports"] = map[string]any{"orders." + valid64: entryID}
+	})
+	// Confirm boundary-length 64-character segments remain accepted.
+	if _, err := ParseUnifiedAppManifestV2(validDoc); err != nil {
+		t.Fatalf("expected 64-char segment export to pass, got %v", err)
+	}
+
+	// Prototype segments must preserve prototype_export_key even when starting with underscores.
+	for _, protoPath := range []string{"__proto__", "orders.__proto__", "orders.constructor", "orders.prototype"} {
+		t.Run("prototype_"+protoPath, func(t *testing.T) {
+			raw := mutateManifestJSON(t, base, func(doc map[string]any) {
+				doc["exports"] = map[string]any{protoPath: entryID}
+			})
+			assertManifestV2ErrorCode(t, raw, ManifestV2ErrPrototypeExportKey)
+		})
+	}
+
+	// Uppercase, leading-underscore, >64-char, malformed dots, and all cross-language reserved segments must emit invalid_export_key.
+	invalidPaths := []string{
+		"GetIssue",
+		"jira.GetIssue",
+		"_helper",
+		"jira._sync",
+		"orders." + strings.Repeat("a", 65),
+		".leading",
+		"trailing.",
+		"double..dot",
+		"tickets.close",
+		"client.transport",
+		"client.config",
+		"client.new",
+		"py.from",
+		"py.import",
+		"py.async",
+		"py.await",
+		"py.self",
+		"py.cls",
+		"py.none",
+		"js.then",
+		"js.toString",
+	}
+	for _, badPath := range invalidPaths {
+		t.Run("invalid_"+badPath, func(t *testing.T) {
+			raw := mutateManifestJSON(t, base, func(doc map[string]any) {
+				doc["exports"] = map[string]any{badPath: entryID}
+			})
+			assertManifestV2ErrorCode(t, raw, ManifestV2ErrInvalidExportKey)
+		})
+	}
+
+	// Python _sync companion collision ("orders.run" alongside "orders.run_sync") must fail with ambiguous_export_path.
+	syncCollision := mutateManifestJSON(t, base, func(doc map[string]any) {
+		doc["exports"] = map[string]any{
+			"orders.run":      entryID,
+			"orders.run_sync": entryID,
+		}
+	})
+	assertManifestV2ErrorCode(t, syncCollision, ManifestV2ErrAmbiguousExportPath)
 }

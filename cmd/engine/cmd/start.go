@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -181,6 +182,14 @@ func runEngine(cmd *cobra.Command) {
 	}
 	rateLimits := requireProviderRateLimitCoordinator(ctx, rateLimitKV, postgresStore)
 	defer func() { _ = rateLimits.Close() }()
+	var stopOperationCache func()
+	defer func() {
+		// Drain operation-cache NATS subscriptions and background SWR refreshes after runtime workers stop
+		// and before rate-limit, NATS, and PostgreSQL dependencies close.
+		if stopOperationCache != nil {
+			stopOperationCache()
+		}
+	}()
 	cloudRegistryEndpoint := cfg.Engine.EffectiveCloudRegistryEndpoint()
 	registryClient := sandbox.NewHTTPRegistryClient(cloudRegistryEndpoint, envLicense)
 	if err := configureRegistryEngineIdentity(ctx, engineStore, registryClient); err != nil {
@@ -256,6 +265,15 @@ func runEngine(cmd *cobra.Command) {
 	// Idle SDK sessions must release removed service schemas as well as rejecting subsequent calls.
 	localObjectCache.StartLifecycleEviction(ctx)
 	subscribeCacheInvalidation(natsClient, localObjectCache, lifecycleInvalidator)
+	_, cleanupOperationCache, err := initEngineOperationCache(ctx, engineStore, masterKey, natsClient)
+	// Fail closed if cross-replica operation cache invalidation wiring fails on an active NATS connection.
+	if err != nil {
+		slog.ErrorContext(ctx, "FATAL: Failed to initialize operation cache",
+			slog.String("error_code", "operation_cache_init_failed"),
+			slog.Any("error", err))
+		os.Exit(1)
+	}
+	stopOperationCache = cleanupOperationCache
 
 	// Billing returns use the configured Engine origin, never the browser Host or Referer.
 	cloudRegistryProxy := api.NewRegistryProxy(cloudRegistryEndpoint, envLicense, cfg.Engine.PublicURL)
@@ -1175,6 +1193,96 @@ func subscribeCacheInvalidation(natsClient *messaging.NATSClient, localObjectCac
 	_, _ = natsClient.Conn.Subscribe("engine.cache.invalidate.workspace_service_enabled.>", func(message *nats.Msg) {
 		handleWorkspaceServiceInvalidation(message, localObjectCache, false)
 	})
+}
+
+const operationCacheInvalidationSubject = "engine.operation_cache.invalidated"
+
+// initEngineOperationCache constructs the bounded per-process OperationCache coordinator,
+// wires cross-replica NATS invalidation pub/sub when NATS is configured, registers it as the
+// process-default coordinator, and returns an idempotent shutdown drain callback.
+func initEngineOperationCache(
+	ctx context.Context,
+	engineStore store.Store,
+	masterKey []byte,
+	natsClient *messaging.NATSClient,
+) (*sandbox.OperationCache, func(), error) {
+	var cacheStore store.OperationCacheStore
+	// Bind durable PostgreSQL cache persistence when supported by the configured Engine store.
+	if typedStore, ok := engineStore.(store.OperationCacheStore); ok {
+		cacheStore = typedStore
+	} else {
+		slog.WarnContext(ctx, "Operation cache store unavailable; running with in-memory operation cache only")
+	}
+
+	var publish func(sandbox.OperationCacheInvalidationEvent)
+	// Attach NATS invalidation fan-out when a live broker connection is configured.
+	if natsClient != nil && natsClient.Conn != nil {
+		conn := natsClient.Conn
+		publish = func(evt sandbox.OperationCacheInvalidationEvent) {
+			payload, err := json.Marshal(evt)
+			// Log and skip malformed invalidation events rather than panicking during write completion.
+			if err != nil {
+				slog.WarnContext(ctx, "Failed to encode operation cache invalidation event", slog.Any("error", err))
+				return
+			}
+			// Fail open on transient broker errors because authoritative DB generation checks still guard consistency.
+			if err := conn.Publish(operationCacheInvalidationSubject, payload); err != nil {
+				slog.WarnContext(ctx, "Failed to publish operation cache invalidation event", slog.Any("error", err))
+			}
+		}
+	}
+
+	oc := sandbox.NewOperationCache(sandbox.OperationCacheConfig{
+		Store:               cacheStore,
+		MasterKey:           masterKey,
+		PublishInvalidation: publish,
+	})
+
+	var sub *nats.Subscription
+	// Subscribe every replica to peer generation-bump notifications when NATS is configured.
+	if natsClient != nil && natsClient.Conn != nil {
+		var subErr error
+		sub, subErr = natsClient.Conn.Subscribe(operationCacheInvalidationSubject, func(message *nats.Msg) {
+			// Ignore empty payloads so stray pings never trigger parse noise.
+			if message == nil || len(message.Data) == 0 {
+				return
+			}
+			var evt sandbox.OperationCacheInvalidationEvent
+			// Drop malformed JSON frames without corrupting local generation floors.
+			if err := json.Unmarshal(message.Data, &evt); err != nil {
+				slog.WarnContext(ctx, "Ignoring malformed operation cache invalidation event", slog.Any("error", err))
+				return
+			}
+			// Require non-empty scope and operation keys before advancing generation floors or evicting LRU entries.
+			if strings.TrimSpace(evt.ConnectionScopeKey) == "" || strings.TrimSpace(evt.OperationKey) == "" {
+				return
+			}
+			oc.ApplyInvalidationEvent(evt.ConnectionScopeKey, evt.OperationKey, evt.NewGeneration)
+		})
+		// Propagate subscription registration failures on an explicitly configured NATS connection.
+		if subErr != nil {
+			return nil, nil, subErr
+		}
+	}
+
+	sandbox.SetOperationCache(oc)
+
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			// Unsubscribe from NATS first so no new invalidation callbacks fire during teardown.
+			if sub != nil {
+				_ = sub.Unsubscribe()
+			}
+			// Clear the global default coordinator only if this instance still owns it.
+			if sandbox.OperationCacheFromContext(context.Background()) == oc {
+				sandbox.ResetOperationCache()
+			}
+			// Drain in-flight background stale-while-revalidate refreshes before DB and NATS close.
+			oc.WaitPendingRefreshes()
+		})
+	}
+	return oc, cleanup, nil
 }
 
 // handleSDKScopeInvalidation validates one exact app subject before delegating

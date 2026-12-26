@@ -3,12 +3,13 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -75,30 +76,17 @@ type executionCapabilityHost struct {
 // parseRawSchemaVersion extracts a literal non-negative integer schemaVersion from raw JSON bytes
 // that have already passed canonicaljson validation (preserving exact number spelling so 2.0 is rejected).
 func parseRawSchemaVersion(raw []byte) (int, error) {
-	var envelope map[string]json.RawMessage
-	// Non-object roots cannot carry a schemaVersion header.
-	if err := json.Unmarshal(raw, &envelope); err != nil || envelope == nil {
-		return 0, newManifestV2Error(ManifestV2ErrInvalidJSON, "", "manifest root must be a JSON object")
-	}
-	rawVersion, ok := envelope["schemaVersion"]
-	// Omitted schemaVersion cannot default silently to v1 or v2.
-	if !ok {
-		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion is required")
-	}
-	versionText := strings.TrimSpace(string(rawVersion))
-	// Reject non-integer spellings such as strings, floats, booleans, signs, or null before integer conversion.
-	if versionText == "" {
-		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion must be an integer")
-	}
-	for i := 0; i < len(versionText); i++ {
-		if versionText[i] < '0' || versionText[i] > '9' {
-			return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion must be an integer")
-		}
-	}
-	version, err := strconv.Atoi(versionText)
-	// Reject digit sequences that overflow Go int rather than wrapping silently.
+	version, hasVersion, err := store.ParseManifestSchemaVersion(raw)
+	// Map non-object roots onto ManifestV2ErrInvalidJSON while mapping schemaVersion errors onto ManifestV2ErrUnsupportedSchema.
 	if err != nil {
-		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion integer out of range")
+		if errors.Is(err, store.ErrManifestRootNotObject) {
+			return 0, newManifestV2Error(ManifestV2ErrInvalidJSON, "", err.Error())
+		}
+		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", err.Error())
+	}
+	// Omitted schemaVersion cannot default silently to v1 or v2.
+	if !hasVersion {
+		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion is required")
 	}
 	return version, nil
 }
@@ -132,6 +120,64 @@ func validateUnifiedAppManifestAnyVersion(raw []byte) (int, error) {
 		return 0, err
 	}
 	return UnifiedAppManifestV2SchemaVersion, nil
+}
+
+// verifyUnifiedAppRuntimeBundle verifies immutable app identity, source hash, pinned bundle digest,
+// strict Manifest v2 validity, and the Engine-sealed ApprovalRecord before promotion or runtime use.
+func verifyUnifiedAppRuntimeBundle(app *store.App, bundle *store.UnifiedAppBundle) (*UnifiedAppManifestV2, *UnifiedAppApprovalRecord, error) {
+	// Require matching non-nil app and bundle identities so artifacts cannot cross app versions.
+	if app == nil || bundle == nil || app.AppID == uuid.Nil || bundle.AppID != app.AppID {
+		return nil, nil, errors.New("unified app bundle identity mismatch")
+	}
+	// Require exact source hash parity between fused_apps and fused_unified_app_bundles.
+	if strings.TrimSpace(app.SourceHash) == "" || app.SourceHash != bundle.SourceHash {
+		return nil, nil, errors.New("unified app bundle source hash mismatch")
+	}
+	computedBundleDigest := store.UnifiedAppBundleDigest([]byte(bundle.BundleJS))
+	// Constant-time compare the app row's planned bundle_digest against the compiled script digest.
+	if subtle.ConstantTimeCompare([]byte(app.BundleDigest), []byte(computedBundleDigest)) != 1 {
+		return nil, nil, errors.New("unified app bundle digest does not match app record")
+	}
+	manifest, canonicalManifest, err := parseUnifiedAppManifestV2Canonical(bundle.Manifest)
+	// Reject non-v2 or malformed manifests before evaluating approval seals.
+	if err != nil {
+		return nil, nil, err
+	}
+	manifestDigest := fmt.Sprintf("sha256:%x", sha256.Sum256(canonicalManifest))
+	record, err := VerifyUnifiedAppApprovalRecord(bundle.ApprovalRecord, bundle.ApprovalDigest, computedBundleDigest, manifestDigest)
+	// Fail closed whenever the approval record is missing, tampered, or bound to different digests.
+	if err != nil {
+		return nil, nil, err
+	}
+	return manifest, record, nil
+}
+
+// loadAndVerifyUnifiedAppBundle loads app and bundle rows from s and enforces verifyUnifiedAppRuntimeBundle.
+func loadAndVerifyUnifiedAppBundle(ctx context.Context, s store.Store, appID uuid.UUID) (*store.App, *store.UnifiedAppBundle, *UnifiedAppManifestV2, *UnifiedAppApprovalRecord, error) {
+	bundleStore, ok := s.(store.UnifiedAppBundleStore)
+	// Fail closed when the store adapter cannot provide immutable Unified App bundles.
+	if !ok {
+		return nil, nil, nil, nil, errors.New("unified app bundle store unavailable")
+	}
+	bundle, err := bundleStore.GetUnifiedAppBundle(ctx, appID)
+	// Propagate missing-bundle and store digest-verification failures directly.
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	app, err := s.GetApp(ctx, appID)
+	// Missing app rows cannot authorize promotion or execution of an attached bundle.
+	if err != nil || app == nil {
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		return nil, nil, nil, nil, store.ErrAppNotFound
+	}
+	manifest, record, err := verifyUnifiedAppRuntimeBundle(app, bundle)
+	// Reject unsealed, non-v2, or digest-mismatched bundles fail-closed.
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("%w: %v", store.ErrUnifiedAppBundleDigestMismatch, err)
+	}
+	return app, bundle, manifest, record, nil
 }
 
 // validateRecoveryPolicy validates bounded retry policy metadata on Manifest v2 entries.
@@ -285,8 +331,8 @@ func (host *executionCapabilityHost) fetchWorkspaceOperation(ctx context.Context
 	if _, hasInvocation := internalEntryInvocationFromContext(ctx); !hasInvocation {
 		return nil, errors.New("missing trusted entry invocation context")
 	}
-	// Attach verified Manifest v2 cache policy and reverse clearedBy invalidations before step/physical dispatch.
-	ctx = attachOperationCacheMeta(ctx, host.cacheMeta, binding, false, host.masterKey)
+	// Attach verified Manifest v2 cache policy, reverse clearedBy invalidations, and service/operation execution policies before step/physical dispatch.
+	ctx = attachOperationExecutionMeta(ctx, host.identity.AppID, host.cacheMeta, binding, false, host.masterKey)
 	// Check durable step checkpoint BEFORE dispatching to the provider when step recovery is active.
 	if host.stepStore != nil && host.snapshotRunID != uuid.Nil {
 		return host.executeCheckpointedWorkspaceOperation(ctx, ordinal, binding, request, selectors, pagination, providerKey, stepKey)
@@ -309,11 +355,14 @@ func computeStepRequestFingerprint(
 	args map[string]any,
 	selectors sandbox.PhysicalExecutionSelectors,
 	bucketID *uuid.UUID,
+	serviceBucketRefs ...string,
 ) (string, error) {
 	bucket := ""
-	// Encode only explicit nonzero bucket overrides so default routing fingerprints stay canonical.
+	// Encode explicit nonzero bucket overrides first, falling back to any Manifest v2 per-service BucketRef.
 	if bucketID != nil && *bucketID != uuid.Nil {
 		bucket = bucketID.String()
+	} else if len(serviceBucketRefs) > 0 && strings.TrimSpace(serviceBucketRefs[0]) != "" {
+		bucket = "ref:" + strings.TrimSpace(serviceBucketRefs[0])
 	}
 	return canonicaljson.SHA256Hex(struct {
 		ServiceID        uuid.UUID                          `json:"service_id"`
@@ -344,8 +393,8 @@ func (host *executionCapabilityHost) executeCheckpointedWorkspaceOperation(
 	pagination *engine.PaginationIntent,
 	providerKey, stepKey string,
 ) (json.RawMessage, error) {
-	// Include the execution's active runtime bucket so step replay cannot cross credential scopes.
-	fp, err := computeStepRequestFingerprint(binding, request.Input, selectors, host.bucketID)
+	// Include the execution's active runtime bucket or per-service BucketRef so step replay cannot cross credential scopes.
+	fp, err := computeStepRequestFingerprint(binding, request.Input, selectors, host.bucketID, manifestServiceBucketRefForBinding(host.cacheMeta, binding))
 	if err != nil {
 		return nil, err
 	}

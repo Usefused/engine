@@ -1620,9 +1620,9 @@ func TestFusedAsCodePhase4E2E(t *testing.T) {
 		}
 		close(rerunStart)
 		rerunWG.Wait()
-		// Simultaneous reruns serialize under row locking: at least one wins with HTTP 200,
-		// the peer either replays the same executionId (200) or is fenced with 409 recovery_conflict,
-		// and strictly 1 rerun row exists in fused_unified_app_results.
+		// Simultaneous reruns serialize under row locking: at least one wins with HTTP 200/202,
+		// the peer either deduplicates onto the exact same executionId (200 completed / 202 in-flight)
+		// or is fenced with 409 recovery_conflict, and strictly 1 rerun row exists in fused_unified_app_results.
 		var winnerID string
 		var okCount int
 		for i := 0; i < 2; i++ {
@@ -1630,14 +1630,14 @@ func TestFusedAsCodePhase4E2E(t *testing.T) {
 			if rerunErrs[i] != nil {
 				t.Fatalf("rerun caller %d transport error: %v", i, rerunErrs[i])
 			}
-			// Accept either a winning/replayed 200 matching one executionId or a 409 recovery_conflict fence.
-			if rerunStatuses[i] == http.StatusOK {
+			// Accept a completed 200, a non-blocking 202 deduplicated onto the in-flight attempt, or a 409 recovery_conflict fence.
+			if rerunStatuses[i] == http.StatusOK || rerunStatuses[i] == http.StatusAccepted {
 				okCount++
-				// Reject 200 responses lacking a durable executionId so empty IDs cannot appear identical.
+				// Reject 200/202 responses lacking a durable executionId so empty IDs cannot appear identical.
 				if rerunIDs[i] == "" {
-					t.Fatalf("rerun caller %d returned 200 without executionId: %s", i, string(rerunBodies[i]))
+					t.Fatalf("rerun caller %d returned %d without executionId: %s", i, rerunStatuses[i], string(rerunBodies[i]))
 				}
-				// Ensure every 200 caller converged on the exact same rerun execution ID.
+				// Ensure every 200/202 caller converged on the exact same rerun execution ID.
 				if winnerID == "" {
 					winnerID = rerunIDs[i]
 				} else if rerunIDs[i] != winnerID {
@@ -1647,9 +1647,9 @@ func TestFusedAsCodePhase4E2E(t *testing.T) {
 				t.Fatalf("unexpected simultaneous rerun outcome for caller %d: status=%d body=%s", i, rerunStatuses[i], string(rerunBodies[i]))
 			}
 		}
-		// Require at least one winner so two concurrent rejections cannot pass vacuously.
+		// Require at least one 200/202 winner so two concurrent rejections cannot pass vacuously.
 		if okCount == 0 {
-			t.Fatalf("expected at least one simultaneous rerun winner (200), got statuses=%v bodies=(%s, %s)", rerunStatuses, string(rerunBodies[0]), string(rerunBodies[1]))
+			t.Fatalf("expected at least one simultaneous rerun winner (200/202), got statuses=%v bodies=(%s, %s)", rerunStatuses, string(rerunBodies[0]), string(rerunBodies[1]))
 		}
 		var rerunCount int
 		// Confirm the database recorded strictly 1 rerun row for this source execution and idempotency key.

@@ -273,16 +273,17 @@ func ConnectCallbackHandler(s store.Store, verifier ServiceVerifier, masterKey [
 		completedAt := time.Now().UTC()
 		// Notification delivery is best-effort after commit so a NATS outage cannot invalidate a saved provider grant.
 		_ = authevent.Publish(ctx, authevent.NewConnectionCompleted(*session, *saved, resourceCount, completedAt))
-		// Reopen paused subscriptions and enqueue pending rows for managed connection-scoped webhooks (best-effort).
-		reconcileConnectionWebhookSubscriptionsOnConnect(ctx, s, saved, completedAt)
+		// Reopen paused subscriptions and enqueue pending rows for managed and Unified App connection-scoped webhooks (best-effort).
+		reconcileConnectionWebhookSubscriptionsOnConnect(ctx, s, saved, completedAt, session.RedirectURI)
 		writeConnectCallbackSuccess(ctx, s, w, r, session, saved.ID)
 	}
 }
 
 // reconcileConnectionWebhookSubscriptionsOnConnect resumes reconnect_required subscriptions and
-// enqueues pending subscriptions for every managed connection-scoped webhook matching (bucket_id, service_id).
+// enqueues pending subscriptions for every managed connection-scoped webhook and active promoted
+// Unified App useWebhook declaration matching (bucket_id, service_id).
 // All failures are logged and ignored so OAuth callback completion never fails due to webhook lifecycle errors.
-func reconcileConnectionWebhookSubscriptionsOnConnect(ctx context.Context, s store.Store, conn *store.AuthConnection, now time.Time) {
+func reconcileConnectionWebhookSubscriptionsOnConnect(ctx context.Context, s store.Store, conn *store.AuthConnection, now time.Time, redirectURIs ...string) {
 	subStore, ok := s.(store.WebhookSubscriptionStore)
 	// Skip cleanly when the store implementation does not support managed webhook subscriptions.
 	if !ok || conn == nil || conn.ID == uuid.Nil {
@@ -294,43 +295,46 @@ func reconcileConnectionWebhookSubscriptionsOnConnect(ctx context.Context, s sto
 		slog.WarnContext(ctx, "failed to reopen connection webhook subscriptions after OAuth connect",
 			slog.String("connection_id", conn.ID.String()))
 	}
+	var enqueued int
 	webhooks, err := subStore.ListManagedConnectionWebhooks(ctx, conn.BucketID, conn.ServiceID)
-	// Log a sanitized warning if managed webhook discovery fails; periodic reconciliation can still backfill.
+	// Log a sanitized warning if managed webhook discovery fails while still enrolling promoted Unified App hooks.
 	if err != nil {
 		slog.WarnContext(ctx, "failed to list managed connection webhooks after OAuth connect",
 			slog.String("bucket_id", conn.BucketID.String()),
 			slog.String("service_id", conn.ServiceID.String()))
-		if reopened > 0 {
-			notifyWebhookLifecycleWake()
+	} else {
+		for _, webhook := range webhooks {
+			connID := conn.ID
+			_, upsertErr := subStore.UpsertPendingWebhookSubscription(ctx, store.WebhookSubscription{
+				WebhookID:        webhook.ID,
+				ServiceID:        webhook.ServiceID,
+				ServiceVersionID: webhook.ServiceVersionID,
+				BucketID:         conn.BucketID,
+				AuthConnectionID: &connID,
+				UserRef:          conn.EndUserRef,
+				Scope:            webhooklifecycle.ScopeConnection,
+				Status:           store.WebhookSubscriptionStatusPending,
+				ChannelID:        uuid.NewString(),
+				NextActionAt:     now,
+			})
+			// Keep each webhook enrollment independent so one failure does not block sibling webhooks.
+			if upsertErr != nil {
+				slog.WarnContext(ctx, "failed to enqueue managed webhook subscription after OAuth connect",
+					slog.String("webhook_id", webhook.ID.String()),
+					slog.String("connection_id", conn.ID.String()))
+				continue
+			}
+			enqueued++
 		}
-		return
 	}
-	var enqueued int
-	for _, webhook := range webhooks {
-		connID := conn.ID
-		_, upsertErr := subStore.UpsertPendingWebhookSubscription(ctx, store.WebhookSubscription{
-			WebhookID:        webhook.ID,
-			ServiceID:        webhook.ServiceID,
-			ServiceVersionID: webhook.ServiceVersionID,
-			BucketID:         conn.BucketID,
-			AuthConnectionID: &connID,
-			UserRef:          conn.EndUserRef,
-			Scope:            webhooklifecycle.ScopeConnection,
-			Status:           store.WebhookSubscriptionStatusPending,
-			ChannelID:        uuid.NewString(),
-			NextActionAt:     now,
-		})
-		// Keep each webhook enrollment independent so one failure does not block sibling webhooks.
-		if upsertErr != nil {
-			slog.WarnContext(ctx, "failed to enqueue managed webhook subscription after OAuth connect",
-				slog.String("webhook_id", webhook.ID.String()),
-				slog.String("connection_id", conn.ID.String()))
-			continue
-		}
-		enqueued++
+	var redirectURI string
+	// Extract the optional validated session redirect URI when supplied by ConnectCallbackHandler.
+	if len(redirectURIs) > 0 {
+		redirectURI = redirectURIs[0]
 	}
+	appEnqueued := reconcileAppConnectionWebhooksOnOAuthConnect(ctx, s, conn, callbackOriginFromRedirectURI(redirectURI), now)
 	// Wake background lifecycle workers immediately whenever subscriptions were reopened or newly enqueued.
-	if reopened > 0 || enqueued > 0 {
+	if reopened > 0 || enqueued > 0 || appEnqueued > 0 {
 		notifyWebhookLifecycleWake()
 	}
 }

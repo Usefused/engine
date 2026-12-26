@@ -265,23 +265,6 @@ func TestValidateCompiledExecutionPinsV2ChecksSDKDeliveryLanguages(t *testing.T)
 	}
 }
 
-// TestReconcileManifestPublicContractDigest preserves the canonical Pass 2 analyzed digest.
-func TestReconcileManifestPublicContractDigest(t *testing.T) {
-	raw := makeNativeManifestV2(t, "jira.getIssue", "entry_native", "op_get", uuid.New(), uuid.New(), uuid.New(), "getIssue")
-	want := "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	updated, err := reconcileManifestPublicContractDigest(raw, want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parsed, err := ParseUnifiedAppManifestV2(updated)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if parsed.Delivery.PublicContractDigest != want {
-		t.Fatalf("reconciled digest = %q, want %q", parsed.Delivery.PublicContractDigest, want)
-	}
-}
-
 // echoSelectionIndexOpenAPIStore mirrors Postgres by echoing each request's
 // dense SelectionIndex back on the returned endpoint match.
 type echoSelectionIndexOpenAPIStore struct {

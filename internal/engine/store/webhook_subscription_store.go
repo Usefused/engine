@@ -54,27 +54,27 @@ type WebhookManagedConfig struct {
 // WebhookSubscription is one Engine-managed remote webhook or expiring watch channel row
 // persisted in fused_webhook_lifecycle_subscriptions.
 type WebhookSubscription struct {
-	ID                    uuid.UUID
-	WebhookID             uuid.UUID
-	ServiceID             uuid.UUID
-	ServiceVersionID      uuid.UUID
-	BucketID              uuid.UUID
-	AuthConnectionID      *uuid.UUID
-	UserRef               string
-	Scope                 webhooklifecycle.Scope
-	Status                WebhookSubscriptionStatus
-	ChannelID             string
-	RemoteID              string
-	ResourceID            string
-	SecretCiphertext      []byte
-	State                 json.RawMessage
-	ExpiresAt             *time.Time
-	NextActionAt          time.Time
-	LeaseOwner            string
-	LeaseExpiresAt        *time.Time
-	AttemptCount          int
-	LastErrorCode         string
-	LastErrorAt           *time.Time
+	ID                     uuid.UUID
+	WebhookID              uuid.UUID
+	ServiceID              uuid.UUID
+	ServiceVersionID       uuid.UUID
+	BucketID               uuid.UUID
+	AuthConnectionID       *uuid.UUID
+	UserRef                string
+	Scope                  webhooklifecycle.Scope
+	Status                 WebhookSubscriptionStatus
+	ChannelID              string
+	RemoteID               string
+	ResourceID             string
+	SecretCiphertext       []byte
+	State                  json.RawMessage
+	ExpiresAt              *time.Time
+	NextActionAt           time.Time
+	LeaseOwner             string
+	LeaseExpiresAt         *time.Time
+	AttemptCount           int
+	LastErrorCode          string
+	LastErrorAt            *time.Time
 	HydratePending         bool
 	HydrateLeaseOwner      string
 	HydrateLeaseExpiresAt  *time.Time
@@ -147,8 +147,33 @@ type WebhookSubscriptionAppLifecycleStore interface {
 	RecordWebhookSubscriptionAmbiguousRegistration(ctx context.Context, id uuid.UUID, leaseOwner, errorCode string, now time.Time) (bool, error)
 }
 
+// UnifiedAppWebhookOwningKeyPrefix namespaces fused_workspace_webhooks rows automatically managed
+// by Unified App useWebhook declarations so they never collide with static kind: webhook configs.
+const UnifiedAppWebhookOwningKeyPrefix = "unified_app_webhook:"
+
+// PromotedUnifiedAppRef identifies an active promoted Unified App version bound to a runtime bucket.
+type PromotedUnifiedAppRef struct {
+	AccountID   uuid.UUID
+	AppFamilyID uuid.UUID
+	ActiveAppID uuid.UUID
+}
+
+// UnifiedAppWebhookProvisionStore reconciles app-owned useWebhook ingress registrations,
+// workspace/connection subscriptions, active promoted app discovery on OAuth connect, and
+// draining of removed hooks across promotions without breaking existing WebhookSubscriptionStore mocks.
+type UnifiedAppWebhookProvisionStore interface {
+	UpsertUnifiedAppManagedWebhook(ctx context.Context, webhook WorkspaceWebhook) (*WorkspaceWebhook, error)
+	UpsertAppWebhookSubscription(ctx context.Context, sub WebhookSubscription) (*WebhookSubscription, error)
+	BackfillAppConnectionWebhookSubscriptions(ctx context.Context, sub WebhookSubscription) (int64, error)
+	ListPrimaryAppWebhookSubscriptionsByFamily(ctx context.Context, familyID uuid.UUID) ([]WebhookSubscription, error)
+	DrainWebhookSubscriptionByID(ctx context.Context, subscriptionID uuid.UUID, now time.Time) (bool, error)
+	ListActivePromotedUnifiedAppsForBucketService(ctx context.Context, bucketID, serviceID uuid.UUID) ([]PromotedUnifiedAppRef, error)
+}
+
 var _ WebhookSubscriptionStore = (*postgresStore)(nil)
 var _ WebhookSubscriptionAppLifecycleStore = (*postgresStore)(nil)
+var _ UnifiedAppWebhookProvisionStore = (*postgresStore)(nil)
+var _ UnifiedAppWebhookProvisionStore = (*cachedStore)(nil)
 
 const webhookSubscriptionColumns = `
 	id, webhook_id, service_id, service_version_id, bucket_id,
@@ -230,9 +255,53 @@ func normalizeNextActionAt(nextActionAt time.Time, expiresAt *time.Time, fallbac
 	return fallback
 }
 
-// UpsertPendingWebhookSubscription idempotently creates a primary pending subscription row
-// while preserving any existing active channel, remote identifiers, and cursor state on re-apply.
-func (s *postgresStore) UpsertPendingWebhookSubscription(ctx context.Context, sub WebhookSubscription) (*WebhookSubscription, error) {
+// primaryWebhookSubscriptionConflictUpdateSQL generates the shared ON CONFLICT DO UPDATE SET clause
+// for primary webhook subscriptions, gating service_version_id, bucket_id, and app attribution
+// updates on unregistered pending rows when flagExpr is true while preserving active channels and cursor state.
+func primaryWebhookSubscriptionConflictUpdateSQL(flagExpr string) string {
+	unregistered := fmt.Sprintf("(%s AND fused_webhook_lifecycle_subscriptions.status = 'pending' AND fused_webhook_lifecycle_subscriptions.remote_id = '')", flagExpr)
+	return fmt.Sprintf(`
+			service_version_id = CASE
+				WHEN fused_webhook_lifecycle_subscriptions.registering_app_id IS NULL OR %[1]s
+				THEN EXCLUDED.service_version_id
+				ELSE fused_webhook_lifecycle_subscriptions.service_version_id
+			END,
+			bucket_id = CASE
+				WHEN fused_webhook_lifecycle_subscriptions.registering_app_id IS NULL OR %[1]s
+				THEN EXCLUDED.bucket_id
+				ELSE fused_webhook_lifecycle_subscriptions.bucket_id
+			END,
+			user_ref = CASE
+				WHEN EXCLUDED.user_ref <> '' THEN EXCLUDED.user_ref
+				ELSE fused_webhook_lifecycle_subscriptions.user_ref
+			END,
+			registering_app_family_id = CASE
+				WHEN %[1]s
+				THEN COALESCE(EXCLUDED.registering_app_family_id, fused_webhook_lifecycle_subscriptions.registering_app_family_id)
+				ELSE COALESCE(fused_webhook_lifecycle_subscriptions.registering_app_family_id, EXCLUDED.registering_app_family_id)
+			END,
+			registering_app_id = CASE
+				WHEN %[1]s
+				THEN COALESCE(EXCLUDED.registering_app_id, fused_webhook_lifecycle_subscriptions.registering_app_id)
+				ELSE COALESCE(fused_webhook_lifecycle_subscriptions.registering_app_id, EXCLUDED.registering_app_id)
+			END,
+			register_hook_entry_id = CASE
+				WHEN %[1]s
+				THEN COALESCE(EXCLUDED.register_hook_entry_id, fused_webhook_lifecycle_subscriptions.register_hook_entry_id)
+				ELSE COALESCE(fused_webhook_lifecycle_subscriptions.register_hook_entry_id, EXCLUDED.register_hook_entry_id)
+			END,
+			remove_hook_entry_id = CASE
+				WHEN %[1]s
+				THEN EXCLUDED.remove_hook_entry_id
+				ELSE COALESCE(fused_webhook_lifecycle_subscriptions.remove_hook_entry_id, EXCLUDED.remove_hook_entry_id)
+			END,
+			cleanup_blocked_reason = COALESCE(EXCLUDED.cleanup_blocked_reason, fused_webhook_lifecycle_subscriptions.cleanup_blocked_reason),
+			updated_at = NOW()`, unregistered)
+}
+
+// upsertPrimaryWebhookSubscription inserts or reconciles one primary webhook subscription row,
+// allowing unregistered pending app attribution updates only when updatePendingAttribution is true.
+func (s *postgresStore) upsertPrimaryWebhookSubscription(ctx context.Context, sub WebhookSubscription, updatePendingAttribution bool, caller string) (*WebhookSubscription, error) {
 	// Generate a unique channel identifier when the caller leaves it blank.
 	if strings.TrimSpace(sub.ChannelID) == "" {
 		sub.ChannelID = uuid.NewString()
@@ -255,61 +324,82 @@ func (s *postgresStore) UpsertPendingWebhookSubscription(ctx context.Context, su
 		)
 		ON CONFLICT (webhook_id, COALESCE(auth_connection_id, '00000000-0000-0000-0000-000000000000'::uuid))
 		WHERE webhook_id IS NOT NULL AND status IN ('pending', 'active', 'rotating', 'renew_failed', 'reconnect_required')
-		DO UPDATE SET
-			service_version_id = EXCLUDED.service_version_id,
-			bucket_id = EXCLUDED.bucket_id,
-			user_ref = CASE
-				WHEN EXCLUDED.user_ref <> '' THEN EXCLUDED.user_ref
-				ELSE fused_webhook_lifecycle_subscriptions.user_ref
-			END,
-			-- Preserve original app-hook attribution once recorded so later deployments cannot reinterpret existing subscriptions.
-			registering_app_family_id = COALESCE(fused_webhook_lifecycle_subscriptions.registering_app_family_id, EXCLUDED.registering_app_family_id),
-			registering_app_id = COALESCE(fused_webhook_lifecycle_subscriptions.registering_app_id, EXCLUDED.registering_app_id),
-			register_hook_entry_id = COALESCE(fused_webhook_lifecycle_subscriptions.register_hook_entry_id, EXCLUDED.register_hook_entry_id),
-			remove_hook_entry_id = COALESCE(fused_webhook_lifecycle_subscriptions.remove_hook_entry_id, EXCLUDED.remove_hook_entry_id),
-			cleanup_blocked_reason = COALESCE(EXCLUDED.cleanup_blocked_reason, fused_webhook_lifecycle_subscriptions.cleanup_blocked_reason),
-			updated_at = NOW()
+		DO UPDATE SET` + primaryWebhookSubscriptionConflictUpdateSQL("$16::boolean") + `
 		RETURNING ` + webhookSubscriptionColumns
 	row := s.db.QueryRow(ctx, query,
 		sub.WebhookID, sub.ServiceID, sub.ServiceVersionID, sub.BucketID,
 		sub.AuthConnectionID, sub.UserRef, string(sub.Scope),
 		sub.ChannelID, normalizeSubscriptionState(sub.State), sub.NextActionAt,
 		sub.RegisteringAppFamilyID, sub.RegisteringAppID, sub.RegisterHookEntryID, sub.RemoveHookEntryID, sub.CleanupBlockedReason,
+		updatePendingAttribution,
 	)
 	saved, err := scanWebhookSubscription(row)
 	// Surface persistence failures without masking constraint errors.
 	if err != nil {
-		return nil, fmt.Errorf("UpsertPendingWebhookSubscription: %w", err)
+		return nil, fmt.Errorf("%s: %w", caller, err)
 	}
 	return &saved, nil
 }
 
-// BackfillConnectionWebhookSubscriptions creates pending subscription rows for every active
-// OAuth/OIDC connection matching (bucket_id, service_id) that lacks a primary subscription.
-func (s *postgresStore) BackfillConnectionWebhookSubscriptions(ctx context.Context, webhookID, serviceID, serviceVersionID, bucketID uuid.UUID) (int64, error) {
+// backfillConnectionWebhookSubscriptions enrolls every healthy OAuth/OIDC connection matching
+// (sub.BucketID, sub.ServiceID) into pending connection-scoped subscriptions, updating unregistered
+// pending app attribution only when updatePendingAttribution is true.
+func (s *postgresStore) backfillConnectionWebhookSubscriptions(ctx context.Context, sub WebhookSubscription, updatePendingAttribution bool, caller string) (int64, error) {
+	actionAt := sub.NextActionAt
+	// Default initial action time to now so background workers claim backfilled rows immediately.
+	if actionAt.IsZero() {
+		actionAt = time.Now().UTC()
+	}
 	query := `
 		INSERT INTO fused_webhook_lifecycle_subscriptions (
 			webhook_id, service_id, service_version_id, bucket_id,
 			auth_connection_id, user_ref, scope, status,
-			channel_id, state, next_action_at
+			channel_id, state, next_action_at,
+			registering_app_family_id, registering_app_id, register_hook_entry_id, remove_hook_entry_id, cleanup_blocked_reason
 		)
 		SELECT
 			$1, $2, $3, $4,
 			conn.id, conn.end_user_ref, 'connection', 'pending',
-			gen_random_uuid()::text, '{}'::jsonb, NOW()
+			gen_random_uuid()::text, '{}'::jsonb, $5,
+			$6, $7, $8, $9, NULL
 		FROM fused_auth_connections conn
 		WHERE conn.bucket_id = $4
 		  AND conn.service_id = $2
 		  AND conn.refresh_state <> 'reconnect_required'
 		ON CONFLICT (webhook_id, COALESCE(auth_connection_id, '00000000-0000-0000-0000-000000000000'::uuid))
 		WHERE webhook_id IS NOT NULL AND status IN ('pending', 'active', 'rotating', 'renew_failed', 'reconnect_required')
-		DO NOTHING`
-	tag, err := s.db.Exec(ctx, query, webhookID, serviceID, serviceVersionID, bucketID)
+		DO UPDATE SET` + primaryWebhookSubscriptionConflictUpdateSQL("$10::boolean") + `
+		WHERE $10::boolean
+		  AND fused_webhook_lifecycle_subscriptions.status = 'pending'
+		  AND fused_webhook_lifecycle_subscriptions.remote_id = ''`
+	tag, err := s.db.Exec(ctx, query,
+		sub.WebhookID, sub.ServiceID, sub.ServiceVersionID, sub.BucketID,
+		actionAt,
+		sub.RegisteringAppFamilyID, sub.RegisteringAppID, sub.RegisterHookEntryID, sub.RemoveHookEntryID,
+		updatePendingAttribution,
+	)
 	// Report backfill query errors to the caller for logging or retry.
 	if err != nil {
-		return 0, fmt.Errorf("BackfillConnectionWebhookSubscriptions: %w", err)
+		return 0, fmt.Errorf("%s: %w", caller, err)
 	}
 	return tag.RowsAffected(), nil
+}
+
+// UpsertPendingWebhookSubscription idempotently creates a primary pending subscription row
+// while preserving any existing active channel, remote identifiers, and cursor state on re-apply.
+func (s *postgresStore) UpsertPendingWebhookSubscription(ctx context.Context, sub WebhookSubscription) (*WebhookSubscription, error) {
+	return s.upsertPrimaryWebhookSubscription(ctx, sub, false, "UpsertPendingWebhookSubscription")
+}
+
+// BackfillConnectionWebhookSubscriptions creates pending subscription rows for every active
+// OAuth/OIDC connection matching (bucket_id, service_id) that lacks a primary subscription.
+func (s *postgresStore) BackfillConnectionWebhookSubscriptions(ctx context.Context, webhookID, serviceID, serviceVersionID, bucketID uuid.UUID) (int64, error) {
+	return s.backfillConnectionWebhookSubscriptions(ctx, WebhookSubscription{
+		WebhookID:        webhookID,
+		ServiceID:        serviceID,
+		ServiceVersionID: serviceVersionID,
+		BucketID:         bucketID,
+	}, false, "BackfillConnectionWebhookSubscriptions")
 }
 
 // ListManagedConnectionWebhooks returns all connection-scoped managed webhook registrations
@@ -322,6 +412,7 @@ func (s *postgresStore) ListManagedConnectionWebhooks(ctx context.Context, bucke
 		  AND lifecycle_policy IS NOT NULL
 		  AND managed_config IS NOT NULL
 		  AND lifecycle_policy->>'scope' = 'connection'
+		  AND owning_config_key NOT LIKE 'unified_app_webhook:%'
 		ORDER BY label, id`,
 		bucketID, serviceID,
 	)
@@ -1077,4 +1168,191 @@ func collectWebhookHydrationClaims(rows pgx.Rows) ([]WebhookHydrationClaim, erro
 		claims = append(claims, WebhookHydrationClaim{Subscription: sub, Webhook: webhook})
 	}
 	return claims, rows.Err()
+}
+
+// UpsertUnifiedAppManagedWebhook idempotently provisions or updates an app-owned managed
+// fused_workspace_webhooks registration while preserving its immutable slug and non-empty callback URL.
+func (s *postgresStore) UpsertUnifiedAppManagedWebhook(ctx context.Context, webhook WorkspaceWebhook) (*WorkspaceWebhook, error) {
+	saved, err := upsertWorkspaceWebhooks(ctx, s.db, []WorkspaceWebhook{webhook})
+	// Propagate ownership conflicts and database errors directly from the shared batch upsert helper.
+	if err != nil {
+		return nil, err
+	}
+	// Guard defensively against an empty return slice even though upsertWorkspaceWebhooks checks cardinality.
+	if len(saved) == 0 {
+		return nil, ErrWorkspaceWebhookOwnerConflict
+	}
+	return &saved[0], nil
+}
+
+// UpsertAppWebhookSubscription idempotently creates or reconciles a primary app-owned useWebhook
+// subscription, updating hook pins only while the row is still unregistered (pending with empty remote_id)
+// and preserving original registering attribution once a remote channel exists so teardown runs the registering version's remove hook.
+func (s *postgresStore) UpsertAppWebhookSubscription(ctx context.Context, sub WebhookSubscription) (*WebhookSubscription, error) {
+	return s.upsertPrimaryWebhookSubscription(ctx, sub, true, "UpsertAppWebhookSubscription")
+}
+
+// BackfillAppConnectionWebhookSubscriptions creates or reconciles pending connection-scoped
+// useWebhook subscription rows populated with the four app attribution columns for every healthy
+// OAuth/OIDC connection matching (sub.BucketID, sub.ServiceID).
+func (s *postgresStore) BackfillAppConnectionWebhookSubscriptions(ctx context.Context, sub WebhookSubscription) (int64, error) {
+	return s.backfillConnectionWebhookSubscriptions(ctx, sub, true, "BackfillAppConnectionWebhookSubscriptions")
+}
+
+// ListPrimaryAppWebhookSubscriptionsByFamily returns all non-draining, non-stopped subscriptions
+// attributed to familyID so promotion can transition removed or incompatibly altered hooks to draining.
+func (s *postgresStore) ListPrimaryAppWebhookSubscriptionsByFamily(ctx context.Context, familyID uuid.UUID) ([]WebhookSubscription, error) {
+	rows, err := s.db.Query(ctx,
+		`SELECT `+webhookSubscriptionColumns+`
+		FROM fused_webhook_lifecycle_subscriptions
+		WHERE registering_app_family_id = $1
+		  AND status IN ('pending', 'active', 'rotating', 'renew_failed', 'reconnect_required')
+		ORDER BY created_at ASC, id ASC`,
+		familyID,
+	)
+	// Surface query failures so callers do not mistakenly skip draining checks.
+	if err != nil {
+		return nil, fmt.Errorf("ListPrimaryAppWebhookSubscriptionsByFamily: query: %w", err)
+	}
+	defer rows.Close()
+	var out []WebhookSubscription
+	// Decode each active or pending family subscription row.
+	for rows.Next() {
+		sub, scanErr := scanWebhookSubscription(rows)
+		// Abort immediately on column scan failures rather than returning partial subscription sets.
+		if scanErr != nil {
+			return nil, fmt.Errorf("ListPrimaryAppWebhookSubscriptionsByFamily: scan: %w", scanErr)
+		}
+		out = append(out, sub)
+	}
+	return out, rows.Err()
+}
+
+// DrainWebhookSubscriptionByID transitions one primary subscription to immediate draining while
+// preserving its original registering_app_id and remove_hook_entry_id for pinned teardown execution.
+func (s *postgresStore) DrainWebhookSubscriptionByID(ctx context.Context, subscriptionID uuid.UUID, now time.Time) (bool, error) {
+	tag, err := s.db.Exec(ctx, `
+		UPDATE fused_webhook_lifecycle_subscriptions
+		SET status = 'draining',
+			drain_until = $2,
+			next_action_at = $2,
+			lease_owner = '',
+			lease_expires_at = NULL,
+			hydrate_pending = false,
+			updated_at = $2
+		WHERE id = $1
+		  AND status NOT IN ('draining', 'stopped')`,
+		subscriptionID, now,
+	)
+	// Propagate SQL errors so callers know whether draining transition committed.
+	if err != nil {
+		return false, fmt.Errorf("DrainWebhookSubscriptionByID: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// ListActivePromotedUnifiedAppsForBucketService discovers active promoted Unified App versions
+// within the current workspace account whose effective runtime bucket for serviceID equals bucketID.
+func (s *postgresStore) ListActivePromotedUnifiedAppsForBucketService(ctx context.Context, bucketID, serviceID uuid.UUID) ([]PromotedUnifiedAppRef, error) {
+	rows, err := s.db.Query(ctx, `
+		SELECT f.account_id, f.app_family_id, a.app_id
+		FROM fused_app_families f
+		JOIN fused_apps a
+		  ON a.app_id = f.unified_active_app_id
+		 AND a.app_family_id = f.app_family_id
+		 AND a.account_id = f.account_id
+		WHERE f.kind = 'unified_app'
+		  AND f.archived_at IS NULL
+		  AND f.unified_active_app_id IS NOT NULL
+		  AND a.status IN ('active', 'deprecated')
+		  AND (NOT EXISTS (SELECT 1 FROM fused_workspaces) OR EXISTS (
+			SELECT 1 FROM fused_workspaces ws WHERE ws.account_id = f.account_id
+		  ))
+		  AND (
+			SELECT fb.bucket_id
+			FROM fused_app_family_buckets fb
+			WHERE fb.app_family_id = f.app_family_id
+			  AND (fb.service_id = $2 OR fb.service_id IS NULL)
+			ORDER BY fb.service_id NULLS LAST
+			LIMIT 1
+		  ) = $1
+		ORDER BY f.app_family_id ASC`,
+		bucketID, serviceID,
+	)
+	// Surface lookup failures so OAuth connect hooks log sanitized diagnostics.
+	if err != nil {
+		return nil, fmt.Errorf("ListActivePromotedUnifiedAppsForBucketService: query: %w", err)
+	}
+	defer rows.Close()
+	var out []PromotedUnifiedAppRef
+	// Collect every matching active promoted Unified App identity.
+	for rows.Next() {
+		var ref PromotedUnifiedAppRef
+		// Abort on row decode errors rather than returning incomplete promotion references.
+		if err := rows.Scan(&ref.AccountID, &ref.AppFamilyID, &ref.ActiveAppID); err != nil {
+			return nil, fmt.Errorf("ListActivePromotedUnifiedAppsForBucketService: scan: %w", err)
+		}
+		out = append(out, ref)
+	}
+	return out, rows.Err()
+}
+
+// UpsertUnifiedAppManagedWebhook forwards app-owned workspace webhook provisioning through cachedStore.
+func (s *cachedStore) UpsertUnifiedAppManagedWebhook(ctx context.Context, webhook WorkspaceWebhook) (*WorkspaceWebhook, error) {
+	delegate, ok := s.Store.(UnifiedAppWebhookProvisionStore)
+	// Fail explicitly when the underlying store adapter does not support app webhook provisioning.
+	if !ok {
+		return nil, errors.New("unified app webhook provision store unavailable")
+	}
+	return delegate.UpsertUnifiedAppManagedWebhook(ctx, webhook)
+}
+
+// UpsertAppWebhookSubscription forwards app-owned subscription reconciliation through cachedStore.
+func (s *cachedStore) UpsertAppWebhookSubscription(ctx context.Context, sub WebhookSubscription) (*WebhookSubscription, error) {
+	delegate, ok := s.Store.(UnifiedAppWebhookProvisionStore)
+	// Fail explicitly when the underlying store adapter does not support app webhook provisioning.
+	if !ok {
+		return nil, errors.New("unified app webhook provision store unavailable")
+	}
+	return delegate.UpsertAppWebhookSubscription(ctx, sub)
+}
+
+// BackfillAppConnectionWebhookSubscriptions forwards connection subscription backfill through cachedStore.
+func (s *cachedStore) BackfillAppConnectionWebhookSubscriptions(ctx context.Context, sub WebhookSubscription) (int64, error) {
+	delegate, ok := s.Store.(UnifiedAppWebhookProvisionStore)
+	// Fail explicitly when the underlying store adapter does not support app webhook provisioning.
+	if !ok {
+		return 0, errors.New("unified app webhook provision store unavailable")
+	}
+	return delegate.BackfillAppConnectionWebhookSubscriptions(ctx, sub)
+}
+
+// ListPrimaryAppWebhookSubscriptionsByFamily forwards family subscription discovery through cachedStore.
+func (s *cachedStore) ListPrimaryAppWebhookSubscriptionsByFamily(ctx context.Context, familyID uuid.UUID) ([]WebhookSubscription, error) {
+	delegate, ok := s.Store.(UnifiedAppWebhookProvisionStore)
+	// Fail explicitly when the underlying store adapter does not support app webhook provisioning.
+	if !ok {
+		return nil, errors.New("unified app webhook provision store unavailable")
+	}
+	return delegate.ListPrimaryAppWebhookSubscriptionsByFamily(ctx, familyID)
+}
+
+// DrainWebhookSubscriptionByID forwards single-subscription draining through cachedStore.
+func (s *cachedStore) DrainWebhookSubscriptionByID(ctx context.Context, subscriptionID uuid.UUID, now time.Time) (bool, error) {
+	delegate, ok := s.Store.(UnifiedAppWebhookProvisionStore)
+	// Fail explicitly when the underlying store adapter does not support app webhook provisioning.
+	if !ok {
+		return false, errors.New("unified app webhook provision store unavailable")
+	}
+	return delegate.DrainWebhookSubscriptionByID(ctx, subscriptionID, now)
+}
+
+// ListActivePromotedUnifiedAppsForBucketService forwards promoted app discovery through cachedStore.
+func (s *cachedStore) ListActivePromotedUnifiedAppsForBucketService(ctx context.Context, bucketID, serviceID uuid.UUID) ([]PromotedUnifiedAppRef, error) {
+	delegate, ok := s.Store.(UnifiedAppWebhookProvisionStore)
+	// Fail explicitly when the underlying store adapter does not support app webhook provisioning.
+	if !ok {
+		return nil, errors.New("unified app webhook provision store unavailable")
+	}
+	return delegate.ListActivePromotedUnifiedAppsForBucketService(ctx, bucketID, serviceID)
 }

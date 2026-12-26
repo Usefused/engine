@@ -34,9 +34,77 @@ const mcpPaginationIntentUnknown = "mcp_pagination_intent_invalid: omit paginati
 // mcpCallRequest preserves params as JSON until exact catalogue kind is known,
 // retaining exact input bytes until physical parameter decoding.
 type mcpCallRequest struct {
-	OperationID string                       `json:"operation_id"`
-	Params      json.RawMessage              `json:"params"`
-	Pagination  *mcpPhysicalPaginationIntent `json:"pagination,omitempty"`
+	OperationID    string                       `json:"operation_id"`
+	Params         json.RawMessage              `json:"params"`
+	Pagination     *mcpPhysicalPaginationIntent `json:"pagination,omitempty"`
+	IdempotencyKey *string                      `json:"idempotency_key,omitempty"`
+}
+
+type mcpIdempotencyKeyCtxKey struct{}
+
+// WithMCPIdempotencyKey attaches an optional caller-supplied MCP idempotency key to ctx
+// so Unified App execution enforces Phase 4 fused_app_requests write fencing across transports.
+func WithMCPIdempotencyKey(ctx context.Context, idempotencyKey string) context.Context {
+	return context.WithValue(ctx, mcpIdempotencyKeyCtxKey{}, idempotencyKey)
+}
+
+// MCPIdempotencyKeyFromContext extracts the MCP idempotency key attached to ctx, if any.
+func MCPIdempotencyKeyFromContext(ctx context.Context) string {
+	// Guard nil contexts defensively so direct callers never panic.
+	if ctx == nil {
+		return ""
+	}
+	key, _ := ctx.Value(mcpIdempotencyKeyCtxKey{}).(string)
+	return key
+}
+
+// MCPUnifiedAppCallError carries a deterministic HTTP status, stable error code,
+// and closed recovery metadata from Unified App request fencing back to /mcp/call.
+type MCPUnifiedAppCallError struct {
+	Status            int
+	Code              string
+	Message           string
+	RecoveryAction    string
+	ExecuteRequest    string
+	ProviderExecution string
+}
+
+// Error formats the public error code and message for callers inspecting error text directly.
+func (e *MCPUnifiedAppCallError) Error() string {
+	// Return an empty string safely if a typed nil error pointer is formatted.
+	if e == nil {
+		return ""
+	}
+	// Prefix with the machine-readable code when both code and prose exist.
+	if e.Code != "" && e.Message != "" {
+		return e.Code + ": " + e.Message
+	}
+	// Fall back to whichever diagnostic string is non-empty.
+	if e.Message != "" {
+		return e.Message
+	}
+	return e.Code
+}
+
+// Unwrap maps HTTP 400/403/404/503 statuses onto the established MCP capability sentinels
+// so callers using errors.Is continue matching while mapUnifiedAppMCPCallError preserves codes.
+func (e *MCPUnifiedAppCallError) Unwrap() error {
+	// Guard nil receivers before inspecting status codes.
+	if e == nil {
+		return nil
+	}
+	switch e.Status {
+	case http.StatusBadRequest:
+		return ErrMCPCapabilityInvalidInput
+	case http.StatusForbidden:
+		return ErrMCPCapabilityForbidden
+	case http.StatusNotFound:
+		return ErrMCPCapabilityNotFound
+	case http.StatusServiceUnavailable:
+		return ErrMCPCapabilityUnavailable
+	default:
+		return nil
+	}
 }
 
 // mcpPhysicalPaginationIntent mirrors the generated SDK's provider-neutral page ceiling without entering provider params.
@@ -204,6 +272,11 @@ func handleUnifiedAppMCPCall(ctx context.Context, w http.ResponseWriter, sess *m
 			return
 		}
 	}
+	// Reject an explicitly empty idempotency_key string before touching Unified App admission.
+	if req.IdempotencyKey != nil && *req.IdempotencyKey == "" {
+		writeMCPCallResult(w, http.StatusBadRequest, mcpCorrectArgumentsResponse("invalid_request", "a valid idempotency_key is required"))
+		return
+	}
 	rawParams := req.Params
 	// Default omitted input to an empty object so downstream validators see a uniform JSON root.
 	if len(rawParams) == 0 {
@@ -212,6 +285,10 @@ func handleUnifiedAppMCPCall(ctx context.Context, w http.ResponseWriter, sess *m
 	ctx = contextWithExecutionTransport(ctx, models.EngineExecutionTransportMCP)
 	ctx = contextWithMCPConnectionSelectors(ctx)
 	ctx = WithMCPAuthContext(ctx, sess.authContext)
+	// Forward any caller-supplied MCP idempotency_key into Unified App request fencing.
+	if req.IdempotencyKey != nil {
+		ctx = WithMCPIdempotencyKey(ctx, *req.IdempotencyKey)
+	}
 	envelope, err := adapter.ExecuteUnifiedAppMCPOperation(ctx, identity, req.OperationID, rawParams, intent)
 	// Surface connected-auth elicitation before mapping remaining failures onto bounded MCP statuses.
 	if err != nil {
@@ -236,8 +313,35 @@ func handleUnifiedAppMCPCall(ctx context.Context, w http.ResponseWriter, sess *m
 	writeMCPCallResult(w, http.StatusOK, mcpCallResponse{Result: bounded})
 }
 
-// mapUnifiedAppMCPCallError maps shared adapter sentinel errors onto bounded MCP HTTP statuses.
+// mapUnifiedAppMCPCallError maps shared adapter sentinel and fence errors onto bounded MCP HTTP statuses.
 func mapUnifiedAppMCPCallError(operationID string, err error) (int, mcpCallResponse) {
+	var callErr *MCPUnifiedAppCallError
+	// Preserve structured fence statuses (400/403/409) and non-replayable write-fence recovery fields.
+	if errors.As(err, &callErr) && callErr != nil {
+		status := callErr.Status
+		// Clamp invalid HTTP statuses defensively to 502 Bad Gateway.
+		if status < 400 || status >= 600 {
+			status = http.StatusBadGateway
+		}
+		msg := callErr.Message
+		// Ensure the error prose is non-empty when only a code was populated.
+		if msg == "" {
+			msg = callErr.Code
+		}
+		resp := mcpCallResponse{
+			Error:             msg,
+			Code:              callErr.Code,
+			RecoveryAction:    callErr.RecoveryAction,
+			ExecuteRequest:    callErr.ExecuteRequest,
+			ProviderExecution: callErr.ProviderExecution,
+		}
+		// Explicitly mark automatic_replay=false whenever recovery guidance is attached.
+		if callErr.RecoveryAction != "" || callErr.ExecuteRequest != "" || callErr.ProviderExecution != "" {
+			automaticReplay := false
+			resp.AutomaticReplay = &automaticReplay
+		}
+		return status, resp
+	}
 	// Translate adapter sentinels into fixed client messages so internal runtime errors never cross the bridge.
 	switch {
 	case errors.Is(err, ErrMCPCapabilityForbidden):

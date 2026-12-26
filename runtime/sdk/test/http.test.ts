@@ -604,6 +604,18 @@ test('built dist/src/http.js and dist/src/validation.js are edge-pure with zero 
   }
 });
 
+// Package manifest invariant: HTTP thin SDK installs must not pull mandatory @grpc/* dependencies or require Node 24+.
+test('@fused/runtime package.json targets Node >=20.0.0 with zero mandatory gRPC dependencies', async () => {
+  const pkgRaw = await readFile(new URL('../../package.json', import.meta.url), 'utf8');
+  const pkg = JSON.parse(pkgRaw) as Record<string, any>;
+  assert.equal(pkg.engines?.node, '>=20.0.0');
+  assert.equal(pkg.dependencies, undefined);
+  assert.equal(pkg.peerDependenciesMeta?.['@grpc/grpc-js']?.optional, true);
+  assert.equal(pkg.peerDependenciesMeta?.['@grpc/proto-loader']?.optional, true);
+  assert.ok(pkg.exports?.['./http']);
+  assert.ok(pkg.exports?.['./validation']);
+});
+
 // Tuneable idempotencyMode ("on" | "off" | "required") and caller opt-out control header allocation and error metadata.
 test('supports tuneable idempotencyMode and caller idempotency opt-out', async () => {
   const mock = mockFetch(() => jsonResponse(200, sampleReceipt()));

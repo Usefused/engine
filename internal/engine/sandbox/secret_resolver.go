@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/requestbinding"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/authrouting"
@@ -100,8 +102,9 @@ func (r *secretResolver) ResolveExecutionCredentials(ctx context.Context, reques
 		return nil, nil, err
 	}
 	// An authorized invocation bucket takes precedence for this run only;
-	// ordinary calls retain the service override then family-default routing.
-	familyBucket, err := resolveUnifiedAppExecutionBucket(ctx, r.db, scope.AppFamilyID, request)
+	// Manifest v2 per-service BucketRef comes next, followed by service override then family-default routing.
+	execPolicy := manifestOperationExecutionPolicyForApp(ctx, request.AppID)
+	familyBucket, err := r.resolveExecutionBucketWithPolicy(ctx, scope.AppFamilyID, request, execPolicy)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to resolve execution bucket: %w", err)
 	}
@@ -126,7 +129,8 @@ func (r *secretResolver) ResolveExecutionCredentials(ctx context.Context, reques
 	// The dispatcher needs the exact resolved bucket only to derive the fallback
 	// connection scope; this internal routing value is stripped before telemetry.
 	finalCreds["fused_bucket_id"] = bucketID.String()
-	if requestbinding.HasDynamicSource(bindings) {
+	// Require connected resource resolution whenever workspace bindings or Manifest v2 DynamicHeaders consume ${resource.*}.
+	if requestbinding.HasDynamicSource(bindings) || (execPolicy != nil && manifestDynamicHeadersNeedResource(execPolicy.DynamicHeaders)) {
 		finalCreds["fused_resource_required"] = "true"
 	}
 	// All credential families and injected values use the same already-authorized invocation bucket.
@@ -157,7 +161,375 @@ func (r *secretResolver) resolveBucketCredentialsAndValues(ctx context.Context, 
 		return nil, nil, err
 	}
 
+	// Resolve Manifest v2 per-service DynamicHeaders against the same authorized bucket and connected resource.
+	if execPolicy := manifestOperationExecutionPolicyForApp(ctx, request.AppID); execPolicy != nil && len(execPolicy.DynamicHeaders) > 0 {
+		dynValues, dynErr := r.resolveManifestDynamicHeaders(ctx, bucketID, request, finalCreds, execPolicy.DynamicHeaders)
+		// Abort before dispatch when any templated dynamic header fails lookup or CRLF/header validation.
+		if dynErr != nil {
+			return nil, nil, dynErr
+		}
+		values = append(values, dynValues...)
+	}
+
 	return finalCreds, values, nil
+}
+
+// resolveExecutionBucketWithPolicy applies explicit per-request runtime bucket overrides first,
+// then Manifest v2 per-service BucketRef (with live owner bucket.use verification), then family routing.
+func (r *secretResolver) resolveExecutionBucketWithPolicy(
+	ctx context.Context,
+	familyID uuid.UUID,
+	request CredentialRequest,
+	policy *ManifestOperationExecutionPolicy,
+) (*store.AppFamilyBucket, error) {
+	// Keep explicit caller-supplied invocation bucket overrides highest precedence when authorized.
+	if selected, ok := ctx.Value(unifiedAppBucketKey{}).(unifiedAppBucket); ok && selected.appID == request.AppID && selected.bucketID != nil {
+		return resolveUnifiedAppExecutionBucket(ctx, r.db, familyID, request)
+	}
+	// Resolve and authorize Manifest v2 per-service BucketRef when configured on this service binding.
+	if policy != nil && strings.TrimSpace(policy.BucketRef) != "" {
+		return r.resolveAndAuthorizeManifestBucketRef(ctx, request.AccountID, familyID, request.AppID, request.TokenID, policy.BucketRef)
+	}
+	return resolveUnifiedAppExecutionBucket(ctx, r.db, familyID, request)
+}
+
+// authorizeManifestServiceBucket satisfies manifestServiceBucketAuthorizer for pre-replay checks.
+func (r *secretResolver) authorizeManifestServiceBucket(ctx context.Context, identity auth.RuntimeIdentity, bucketRef string) error {
+	_, err := r.resolveAndAuthorizeManifestBucketRef(ctx, identity.AccountID, identity.AppFamilyID, identity.AppID, identity.TokenID, bucketRef)
+	return err
+}
+
+// ErrManifestServiceBucketDenied reports that a Manifest v2 per-service BucketRef either
+// does not resolve to an existing bucket or lacks live owner bucket.use authorization.
+var ErrManifestServiceBucketDenied = errors.New("service bucket selection is not permitted")
+
+// ResolveAndAuthorizeManifestBucketRef resolves a Manifest v2 per-service BucketRef (UUID or name)
+// and enforces live owner bucket.use permission via db. When requireAuthStore is true, callers fail
+// closed whenever db lacks both effective-family and runtime-bucket authorization interfaces.
+func ResolveAndAuthorizeManifestBucketRef(
+	ctx context.Context,
+	db store.Store,
+	accountID, familyID, appID, tokenID uuid.UUID,
+	bucketRef string,
+	requireAuthStore bool,
+) (uuid.UUID, error) {
+	trimmed := strings.TrimSpace(bucketRef)
+	// Reject blank bucket references fail-closed.
+	if trimmed == "" {
+		return uuid.Nil, errors.New("service bucket reference is empty")
+	}
+	var targetBucketID uuid.UUID
+	// Accept canonical bucket UUIDs directly; otherwise resolve the authored bucket name via db.
+	if parsed, parseErr := uuid.Parse(trimmed); parseErr == nil && parsed != uuid.Nil {
+		targetBucketID = parsed
+	} else {
+		// Fail closed when no store is available to resolve a named bucket reference.
+		if db == nil {
+			return uuid.Nil, errors.New("service bucket authorization unavailable")
+		}
+		buckets, err := db.GetBucketsByNames(ctx, []string{trimmed})
+		// Propagate storage errors rather than silently falling back to another bucket.
+		if err != nil {
+			return uuid.Nil, fmt.Errorf("resolve service bucket %q: %w", trimmed, err)
+		}
+		// Missing or ambiguous bucket names fail closed as a bucket selection denial rather than falling back.
+		if len(buckets) != 1 || buckets[0].ID == uuid.Nil {
+			return uuid.Nil, fmt.Errorf("service bucket %q not found: %w", trimmed, ErrManifestServiceBucketDenied)
+		}
+		targetBucketID = buckets[0].ID
+	}
+
+	// Verify live owner bucket.use authority when db supports effective-family or runtime-bucket checks.
+	if db != nil {
+		// Prefer family-level effective bucket RBAC whenever supported and either required or scoped by IDs.
+		if authStore, ok := db.(store.AppRequestDefaultBucketAuthorizer); ok && (requireAuthStore || (accountID != uuid.Nil && familyID != uuid.Nil)) {
+			allowed, err := authStore.AuthorizeAppFamilyEffectiveBucket(ctx, accountID, familyID, targetBucketID)
+			// Fail closed on RBAC lookup errors so outages never bypass bucket authorization.
+			if err != nil {
+				return uuid.Nil, errors.New("service bucket authorization unavailable")
+			}
+			// Reject execution whenever the app family owner lacks live bucket.use permission.
+			if !allowed {
+				return uuid.Nil, fmt.Errorf("service bucket %q selection denied: missing owner bucket.use permission: %w", trimmed, ErrManifestServiceBucketDenied)
+			}
+			return targetBucketID, nil
+		}
+		// Fall back to runtime-bucket scope authorization for narrow store implementations lacking effective-bucket SQL.
+		if rtStore, ok := db.(store.UnifiedAppRuntimeBucketStore); ok && (requireAuthStore || (accountID != uuid.Nil && appID != uuid.Nil)) {
+			allowed, err := rtStore.AuthorizeUnifiedAppRuntimeBucket(ctx, accountID, appID, tokenID, targetBucketID)
+			// Fail closed on fallback authorization store errors.
+			if err != nil {
+				return uuid.Nil, errors.New("service bucket authorization unavailable")
+			}
+			// Reject execution when runtime bucket permission is absent.
+			if !allowed {
+				return uuid.Nil, fmt.Errorf("service bucket %q selection denied: missing owner bucket.use permission: %w", trimmed, ErrManifestServiceBucketDenied)
+			}
+			return targetBucketID, nil
+		}
+	}
+	// Fail closed for runtime secret resolvers when no bucket authorization interface is wired on db.
+	if requireAuthStore {
+		return uuid.Nil, errors.New("service bucket authorization unavailable")
+	}
+	return targetBucketID, nil
+}
+
+// resolveAndAuthorizeManifestBucketRef resolves a bucket UUID or name and enforces live owner bucket.use authority.
+func (r *secretResolver) resolveAndAuthorizeManifestBucketRef(
+	ctx context.Context,
+	accountID, familyID, appID, tokenID uuid.UUID,
+	bucketRef string,
+) (*store.AppFamilyBucket, error) {
+	targetBucketID, err := ResolveAndAuthorizeManifestBucketRef(ctx, r.db, accountID, familyID, appID, tokenID, bucketRef, true)
+	// Abort secret lookup immediately when bucket resolution or live RBAC authorization fails.
+	if err != nil {
+		return nil, err
+	}
+	return &store.AppFamilyBucket{AppFamilyID: familyID, BucketID: targetBucketID}, nil
+}
+
+// manifestDynamicHeadersNeedResource reports whether any DynamicHeaders template references ${resource.*}.
+func manifestDynamicHeadersNeedResource(headers map[string]string) bool {
+	for _, tmpl := range headers {
+		for _, v := range requestbinding.ExtractVariables(tmpl) {
+			// Stop as soon as one resource dependency is discovered so connected-auth loads resource metadata.
+			if strings.HasPrefix(strings.TrimSpace(v), "resource.") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type classifiedDynamicHeaderVar struct {
+	rawToken     string
+	lookupKey    string
+	isResource   bool
+	resourceIdx  int
+	resourceType bool
+}
+
+// resolveManifestDynamicHeaders resolves ${bucket.values.<key>}, ${bucket.secrets.<key>}, and
+// ${resource.<field>} templates in Go, failing closed on missing keys, invalid syntax, protected
+// headers, or CR/LF injection while yielding to explicit workspace operator DefaultHeaders overrides.
+func (r *secretResolver) resolveManifestDynamicHeaders(
+	ctx context.Context,
+	bucketID uuid.UUID,
+	request CredentialRequest,
+	finalCreds map[string]any,
+	dynamicHeaders map[string]string,
+) ([]store.BucketValue, error) {
+	headerNames := make([]string, 0, len(dynamicHeaders))
+	for name := range dynamicHeaders {
+		headerNames = append(headerNames, name)
+	}
+	sort.Strings(headerNames)
+
+	bucketKeySet := make(map[string]struct{})
+	secretKeySet := make(map[string]struct{})
+	var resourceBindings []store.WorkspaceConnectionBinding
+	perHeaderVars := make(map[string][]classifiedDynamicHeaderVar, len(headerNames))
+
+	for _, name := range headerNames {
+		tmpl := dynamicHeaders[name]
+		// Reject invalid RFC header names and protected/smuggling headers before reading any secret material.
+		if err := connectionprofile.ValidateResolvedHeader(name, ""); err != nil {
+			return nil, fmt.Errorf("invalid dynamic header %q: %w", name, err)
+		}
+		// Reject raw CR/LF inside the authored template string immediately.
+		if strings.ContainsAny(tmpl, "\r\n") {
+			return nil, fmt.Errorf("invalid dynamic header %q: header value is invalid", name)
+		}
+		rawVars := requestbinding.ExtractVariables(tmpl)
+		// Reject unclosed `${` tags or bare `$ENV` spellings so malformed templates never pass through as literals.
+		if strings.Count(tmpl, "${") != len(rawVars) || (len(rawVars) == 0 && strings.Contains(tmpl, "$")) {
+			return nil, fmt.Errorf("invalid dynamic header %q: malformed template expression", name)
+		}
+
+		classified := make([]classifiedDynamicHeaderVar, 0, len(rawVars))
+		for _, rawVar := range rawVars {
+			trimmedVar := strings.TrimSpace(rawVar)
+			switch {
+			case strings.HasPrefix(trimmedVar, "bucket.values."):
+				key := strings.TrimPrefix(trimmedVar, "bucket.values.")
+				// Reject empty bucket value key names fail-closed.
+				if key == "" {
+					return nil, fmt.Errorf("invalid dynamic header %q: empty bucket.values key", name)
+				}
+				bucketKeySet[key] = struct{}{}
+				classified = append(classified, classifiedDynamicHeaderVar{rawToken: rawVar, lookupKey: "bucket.values." + key})
+			case strings.HasPrefix(trimmedVar, "bucket.env."):
+				key := strings.TrimPrefix(trimmedVar, "bucket.env.")
+				// Reject empty bucket env key names fail-closed.
+				if key == "" {
+					return nil, fmt.Errorf("invalid dynamic header %q: empty bucket.env key", name)
+				}
+				bucketKeySet[key] = struct{}{}
+				classified = append(classified, classifiedDynamicHeaderVar{rawToken: rawVar, lookupKey: "bucket.env." + key})
+			case strings.HasPrefix(trimmedVar, "bucket.secrets."):
+				key := strings.TrimPrefix(trimmedVar, "bucket.secrets.")
+				// Reject empty bucket secret key names fail-closed.
+				if key == "" {
+					return nil, fmt.Errorf("invalid dynamic header %q: empty bucket.secrets key", name)
+				}
+				secretKeySet[key] = struct{}{}
+				classified = append(classified, classifiedDynamicHeaderVar{rawToken: rawVar, lookupKey: "bucket.secrets." + key})
+			case strings.HasPrefix(trimmedVar, "resource."):
+				field := strings.TrimPrefix(trimmedVar, "resource.")
+				// Reject empty resource field paths fail-closed.
+				if field == "" {
+					return nil, fmt.Errorf("invalid dynamic header %q: empty resource field", name)
+				}
+				// Support ${resource.type} directly from verified connection resource context.
+				if field == "type" {
+					classified = append(classified, classifiedDynamicHeaderVar{rawToken: rawVar, isResource: true, resourceType: true})
+					continue
+				}
+				// Normalize ${resource.id} alias and shorthand ${resource.<metaKey>} through connectionprofile.ParseExpression.
+				normField := field
+				if normField == "id" {
+					normField = "provider_resource_id"
+				} else if normField != "provider_resource_id" && normField != "base_url" && !strings.HasPrefix(normField, "metadata.") {
+					normField = "metadata." + normField
+				}
+				expr, parseErr := connectionprofile.ParseExpression("${resource." + normField + "}")
+				// Reject disallowed or malformed resource paths via the canonical connectionprofile grammar.
+				if parseErr != nil || expr.Kind != connectionprofile.SourceConnectionResource {
+					return nil, fmt.Errorf("invalid dynamic header %q resource expression %q: %w", name, trimmedVar, errors.New("unsupported resource field"))
+				}
+				sourcePath := expr.SourcePath
+				idx := len(resourceBindings)
+				resourceBindings = append(resourceBindings, store.WorkspaceConnectionBinding{
+					ServiceID:      request.ServiceID,
+					TargetLocation: "header",
+					TargetName:     name,
+					SourceKind:     "connection_resource",
+					SourcePath:     &sourcePath,
+					Mode:           "default",
+				})
+				classified = append(classified, classifiedDynamicHeaderVar{rawToken: rawVar, isResource: true, resourceIdx: idx})
+			default:
+				return nil, fmt.Errorf("invalid dynamic header %q: unsupported template expression %q", name, trimmedVar)
+			}
+		}
+		perHeaderVars[name] = classified
+	}
+
+	var secretMap map[string]string
+	// Batch-fetch required bucket values and secrets from the resolved service/family bucket.
+	if len(bucketKeySet) > 0 || len(secretKeySet) > 0 {
+		// Refuse dynamic secret/value interpolation when no bucket or backing store is bound.
+		if bucketID == uuid.Nil || r.db == nil {
+			return nil, errors.New("cannot resolve dynamic headers without a valid bucket assigned")
+		}
+		bucketKeys := make([]string, 0, len(bucketKeySet))
+		for k := range bucketKeySet {
+			bucketKeys = append(bucketKeys, k)
+		}
+		sort.Strings(bucketKeys)
+		secretKeys := make([]string, 0, len(secretKeySet))
+		for k := range secretKeySet {
+			secretKeys = append(secretKeys, k)
+		}
+		sort.Strings(secretKeys)
+		var fetchErr error
+		secretMap, fetchErr = r.fetchDynamicSecrets(ctx, bucketID, request.ServiceID, bucketKeys, secretKeys)
+		// Propagate expired-secret, decrypt, or storage errors directly.
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+	}
+
+	var resolvedResources []store.BucketValue
+	// Resolve all ${resource.*} expressions through the shared requestbinding.Resolve evaluator.
+	if len(resourceBindings) > 0 {
+		var resErr error
+		resolvedResources, resErr = resolveRequestBindings(resourceBindings, finalCreds, bucketID)
+		// Fail closed when a referenced ${resource.*} attribute is missing or empty.
+		if resErr != nil {
+			return nil, fmt.Errorf("resolve dynamic header resource binding: %w", resErr)
+		}
+	}
+
+	// Check workspace operator DefaultHeaders overrides directly on r.db so operator-pinned headers still win.
+	operatorHeaders := make(map[string]struct{})
+	if request.ServiceVersionID != uuid.Nil {
+		if wsOverride := lookupWorkspaceExecutionPolicyOverrideFromStore(ctx, r.db, request.ServiceID, request.ServiceVersionID.String()); wsOverride != nil {
+			for k := range wsOverride.DefaultHeaders {
+				operatorHeaders[strings.ToLower(k)] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]store.BucketValue, 0, len(headerNames))
+	for _, name := range headerNames {
+		tmpl := dynamicHeaders[name]
+		subst := make(map[string]string, len(perHeaderVars[name]))
+		for _, item := range perHeaderVars[name] {
+			// Substitute connected resource attributes separately from bucket value/secret lookups.
+			if item.isResource {
+				// Read ${resource.type} directly from verified connected resource context.
+				if item.resourceType {
+					resType := credentialString(finalCreds, "fused_resource_type")
+					// Fail closed when ${resource.type} was referenced without an active typed resource.
+					if resType == "" {
+						return nil, fmt.Errorf("missing required resource field \"type\" for dynamic header %q", name)
+					}
+					subst[item.rawToken] = resType
+					continue
+				}
+				subst[item.rawToken] = resolvedResources[item.resourceIdx].Value
+				continue
+			}
+			val, exists := secretMap[item.lookupKey]
+			// Fail closed whenever a referenced bucket secret or bucket value is absent from the bound bucket.
+			if !exists {
+				return nil, fmt.Errorf("missing required %s for dynamic header %q", item.lookupKey, name)
+			}
+			subst[item.rawToken] = val
+		}
+		resolved := requestbinding.Interpolate(tmpl, subst)
+		// Validate the fully interpolated header name and value to block protected headers and CR/LF injection.
+		if err := connectionprofile.ValidateResolvedHeader(name, resolved); err != nil {
+			return nil, fmt.Errorf("invalid resolved dynamic header %q: %w", name, err)
+		}
+		// Let explicit workspace operator DefaultHeaders overrides take precedence after full validation succeeds.
+		if _, overriddenByOperator := operatorHeaders[strings.ToLower(name)]; overriddenByOperator {
+			continue
+		}
+		out = append(out, store.BucketValue{
+			BucketID:   bucketID,
+			ServiceID:  request.ServiceID,
+			KeyName:    name,
+			Location:   "header",
+			Value:      resolved,
+			Mode:       "default",
+			SourceKind: "literal",
+		})
+	}
+	return out, nil
+}
+
+// ResolveLifecycleDynamicHeaders resolves Manifest v2 DynamicHeaders for lifecycle hook callers
+// (such as connectHookHost) using db and masterKey against the session's bound bucket.
+func ResolveLifecycleDynamicHeaders(
+	ctx context.Context,
+	db store.Store,
+	masterKey []byte,
+	bucketID, serviceID, serviceVersionID uuid.UUID,
+	finalCreds map[string]any,
+	dynamicHeaders map[string]string,
+) ([]store.BucketValue, error) {
+	// Fast-return nil when the service binding declared no dynamic headers.
+	if len(dynamicHeaders) == 0 {
+		return nil, nil
+	}
+	resolver := &secretResolver{db: db, masterKey: masterKey}
+	return resolver.resolveManifestDynamicHeaders(ctx, bucketID, CredentialRequest{
+		ServiceID:        serviceID,
+		ServiceVersionID: serviceVersionID,
+	}, finalCreds, dynamicHeaders)
 }
 
 // ensureConnectedApplicationCredentials verifies the exact OAuth/OIDC client

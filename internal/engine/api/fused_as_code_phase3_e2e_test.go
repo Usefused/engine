@@ -295,9 +295,16 @@ export default app("support", { version: %q, team: "incident-ops", bucket: "supp
 `, version, description)
 }
 
-// planAndApplyPhase3App submits a v2 project envelope at entryPath to /unified-app-config/plan
-// and /apply, returning the decoded apply payload along with HTTP status so negative tests can inspect failures.
+// planAndApplyPhase3App submits a v2 project envelope at entryPath bound to the default
+// "support-bucket" to /unified-app-config/plan and /apply, returning the decoded apply payload.
 func planAndApplyPhase3App(t *testing.T, client *http.Client, engineURL, apiKey, entryPath, source string) (int, map[string]any, []byte) {
+	t.Helper()
+	return planAndApplyPhase3AppWithBucket(t, client, engineURL, apiKey, "support-bucket", entryPath, source)
+}
+
+// planAndApplyPhase3AppWithBucket submits a v2 project envelope at entryPath bound to bucketName
+// to /unified-app-config/plan and /apply, returning the decoded apply payload along with HTTP status.
+func planAndApplyPhase3AppWithBucket(t *testing.T, client *http.Client, engineURL, apiKey, bucketName, entryPath, source string) (int, map[string]any, []byte) {
 	t.Helper()
 	env := buildPhase3ProjectEnvelope(entryPath, map[string]string{
 		entryPath: source,
@@ -305,7 +312,7 @@ func planAndApplyPhase3App(t *testing.T, client *http.Client, engineURL, apiKey,
 	// Omit config_key so the planner derives canonical version-qualified keys (unified_app:support:<version>).
 	planStatus, planBody := doTestJSON(t, client, http.MethodPost, engineURL+"/unified-app-config/plan", apiKey, "", map[string]any{
 		"owner_team": "incident-ops",
-		"bucket":     "support-bucket",
+		"bucket":     bucketName,
 		"project":    env,
 	})
 	// Abort immediately if the 3-pass compiler plan call fails.
@@ -313,6 +320,7 @@ func planAndApplyPhase3App(t *testing.T, client *http.Client, engineURL, apiKey,
 		t.Fatalf("POST /unified-app-config/plan status=%d body=%s", planStatus, string(planBody))
 	}
 	var planResp map[string]any
+	// Fail immediately if the planner returned malformed JSON.
 	if err := json.Unmarshal(planBody, &planResp); err != nil {
 		t.Fatalf("decode plan response: %v (%s)", err, string(planBody))
 	}
@@ -1006,26 +1014,33 @@ import (
 	"encoding/json"
 	"testing"
 )
+// TestGeneratedClientLive exercises both the typed native export and authored function export against live Engine.
 func TestGeneratedClientLive(t *testing.T) {
 	client, err := New(Config{EngineURL: %q, Token: %q})
+	// Abort if generated client initialization rejects the test configuration.
 	if err != nil {
 		t.Fatalf("New: %%v", err)
 	}
-	issue, err := client.Jira.GetIssue(context.Background(), map[string]json.RawMessage{"issueKey": json.RawMessage(` + "`\"SUP-4\"`" + `)})
+	issue, err := client.Jira.GetIssue(context.Background(), JiraNamespaceGetIssueInput{IssueKey: Some("SUP-4")})
+	// Abort if the typed native jira.getIssue export invocation fails.
 	if err != nil {
 		t.Fatalf("GetIssue: %%v", err)
 	}
 	var issueMap map[string]any
+	// Decode the unprojected provider object map to verify live mock Jira fields.
 	if err := json.Unmarshal(mustMarshal(t, issue), &issueMap); err != nil {
 		t.Fatalf("unmarshal issue: %%v", err)
 	}
+	// Verify the query parameter bound through Engine to the mock Jira upstream.
 	if issueMap["key"] != "SUP-4" || issueMap["summary"] != "Checkout latency spike" {
 		t.Fatalf("unexpected issue: %%+v", issueMap)
 	}
 	esc, err := client.Escalate(context.Background(), FusedSDKEscalateInput{IssueKey: "SUP-4", Channel: "#incidents"})
+	// Abort if the authored escalate function export fails.
 	if err != nil {
 		t.Fatalf("Escalate: %%v", err)
 	}
+	// Verify both Jira lookup and Slack postMessage effects returned through the typed output struct.
 	if esc.Key != "SUP-4" || esc.SlackTs != "1700000000.0123" {
 		t.Fatalf("unexpected escalate result: %%+v", esc)
 	}
@@ -1034,6 +1049,7 @@ func TestGeneratedClientLive(t *testing.T) {
 func mustMarshal(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)
+	// Fail immediately if JSON re-encoding of the SDK response fails.
 	if err != nil {
 		t.Fatalf("marshal: %%v", err)
 	}

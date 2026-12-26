@@ -258,11 +258,29 @@ func TestWebhookLifecycleAppHookCoordination(t *testing.T) {
 		}
 	})
 
-	t.Run("hookExecutor nil fails closed on register and remove", func(t *testing.T) {
+	t.Run("hookExecutor nil fails closed on register, recreate rotation, and remove", func(t *testing.T) {
 		mem := newWebhookLifecycleTestStore()
 		regClaim := makeClaim(store.WebhookSubscriptionStatusPending, "")
 		regCopy := regClaim.Subscription
 		mem.subs[regClaim.Subscription.ID] = &regCopy
+		rotClaim := makeClaim(store.WebhookSubscriptionStatusActive, "rem_old_rot_nil")
+		rotClaim.Webhook.LifecyclePolicy = &webhooklifecycle.Config{
+			Version: webhooklifecycle.Version,
+			Scope:   webhooklifecycle.ScopeWorkspace,
+			Verify:  &webhooklifecycle.VerifyConfig{Mode: webhooklifecycle.VerifyInherited},
+			Register: webhooklifecycle.OperationStep{
+				OperationID: "createWebhook",
+				Extract:     &webhooklifecycle.ResponseExtract{RemoteIDPath: "$.id"},
+			},
+			Renewal: &webhooklifecycle.RenewalConfig{
+				Strategy:            webhooklifecycle.RenewalRecreate,
+				RequestedTTLSeconds: 3600,
+				DefaultTTLSeconds:   3600,
+				RenewBeforeSeconds:  300,
+			},
+		}
+		rotCopy := rotClaim.Subscription
+		mem.subs[rotClaim.Subscription.ID] = &rotCopy
 		remClaim := makeClaim(store.WebhookSubscriptionStatusDraining, "rem_old_nil")
 		remCopy := remClaim.Subscription
 		mem.subs[remClaim.Subscription.ID] = &remCopy
@@ -270,8 +288,14 @@ func TestWebhookLifecycleAppHookCoordination(t *testing.T) {
 			WithWebhookLifecycleClock(func() time.Time { return now }),
 		)
 		regRes, regErr := coord.ProcessClaimedSubscription(context.Background(), regClaim)
+		// Initial register must fail closed when hookExecutor is nil instead of calling executeBoundStep.
 		if regErr == nil || regRes.FailureCode != "webhook_hook_executor_unavailable" {
 			t.Fatalf("expected register fail-closed when hookExecutor is nil, got res=%+v err=%v", regRes, regErr)
+		}
+		rotRes, rotErr := coord.ProcessClaimedSubscription(context.Background(), rotClaim)
+		// Recreate rotation must also fail closed when hookExecutor is nil rather than falling back to executeBoundStep.
+		if rotErr == nil || rotRes.FailureCode != "webhook_hook_executor_unavailable" {
+			t.Fatalf("expected recreate rotation fail-closed when hookExecutor is nil, got res=%+v err=%v", rotRes, rotErr)
 		}
 		remRes, remErr := coord.ProcessClaimedSubscription(context.Background(), remClaim)
 		// Removal must fail closed while keeping status = draining instead of marking stopped.
@@ -345,15 +369,26 @@ func TestWebhookLifecycleAppHookCoordination(t *testing.T) {
 		claim.Webhook.LifecyclePolicy = rotLifecycle
 		subCopy := claim.Subscription
 		mem.subs[claim.Subscription.ID] = &subCopy
+		hookCalled := false
 		coord := NewWebhookLifecycleCoordinator(mem, masterKey,
 			WithWebhookLifecycleClock(func() time.Time { return now }),
 			WithWebhookLifecycleOperationExecutor(func(_ context.Context, _ store.WorkspaceWebhook, _ store.WebhookSubscription, _ string, _ map[string]any) (int, json.RawMessage, error) {
-				return http.StatusCreated, json.RawMessage(`{"id":"rem_new"}`), nil
+				t.Fatal("executeBoundStep operationExecutor must not be called directly during app-owned recreate rotation")
+				return 0, nil, nil
+			}),
+			WithWebhookLifecycleHookExecutor(&stage53HookExecutor{
+				registerFn: func(_ context.Context, req WebhookLifecycleHookRegisterRequest) (WebhookLifecycleHookRegisterResult, error) {
+					hookCalled = true
+					return WebhookLifecycleHookRegisterResult{
+						RemoteID:   "rem_new",
+						StatusCode: http.StatusCreated,
+					}, nil
+				},
 			}),
 		)
 		res, err := coord.ProcessClaimedSubscription(context.Background(), claim)
-		if err != nil || res.Outcome != WebhookLifecycleOutcomeRotated {
-			t.Fatalf("rotation res=%+v err=%v", res, err)
+		if err != nil || res.Outcome != WebhookLifecycleOutcomeRotated || !hookCalled {
+			t.Fatalf("rotation res=%+v err=%v hookCalled=%v", res, err, hookCalled)
 		}
 		var replacement *store.WebhookSubscription
 		for id, s := range mem.subs {

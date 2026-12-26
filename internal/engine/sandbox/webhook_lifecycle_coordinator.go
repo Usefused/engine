@@ -19,6 +19,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/requestbinding"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
+	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
@@ -279,6 +280,7 @@ func WithWebhookLifecycleHookExecutor(exec LifecycleHookExecutor) WebhookLifecyc
 // SetLifecycleHookExecutor attaches a Manifest v2 useWebhook hook executor after construction
 // to break startup dependency cycles cleanly without global mutable state.
 func (c *WebhookLifecycleCoordinator) SetLifecycleHookExecutor(exec LifecycleHookExecutor) {
+	// Ignore nil receivers safely when optional coordinator wiring is disabled in unit tests.
 	if c == nil {
 		return
 	}
@@ -412,11 +414,8 @@ func (c *WebhookLifecycleCoordinator) handleInitialRegistration(
 	}
 
 	// Route app-owned useWebhook subscriptions exclusively through the sandboxed register hook;
-	// fail closed when no hook executor is wired so legacy contract execution never runs instead.
+	// executeAppHookRegister fails closed when no hook executor is wired.
 	if hasAppRegisterHook(sub) {
-		if c.hookExecutor == nil {
-			return c.recordStepFailure(ctx, sub, 0, errors.New("webhook hook executor is unavailable"), "webhook_hook_executor_unavailable", now)
-		}
 		return c.handleAppHookRegistration(ctx, claim, lifecycle, channelID, channelToken, now)
 	}
 
@@ -557,34 +556,48 @@ func (c *WebhookLifecycleCoordinator) handleRecreateRotation(
 	if err != nil {
 		state = map[string]any{}
 	}
-	evalCtx := &webhookLifecycleEvalContext{
-		webhook:      claim.Webhook,
-		sub:          sub,
-		lifecycle:    lifecycle,
-		channelID:    newChannelID,
-		channelToken: newChannelToken,
-		remoteID:     sub.RemoteID,
-		resourceID:   sub.ResourceID,
-		state:        state,
-		now:          now,
-	}
 
-	status, body, execErr := c.executeBoundStep(ctx, evalCtx, lifecycle.Register)
-	if failure, failed := c.checkStepOutcome(ctx, sub, status, execErr, now); failed {
-		return failure, ErrWebhookLifecycleFailed
-	}
-	extracted, extractErr := extractStepResponse(body, lifecycle.Register.Extract, evalCtx.state, now)
-	if extractErr != nil {
-		return c.recordStepFailure(ctx, sub, 0, extractErr, "rotate_extract_failed", now)
-	}
-
-	secretCiphertext, err := c.encryptRegistrationSecret(lifecycle, newChannelToken, extracted.signingSecret)
-	if err != nil {
-		return c.recordStepFailure(ctx, sub, 0, err, "secret_encrypt_failed", now)
+	var extracted extractedResponse
+	var secretCiphertext []byte
+	// Route app-owned useWebhook rotations (including 404/410 patch-renewal self-healing) through
+	// the shared sandboxed register hook helper so executeBoundStep never bypasses hook enforcement.
+	if hasAppRegisterHook(sub) {
+		var failure WebhookLifecycleResult
+		var hookErr error
+		extracted, secretCiphertext, failure, hookErr = c.executeAppHookRegister(ctx, claim, lifecycle, newChannelID, newChannelToken, now)
+		// Abort rotation and preserve classified failure/reconciliation state when the register hook fails.
+		if hookErr != nil {
+			return failure, hookErr
+		}
+	} else {
+		evalCtx := &webhookLifecycleEvalContext{
+			webhook:      claim.Webhook,
+			sub:          sub,
+			lifecycle:    lifecycle,
+			channelID:    newChannelID,
+			channelToken: newChannelToken,
+			remoteID:     sub.RemoteID,
+			resourceID:   sub.ResourceID,
+			state:        state,
+			now:          now,
+		}
+		status, body, execErr := c.executeBoundStep(ctx, evalCtx, lifecycle.Register)
+		if failure, failed := c.checkStepOutcome(ctx, sub, status, execErr, now); failed {
+			return failure, ErrWebhookLifecycleFailed
+		}
+		var extractErr error
+		extracted, extractErr = extractStepResponse(body, lifecycle.Register.Extract, evalCtx.state, now)
+		if extractErr != nil {
+			return c.recordStepFailure(ctx, sub, 0, extractErr, "rotate_extract_failed", now)
+		}
+		secretCiphertext, err = c.encryptRegistrationSecret(lifecycle, newChannelToken, extracted.signingSecret)
+		if err != nil {
+			return c.recordStepFailure(ctx, sub, 0, err, "secret_encrypt_failed", now)
+		}
 	}
 
 	expiresAt, nextActionAt := computeSubscriptionSchedule(lifecycle.Renewal, extracted.expiresAt, now)
-	stateJSON, err := marshalSubscriptionState(evalCtx.state)
+	stateJSON, err := marshalSubscriptionState(state)
 	if err != nil {
 		return c.recordStepFailure(ctx, sub, 0, err, "state_encode_failed", now)
 	}
@@ -1188,8 +1201,26 @@ func (c *WebhookLifecycleCoordinator) executeOperation(
 	return c.executePinnedOperation(ctx, webhook, sub, operationID, params)
 }
 
-// executePinnedOperation loads the exact pinned service-version operation, resolves workspace or
-// connected OAuth credentials (refreshing expired access tokens automatically), and calls Dispatcher.
+// webhookSubscriptionAppID extracts the pinned registering app UUID from sub when present.
+func webhookSubscriptionAppID(sub store.WebhookSubscription) uuid.UUID {
+	// Managed non-app webhooks carry no RegisteringAppID and return uuid.Nil.
+	if sub.RegisteringAppID == nil {
+		return uuid.Nil
+	}
+	return *sub.RegisteringAppID
+}
+
+// webhookSubscriptionFamilyID extracts the pinned registering app family UUID from sub when present.
+func webhookSubscriptionFamilyID(sub store.WebhookSubscription) uuid.UUID {
+	// Managed non-app webhooks carry no RegisteringAppFamilyID and return uuid.Nil.
+	if sub.RegisteringAppFamilyID == nil {
+		return uuid.Nil
+	}
+	return *sub.RegisteringAppFamilyID
+}
+
+// executePinnedOperation loads the exact pinned service-version operation, applies any Manifest v2
+// service/operation execution policy overlay, resolves workspace or connected OAuth credentials, and calls Dispatcher.
 func (c *WebhookLifecycleCoordinator) executePinnedOperation(
 	ctx context.Context,
 	webhook store.WorkspaceWebhook,
@@ -1197,30 +1228,47 @@ func (c *WebhookLifecycleCoordinator) executePinnedOperation(
 	operationID string,
 	params map[string]any,
 ) (int, json.RawMessage, error) {
+	// Fail closed when either the outbound HTTP dispatcher or store dependency is uninitialized.
 	if c.dispatcher == nil || c.db == nil {
 		return 0, nil, ErrWebhookLifecycleFailed
 	}
 	contractStore, ok := c.db.(webhookLifecycleContractStore)
+	// Refuse execution when the backing store cannot resolve pinned local OpenAPI contracts.
 	if !ok {
 		return 0, nil, ErrWebhookLifecycleContractUnavailable
 	}
-	metadata, err := contractStore.GetServiceContractMetadata(ctx, webhook.ServiceID, webhook.ServiceVersionID)
+	serviceVersionID := webhook.ServiceVersionID
+	// Prefer the subscription's pinned service_version_id so draining V1 subscriptions execute against V1 contracts after webhook upgrades to V2.
+	if sub.ServiceVersionID != uuid.Nil {
+		serviceVersionID = sub.ServiceVersionID
+	}
+	metadata, err := contractStore.GetServiceContractMetadata(ctx, webhook.ServiceID, serviceVersionID)
 	// Missing service metadata prevents safe URL/auth construction; fail closed as contract unavailable.
 	if err != nil || metadata == nil {
 		return 0, nil, ErrWebhookLifecycleContractUnavailable
 	}
-	endpoint, err := contractStore.GetServiceContractEndpointByName(ctx, webhook.ServiceID, webhook.ServiceVersionID, operationID)
+	endpoint, err := contractStore.GetServiceContractEndpointByName(ctx, webhook.ServiceID, serviceVersionID, operationID)
 	// Lifecycle hooks may only call exact pinned operations present in this service version.
 	if err != nil || endpoint == nil {
 		return 0, nil, ErrWebhookLifecycleContractUnavailable
 	}
 
-	srv := fusedToService(metadata)
-	obj := fusedToIntegrationObject(metadata, *endpoint)
+	execPolicy := manifestOperationExecutionPolicyForApp(ctx, webhookSubscriptionAppID(sub))
+	effectiveMeta, policyErr := applyManifestServiceMetadataPolicy(ctx, c.db, metadata, *endpoint, serviceVersionID.String(), execPolicy)
+	// Abort before allocating network calls when Manifest v2 headers, timeout, retry, or AuthPolicy fail validation.
+	if policyErr != nil {
+		return 0, nil, policyErr
+	}
+	ctx, cancelExecution, _ := contextWithExecutionPolicyTimeout(ctx, effectiveMeta.TimeoutMs, trace.SpanFromContext(ctx))
+	defer cancelExecution()
+
+	srv := fusedToService(effectiveMeta)
+	obj := fusedToIntegrationObject(effectiveMeta, *endpoint)
 	// Lifecycle and hydration control their own paging; disable dispatcher auto-pagination so cursors stay intact.
 	obj.Pagination = nil
 
-	credentials, bucketValues, err := c.resolveOperationCredentials(ctx, webhook, sub, metadata, endpoint)
+	credentials, bucketValues, err := c.resolveOperationCredentials(ctx, webhook, sub, serviceVersionID, effectiveMeta, endpoint, obj, execPolicy)
+	// Abort before dispatching outbound HTTP traffic when credential or binding resolution fails.
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1235,34 +1283,75 @@ func (c *WebhookLifecycleCoordinator) executePinnedOperation(
 }
 
 // resolveOperationCredentials resolves either per-connection OAuth credentials (with proactive
-// foreground refresh) or workspace bucket static credentials for one pinned lifecycle call.
+// foreground refresh) or workspace bucket static credentials, enforcing Manifest v2 BucketRef,
+// AuthPolicy, and DynamicHeaders for Unified App webhook lifecycle calls.
 func (c *WebhookLifecycleCoordinator) resolveOperationCredentials(
 	ctx context.Context,
 	webhook store.WorkspaceWebhook,
 	sub store.WebhookSubscription,
+	serviceVersionID uuid.UUID,
 	metadata *fusedobject.ServiceMetadata,
 	endpoint *fusedobject.Endpoint,
+	obj *models.IntegrationObject,
+	execPolicy *ManifestOperationExecutionPolicy,
 ) (map[string]any, []store.BucketValue, error) {
 	bucketID := sub.BucketID
 	// Fall back to the webhook's pinned managed_bucket_id when the subscription row leaves bucket_id unset.
 	if bucketID == uuid.Nil && webhook.ManagedBucketID != nil {
 		bucketID = *webhook.ManagedBucketID
 	}
+	// Resolve and verify live owner bucket.use permission when Manifest v2 pins a per-service BucketRef.
+	if execPolicy != nil && strings.TrimSpace(execPolicy.BucketRef) != "" {
+		resolvedBucketID, bucketErr := ResolveAndAuthorizeManifestBucketRef(
+			ctx,
+			c.db,
+			webhook.AccountID,
+			webhookSubscriptionFamilyID(sub),
+			webhookSubscriptionAppID(sub),
+			uuid.Nil,
+			execPolicy.BucketRef,
+			false,
+		)
+		// Abort before reading secrets if the per-service BucketRef is missing or unauthorized.
+		if bucketErr != nil {
+			return nil, nil, bucketErr
+		}
+		bucketID = resolvedBucketID
+	}
 	credentials := map[string]any{}
+	// Record the effective bucket ID for downstream fallback connection scoping.
 	if bucketID != uuid.Nil {
 		credentials["fused_bucket_id"] = bucketID.String()
 	}
 	authType := ""
 	authName := ""
+	// Seed initial auth selectors from ManagedConfig when present on the webhook row.
 	if webhook.ManagedConfig != nil {
 		authType = strings.TrimSpace(webhook.ManagedConfig.AuthType)
 		authName = strings.TrimSpace(webhook.ManagedConfig.AuthName)
 	}
+	// Forward non-empty ManagedConfig auth type into credentials before AuthPolicy conflict validation runs.
 	if authType != "" {
 		credentials["fused_auth_type"] = authType
 	}
+	// Forward non-empty ManagedConfig auth scheme name into credentials before AuthPolicy conflict validation runs.
 	if authName != "" {
 		credentials["fused_auth_name"] = authName
+	}
+	// Enforce Manifest v2 service AuthPolicy compatibility and populate default auth selectors.
+	if execPolicy != nil {
+		updatedCreds, filteredReqs, authErr := applyManifestAuthPolicyWithRequirements(credentials, metadata.AuthConfigs, obj.SecurityRequirements, execPolicy)
+		// Reject lifecycle execution when ManagedConfig conflicts with the service's pinned AuthPolicy.
+		if authErr != nil {
+			return nil, nil, authErr
+		}
+		credentials = updatedCreds
+		authType = credentialString(credentials, credentialKeyFusedAuthType)
+		authName = credentialString(credentials, credentialKeyFusedAuthName)
+		// Narrow per-call IntegrationObject security requirements to the policy-permitted schemes.
+		if filteredReqs != nil {
+			obj.SecurityRequirements = filteredReqs
+		}
 	}
 
 	var resource *store.ConnectionResource
@@ -1270,19 +1359,51 @@ func (c *WebhookLifecycleCoordinator) resolveOperationCredentials(
 	if sub.Scope == webhooklifecycle.ScopeConnection {
 		var err error
 		resource, err = c.resolveConnectionCredentials(ctx, sub, bucketID, metadata, endpoint, authName, credentials)
+		// Stop before request construction if the user connection is missing, expired, or unrefreshable.
 		if err != nil {
 			return nil, nil, err
 		}
+		// Ensure the loaded user connection's scheme remains within the policy-permitted AuthConfigs.
+		if execPolicy != nil && policyHasAuthSelector(execPolicy) {
+			slotPermitted := false
+			for _, cfg := range metadata.AuthConfigs {
+				if credentialString(credentials, cfg.Name) != "" {
+					slotPermitted = true
+					break
+				}
+			}
+			// Reject connections bound to a scheme disallowed by the service's Manifest v2 AuthPolicy.
+			if !slotPermitted {
+				return nil, nil, fmt.Errorf("webhook connection auth scheme is not permitted by service authPolicy")
+			}
+		}
 	} else {
 		resolver := &secretResolver{db: c.db, masterKey: c.masterKey, refreshCoordinator: c.authRefresh}
-		if err := resolver.mergeStoredSecrets(ctx, bucketID, webhook.ServiceID, credentials, metadata.AuthConfigs, endpoint.SecurityRequirements); err != nil {
+		// Load static secrets strictly from the resolved bucket using the narrowed AuthConfigs and requirements.
+		if err := resolver.mergeStoredSecrets(ctx, bucketID, webhook.ServiceID, credentials, metadata.AuthConfigs, obj.SecurityRequirements); err != nil {
 			return nil, nil, err
 		}
 	}
 
-	bucketValues, err := c.resolveWorkspaceConnectionBindings(ctx, webhook, bucketID, authType, endpoint.Name, resource)
+	bucketValues, err := c.resolveWorkspaceConnectionBindings(ctx, webhook.ServiceID, serviceVersionID, bucketID, authType, endpoint.Name, resource)
+	// Propagate connection-profile binding resolution errors so misconfigured tenant hosts never dispatch blindly.
 	if err != nil {
 		return nil, nil, err
+	}
+	// Resolve Manifest v2 DynamicHeaders (${bucket.values.*}, ${bucket.secrets.*}, ${resource.*}) in Go.
+	if execPolicy != nil && len(execPolicy.DynamicHeaders) > 0 {
+		resolver := &secretResolver{db: c.db, masterKey: c.masterKey, refreshCoordinator: c.authRefresh}
+		dynValues, dynErr := resolver.resolveManifestDynamicHeaders(ctx, bucketID, CredentialRequest{
+			AccountID:        webhook.AccountID,
+			AppID:            webhookSubscriptionAppID(sub),
+			ServiceID:        webhook.ServiceID,
+			ServiceVersionID: serviceVersionID,
+		}, credentials, execPolicy.DynamicHeaders)
+		// Fail closed when any templated dynamic header is missing or fails validation.
+		if dynErr != nil {
+			return nil, nil, dynErr
+		}
+		bucketValues = append(bucketValues, dynValues...)
 	}
 	return credentials, bucketValues, nil
 }
@@ -1374,23 +1495,26 @@ func (c *WebhookLifecycleCoordinator) loadAuthConnection(ctx context.Context, co
 // (such as dynamic tenant base_url or required headers) to pinned lifecycle operations.
 func (c *WebhookLifecycleCoordinator) resolveWorkspaceConnectionBindings(
 	ctx context.Context,
-	webhook store.WorkspaceWebhook,
-	bucketID uuid.UUID,
+	serviceID, serviceVersionID, bucketID uuid.UUID,
 	authType, operationID string,
 	resource *store.ConnectionResource,
 ) ([]store.BucketValue, error) {
 	bindingStore, ok := c.db.(webhookLifecycleBindingStore)
+	// Skip binding resolution when the store lacks binding support or no bucket is bound.
 	if !ok || bucketID == uuid.Nil {
 		return nil, nil
 	}
-	bindings, err := bindingStore.ListWorkspaceBindingsForExecution(ctx, bucketID, webhook.ServiceID, webhook.ServiceVersionID, authType, operationID)
+	bindings, err := bindingStore.ListWorkspaceBindingsForExecution(ctx, bucketID, serviceID, serviceVersionID, authType, operationID)
+	// Fail closed on database errors when reading workspace connection profile bindings.
 	if err != nil {
 		return nil, fmt.Errorf("load workspace bindings: %w", err)
 	}
+	// Avoid allocating resource templates when no bindings target this operation.
 	if len(bindings) == 0 {
 		return nil, nil
 	}
 	rbResource := requestbinding.Resource{}
+	// Populate dynamic resource attributes only when a connected tenant resource was resolved.
 	if resource != nil {
 		rbResource.ProviderResourceID = resource.ProviderResourceID
 		rbResource.BaseURL = resource.BaseURL
@@ -1825,30 +1949,39 @@ func (c *WebhookLifecycleCoordinator) commitSubscriptionRegistration(
 	return WebhookLifecycleResult{Outcome: WebhookLifecycleOutcomeRegistered}, nil
 }
 
-// handleAppHookRegistration executes a Manifest v2 webhook_register hook with Engine-enforced
-// callback URL, event scope, and mandatory Go-side secret extraction and scrubbing.
-func (c *WebhookLifecycleCoordinator) handleAppHookRegistration(
+// executeAppHookRegister dispatches a Manifest v2 webhook_register hook for initial registration,
+// scheduled recreate rotation, and 404/410 patch-renewal self-healing while enforcing Engine-owned
+// callback URLs, Go-side secret extraction/scrubbing, and fail-closed hookExecutor checks.
+func (c *WebhookLifecycleCoordinator) executeAppHookRegister(
 	ctx context.Context,
 	claim store.WebhookSubscriptionClaim,
 	lifecycle *webhooklifecycle.Config,
 	channelID, channelToken string,
 	now time.Time,
-) (WebhookLifecycleResult, error) {
+) (extractedResponse, []byte, WebhookLifecycleResult, error) {
 	sub := claim.Subscription
+	// Fail closed when no hook executor is wired so legacy contract execution never runs instead.
+	if c.hookExecutor == nil {
+		failure, err := c.recordStepFailure(ctx, sub, 0, errors.New("webhook hook executor is unavailable"), "webhook_hook_executor_unavailable", now)
+		return extractedResponse{}, nil, failure, err
+	}
 	callbackURL := strings.TrimSpace(claim.Webhook.CallbackURL)
 	// Refuse to register without an Engine-owned callback URL so JS can never supply its own endpoint.
 	if callbackURL == "" {
-		return c.recordStepFailure(ctx, sub, 0, errors.New("callback URL is required"), "callback_url_missing", now)
+		failure, err := c.recordStepFailure(ctx, sub, 0, errors.New("callback URL is required"), "callback_url_missing", now)
+		return extractedResponse{}, nil, failure, err
 	}
 	var secretPaths []string
 	// Extract and scrub signing secrets in Go whenever the contract declares a secret path.
 	if lifecycle.Register.Extract != nil && strings.TrimSpace(lifecycle.Register.Extract.SigningSecretPath) != "" {
 		secretPaths = []string{strings.TrimSpace(lifecycle.Register.Extract.SigningSecretPath)}
 	}
+	hookSub := sub
+	hookSub.ChannelID = channelID
 	// Keep SealRequested explicitly false; Engine never permits weakening Go-owned secret extraction.
 	res, err := c.hookExecutor.RegisterWebhookHook(ctx, WebhookLifecycleHookRegisterRequest{
 		Webhook:           claim.Webhook,
-		Subscription:      sub,
+		Subscription:      hookSub,
 		CallbackURL:       callbackURL,
 		Events:            managedWebhookEvents(claim.Webhook.ManagedConfig),
 		Scope:             string(sub.Scope),
@@ -1864,7 +1997,8 @@ func (c *WebhookLifecycleCoordinator) handleAppHookRegistration(
 		if code == "" {
 			code = "register_outcome_ambiguous"
 		}
-		return c.recordAmbiguousRegistration(ctx, sub, code, now)
+		failure, parkErr := c.recordAmbiguousRegistration(ctx, sub, code, now)
+		return extractedResponse{}, nil, failure, parkErr
 	}
 	// Treat post-2xx failures (such as secret extraction errors) as reconciliation_required
 	// because the remote subscription already exists and retrying would create duplicates.
@@ -1883,37 +2017,66 @@ func (c *WebhookLifecycleCoordinator) handleAppHookRegistration(
 			if code == "" {
 				code = "register_post_commit_failed"
 			}
-			return c.recordAmbiguousRegistration(ctx, sub, code, now)
+			failure, parkErr := c.recordAmbiguousRegistration(ctx, sub, code, now)
+			return extractedResponse{}, nil, failure, parkErr
 		}
-		return c.recordStepFailure(ctx, sub, res.StatusCode, err, code, now)
+		failure, failErr := c.recordStepFailure(ctx, sub, res.StatusCode, err, code, now)
+		return extractedResponse{}, nil, failure, failErr
 	}
 	// Missing remote_id after a successful register hook leaves remote state uncertain; pause for reconciliation.
 	if strings.TrimSpace(res.RemoteID) == "" {
-		return c.recordAmbiguousRegistration(ctx, sub, "register_remote_id_missing", now)
+		failure, parkErr := c.recordAmbiguousRegistration(ctx, sub, "register_remote_id_missing", now)
+		return extractedResponse{}, nil, failure, parkErr
 	}
 	// Require a single extracted signing secret whenever the contract declares secret extraction;
 	// pause for reconciliation instead of blindly re-POSTing register.
 	signingSecret := ""
 	if len(secretPaths) > 0 {
 		if len(res.ExtractedSecrets) == 0 || strings.TrimSpace(res.ExtractedSecrets[0]) == "" {
-			return c.recordAmbiguousRegistration(ctx, sub, "webhook_secret_missing", now)
+			failure, parkErr := c.recordAmbiguousRegistration(ctx, sub, "webhook_secret_missing", now)
+			return extractedResponse{}, nil, failure, parkErr
 		}
 		if len(res.ExtractedSecrets) > 1 {
-			return c.recordAmbiguousRegistration(ctx, sub, "webhook_secret_ambiguous", now)
+			failure, parkErr := c.recordAmbiguousRegistration(ctx, sub, "webhook_secret_ambiguous", now)
+			return extractedResponse{}, nil, failure, parkErr
 		}
 		signingSecret = res.ExtractedSecrets[0]
 	}
 	secretCiphertext, encErr := c.encryptRegistrationSecret(lifecycle, channelToken, signingSecret)
 	// Encryption failure after remote registration succeeded must not re-POST register automatically.
 	if encErr != nil {
-		return c.recordAmbiguousRegistration(ctx, sub, "secret_encrypt_failed", now)
+		failure, parkErr := c.recordAmbiguousRegistration(ctx, sub, "secret_encrypt_failed", now)
+		return extractedResponse{}, nil, failure, parkErr
+	}
+	return extractedResponse{
+		remoteID:      res.RemoteID,
+		resourceID:    res.ResourceID,
+		signingSecret: signingSecret,
+		expiresAt:     res.ExpiresAt,
+	}, secretCiphertext, WebhookLifecycleResult{}, nil
+}
+
+// handleAppHookRegistration executes a Manifest v2 webhook_register hook with Engine-enforced
+// callback URL, event scope, and mandatory Go-side secret extraction and scrubbing.
+func (c *WebhookLifecycleCoordinator) handleAppHookRegistration(
+	ctx context.Context,
+	claim store.WebhookSubscriptionClaim,
+	lifecycle *webhooklifecycle.Config,
+	channelID, channelToken string,
+	now time.Time,
+) (WebhookLifecycleResult, error) {
+	sub := claim.Subscription
+	extracted, secretCiphertext, failure, err := c.executeAppHookRegister(ctx, claim, lifecycle, channelID, channelToken, now)
+	// Propagate classified hook failure or reconciliation-pause outcomes without committing active status.
+	if err != nil {
+		return failure, err
 	}
 	stateJSON := sub.State
 	// Ensure persisted jsonb state is always a valid object.
 	if len(stateJSON) == 0 {
 		stateJSON = json.RawMessage("{}")
 	}
-	return c.commitSubscriptionRegistration(ctx, sub, lifecycle.Renewal, res.RemoteID, res.ResourceID, secretCiphertext, stateJSON, res.ExpiresAt, now)
+	return c.commitSubscriptionRegistration(ctx, sub, lifecycle.Renewal, extracted.remoteID, extracted.resourceID, secretCiphertext, stateJSON, extracted.expiresAt, now)
 }
 
 // handleAppHookRemoval executes a Manifest v2 webhook_remove hook pinned strictly to the
@@ -2059,9 +2222,11 @@ func (c *WebhookLifecycleCoordinator) recordAmbiguousRegistration(
 // IsAmbiguousRegisterError identifies transport timeouts, EOFs, and connection resets where a
 // remote register POST may have succeeded even though no HTTP response was received.
 func IsAmbiguousRegisterError(err error) bool {
+	// Clean nil errors represent completed responses with known HTTP status codes.
 	if err == nil {
 		return false
 	}
+	// Standard context deadline and unexpected stream termination errors leave remote creation ambiguous.
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}

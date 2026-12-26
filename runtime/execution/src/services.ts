@@ -1,14 +1,22 @@
 import {
+  JS_OBJECT_CONTROLS,
   PROTOTYPE_SEGMENTS,
-  RESERVED_EXPORT_CONTROLS,
   SINGLE_SEGMENT_PATTERN,
   assertNonEmptyString,
   isNonEmptyString,
   isPlainObject,
+  resolveServiceRefWith,
 } from "./aliases";
+import {
+  lowerServiceSourceAuth,
+  splitAndValidateHeaders,
+  type LoweredAuthPolicy,
+} from "./auth_headers";
 
 export type ServiceSourceKind =
   | "openapi"
+  | "mcp"
+  | "a2a"
   | "swagger2"
   | "graphql"
   | "googleDiscovery"
@@ -20,66 +28,107 @@ export interface ServiceSourceFrom {
   location: string;
 }
 
+export type ServiceSourceFromShorthand =
+  | { openapi: string; kind?: never; location?: never }
+  | { mcp: string; kind?: never; location?: never }
+  | { a2a: string; kind?: never; location?: never }
+  | { googleDiscovery: string; kind?: never; location?: never }
+  | { graphql: string; kind?: never; location?: never }
+  | { swagger2: string; kind?: never; location?: never }
+  | { postman: string; kind?: never; location?: never }
+  | { asyncapi: string; kind?: never; location?: never };
+
+export type ServiceSourceFromInput = ServiceSourceFrom | ServiceSourceFromShorthand;
+
+export const SUPPORTED_SERVICE_SOURCE_KINDS = new Set<string>([
+  "openapi",
+  "mcp",
+  "a2a",
+  "swagger2",
+  "graphql",
+  "googleDiscovery",
+  "postman",
+  "asyncapi",
+]);
+
 export interface BearerAuthSpec {
-  type: "bearer";
+  type?: "bearer";
   name?: string;
+  scheme?: "bearer";
   bearerFormat?: string;
 }
 
 export interface BasicAuthSpec {
-  type: "basic";
+  type?: "basic";
   name?: string;
+  scheme?: "basic";
   emptyPassword?: boolean;
 }
 
 export interface ApiKeyAuthSpec {
-  type: "apiKey";
+  type?: "apiKey";
   name?: string;
-  in: "header" | "query" | "cookie";
-  paramName: string;
+  in?: "header" | "query" | "cookie";
+  location?: "header" | "query" | "cookie";
+  paramName?: string;
+  keyName?: string;
 }
 
 export interface OAuth2FlowSpec {
   authorizationUrl?: string;
+  deviceAuthorizationUrl?: string;
   tokenUrl?: string;
   refreshUrl?: string;
   scopes?: Readonly<Record<string, string>>;
 }
 
 export interface OAuth2AuthSpec {
-  type: "oauth2";
+  type?: "oauth2";
   name?: string;
   tokenEndpointAuthMethod?: string;
   pkceRequired?: boolean;
   scopesDelimiter?: "space" | "comma";
+  oauth2MetadataUrl?: string;
   flows: Readonly<Record<string, OAuth2FlowSpec>>;
 }
 
 export interface OidcAuthSpec {
-  type: "oidc";
+  type?: "oidc";
   name?: string;
   issuerUrl?: string;
   openIdConnectUrl?: string;
 }
 
 export interface MtlsAuthSpec {
-  type: "mtls";
+  type?: "mtls";
   name?: string;
 }
 
-export type AuthDeclaration =
-  | BearerAuthSpec
-  | BasicAuthSpec
-  | ApiKeyAuthSpec
-  | OAuth2AuthSpec
-  | OidcAuthSpec
-  | MtlsAuthSpec;
+export type TaggedAuthDeclaration =
+  | (BearerAuthSpec & { type: "bearer" })
+  | (BasicAuthSpec & { type: "basic" })
+  | (ApiKeyAuthSpec & { type: "apiKey" })
+  | (OAuth2AuthSpec & { type: "oauth2" })
+  | (OidcAuthSpec & { type: "oidc" })
+  | (MtlsAuthSpec & { type: "mtls" });
+
+export interface KeyedAuthDeclaration {
+  bearer?: BearerAuthSpec | boolean;
+  basic?: BasicAuthSpec | boolean;
+  apiKey?: ApiKeyAuthSpec;
+  oauth2?: OAuth2AuthSpec;
+  oidc?: OidcAuthSpec;
+  mtls?: MtlsAuthSpec | boolean;
+  [schemeName: string]: TaggedAuthDeclaration | BearerAuthSpec | BasicAuthSpec | ApiKeyAuthSpec | OAuth2AuthSpec | OidcAuthSpec | MtlsAuthSpec | boolean | undefined;
+}
+
+export type AuthDeclaration = TaggedAuthDeclaration | KeyedAuthDeclaration;
 
 export type SecuritySchemeTuple = readonly string[] | Readonly<Record<string, readonly string[]>>;
 
 export interface ServiceSourceSpec {
-  from: ServiceSourceFrom;
-  auth?: AuthDeclaration | readonly AuthDeclaration[];
+  from: ServiceSourceFromInput;
+  auth?: AuthDeclaration | readonly TaggedAuthDeclaration[];
   security?: readonly SecuritySchemeTuple[];
   headers?: Readonly<Record<string, string>>;
 }
@@ -92,8 +141,8 @@ export interface CachePolicyOptions {
    */
   stale?: number | string;
   key?: readonly string[];
-  /** Invalidation references only; clearedBy never grants execution authority. */
-  clearedBy?: readonly string[];
+  /** Invalidation references only (operation names or useService operation handles); clearedBy never grants execution authority. */
+  clearedBy?: readonly (string | NativeOperationRef)[];
   scope?: "global" | "user" | "tenant";
 }
 
@@ -128,9 +177,21 @@ export interface ServiceOptions {
 export interface UseServiceOptions {
   version?: string;
   bucket?: string;
-  auth?: AuthDeclaration | readonly AuthDeclaration[];
+  auth?: AuthDeclaration | readonly TaggedAuthDeclaration[];
   headers?: Readonly<Record<string, string>>;
   policies?: readonly ServicePolicy[];
+}
+
+export interface NativeOperationCallOptions {
+  idempotencyKey?: string;
+  pagination?: { maxPages: number };
+  selector?: {
+    environment?: string;
+    endUserRef?: string;
+    authType?: string;
+    authName?: string;
+    resourceId?: string;
+  };
 }
 
 export interface NativeOperationRef {
@@ -139,18 +200,34 @@ export interface NativeOperationRef {
   readonly operation: string;
 }
 
+export interface NativeOperationHandle extends NativeOperationRef {
+  (input?: Record<string, unknown>, callOpts?: NativeOperationCallOptions): Promise<any>;
+  readonly serviceLocalId: string;
+  readonly policies: readonly ServicePolicy[];
+  use(...policies: ServicePolicy[]): NativeOperationHandle;
+}
+
 export interface ServiceRef {
   readonly kind: "service_ref";
   readonly ref: string;
   readonly version?: string;
   readonly bucket?: string;
   readonly policies: readonly ServicePolicy[];
-  /** Operation properties (e.g. jira.getIssue) resolve lazily to NativeOperationRef handles. */
-  readonly [operation: string]: unknown;
+  readonly operationPolicies?: Readonly<Record<string, readonly ServicePolicy[]>>;
+  /** Operation properties (e.g. jira.getIssue) resolve lazily to callable NativeOperationHandle functions. */
+  readonly [operation: string]: any;
 }
 
+export type NativeOperationDispatcher = (
+  serviceRef: string,
+  serviceLocalId: string,
+  operation: string,
+  input: Record<string, unknown> | undefined,
+  callOpts: NativeOperationCallOptions | undefined,
+) => Promise<unknown>;
+
 // Own metadata properties exposed by ServiceRef that must never masquerade as native operations.
-export const SERVICE_REF_OWN_KEYS = new Set<string>(["kind", "ref", "version", "bucket", "policies"]);
+export const SERVICE_REF_OWN_KEYS = new Set<string>(["kind", "ref", "version", "bucket", "policies", "operationPolicies"]);
 
 // Reserved JavaScript and Object.prototype keys forbidden as native operation names on ServiceRef proxies.
 export const SERVICE_REF_RESERVED_KEYS = new Set<string>([
@@ -161,37 +238,152 @@ export const SERVICE_REF_RESERVED_KEYS = new Set<string>([
   "__lookupGetter__",
   "__lookupSetter__",
   ...PROTOTYPE_SEGMENTS,
-  ...RESERVED_EXPORT_CONTROLS,
+  ...JS_OBJECT_CONTROLS,
 ]);
 
-// Runtime brand registry preventing forged plain objects from posing as issued NativeOperationRef handles.
+// Runtime brand registry preventing forged plain objects or functions from posing as issued NativeOperationRef handles.
 const ISSUED_NATIVE_OPS = new WeakSet<object>();
 
-// Check whether a value is an authentic frozen native operation reference produced by wrapServiceRef.
-export function isNativeOperationRef(value: unknown): value is NativeOperationRef {
-  // Reject non-objects and plain forged literals that were never branded when issued by a ServiceRef proxy.
-  return typeof value === "object" && value !== null && ISSUED_NATIVE_OPS.has(value);
+let nativeOperationDispatcher: NativeOperationDispatcher | null = null;
+
+// Wire the host-backed operation dispatcher from @fused/unified-app without introducing circular imports.
+export function registerNativeOperationDispatcher(dispatcher: NativeOperationDispatcher): void {
+  nativeOperationDispatcher = dispatcher;
 }
 
-// Wrap a ServiceRef metadata object in a Proxy so dot-access on operation names yields branded NativeOperationRef leaves.
-function wrapServiceRef(target: ServiceRef): ServiceRef {
+// Check whether a value is an authentic native operation reference or callable handle produced by wrapServiceRef.
+export function isNativeOperationRef(value: unknown): value is NativeOperationRef {
+  // Accept both callable operation handles (typeof "function") and plain frozen refs branded by wrapServiceRef.
+  return (typeof value === "object" || typeof value === "function") && value !== null && ISSUED_NATIVE_OPS.has(value);
+}
+
+// Check whether a value is a valid cache, retry, or timeout policy descriptor.
+function isServicePolicy(value: unknown): value is ServicePolicy {
+  return isPlainObject(value) && (value.category === "cache" || value.category === "retry" || value.category === "timeout");
+}
+
+// Attach per-operation policies during active setup, rejecting within-call duplicates or post-freeze mutations.
+function attachOperationPolicies(
+  ownerCtx: BuildContextState,
+  serviceLocalId: string,
+  serviceRef: string,
+  operation: string,
+  opPoliciesByName: Map<string, Map<string, ServicePolicy>>,
+  policies: readonly ServicePolicy[],
+  handle: NativeOperationHandle,
+): NativeOperationHandle {
+  // Reject late .use(...) calls once setup() finishes and the build context is sealed.
+  if (ownerCtx.frozen || activeContext !== ownerCtx) {
+    throw new Error("operation.use cannot be called after the build context is frozen");
+  }
+  const callLayer = new Map<string, ServicePolicy>();
+  for (const policy of policies) {
+    // Reject non-policy values early so malformed arguments never silently drop policies.
+    if (!isServicePolicy(policy)) {
+      throw new Error(`Invalid policy passed to ${serviceRef}.${operation}.use()`);
+    }
+    // Enforce at most one policy per category inside this .use(...) call while permitting outer app layers to override factory defaults.
+    recordPolicy(callLayer, policy);
+    // Claim the policy out of ctx.policyCandidates so operation-scoped policies never leak into global ctx.policies.
+    ownerCtx.consumedPolicies.add(policy);
+  }
+  let opLayer = opPoliciesByName.get(operation);
+  // Lazily initialize the per-operation policy map on first .use(...) registration.
+  if (!opLayer) {
+    opLayer = new Map<string, ServicePolicy>();
+    opPoliciesByName.set(operation, opLayer);
+    ownerCtx.operationPolicies.set(`${serviceLocalId}:${operation}`, opLayer);
+  }
+  for (const [category, policy] of callLayer) {
+    opLayer.set(category, policy);
+  }
+  return handle;
+}
+
+// Mint one frozen callable NativeOperationHandle exposing NativeOperationRef fields and .use(...policies).
+function createNativeOperationHandle(
+  ownerCtx: BuildContextState,
+  serviceLocalId: string,
+  serviceRef: string,
+  operation: string,
+  opPoliciesByName: Map<string, Map<string, ServicePolicy>>,
+): NativeOperationHandle {
+  // Invoke the host runtime binding for (serviceRef, operation), failing closed during setup or outside handlers.
+  const invoke = async (input?: Record<string, unknown>, callOpts?: NativeOperationCallOptions): Promise<unknown> => {
+    // Setup evaluation must remain side-effect-free and never dispatch live provider calls.
+    if (activeContext && !activeContext.frozen) {
+      throw new Error("Fused service operations cannot be invoked during app() or service() setup");
+    }
+    // Fail closed when no runtime host dispatcher is wired.
+    if (!nativeOperationDispatcher) {
+      throw new Error("Fused execution host bridge is unavailable");
+    }
+    return nativeOperationDispatcher(serviceRef, serviceLocalId, operation, input, callOpts);
+  };
+  const handle = invoke as unknown as NativeOperationHandle;
+  Object.defineProperties(handle, {
+    kind: { value: "native_op", enumerable: true },
+    service: { value: serviceRef, enumerable: true },
+    serviceLocalId: { value: serviceLocalId, enumerable: false },
+    operation: { value: operation, enumerable: true },
+    policies: {
+      // Expose a fresh frozen snapshot of policies attached to this operation handle.
+      get: () => Object.freeze([...(opPoliciesByName.get(operation)?.values() ?? [])]),
+      enumerable: false,
+    },
+    use: {
+      // Chain per-operation policies onto this service operation during setup().
+      value: (...policies: ServicePolicy[]) =>
+        attachOperationPolicies(ownerCtx, serviceLocalId, serviceRef, operation, opPoliciesByName, policies, handle),
+      enumerable: false,
+    },
+  });
+  Object.freeze(handle);
+  ISSUED_NATIVE_OPS.add(handle);
+  return handle;
+}
+
+// Snapshot a service's per-operation policy map into an immutable plain record keyed by operation name.
+function snapshotOperationPolicies(
+  opPoliciesByName: Map<string, Map<string, ServicePolicy>>,
+): Readonly<Record<string, readonly ServicePolicy[]>> {
+  const out: Record<string, readonly ServicePolicy[]> = {};
+  for (const [opName, map] of opPoliciesByName.entries()) {
+    out[opName] = Object.freeze([...map.values()]);
+  }
+  return Object.freeze(out);
+}
+
+// Wrap a ServiceRef metadata object in a Proxy so dot-access on operation names yields memoized callable handles.
+function wrapServiceRef(
+  target: ServiceRef,
+  ownerCtx: BuildContextState,
+  serviceLocalId: string,
+  opPoliciesByName: Map<string, Map<string, ServicePolicy>>,
+): ServiceRef {
+  const memo = new Map<string, NativeOperationHandle>();
   return new Proxy(target, {
-    // Serve own metadata directly, block reserved/Object.prototype keys, and mint branded native op handles.
+    // Serve own metadata directly, block reserved/Object.prototype keys, and mint branded callable native op handles.
     get(obj, prop, receiver) {
       // Leave symbol probes (such as Symbol.toStringTag) on the underlying target.
       if (typeof prop !== "string") {
         return Reflect.get(obj, prop, receiver);
       }
-      // Return only genuine own ServiceRef metadata properties verbatim.
-      if (Object.prototype.hasOwnProperty.call(obj, prop) && SERVICE_REF_OWN_KEYS.has(prop)) {
-        return Reflect.get(obj, prop, receiver);
+      // Return genuine own ServiceRef metadata properties and non-enumerable operationPolicies snapshots.
+      if (SERVICE_REF_OWN_KEYS.has(prop)) {
+        // Compute a fresh frozen snapshot when reading operationPolicies; delegate all other own keys directly.
+        return prop === "operationPolicies" ? snapshotOperationPolicies(opPoliciesByName) : Reflect.get(obj, prop, receiver);
       }
       // Return undefined for prototype, control, legacy __define*/__lookup*, or non-identifier keys so Object.prototype.* never leaks.
       if (SERVICE_REF_RESERVED_KEYS.has(prop) || !SINGLE_SEGMENT_PATTERN.test(prop)) {
         return undefined;
       }
-      const handle: NativeOperationRef = Object.freeze({ kind: "native_op" as const, service: obj.ref, operation: prop });
-      ISSUED_NATIVE_OPS.add(handle);
+      let handle = memo.get(prop);
+      // Memoize per operation so jira.getIssue.use(...) and exports/execute share the exact same handle identity.
+      if (!handle) {
+        handle = createNativeOperationHandle(ownerCtx, serviceLocalId, obj.ref, prop, opPoliciesByName);
+        memo.set(prop, handle);
+      }
       return handle;
     },
   });
@@ -201,6 +393,8 @@ export interface ServiceSourceHandle {
   readonly kind: "service_source";
   readonly name: string;
   readonly from: Readonly<ServiceSourceFrom>;
+  readonly authPolicy?: LoweredAuthPolicy;
+  readonly defaultHeaders?: Readonly<Record<string, string>>;
 }
 
 export interface ServiceDefinition<T> {
@@ -216,8 +410,8 @@ export interface ServiceDefinition<T> {
 }
 
 export interface WebhookHooks {
-  register?: (...args: unknown[]) => Promise<unknown> | unknown;
-  remove?: (...args: unknown[]) => Promise<unknown> | unknown;
+  register?: (context: any) => Promise<unknown> | unknown;
+  remove?: (context: any) => Promise<unknown> | unknown;
 }
 
 export type LifecyclePhase = "connect" | "webhook_register" | "webhook_remove";
@@ -253,8 +447,11 @@ export interface BuildContextState {
   readonly policies: Map<string, ServicePolicy>;
   readonly policyCandidates: ServicePolicy[];
   readonly consumedPolicies: WeakSet<ServicePolicy>;
+  readonly operationPolicies: Map<string, Map<string, ServicePolicy>>;
   readonly sources: Map<string, string>;
+  readonly sourceHandles: Map<string, ServiceSourceHandle>;
   readonly services: ServiceRef[];
+  readonly registeredFunctions: unknown[];
   readonly serviceDefs: Map<string, string>;
   readonly apps: Map<string, string>;
   readonly buckets: Set<string>;
@@ -297,8 +494,11 @@ export function beginBuildContext(
     policies: new Map(),
     policyCandidates: [],
     consumedPolicies: new WeakSet(),
+    operationPolicies: new Map(),
     sources: new Map(),
+    sourceHandles: new Map(),
     services: [],
+    registeredFunctions: [],
     serviceDefs: new Map(),
     apps: new Map(),
     buckets: new Set(),
@@ -320,6 +520,17 @@ export function freezeBuildContext(): BuildContextState {
   const completed = activeContext;
   activeContext = null;
   return completed;
+}
+
+// Check whether an un-frozen build context is currently executing setup() declarations.
+export function isBuildContextActive(): boolean {
+  return activeContext !== null && !activeContext.frozen;
+}
+
+// Return the active un-frozen build context when inside setup(), or null outside setup().
+export function peekBuildContext(): BuildContextState | null {
+  // Only expose the build context while setup() is actively collecting declarations.
+  return activeContext && !activeContext.frozen ? activeContext : null;
 }
 
 // Return the active mutable registration context, rejecting calls outside setup or after freeze.
@@ -395,6 +606,27 @@ export function validateStringList(values: unknown, label: string): readonly str
   return Object.freeze([...values] as string[]);
 }
 
+// Validate a list of cache invalidation references accepting operation strings or callable NativeOperationRef handles.
+export function normalizeClearedByList(values: unknown): readonly string[] {
+  // Omitted clearedBy lists normalize to an empty frozen array.
+  if (values === undefined) return Object.freeze([]);
+  // Reject non-arrays so malformed options cannot be coerced silently.
+  if (!Array.isArray(values)) {
+    throw new Error("cache.clearedBy must be an array of non-empty strings or operation handles");
+  }
+  const out: string[] = [];
+  for (const item of values) {
+    // Extract the operation identifier when a branded useService operation handle (e.g. jira.editIssue) is passed.
+    if (isNativeOperationRef(item)) {
+      out.push(item.operation);
+      continue;
+    }
+    assertNonEmptyString(item, "cache.clearedBy");
+    out.push(item);
+  }
+  return Object.freeze(out);
+}
+
 // Restrict cache partitioning to documented isolation scopes across runtime and AST discovery.
 export function validateCacheScope(scope: unknown): "global" | "user" | "tenant" {
   // Unknown or non-string scopes cannot safely partition cached provider responses.
@@ -428,8 +660,8 @@ export function cache(ttl: number | string, opts: CachePolicyOptions = {}): Cach
     // Omit staleMs when unset so serialized cache metadata stays canonical without undefined keys.
     ...(staleMs !== undefined ? { staleMs } : {}),
     key: validateStringList(opts.key, "cache.key"),
-    // clearedBy only tracks invalidation edges and never grants execution authority.
-    clearedBy: validateStringList(opts.clearedBy, "cache.clearedBy"),
+    // clearedBy accepts operation names or useService handles and tracks invalidation edges only.
+    clearedBy: normalizeClearedByList(opts.clearedBy),
     scope,
   });
   // Defer layer assignment until finalization so inline useService arguments cannot collide with the top-level layer.
@@ -488,6 +720,54 @@ function validateLayerPolicies(
   return Object.freeze([...layer.values()]);
 }
 
+// Normalize either { kind, location } or ergonomic { openapi: "..." } shorthand into a canonical ServiceSourceFrom.
+export function normalizeServiceSourceFrom(raw: unknown): ServiceSourceFrom {
+  // Every source origin must be a plain object specifying protocol and location.
+  if (!isPlainObject(raw)) {
+    throw new Error("defineServiceSource requires a plain from object");
+  }
+  const hasExplicit = Object.prototype.hasOwnProperty.call(raw, "kind") || Object.prototype.hasOwnProperty.call(raw, "location");
+  // Handle canonical { kind, location } form while rejecting unsupported protocol names.
+  if (hasExplicit) {
+    const kind = assertNonEmptyString(raw.kind, "defineServiceSource from.kind");
+    const location = assertNonEmptyString(raw.location, "defineServiceSource from.location");
+    // Enforce the closed set of supported source import protocols.
+    if (!SUPPORTED_SERVICE_SOURCE_KINDS.has(kind)) {
+      throw new Error(`Unsupported defineServiceSource protocol "${kind}"`);
+    }
+    return { kind: kind as ServiceSourceKind, location };
+  }
+  const keys = Object.keys(raw);
+  // Shorthand form must provide exactly one protocol key such as { openapi: "./spec.yaml" } or { mcp: "https://..." }.
+  if (keys.length !== 1 || !SUPPORTED_SERVICE_SOURCE_KINDS.has(keys[0])) {
+    throw new Error("defineServiceSource from must specify { kind, location } or one protocol shorthand key");
+  }
+  const kind = keys[0] as ServiceSourceKind;
+  const location = assertNonEmptyString(raw[kind], `defineServiceSource from.${kind}`);
+  return { kind, location };
+}
+
+// Validate optional static headers on defineServiceSource and reject templated or smuggling headers.
+function validateServiceSourceHeaders(rawHeaders: Readonly<Record<string, string>> | undefined): Readonly<Record<string, string>> | undefined {
+  // Omitted headers impose no default static headers on the imported contract.
+  if (rawHeaders === undefined) return undefined;
+  // Require a plain key/value string map before running RFC/smuggling validation.
+  if (!isPlainObject(rawHeaders) || Object.values(rawHeaders).some((v) => typeof v !== "string")) {
+    throw new Error("defineServiceSource headers must be a plain string map");
+  }
+  const split = splitAndValidateHeaders(rawHeaders as Record<string, string>);
+  // Fail on the first invalid, protected, or secret-shaped static header.
+  if (split.errors.length > 0) {
+    throw new Error(split.errors[0].message);
+  }
+  // Reject ${bucket.*} and ${resource.*} templates on contract imports because dynamic bindings belong on useService().
+  if (Object.keys(split.dynamicHeaders).length > 0) {
+    throw new Error("defineServiceSource headers must be static string literals; dynamic templates are only supported on useService()");
+  }
+  // Omit defaultHeaders when the static header map is empty to keep source handles minimal.
+  return Object.keys(split.defaultHeaders).length > 0 ? Object.freeze({ ...split.defaultHeaders }) : undefined;
+}
+
 // Register an external service source definition inside the active service setup context.
 export function defineServiceSource(name: string, spec: ServiceSourceSpec): ServiceSourceHandle {
   const ctx = requireBuildContext("defineServiceSource");
@@ -496,8 +776,11 @@ export function defineServiceSource(name: string, spec: ServiceSourceSpec): Serv
   if (!isPlainObject(spec) || !isPlainObject(spec.from)) {
     throw new Error("defineServiceSource requires a plain spec with from");
   }
-  const kind = assertNonEmptyString(spec.from.kind, "defineServiceSource from.kind") as ServiceSourceKind;
-  const location = assertNonEmptyString(spec.from.location, "defineServiceSource from.location");
+  const { kind, location } = normalizeServiceSourceFrom(spec.from);
+  assertFeatureEnabled(kind, 2, ctx);
+  // Lower optional auth + security tuples into canonical Registry auth configs when provided.
+  const authPolicy = spec.auth !== undefined ? lowerServiceSourceAuth(spec.auth, spec.security) : undefined;
+  const defaultHeaders = validateServiceSourceHeaders(spec.headers);
   const fingerprint = `${kind}:${location}`;
   const prior = ctx.sources.get(name);
   // Conflicting shared source definitions under the same name cannot be merged silently.
@@ -505,24 +788,45 @@ export function defineServiceSource(name: string, spec: ServiceSourceSpec): Serv
     throw new Error(`Conflicting defineServiceSource definition for ${name}`);
   }
   ctx.sources.set(name, fingerprint);
-  return Object.freeze({ kind: "service_source", name, from: Object.freeze({ kind, location }) });
+  const handle: ServiceSourceHandle = Object.freeze({
+    kind: "service_source",
+    name,
+    from: Object.freeze({ kind, location }),
+    // Attach authPolicy and defaultHeaders only when declared so serialized metadata avoids undefined keys.
+    ...(authPolicy ? { authPolicy } : {}),
+    ...(defaultHeaders ? { defaultHeaders } : {}),
+  });
+  ctx.sourceHandles.set(name, handle);
+  return handle;
 }
 
 // Bind a service dependency reference inside the active app or service setup context.
 export function useService(ref: string | ServiceRef, opts: UseServiceOptions = {}): ServiceRef {
   const ctx = requireBuildContext("useService");
-  const target = typeof ref === "string" ? ref : ref?.ref;
-  assertNonEmptyString(target, "useService ref");
-  const version = opts.version ?? (typeof ref === "object" ? ref?.version : undefined);
+  // Accept either a raw ref string ("@atlassian/jira@3") or a parent ServiceRef handle.
+  const rawTarget = typeof ref === "string" ? ref : ref?.ref;
+  assertNonEmptyString(rawTarget, "useService ref");
+  const parsed = resolveServiceRefWith(rawTarget, opts, (_kind, message) => {
+    throw new Error(message);
+  })!;
+  // Inherit version and bucket defaults from a parent ServiceRef handle when not overridden by inline or explicit options.
+  const version = parsed.version ?? (typeof ref === "object" ? ref?.version : undefined);
   const bucket = opts.bucket ?? (typeof ref === "object" ? ref?.bucket : undefined);
   const policies = validateLayerPolicies(opts.policies, ctx);
-  const handle: ServiceRef = wrapServiceRef(Object.freeze({
-    kind: "service_ref",
-    ref: target,
-    version,
-    bucket,
-    policies,
-  }));
+  const serviceLocalId = `svc_${ctx.services.length + 1}`;
+  const opPoliciesByName = new Map<string, Map<string, ServicePolicy>>();
+  const handle: ServiceRef = wrapServiceRef(
+    Object.freeze({
+      kind: "service_ref",
+      ref: parsed.ref,
+      version,
+      bucket,
+      policies,
+    }),
+    ctx,
+    serviceLocalId,
+    opPoliciesByName,
+  );
   ctx.services.push(handle);
   return handle;
 }
@@ -578,7 +882,7 @@ function registerWebhookHook(
 }
 
 // Register a Phase 5 connection lifecycle handler for a declared service reference.
-export function useConnect(serviceRef: string | ServiceRef, handler: (...args: unknown[]) => unknown): void {
+export function useConnect(serviceRef: string | ServiceRef, handler: (account: any) => unknown): void {
   const ctx = requireBuildContext("useConnect");
   assertFeatureEnabled("useConnect", 5, ctx);
   const target = typeof serviceRef === "string" ? serviceRef : serviceRef?.ref;
@@ -637,14 +941,7 @@ export function service<T>(name: string, opts: ServiceOptions, setup: () => T): 
   }
   // Materialize after freezing so setup errors are never masked by deferred duplicate top-level policy checks.
   materializeGlobalPolicies(ctx);
-  const sources = [...ctx.sources.entries()].map(([sourceName, fp]) => {
-    const sep = fp.indexOf(":");
-    return Object.freeze({
-      kind: "service_source" as const,
-      name: sourceName,
-      from: Object.freeze({ kind: fp.slice(0, sep) as ServiceSourceKind, location: fp.slice(sep + 1) }),
-    });
-  });
+  const sources = [...ctx.sourceHandles.values()];
   return Object.freeze({
     kind: "service",
     name,

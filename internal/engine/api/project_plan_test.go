@@ -19,41 +19,40 @@ import (
 	"github.com/google/uuid"
 )
 
-type fakePublishedServiceStore struct {
-	store.Store
+// inMemoryPublishedServiceStore provides a shared in-memory store.ServiceExtensionStore double for handler and planner tests.
+type inMemoryPublishedServiceStore struct {
 	items map[string]*store.PublishedService
-	team  store.Team
 }
 
-// GetTeamBySlug returns the configured active team for publish-handler tests.
-func (f *fakePublishedServiceStore) GetTeamBySlug(_ context.Context, slug string) (store.Team, error) {
-	if f.team.Slug == slug {
-		return f.team, nil
-	}
-	return store.Team{}, store.ErrTeamNotFound
-}
-
-// PublishService persists immutable versions in memory and enforces conflict detection.
-func (f *fakePublishedServiceStore) PublishService(_ context.Context, svc store.PublishedService) (*store.PublishedService, error) {
+// PublishService persists immutable versions in memory and enforces conflict detection via MatchesIdempotent.
+func (m *inMemoryPublishedServiceStore) PublishService(_ context.Context, svc store.PublishedService) (*store.PublishedService, error) {
+	// Validate published extensions identically to the production PostgreSQL store.
 	if err := store.ValidatePublishedService(&svc); err != nil {
 		return nil, err
 	}
+	// Lazily initialize the backing map for zero-value embedded test doubles.
+	if m.items == nil {
+		m.items = make(map[string]*store.PublishedService)
+	}
 	key := svc.ServiceRef + "@" + svc.Version
-	if existing, ok := f.items[key]; ok {
-		if existing.SourceHash != svc.SourceHash {
+	// Enforce immutable (service_ref, version) conflict checks over source content and owning principal.
+	if existing, ok := m.items[key]; ok {
+		// Reject overwrites when either source_hash or owning team/subject principal changed.
+		if !existing.MatchesIdempotent(svc) {
 			return nil, store.ErrPublishedServiceConflict
 		}
 		cp := *existing
 		return &cp, nil
 	}
 	cp := svc
-	f.items[key] = &cp
+	m.items[key] = &cp
 	return &cp, nil
 }
 
-// GetPublishedService fetches one exact published extension from memory.
-func (f *fakePublishedServiceStore) GetPublishedService(_ context.Context, ref, version string) (*store.PublishedService, error) {
-	item, ok := f.items[ref+"@"+version]
+// GetPublishedService fetches one exact (service_ref, version) extension from memory.
+func (m *inMemoryPublishedServiceStore) GetPublishedService(_ context.Context, ref, version string) (*store.PublishedService, error) {
+	item, ok := m.items[ref+"@"+version]
+	// Return the typed not-found sentinel when no published version exists.
 	if !ok {
 		return nil, store.ErrPublishedServiceNotFound
 	}
@@ -62,9 +61,10 @@ func (f *fakePublishedServiceStore) GetPublishedService(_ context.Context, ref, 
 }
 
 // ListPublishedServices returns all stored extensions optionally filtered by service_ref.
-func (f *fakePublishedServiceStore) ListPublishedServices(_ context.Context, ref string) ([]store.PublishedService, error) {
-	out := make([]store.PublishedService, 0)
-	for _, item := range f.items {
+func (m *inMemoryPublishedServiceStore) ListPublishedServices(_ context.Context, ref string) ([]store.PublishedService, error) {
+	out := make([]store.PublishedService, 0, len(m.items))
+	for _, item := range m.items {
+		// Filter by exact service_ref when specified.
 		if ref == "" || item.ServiceRef == ref {
 			out = append(out, *item)
 		}
@@ -72,16 +72,20 @@ func (f *fakePublishedServiceStore) ListPublishedServices(_ context.Context, ref
 	return out, nil
 }
 
-// ResolveLatestCompatiblePublishedService returns the first matching extension for unit tests.
-func (f *fakePublishedServiceStore) ResolveLatestCompatiblePublishedService(_ context.Context, ref, version string) (*store.PublishedService, error) {
-	if version != "" {
-		if item, ok := f.items[ref+"@"+version]; ok {
-			cp := *item
-			return &cp, nil
+// ResolveLatestCompatiblePublishedService resolves compatible SemVer extensions using store.MatchesSemverConstraint.
+func (m *inMemoryPublishedServiceStore) ResolveLatestCompatiblePublishedService(_ context.Context, ref, constraint string) (*store.PublishedService, error) {
+	for _, item := range m.items {
+		// Skip unrelated service refs before evaluating version constraints.
+		if item.ServiceRef != ref {
+			continue
 		}
-	}
-	for _, item := range f.items {
-		if item.ServiceRef == ref {
+		ok, err := store.MatchesSemverConstraint(item.Version, constraint)
+		// Propagate malformed SemVer constraint errors identically to production storage.
+		if err != nil {
+			return nil, err
+		}
+		// Return a defensive copy of the matching published extension.
+		if ok {
 			cp := *item
 			return &cp, nil
 		}
@@ -89,13 +93,27 @@ func (f *fakePublishedServiceStore) ResolveLatestCompatiblePublishedService(_ co
 	return nil, store.ErrPublishedServiceNotFound
 }
 
+type fakePublishedServiceStore struct {
+	store.Store
+	inMemoryPublishedServiceStore
+	team store.Team
+}
+
+// GetTeamBySlug returns the configured active team for publish-handler tests.
+func (f *fakePublishedServiceStore) GetTeamBySlug(_ context.Context, slug string) (store.Team, error) {
+	// Match only the seeded team slug.
+	if f.team.Slug == slug {
+		return f.team, nil
+	}
+	return store.Team{}, store.ErrTeamNotFound
+}
+
 // TestPublishedServiceHTTPHandlers validates POST /services/publish and GET /services/published.
 func TestPublishedServiceHTTPHandlers(t *testing.T) {
 	accountID, teamID := uuid.New(), uuid.New()
 	parentSvc, parentVer := uuid.New(), uuid.New()
 	extStore := &fakePublishedServiceStore{
-		items: map[string]*store.PublishedService{},
-		team:  store.Team{ID: teamID, Slug: "platform", Status: store.TeamStatusActive},
+		team: store.Team{ID: teamID, Slug: "platform", Status: store.TeamStatusActive},
 	}
 	router := newControlTestRouter(accountID)
 	router.Post("/services/publish", PublishServiceHandler(extStore))
@@ -1269,4 +1287,376 @@ func TestCheckCachePolicyEligibility(t *testing.T) {
 			})
 		}
 	})
+}
+
+type richProjectPlanTestStore struct {
+	*projectPlanTestStore
+	inMemoryPublishedServiceStore
+	families       []store.AppFamily
+	appsByVer      map[string]*store.App
+	activeAppID    uuid.UUID
+	promotedBundle *store.UnifiedAppBundle
+	serviceID      uuid.UUID
+	serviceVerID   uuid.UUID
+	serviceKey     string
+	endpoints      []fusedobject.Endpoint
+	bucket         store.Bucket
+}
+
+// ListAppFamilies returns seeded Unified App families for baseline diff testing.
+func (s *richProjectPlanTestStore) ListAppFamilies(_ context.Context, _ uuid.UUID, _ string, _, _ int) ([]store.AppFamily, int, error) {
+	return s.families, len(s.families), nil
+}
+
+// GetAppByFamilyAndVersion returns a previously published immutable version when present.
+func (s *richProjectPlanTestStore) GetAppByFamilyAndVersion(_ context.Context, _ uuid.UUID, version string) (*store.App, error) {
+	// Return the seeded version row when checking same-version immutability.
+	if app, ok := s.appsByVer[version]; ok {
+		return app, nil
+	}
+	return nil, store.ErrAppNotFound
+}
+
+// UnifiedAppTrafficTarget returns the promoted baseline app version ID for diffing.
+func (s *richProjectPlanTestStore) UnifiedAppTrafficTarget(_ context.Context, _ uuid.UUID) (uuid.UUID, error) {
+	return s.activeAppID, nil
+}
+
+// PromoteUnifiedAppVersion satisfies store.UnifiedAppPromotionStore in tests.
+func (s *richProjectPlanTestStore) PromoteUnifiedAppVersion(_ context.Context, _, _, appID uuid.UUID) error {
+	s.activeAppID = appID
+	return nil
+}
+
+// CreateUnifiedAppBundle satisfies store.UnifiedAppBundleStore in tests.
+func (s *richProjectPlanTestStore) CreateUnifiedAppBundle(context.Context, store.UnifiedAppBundle) error {
+	return nil
+}
+
+// GetUnifiedAppBundle returns the seeded promoted bundle for baseline diffing.
+func (s *richProjectPlanTestStore) GetUnifiedAppBundle(_ context.Context, appID uuid.UUID) (*store.UnifiedAppBundle, error) {
+	// Match only the active promoted app version ID.
+	if s.promotedBundle != nil && s.promotedBundle.AppID == appID {
+		return s.promotedBundle, nil
+	}
+	return nil, store.ErrUnifiedAppBundleNotFound
+}
+
+// ResolveWorkspaceServiceIDsByKeys maps the configured test service key to its UUID.
+func (s *richProjectPlanTestStore) ResolveWorkspaceServiceIDsByKeys(_ context.Context, keys []string) (map[string]uuid.UUID, error) {
+	out := make(map[string]uuid.UUID, len(keys))
+	for _, k := range keys {
+		// Populate only matching configured workspace service keys.
+		if k == s.serviceKey {
+			out[k] = s.serviceID
+		}
+	}
+	return out, nil
+}
+
+// ListWorkspaceServices exposes the active service version for latestActivatedServiceVersion lookup.
+func (s *richProjectPlanTestStore) ListWorkspaceServices(_ context.Context, _ []string) ([]store.WorkspaceService, error) {
+	// Return nil when no service fixture was seeded.
+	if s.serviceID == uuid.Nil {
+		return nil, nil
+	}
+	return []store.WorkspaceService{{
+		ServiceID:        s.serviceID,
+		ServiceVersionID: s.serviceVerID,
+		Version:          "1.0.0",
+	}}, nil
+}
+
+// ListWorkspaceServiceVersionsForServices maps seeded service versions for published parent resolution.
+func (s *richProjectPlanTestStore) ListWorkspaceServiceVersionsForServices(_ context.Context, _ []uuid.UUID) (map[uuid.UUID][]store.WorkspaceServiceVersion, error) {
+	// Return empty map when no service fixture was seeded.
+	if s.serviceID == uuid.Nil {
+		return map[uuid.UUID][]store.WorkspaceServiceVersion{}, nil
+	}
+	return map[uuid.UUID][]store.WorkspaceServiceVersion{
+		s.serviceID: {{ServiceVersionID: s.serviceVerID, Version: "1.0.0"}},
+	}, nil
+}
+
+// ListServiceContractEndpointsForSelections returns seeded immutable provider endpoints.
+func (s *richProjectPlanTestStore) ListServiceContractEndpointsForSelections(_ context.Context, reqs []store.ServiceContractEndpointSelection, _ []string) ([]store.ServiceContractEndpointMatch, error) {
+	out := make([]store.ServiceContractEndpointMatch, 0, len(s.endpoints))
+	for _, req := range reqs {
+		// Match only requests targeting the seeded service and version IDs.
+		if req.ServiceID != s.serviceID || req.ServiceVersionID != s.serviceVerID {
+			continue
+		}
+		for _, ep := range s.endpoints {
+			out = append(out, store.ServiceContractEndpointMatch{SelectionIndex: req.SelectionIndex, Endpoint: ep})
+		}
+	}
+	return out, nil
+}
+
+// GetBucketByName resolves the seeded runtime bucket by name.
+func (s *richProjectPlanTestStore) GetBucketByName(_ context.Context, name string) (*store.Bucket, error) {
+	// Match the seeded bucket fixture by exact name.
+	if s.bucket.Name != "" && s.bucket.Name == name {
+		cp := s.bucket
+		return &cp, nil
+	}
+	return nil, store.ErrBucketNotFound
+}
+
+// TestProjectPlanH1RealZodSchemasNoFalseSchemaBreaks proves /unified-app-config/plan hydrates real
+// QuickJS-extracted Zod JSON Schemas before diffing/persistence, emits zero false-positive schema_breaks
+// when replanning unchanged functions against a promoted baseline, and detects real Zod field edits.
+func TestProjectPlanH1RealZodSchemasNoFalseSchemaBreaks(t *testing.T) {
+	requireCompileIsolation(t)
+	t.Setenv("FUSED_EXECUTION_COMPILER", "../../../runtime/execution/dist/src/cli.js")
+
+	// makeSource builds a single-file Unified App project fixture parameterized by SemVer tag and priority Zod expression.
+	makeSource := func(version, priorityZod string) []ProjectSourceFile {
+		return []ProjectSourceFile{{
+			Path: "fused/apps/triage.ts",
+			Content: fmt.Sprintf(`import * as z from "zod/mini";
+import { app, useFunction } from "@fused/unified-app";
+
+export default app("h1-triage", { version: %q, team: "platform" }, () => {
+  const classify = useFunction({
+    input: z.object({ ticketId: z.string(), priority: %s }),
+    output: z.object({ accepted: z.boolean() }),
+    async execute({ input }) {
+      return { accepted: Boolean(input.ticketId) };
+    },
+  });
+  return { tickets: { classify } };
+});`, version, priorityZod),
+		}}
+	}
+
+	accountID, teamID, familyID, v1AppID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	ws := &richProjectPlanTestStore{
+		projectPlanTestStore: &projectPlanTestStore{
+			workspaceTestStore: &workspaceTestStore{accountID: accountID, workspaceID: uuid.New()},
+			team:               store.Team{ID: teamID, Slug: "platform", Status: store.TeamStatusActive},
+			allowGrants:        true,
+		},
+		appsByVer: map[string]*store.App{},
+	}
+
+	// Helper executing POST /unified-app-config/plan and decoding both HTTP response and persisted plan record.
+	runPlan := func(files []ProjectSourceFile) (UnifiedAppManifestV2, string, unifiedAppPlanDiff, appResolvedPayload) {
+		t.Helper()
+		hash := ComputeCanonicalProjectSourceHash(files)
+		configs := &mockConfigStore{}
+		router := newControlTestRouter(accountID)
+		router.Post("/unified-app-config/plan", UnifiedAppConfigPlanHandler(configs, ws, nil))
+
+		reqBody, _ := json.Marshal(map[string]any{
+			"source_hash": hash,
+			"owner_team":  "platform",
+			"project": &ProjectSourceEnvelope{
+				Version:    ProjectEnvelopeVersion,
+				EntryPath:  "fused/apps/triage.ts",
+				Files:      files,
+				SourceHash: hash,
+			},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/unified-app-config/plan", bytes.NewReader(reqBody))
+		req.Header.Set("X-API-Key", "fsk_test")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		// Abort if the 3-pass plan endpoint rejects the test envelope.
+		if rec.Code != http.StatusOK {
+			t.Fatalf("plan status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Manifest       UnifiedAppManifestV2 `json:"manifest"`
+			ManifestDigest string               `json:"manifest_digest"`
+			Diff           unifiedAppPlanDiff   `json:"diff"`
+		}
+		// Fail immediately if the HTTP plan response cannot decode into typed fields.
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode plan response: %v", err)
+		}
+		var payload appResolvedPayload
+		// Fail immediately if the persisted ConfigPlan resolved payload is malformed.
+		if err := json.Unmarshal(configs.createdPlan.ResolvedPayload, &payload); err != nil {
+			t.Fatalf("decode persisted resolved payload: %v", err)
+		}
+		return resp.Manifest, resp.ManifestDigest, resp.Diff, payload
+	}
+
+	// 1. Plan v1.0.0 and confirm response, payload, and bundle manifest carry identical real Zod schemas and digests.
+	v1Manifest, v1ManifestDigest, _, v1Payload := runPlan(makeSource("1.0.0", "z.number()"))
+	inProps, _ := v1Manifest.Entries[0].InputSchema["properties"].(map[string]any)
+	outProps, _ := v1Manifest.Entries[0].OutputSchema["properties"].(map[string]any)
+	// Ensure Pass 3 QuickJS Zod properties hydrated into the plan response manifest (never empty {type:"object"}).
+	if inProps["ticketId"] == nil || inProps["priority"] == nil || outProps["accepted"] == nil {
+		t.Fatalf("expected real QuickJS Zod properties in plan manifest, got in=%v out=%v", v1Manifest.Entries[0].InputSchema, v1Manifest.Entries[0].OutputSchema)
+	}
+	bundleDigest, err := CanonicalManifestV2Digest(v1Payload.ExecutionBundle.Manifest)
+	// Confirm the persisted bundle manifest passes strict Manifest v2 canonicalization.
+	if err != nil {
+		t.Fatalf("CanonicalManifestV2Digest(bundle.Manifest): %v", err)
+	}
+	bundleManifest, err := ParseUnifiedAppManifestV2(v1Payload.ExecutionBundle.Manifest)
+	// Confirm the persisted bundle manifest parses cleanly into standard Go struct fields.
+	if err != nil {
+		t.Fatalf("ParseUnifiedAppManifestV2(bundle.Manifest): %v", err)
+	}
+	// Verify manifest_digest and publicContractDigest match identically across plan response, payload, and bundle artifact.
+	if v1ManifestDigest != bundleDigest ||
+		v1Manifest.Delivery.PublicContractDigest != v1Payload.PublicContractDigest ||
+		v1Manifest.Delivery.PublicContractDigest != bundleManifest.Delivery.PublicContractDigest {
+		t.Fatalf("digest mismatch: respDigest=%s bundleDigest=%s respPub=%s payloadPub=%s bundlePub=%s",
+			v1ManifestDigest, bundleDigest, v1Manifest.Delivery.PublicContractDigest, v1Payload.PublicContractDigest, bundleManifest.Delivery.PublicContractDigest)
+	}
+
+	// 2. Promote v1.0.0 as active baseline and plan v1.1.0 with UNCHANGED Zod schemas -> zero schema_breaks!
+	ws.families = []store.AppFamily{{
+		AppFamilyID:   familyID,
+		AccountID:     accountID,
+		Kind:          store.AppKindUnifiedApp,
+		CanonicalName: "h1-triage",
+		DisplayName:   "h1-triage",
+	}}
+	ws.activeAppID = v1AppID
+	ws.promotedBundle = &store.UnifiedAppBundle{
+		AppID:    v1AppID,
+		Manifest: v1Payload.ExecutionBundle.Manifest,
+		BundleJS: v1Payload.ExecutionBundle.BundleJS,
+	}
+	v11Manifest, _, v11Diff, _ := runPlan(makeSource("1.1.0", "z.number()"))
+	// Unchanged Zod schemas must produce zero public_operations.changed and zero false-positive schema_breaks.
+	if len(v11Diff.PublicOperations.Changed) != 0 || len(v11Diff.SchemaBreaks) != 0 {
+		t.Fatalf("expected zero schema_breaks for unchanged Zod schemas, got changed=%v breaks=%+v", v11Diff.PublicOperations.Changed, v11Diff.SchemaBreaks)
+	}
+	// Unchanged public surface must keep publicContractDigest stable across minor bumps.
+	if v11Manifest.Delivery.PublicContractDigest != v1Manifest.Delivery.PublicContractDigest {
+		t.Fatalf("expected identical publicContractDigest for unchanged schemas, got %s vs %s", v11Manifest.Delivery.PublicContractDigest, v1Manifest.Delivery.PublicContractDigest)
+	}
+
+	// 3. Plan v2.0.0 changing priority from z.number() to z.string() -> publicContractDigest changes & schema_breaks reported!
+	v2Manifest, _, v2Diff, v2Payload := runPlan(makeSource("2.0.0", "z.string()"))
+	// Changing a Zod property type must produce a distinct publicContractDigest so Registry SDK caches never collide.
+	if v2Manifest.Delivery.PublicContractDigest == v1Manifest.Delivery.PublicContractDigest ||
+		v2Payload.PublicContractDigest != v2Manifest.Delivery.PublicContractDigest {
+		t.Fatalf("expected changed publicContractDigest after Zod edit: v1=%s v2=%s payload=%s",
+			v1Manifest.Delivery.PublicContractDigest, v2Manifest.Delivery.PublicContractDigest, v2Payload.PublicContractDigest)
+	}
+	// Expect tickets.classify inputSchema change to appear in both PublicOperations.Changed and SchemaBreaks.
+	if len(v2Diff.PublicOperations.Changed) != 1 || v2Diff.PublicOperations.Changed[0] != "tickets.classify" ||
+		len(v2Diff.SchemaBreaks) != 1 || v2Diff.SchemaBreaks[0].ExportPath != "tickets.classify" || v2Diff.SchemaBreaks[0].Field != "inputSchema" {
+		t.Fatalf("expected inputSchema break on tickets.classify, got changed=%v breaks=%+v", v2Diff.PublicOperations.Changed, v2Diff.SchemaBreaks)
+	}
+}
+
+// TestProjectPlanH2NativeExportProviderSchemas proves exported kind: "native" operations carry concrete
+// pinned provider InputSchema, OutputSchema, and Description into Manifest v2 and Registry SDK artifact projection.
+func TestProjectPlanH2NativeExportProviderSchemas(t *testing.T) {
+	requireCompileIsolation(t)
+	t.Setenv("FUSED_EXECUTION_COMPILER", "../../../runtime/execution/dist/src/cli.js")
+
+	accountID, teamID, svcID, verID, epID, bucketID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	ws := &richProjectPlanTestStore{
+		projectPlanTestStore: &projectPlanTestStore{
+			workspaceTestStore: &workspaceTestStore{accountID: accountID, workspaceID: uuid.New()},
+			team:               store.Team{ID: teamID, Slug: "platform", Status: store.TeamStatusActive},
+			allowGrants:        true,
+		},
+		appsByVer:    map[string]*store.App{},
+		serviceID:    svcID,
+		serviceVerID: verID,
+		serviceKey:   "@public/jira",
+		bucket:       store.Bucket{ID: bucketID, Name: "prod-jira"},
+		endpoints: []fusedobject.Endpoint{{
+			ID:          epID,
+			StableKey:   "rest:GET:/issues/{issueKey}",
+			Name:        "GetIssue",
+			Description: "Retrieve a single Jira issue",
+			Method:      "GET",
+			Path:        "/issues/{issueKey}",
+			Parameters: fusedobject.Parameters{
+				{Name: "issueKey", In: "path", Required: true, Type: "string"},
+				{Name: "expand", In: "query", Required: false, Type: "string"},
+			},
+			Responses: fusedobject.Responses{
+				"200": {
+					Representations: []fusedobject.ResponseRepresentation{{
+						MediaType: "application/json",
+						Schema: &fusedobject.SchemaContract{
+							Raw: json.RawMessage(`{"type":"object","required":["id","summary"],"properties":{"id":{"type":"string"},"summary":{"type":"string"}}}`),
+						},
+					}},
+				},
+			},
+		}},
+	}
+
+	files := []ProjectSourceFile{{
+		Path: "fused/apps/jira_proxy.ts",
+		Content: `import { app, useSdk } from "@fused/unified-app";
+import { useService } from "@fused/services";
+
+export default app("h2-jira-proxy", { version: "1.0.0", team: "platform" }, () => {
+  useSdk("typescript", "python", "go");
+  const jira = useService("@public/jira");
+  return { jira: { getIssue: jira.getIssue } };
+});`,
+	}}
+	hash := ComputeCanonicalProjectSourceHash(files)
+	configs := &mockConfigStore{}
+	router := newControlTestRouter(accountID)
+	router.Post("/unified-app-config/plan", UnifiedAppConfigPlanHandler(configs, ws, nil))
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"source_hash": hash,
+		"owner_team":  "platform",
+		"bucket":      "prod-jira",
+		"project": &ProjectSourceEnvelope{
+			Version:    ProjectEnvelopeVersion,
+			EntryPath:  "fused/apps/jira_proxy.ts",
+			Files:      files,
+			SourceHash: hash,
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/unified-app-config/plan", bytes.NewReader(reqBody))
+	req.Header.Set("X-API-Key", "fsk_test")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	// Confirm planning an app with a native export succeeds.
+	if rec.Code != http.StatusOK {
+		t.Fatalf("native export plan status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Manifest UnifiedAppManifestV2 `json:"manifest"`
+	}
+	// Fail immediately if the HTTP plan response JSON is malformed.
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode plan response: %v", err)
+	}
+	// Require a single exported kind: "native" entry in the planned manifest.
+	if len(resp.Manifest.Entries) != 1 || resp.Manifest.Entries[0].Kind != "native" {
+		t.Fatalf("expected 1 native entry, got %+v", resp.Manifest.Entries)
+	}
+	nativeEntry := resp.Manifest.Entries[0]
+	// Verify provider description, flat input parameters, and 200 response properties populated onto the native entry.
+	if nativeEntry.Description != "Retrieve a single Jira issue" {
+		t.Fatalf("native entry description = %q, want provider description", nativeEntry.Description)
+	}
+	inProps, _ := nativeEntry.InputSchema["properties"].(map[string]any)
+	outProps, _ := nativeEntry.OutputSchema["properties"].(map[string]any)
+	// Ensure both path/query input parameters and 200 response fields survived into Manifest v2.
+	if inProps["issueKey"] == nil || inProps["expand"] == nil || outProps["id"] == nil || outProps["summary"] == nil {
+		t.Fatalf("native entry lost provider schemas: in=%v out=%v", nativeEntry.InputSchema, nativeEntry.OutputSchema)
+	}
+
+	// Verify Registry v2 SDK artifact projection receives the concrete provider schemas intact.
+	sdkOps, err := buildPublicAppSDKArtifactOperations(&resp.Manifest)
+	// Abort if artifact operation projection fails or drops the native export.
+	if err != nil || len(sdkOps) != 1 {
+		t.Fatalf("buildPublicAppSDKArtifactOperations err=%v ops=%+v", err, sdkOps)
+	}
+	// Confirm the projected raw JSON Schema payloads retain the pinned provider property names.
+	if !strings.Contains(string(sdkOps[0].InputSchema), `"issueKey"`) || !strings.Contains(string(sdkOps[0].OutputSchema), `"summary"`) {
+		t.Fatalf("projected SDK artifact schemas missing provider properties: in=%s out=%s", sdkOps[0].InputSchema, sdkOps[0].OutputSchema)
+	}
 }

@@ -71,6 +71,65 @@ func TestBuildPublicAppSDKArtifactOperationsPublicOnly(t *testing.T) {
 	}
 }
 
+// TestBuildPublicAppSDKArtifactOperationsPreservesNativeProviderSchemas proves H2 concrete provider
+// input/output JSON Schemas and descriptions on kind: "native" entries reach Registry v2 SDK staging intact.
+func TestBuildPublicAppSDKArtifactOperationsPreservesNativeProviderSchemas(t *testing.T) {
+	manifest := &UnifiedAppManifestV2{
+		Entries: []ManifestV2EntryDefinition{
+			{
+				ID:                "entry_jira_get_issue",
+				Kind:              "native",
+				NativeOperationID: "op_jira_getIssue",
+				Description:       "Fetch one Jira issue by key",
+				Idempotency:       "on",
+				InputSchema: map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"issueIdOrKey"},
+					"properties": map[string]any{
+						"issueIdOrKey": map[string]any{"type": "string"},
+						"expand":       map[string]any{"type": "string"},
+					},
+				},
+				OutputSchema: map[string]any{
+					"type":     "object",
+					"required": []string{"id", "key"},
+					"properties": map[string]any{
+						"id":  map[string]any{"type": "string"},
+						"key": map[string]any{"type": "string"},
+					},
+				},
+			},
+		},
+		Exports: map[string]string{
+			"jira.getIssue": "entry_jira_get_issue",
+		},
+	}
+	ops, err := buildPublicAppSDKArtifactOperations(manifest)
+	// Fail immediately if projecting the native entry produces a validation error.
+	if err != nil {
+		t.Fatalf("buildPublicAppSDKArtifactOperations: %v", err)
+	}
+	// Expect exactly one projected public operation matching the native export path and description.
+	if len(ops) != 1 || ops[0].ExportPath != "jira.getIssue" || ops[0].Description != "Fetch one Jira issue by key" {
+		t.Fatalf("unexpected projected native operations: %+v", ops)
+	}
+	var gotIn, gotOut map[string]any
+	// Decode both projected JSON Schemas to confirm provider fields were not collapsed to empty objects.
+	if err := json.Unmarshal(ops[0].InputSchema, &gotIn); err != nil {
+		t.Fatalf("unmarshal InputSchema: %v", err)
+	}
+	if err := json.Unmarshal(ops[0].OutputSchema, &gotOut); err != nil {
+		t.Fatalf("unmarshal OutputSchema: %v", err)
+	}
+	inProps, _ := gotIn["properties"].(map[string]any)
+	outProps, _ := gotOut["properties"].(map[string]any)
+	// Verify concrete parameter and 2xx response properties survived projection 1-for-1.
+	if inProps["issueIdOrKey"] == nil || inProps["expand"] == nil || outProps["id"] == nil || outProps["key"] == nil {
+		t.Fatalf("provider schema properties lost during artifact projection: in=%v out=%v", gotIn, gotOut)
+	}
+}
+
 // TestExportedNativeOperationBindingsSkipsPrivateServices proves only exported native ops receive generation pins.
 func TestExportedNativeOperationBindingsSkipsPrivateServices(t *testing.T) {
 	stripeVersionID := uuid.New()

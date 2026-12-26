@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -126,6 +127,114 @@ func TestUnifiedAppTrafficTypedGrants(t *testing.T) {
 			// Discovery and denial must both remain free of writes.
 			if (tc.method == http.MethodGet || tc.want == 403) && f.promoted != uuid.Nil {
 				t.Fatal("unexpected traffic mutation")
+			}
+		})
+	}
+}
+
+type bundleAwareTrafficFixture struct {
+	*trafficControlFixture
+	bundle    *store.UnifiedAppBundle
+	bundleErr error
+}
+
+// CreateUnifiedAppBundle satisfies store.UnifiedAppBundleStore for promotion seal tests.
+func (*bundleAwareTrafficFixture) CreateUnifiedAppBundle(context.Context, store.UnifiedAppBundle) error {
+	return nil
+}
+
+// GetUnifiedAppBundle returns the seeded bundle or injected store read error for promotion verification.
+func (f *bundleAwareTrafficFixture) GetUnifiedAppBundle(context.Context, uuid.UUID) (*store.UnifiedAppBundle, error) {
+	// Surface injected store digest/read errors directly to UnifiedAppTrafficHandler.
+	if f.bundleErr != nil {
+		return nil, f.bundleErr
+	}
+	return f.bundle, nil
+}
+
+// TestUnifiedAppPromotionRejectsUnsealedOrTamperedV2Approval verifies that promoting a Manifest v2
+// version fails closed with HTTP 409 and zero traffic pointer writes whenever its ApprovalRecord
+// is missing, tampered, or mismatched against either ManifestDigest or BundleDigest.
+func TestUnifiedAppPromotionRejectsUnsealedOrTamperedV2Approval(t *testing.T) {
+	manifest := makeTestManifestV2(t, testManifestV2Options{
+		Name:       "promote-seal-test",
+		Version:    "1.0.0",
+		ExportPath: "main.run",
+		EntryID:    "entry_run",
+	})
+	tamperedManifest := makeTestManifestV2(t, testManifestV2Options{
+		Name:       "promote-seal-test",
+		Version:    "2.0.0",
+		ExportPath: "main.run",
+		EntryID:    "entry_run",
+	})
+	bundleJS := makeTestBundleV2(manifest, "promote-seal-test", "1.0.0", "main.run", "entry_run", "return {};")
+
+	cases := []struct {
+		name       string
+		mutate     func(*store.App, *store.UnifiedAppBundle)
+		wantStatus int
+		wantWrite  bool
+	}{
+		{
+			name:       "valid_sealed_v2_bundle",
+			mutate:     func(*store.App, *store.UnifiedAppBundle) {},
+			wantStatus: http.StatusOK,
+			wantWrite:  true,
+		},
+		{
+			name: "missing_approval_record",
+			mutate: func(_ *store.App, b *store.UnifiedAppBundle) {
+				b.ApprovalRecord = nil
+				b.ApprovalDigest = ""
+			},
+			wantStatus: http.StatusConflict,
+			wantWrite:  false,
+		},
+		{
+			name: "tampered_approval_record",
+			mutate: func(_ *store.App, b *store.UnifiedAppBundle) {
+				b.ApprovalRecord = json.RawMessage(strings.Replace(string(b.ApprovalRecord), `"ownerId":"test-owner"`, `"ownerId":"attacker"`, 1))
+			},
+			wantStatus: http.StatusConflict,
+			wantWrite:  false,
+		},
+		{
+			name: "tampered_manifest_digest",
+			mutate: func(_ *store.App, b *store.UnifiedAppBundle) {
+				b.Manifest = tamperedManifest
+			},
+			wantStatus: http.StatusConflict,
+			wantWrite:  false,
+		},
+		{
+			name: "tampered_bundle_digest",
+			mutate: func(a *store.App, b *store.UnifiedAppBundle) {
+				b.BundleJS += "\n// unapproved edit"
+				a.BundleDigest = store.UnifiedAppBundleDigest([]byte(b.BundleJS))
+			},
+			wantStatus: http.StatusConflict,
+			wantWrite:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		// Run each promotion seal check against an isolated fixture and router.
+		t.Run(tc.name, func(t *testing.T) {
+			base, router := newUnifiedAppBundleControlFixture(t)
+			sealed := sealTestManifestV2Bundle(t, &base.app, "sha256:"+strings.Repeat("f", 64), manifest, bundleJS)
+			tc.mutate(&base.app, sealed)
+			fixture := &bundleAwareTrafficFixture{
+				trafficControlFixture: &trafficControlFixture{unifiedAppBundleControlStore: base},
+				bundle:                sealed,
+			}
+			router.Post("/apps/{app_id}/promote", UnifiedAppTrafficHandler(fixture))
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/apps/"+base.app.AppID.String()+"/promote", strings.NewReader(`{"expected_active_app_id":""}`))
+			router.ServeHTTP(rec, req)
+			// Expect tampered or unsealed v2 bundles to fail closed with 409 before PromoteUnifiedAppVersion runs.
+			if rec.Code != tc.wantStatus || (fixture.promoted != uuid.Nil) != tc.wantWrite {
+				t.Fatalf("%s: status=%d promoted=%s body=%s", tc.name, rec.Code, fixture.promoted, rec.Body.String())
 			}
 		})
 	}

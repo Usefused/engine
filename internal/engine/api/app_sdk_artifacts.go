@@ -94,8 +94,8 @@ func buildPublicAppSDKArtifactOperations(manifest *UnifiedAppManifestV2) ([]mode
 
 // marshalArtifactJSONObject serializes a schema map as a non-null JSON object matching Registry validation.
 func marshalArtifactJSONObject(schema map[string]any) (json.RawMessage, error) {
-	// Treat nil schemas as an empty object so Registry's strict object check always receives a valid JSON object.
-	if schema == nil {
+	// Treat nil or empty schemas as a generic object so Registry's strict object check always receives a concrete schema.
+	if len(schema) == 0 {
 		return json.RawMessage(`{"type":"object"}`), nil
 	}
 	raw, err := json.Marshal(schema)

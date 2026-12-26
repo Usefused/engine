@@ -9,9 +9,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
+	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 )
@@ -161,11 +163,10 @@ func TestRemoveWebhookHook404And410IdempotencyAndSanitizedErrors(t *testing.T) {
 	}
 	bundleJS := `globalThis.FusedExecutionManifest={schemaVersion:2};globalThis.FusedUnifiedApp={entries:{entry_rem:{input:{parse(v){return v}},output:{parse(v){return v}},async execute({input}){const raw=await __fusedHost.fetch(JSON.stringify({service:"svc",operation:"deleteHook",input:{path:{subscription_id:input.remoteSubscriptionId}}}));return JSON.parse(raw);}}},exports:{}};`
 	base, _ := newUnifiedAppBundleControlFixture(t)
-	base.app.SourceHash = "sha256:rem53"
-	base.app.BundleDigest = store.UnifiedAppBundleDigest([]byte(bundleJS))
+	sealedBundle := sealTestManifestV2Bundle(t, &base.app, "sha256:rem53", manifest, bundleJS)
 	fixture := &schedulePromotionFixture{
 		trafficControlFixture: &trafficControlFixture{unifiedAppBundleControlStore: base},
-		bundle:                &store.UnifiedAppBundle{AppID: base.app.AppID, SourceHash: base.app.SourceHash, Manifest: manifest, BundleJS: bundleJS},
+		bundle:                sealedBundle,
 	}
 	server := &EngineGRPCServer{store: fixture}
 	// Verify both 404 and 410 return nil error even when dispatch returns a companion error.
@@ -325,9 +326,10 @@ func TestUnifiedAppPromotionScheduleValidation(t *testing.T) {
 	if _, err := ParseUnifiedAppManifestV2(manifest); err != nil {
 		t.Fatalf("fixture manifest must be valid Manifest v2: %v", err)
 	}
+	sealedScheduleBundle := sealTestManifestV2Bundle(t, &base.app, base.app.SourceHash, manifest, "")
 	fixture := &schedulePromotionFixture{
 		trafficControlFixture: &trafficControlFixture{unifiedAppBundleControlStore: base},
-		bundle:                &store.UnifiedAppBundle{AppID: base.app.AppID, Manifest: manifest},
+		bundle:                sealedScheduleBundle,
 		schedules: []store.UnifiedAppSchedule{
 			{ID: schedRemoved, AccountID: base.app.AccountID, FamilyID: base.app.AppFamilyID, Name: "Removed", EntryID: "entry_deleted", Input: json.RawMessage(`{}`), Enabled: true, Revision: 1},
 			{ID: schedInvalid, AccountID: base.app.AccountID, FamilyID: base.app.AppFamilyID, Name: "BrokenSchema", EntryID: "entry_sync", Input: json.RawMessage(`{"wrong":true}`), Enabled: true, Revision: 2},
@@ -353,5 +355,270 @@ func TestUnifiedAppPromotionScheduleValidation(t *testing.T) {
 	}
 	if payload.ScheduleWarnings[0].Reason != "entry_removed" || payload.ScheduleWarnings[1].Reason != "input_schema_incompatible" {
 		t.Fatalf("unexpected warning reasons: %+v", payload.ScheduleWarnings)
+	}
+}
+
+// TestWebhookLifecycleHookRejectsUnsealedOrTamperedV2Approval proves RegisterWebhookHook and
+// RemoveWebhookHook fail closed before entering QuickJS when ApprovalRecord is missing or tampered.
+func TestWebhookLifecycleHookRejectsUnsealedOrTamperedV2Approval(t *testing.T) {
+	serviceID := uuid.New()
+	serviceVersionID := uuid.New()
+	manifest := json.RawMessage(`{
+		"schemaVersion": 2,
+		"app": {"name":"hook-seal","version":"1.0.0","sourceSetDigest":"sha256:` + strings.Repeat("1", 64) + `","compilerRevision":"test"},
+		"services": [{"localId":"svc_1","serviceKey":"svc","serviceId":"` + serviceID.String() + `","serviceVersionId":"` + serviceVersionID.String() + `","contractDigest":"sha256:` + strings.Repeat("3", 64) + `"}],
+		"operations": [
+			{"id":"op_add","serviceLocalId":"svc_1","service":"svc","serviceId":"` + serviceID.String() + `","serviceVersionId":"` + serviceVersionID.String() + `","endpointId":"` + uuid.NewString() + `","operation":"createHook","stableKey":"rest:POST:/hooks","protocol":"rest","contractDigest":"sha256:` + strings.Repeat("4", 64) + `"},
+			{"id":"op_del","serviceLocalId":"svc_1","service":"svc","serviceId":"` + serviceID.String() + `","serviceVersionId":"` + serviceVersionID.String() + `","endpointId":"` + uuid.NewString() + `","operation":"deleteHook","stableKey":"rest:DELETE:/hooks","protocol":"rest","contractDigest":"sha256:` + strings.Repeat("5", 64) + `"}
+		],
+		"apps": [],
+		"entries": [
+			{"id":"entry_reg","kind":"function","handlerId":"entry_reg","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"idempotency":"on","directOperationIds":["op_add"],"transitiveOperationIds":["op_add"],"calledAppExports":[],"approvedEntryCalls":[],"sourceSpan":{"file":"src/app.ts","line":1,"column":1}},
+			{"id":"entry_rem","kind":"function","handlerId":"entry_rem","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"idempotency":"on","directOperationIds":["op_del"],"transitiveOperationIds":["op_del"],"calledAppExports":[],"approvedEntryCalls":[],"sourceSpan":{"file":"src/app.ts","line":2,"column":1}}
+		],
+		"exports": {},
+		"triggers": [],
+		"lifecycle": [
+			{"phase":"webhook_register","serviceLocalId":"svc_1","handlerEntryId":"entry_reg","operationIds":["op_add"]},
+			{"phase":"webhook_remove","serviceLocalId":"svc_1","handlerEntryId":"entry_rem","operationIds":["op_del"]}
+		],
+		"delivery": {"rest":false,"publicContractDigest":"sha256:` + strings.Repeat("2", 64) + `"}
+	}`)
+	base, _ := newUnifiedAppBundleControlFixture(t)
+	unsealed := sealTestManifestV2Bundle(t, &base.app, "sha256:unsealed53", manifest, "")
+	unsealed.ApprovalRecord = nil
+	unsealed.ApprovalDigest = ""
+	fixture := &schedulePromotionFixture{
+		trafficControlFixture: &trafficControlFixture{unifiedAppBundleControlStore: base},
+		bundle:                unsealed,
+	}
+	server := &EngineGRPCServer{store: fixture}
+	regEntry := "entry_reg"
+	appID := base.app.AppID
+	sub := store.WebhookSubscription{
+		ServiceID:           serviceID,
+		ServiceVersionID:    serviceVersionID,
+		Scope:               webhooklifecycle.ScopeWorkspace,
+		RegisteringAppID:    &appID,
+		RegisterHookEntryID: &regEntry,
+	}
+	noopDispatch := func(context.Context, store.WorkspaceWebhook, store.WebhookSubscription, string, map[string]any) (int, json.RawMessage, error) {
+		return http.StatusOK, json.RawMessage(`{}`), nil
+	}
+	regRes, regErr := server.RegisterWebhookHook(context.Background(), sandbox.WebhookLifecycleHookRegisterRequest{
+		Subscription:      sub,
+		CallbackURL:       "https://engine.example/workspace/webhooks/hook1",
+		DispatchOperation: noopDispatch,
+	})
+	// Expect unsealed v2 bundles to fail closed with webhook_hook_bundle_unavailable before running JS.
+	if regErr == nil || regRes.ErrorCode != "webhook_hook_bundle_unavailable" {
+		t.Fatalf("expected RegisterWebhookHook to reject unsealed bundle with webhook_hook_bundle_unavailable, got res=%+v err=%v", regRes, regErr)
+	}
+	remRes, remErr := server.RemoveWebhookHook(context.Background(), sandbox.WebhookLifecycleHookRemoveRequest{
+		Subscription:         sub,
+		RegisteringAppID:     appID,
+		RemoveHookEntryID:    "entry_rem",
+		RemoteSubscriptionID: "remote_1",
+		DispatchOperation:    noopDispatch,
+	})
+	// Expect RemoveWebhookHook to reject unsealed v2 bundles identically.
+	if remErr == nil || remRes.ErrorCode != "webhook_hook_bundle_unavailable" {
+		t.Fatalf("expected RemoveWebhookHook to reject unsealed bundle with webhook_hook_bundle_unavailable, got res=%+v err=%v", remRes, remErr)
+	}
+}
+
+type appWebhookProvisionMockStore struct {
+	*schedulePromotionFixture
+	bucketID       uuid.UUID
+	promotedApps   []store.PromotedUnifiedAppRef
+	upsertedHooks  []store.WorkspaceWebhook
+	upsertedSubs   []store.WebhookSubscription
+	backfilledSubs []store.WebhookSubscription
+	primarySubs    []store.WebhookSubscription
+	drainedIDs     []uuid.UUID
+}
+
+// ResolveAppFamilyServiceBucket returns the fixture's runtime bucket for all services on the family.
+func (m *appWebhookProvisionMockStore) ResolveAppFamilyServiceBucket(_ context.Context, familyID, _ uuid.UUID) (*store.AppFamilyBucket, error) {
+	return &store.AppFamilyBucket{AppFamilyID: familyID, BucketID: m.bucketID}, nil
+}
+
+// ListAuthConnections returns no pre-existing connections in the in-memory mock unless overridden.
+func (*appWebhookProvisionMockStore) ListAuthConnections(context.Context, uuid.UUID, *uuid.UUID, string) ([]store.AuthConnection, error) {
+	return nil, nil
+}
+
+// ListSecretMeta returns empty secret metadata in the in-memory mock.
+func (*appWebhookProvisionMockStore) ListSecretMeta(context.Context, uuid.UUID) ([]store.WorkspaceSecretMeta, error) {
+	return nil, nil
+}
+
+// UpsertUnifiedAppManagedWebhook records the provisioned WorkspaceWebhook and assigns an ID if absent.
+func (m *appWebhookProvisionMockStore) UpsertUnifiedAppManagedWebhook(_ context.Context, webhook store.WorkspaceWebhook) (*store.WorkspaceWebhook, error) {
+	// Assign a deterministic UUID if the caller did not pre-populate one.
+	if webhook.ID == uuid.Nil {
+		webhook.ID = uuid.New()
+	}
+	m.upsertedHooks = append(m.upsertedHooks, webhook)
+	return &webhook, nil
+}
+
+// UpsertAppWebhookSubscription records workspace or connection subscription upserts with app attribution.
+func (m *appWebhookProvisionMockStore) UpsertAppWebhookSubscription(_ context.Context, sub store.WebhookSubscription) (*store.WebhookSubscription, error) {
+	// Assign a new UUID when inserting a fresh subscription row.
+	if sub.ID == uuid.Nil {
+		sub.ID = uuid.New()
+	}
+	m.upsertedSubs = append(m.upsertedSubs, sub)
+	return &sub, nil
+}
+
+// BackfillAppConnectionWebhookSubscriptions records connection-scoped backfill templates on promotion.
+func (m *appWebhookProvisionMockStore) BackfillAppConnectionWebhookSubscriptions(_ context.Context, template store.WebhookSubscription) (int64, error) {
+	m.backfilledSubs = append(m.backfilledSubs, template)
+	return 1, nil
+}
+
+// ListPrimaryAppWebhookSubscriptionsByFamily returns existing non-terminal subscriptions for diff/drain checks.
+func (m *appWebhookProvisionMockStore) ListPrimaryAppWebhookSubscriptionsByFamily(context.Context, uuid.UUID) ([]store.WebhookSubscription, error) {
+	return m.primarySubs, nil
+}
+
+// DrainWebhookSubscriptionByID records superseded subscription IDs transitioned to draining without mutating attribution.
+func (m *appWebhookProvisionMockStore) DrainWebhookSubscriptionByID(_ context.Context, id uuid.UUID, _ time.Time) (bool, error) {
+	m.drainedIDs = append(m.drainedIDs, id)
+	return true, nil
+}
+
+// ListActivePromotedUnifiedAppsForBucketService returns active promoted Unified Apps bound to (bucket, service).
+func (m *appWebhookProvisionMockStore) ListActivePromotedUnifiedAppsForBucketService(context.Context, uuid.UUID, uuid.UUID) ([]store.PromotedUnifiedAppRef, error) {
+	return m.promotedApps, nil
+}
+
+// TestWebhookLifecycleUnifiedAppProvisioningOnPromotionAndConnect verifies that promotion and OAuth
+// connect materialize attributed useWebhook subscriptions and drain removed or service-version-upgraded hooks preserving old attribution.
+func TestWebhookLifecycleUnifiedAppProvisioningOnPromotionAndConnect(t *testing.T) {
+	wsSvcID, wsOldVerID, wsVerID := uuid.New(), uuid.New(), uuid.New()
+	connSvcID, connVerID := uuid.New(), uuid.New()
+	removedSvcID, removedVerID := uuid.New(), uuid.New()
+	oldSubID := uuid.New()
+	upgradedVerSubID := uuid.New()
+	oldAppID := uuid.New()
+	oldRemEntry := "entry_old_rem"
+
+	manifest := json.RawMessage(`{
+		"schemaVersion": 2,
+		"app": {"name":"prov-app","version":"1.0.0","sourceSetDigest":"sha256:` + strings.Repeat("1", 64) + `","compilerRevision":"test"},
+		"services": [
+			{"localId":"svc_ws","serviceKey":"wssvc","serviceId":"` + wsSvcID.String() + `","serviceVersionId":"` + wsVerID.String() + `","contractDigest":"sha256:` + strings.Repeat("3", 64) + `","authPolicy":{"type":"apiKey"}},
+			{"localId":"svc_conn","serviceKey":"connsvc","serviceId":"` + connSvcID.String() + `","serviceVersionId":"` + connVerID.String() + `","contractDigest":"sha256:` + strings.Repeat("4", 64) + `","authPolicy":{"type":"oauth2","name":"oauth"}}
+		],
+		"operations": [
+			{"id":"op_ws_reg","serviceLocalId":"svc_ws","service":"wssvc","serviceId":"` + wsSvcID.String() + `","serviceVersionId":"` + wsVerID.String() + `","endpointId":"` + uuid.NewString() + `","operation":"createWsHook","stableKey":"rest:POST:/ws-hooks","protocol":"rest","contractDigest":"sha256:` + strings.Repeat("5", 64) + `"},
+			{"id":"op_ws_rem","serviceLocalId":"svc_ws","service":"wssvc","serviceId":"` + wsSvcID.String() + `","serviceVersionId":"` + wsVerID.String() + `","endpointId":"` + uuid.NewString() + `","operation":"deleteWsHook","stableKey":"rest:DELETE:/ws-hooks","protocol":"rest","contractDigest":"sha256:` + strings.Repeat("6", 64) + `"},
+			{"id":"op_cn_reg","serviceLocalId":"svc_conn","service":"connsvc","serviceId":"` + connSvcID.String() + `","serviceVersionId":"` + connVerID.String() + `","endpointId":"` + uuid.NewString() + `","operation":"createConnHook","stableKey":"rest:POST:/conn-hooks","protocol":"rest","contractDigest":"sha256:` + strings.Repeat("7", 64) + `"},
+			{"id":"op_cn_rem","serviceLocalId":"svc_conn","service":"connsvc","serviceId":"` + connSvcID.String() + `","serviceVersionId":"` + connVerID.String() + `","endpointId":"` + uuid.NewString() + `","operation":"deleteConnHook","stableKey":"rest:DELETE:/conn-hooks","protocol":"rest","contractDigest":"sha256:` + strings.Repeat("8", 64) + `"}
+		],
+		"apps": [],
+		"entries": [
+			{"id":"entry_ws_reg","kind":"function","handlerId":"entry_ws_reg","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"idempotency":"on","directOperationIds":["op_ws_reg"],"transitiveOperationIds":["op_ws_reg"],"calledAppExports":[],"approvedEntryCalls":[],"sourceSpan":{"file":"src/app.ts","line":1,"column":1}},
+			{"id":"entry_ws_rem","kind":"function","handlerId":"entry_ws_rem","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"idempotency":"on","directOperationIds":["op_ws_rem"],"transitiveOperationIds":["op_ws_rem"],"calledAppExports":[],"approvedEntryCalls":[],"sourceSpan":{"file":"src/app.ts","line":2,"column":1}},
+			{"id":"entry_cn_reg","kind":"function","handlerId":"entry_cn_reg","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"idempotency":"on","directOperationIds":["op_cn_reg"],"transitiveOperationIds":["op_cn_reg"],"calledAppExports":[],"approvedEntryCalls":[],"sourceSpan":{"file":"src/app.ts","line":3,"column":1}},
+			{"id":"entry_cn_rem","kind":"function","handlerId":"entry_cn_rem","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"idempotency":"on","directOperationIds":["op_cn_rem"],"transitiveOperationIds":["op_cn_rem"],"calledAppExports":[],"approvedEntryCalls":[],"sourceSpan":{"file":"src/app.ts","line":4,"column":1}},
+			{"id":"entry_ev","kind":"function","handlerId":"entry_ev","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"idempotency":"on","directOperationIds":[],"transitiveOperationIds":[],"calledAppExports":[],"approvedEntryCalls":[],"sourceSpan":{"file":"src/app.ts","line":5,"column":1}}
+		],
+		"exports": {},
+		"triggers": [
+			{"id":"trg_ws","kind":"event","sourceRef":"svc_ws","eventName":"ticket.created","handlerEntryId":"entry_ev","operationIds":[]},
+			{"id":"trg_cn","kind":"event","sourceRef":"svc_conn","eventName":"repo.pushed","handlerEntryId":"entry_ev","operationIds":[]}
+		],
+		"lifecycle": [
+			{"phase":"webhook_register","serviceLocalId":"svc_ws","handlerEntryId":"entry_ws_reg","operationIds":["op_ws_reg"]},
+			{"phase":"webhook_remove","serviceLocalId":"svc_ws","handlerEntryId":"entry_ws_rem","operationIds":["op_ws_rem"]},
+			{"phase":"webhook_register","serviceLocalId":"svc_conn","handlerEntryId":"entry_cn_reg","operationIds":["op_cn_reg"]},
+			{"phase":"webhook_remove","serviceLocalId":"svc_conn","handlerEntryId":"entry_cn_rem","operationIds":["op_cn_rem"]}
+		],
+		"delivery": {"rest":false,"publicContractDigest":"sha256:` + strings.Repeat("2", 64) + `"}
+	}`)
+
+	base, _ := newUnifiedAppBundleControlFixture(t)
+	bucketID := uuid.New()
+	sealed := sealTestManifestV2Bundle(t, &base.app, "sha256:prov53", manifest, "")
+	mock := &appWebhookProvisionMockStore{
+		schedulePromotionFixture: &schedulePromotionFixture{
+			trafficControlFixture: &trafficControlFixture{unifiedAppBundleControlStore: base},
+			bundle:                sealed,
+		},
+		bucketID: bucketID,
+		primarySubs: []store.WebhookSubscription{
+			{
+				ID:                     oldSubID,
+				ServiceID:              removedSvcID,
+				ServiceVersionID:       removedVerID,
+				BucketID:               bucketID,
+				Scope:                  webhooklifecycle.ScopeWorkspace,
+				Status:                 store.WebhookSubscriptionStatusActive,
+				RegisteringAppFamilyID: &base.app.AppFamilyID,
+				RegisteringAppID:       &oldAppID,
+				RemoveHookEntryID:      &oldRemEntry,
+			},
+			{
+				ID:                     upgradedVerSubID,
+				ServiceID:              wsSvcID,
+				ServiceVersionID:       wsOldVerID,
+				BucketID:               bucketID,
+				Scope:                  webhooklifecycle.ScopeWorkspace,
+				Status:                 store.WebhookSubscriptionStatusActive,
+				RegisteringAppFamilyID: &base.app.AppFamilyID,
+				RegisteringAppID:       &oldAppID,
+				RemoveHookEntryID:      &oldRemEntry,
+			},
+		},
+		promotedApps: []store.PromotedUnifiedAppRef{{
+			AppFamilyID: base.app.AppFamilyID,
+			ActiveAppID: base.app.AppID,
+			AccountID:   base.app.AccountID,
+		}},
+	}
+
+	reconcileUnifiedAppWebhookSubscriptionsAfterPromotion(context.Background(), mock, base.app.AppFamilyID, base.app.AppID)
+
+	// Expect BOTH the removed service's subscription AND the wsSvcID V1->V2 contract-upgraded subscription to enter draining while keeping oldAppID/oldRemEntry untouched.
+	if len(mock.drainedIDs) != 2 || mock.drainedIDs[0] != oldSubID || mock.drainedIDs[1] != upgradedVerSubID {
+		t.Fatalf("drainedIDs = %v, want [%s %s]", mock.drainedIDs, oldSubID, upgradedVerSubID)
+	}
+	// Expect 2 managed workspace webhooks (one workspace-scoped, one connection-scoped), 1 workspace upsert, and 1 connection backfill.
+	if len(mock.upsertedHooks) != 2 || len(mock.upsertedSubs) != 1 || len(mock.backfilledSubs) != 1 {
+		t.Fatalf("hooks=%d wsSubs=%d backfills=%d, want 2/1/1", len(mock.upsertedHooks), len(mock.upsertedSubs), len(mock.backfilledSubs))
+	}
+	wsSub := mock.upsertedSubs[0]
+	// Verify all 4 app attribution fields on the workspace-scoped subscription.
+	if wsSub.RegisteringAppFamilyID == nil || *wsSub.RegisteringAppFamilyID != base.app.AppFamilyID ||
+		wsSub.RegisteringAppID == nil || *wsSub.RegisteringAppID != base.app.AppID ||
+		wsSub.RegisterHookEntryID == nil || *wsSub.RegisterHookEntryID != "entry_ws_reg" ||
+		wsSub.RemoveHookEntryID == nil || *wsSub.RemoveHookEntryID != "entry_ws_rem" {
+		t.Fatalf("unexpected workspace subscription attribution: %+v", wsSub)
+	}
+
+	// Simulate an OAuth connection completing for connSvcID on bucketID and verify automatic per-connection enrollment.
+	conn := &store.AuthConnection{
+		ID:         uuid.New(),
+		BucketID:   bucketID,
+		ServiceID:  connSvcID,
+		EndUserRef: "user-carol",
+	}
+	enqueued := reconcileAppConnectionWebhooksOnOAuthConnect(context.Background(), mock, conn, "https://engine.example", time.Now().UTC())
+	// Expect exactly one attributed connection-scoped subscription enqueued for conn.ID.
+	if enqueued != 1 || len(mock.upsertedSubs) != 2 {
+		t.Fatalf("enqueued=%d totalUpserts=%d, want 1 and 2", enqueued, len(mock.upsertedSubs))
+	}
+	connSub := mock.upsertedSubs[1]
+	// Verify connection binding and all 4 app attribution columns on the OAuth-enrolled subscription.
+	if connSub.AuthConnectionID == nil || *connSub.AuthConnectionID != conn.ID ||
+		connSub.Scope != webhooklifecycle.ScopeConnection ||
+		connSub.RegisteringAppID == nil || *connSub.RegisteringAppID != base.app.AppID ||
+		connSub.RegisterHookEntryID == nil || *connSub.RegisterHookEntryID != "entry_cn_reg" ||
+		connSub.RemoveHookEntryID == nil || *connSub.RemoveHookEntryID != "entry_cn_rem" {
+		t.Fatalf("unexpected OAuth connection subscription attribution: %+v", connSub)
 	}
 }

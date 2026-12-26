@@ -124,6 +124,12 @@ func (s *EngineGRPCServer) dispatchUnifiedAppEntry(
 	if requestErr := validateUnifiedAppRESTControls(decoded, resolvedEntry.EntryKind); requestErr != nil {
 		return capabilityExecutionEnvelope{}, requestErr
 	}
+	// Hydrate precomputed Manifest v2 cache and service/operation execution policy metadata only when nil on struct literals.
+	if resolvedEntry != nil && resolvedEntry.CacheMeta == nil && bundle != nil && len(bundle.Manifest) > 0 {
+		copiedEntry := *resolvedEntry
+		copiedEntry.CacheMeta = ensureManifestOperationMeta(resolvedEntry.CacheMeta, bundle)
+		resolvedEntry = &copiedEntry
+	}
 	// Native exports execute purely in Go without allocating a JS/WASM worker.
 	if resolvedEntry.EntryKind == "native" {
 		return s.executeNativeUnifiedAppEntry(ctx, identity, version, resolvedEntry, decoded, canonical, idempotencyKey, transport)
@@ -195,8 +201,8 @@ func (s *EngineGRPCServer) executeNativeUnifiedAppEntry(
 	}
 	createdAt := time.Now().UTC()
 	executionID := uuid.New()
-	// Attach verified Manifest v2 cache policy and reverse clearedBy invalidations (never expanding grants).
-	ctx = attachOperationCacheMeta(ctx, resolvedEntry.CacheMeta, binding, decoded.ForceRefresh, s.masterKey)
+	// Attach verified Manifest v2 cache policy, reverse clearedBy invalidations, and service/operation execution policies (never expanding grants).
+	ctx = attachOperationExecutionMeta(ctx, identity.AppID, resolvedEntry.CacheMeta, binding, decoded.ForceRefresh, s.masterKey)
 	result, requestErr := s.executePhysicalRESTCall(ctx, identity, resolvedOps[0], decoded, hashSource, idempotencyKey, physTransport)
 	// Propagate validation or physical execution failures unchanged.
 	if requestErr != nil {
@@ -315,22 +321,18 @@ func findVerifiedUnifiedAppBundleFromStore(ctx context.Context, s store.Store, a
 		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable")
 	}
 	app, err := s.GetApp(ctx, appID)
-	// A bundle attached to the wrong source identity or digest cannot gain execution authority.
-	if err != nil || app == nil || app.SourceHash != bundle.SourceHash || app.BundleDigest != store.UnifiedAppBundleDigest([]byte(bundle.BundleJS)) {
+	// Missing app metadata cannot authorize execution of an attached bundle.
+	if err != nil || app == nil {
 		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
 	}
-	version, err := parseUnifiedAppManifestVersionHeader(bundle.Manifest)
-	// Malformed or oversized version headers fail closed before any execution or provider call.
-	if err != nil {
-		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
-	}
-	// Only Manifest v2 bundles are admitted.
-	if version != UnifiedAppManifestV2SchemaVersion {
-		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle must use Manifest v2")
-	}
-	manifest, err := ParseUnifiedAppManifestV2(bundle.Manifest)
-	// Corrupt descriptors fail closed before any execution or provider call.
-	if err != nil {
+	manifest, _, verifyErr := verifyUnifiedAppRuntimeBundle(app, bundle)
+	// Corrupt, non-v2, or unsealed bundles fail closed before any execution or provider call.
+	if verifyErr != nil {
+		var v2Err *ManifestV2ValidationError
+		// Preserve the distinct unsupported-schema diagnostic when a non-v2 manifest is rejected.
+		if errors.As(verifyErr, &v2Err) && v2Err.Code == ManifestV2ErrUnsupportedSchema {
+			return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle must use Manifest v2")
+		}
 		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
 	}
 	return bundle, manifest, true, nil

@@ -277,11 +277,12 @@ func TestProjectSyncGraphQLPostgresAppContracts(t *testing.T) {
 		_, err := f.pool.Exec(f.ctx, `INSERT INTO fused_app_families (app_family_id, account_id, kind, canonical_name, display_name, target_language, owner_team_id) VALUES ($1,$2,'unified_app',$3,$3,'typescript',$4)`, famID, actor.AccountID, name, ownerTeam)
 		require.NoError(t, err)
 		bundleJS := makeTestBundleV2(manifest, name, version, "orders.create", "entry_public", "return {};")
-		digest := store.UnifiedAppBundleDigest([]byte(bundleJS))
 		srcHash := "sha256:" + strings.Repeat("e", 64)
+		sealed := sealTestManifestV2Bundle(t, nil, srcHash, manifest, bundleJS)
+		digest := store.UnifiedAppBundleDigest([]byte(bundleJS))
 		_, err = f.pool.Exec(f.ctx, `INSERT INTO fused_apps (app_id, app_family_id, account_id, version, config_key, source_hash, status, scope_schema_version, selections, bundle_digest) VALUES ($1,$2,$3,$4,$5,$6,'active',$7,'[]',$8)`, appID, famID, actor.AccountID, version, "unified_app:"+name+":"+version, srcHash, models.AppScopeSchemaVersion, digest)
 		require.NoError(t, err)
-		_, err = f.pool.Exec(f.ctx, `INSERT INTO fused_unified_app_bundles (app_id, source_hash, bundle_js, manifest) VALUES ($1,$2,$3,$4)`, appID, srcHash, bundleJS, manifest)
+		_, err = f.pool.Exec(f.ctx, `INSERT INTO fused_unified_app_bundles (app_id, source_hash, bundle_js, manifest, approval_record, approval_digest) VALUES ($1,$2,$3,$4,$5::jsonb,$6)`, appID, srcHash, bundleJS, manifest, sealed.ApprovalRecord, sealed.ApprovalDigest)
 		require.NoError(t, err)
 		// Only promoted families point unified_active_app_id at an immutable app version.
 		if promote {

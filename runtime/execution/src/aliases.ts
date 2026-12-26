@@ -11,10 +11,22 @@ export const SEARCH_PATH_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-
 export const PROTOTYPE_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 
 // JavaScript thenable and Object.prototype control names cannot collide with generated proxies or exports.
-export const RESERVED_EXPORT_CONTROLS = new Set(["then", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"]);
+export const JS_OBJECT_CONTROLS = new Set(["then", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"]);
 
-// Single identifier segment allowed inside nested app export objects before joining with dots.
+// Cross-language Python, JS, Go, and thin-SDK client reserved words forbidden as public export path segments.
+export const RESERVED_EXPORT_CONTROLS = new Set([
+  ...JS_OBJECT_CONTROLS,
+  "false", "true", "null", "none", "self", "cls", "async", "await", "and", "as", "assert",
+  "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for",
+  "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass",
+  "raise", "return", "try", "while", "with", "yield", "new", "close", "transport", "config",
+]);
+
+// Single identifier segment allowed for trigger IDs and provider operation lookups on ServiceRef proxies.
 export const SINGLE_SEGMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+// Bounded lowercase-leading identifier grammar required for every public export path segment across plan and apply.
+export const EXPORT_SEGMENT_PATTERN = /^[a-z][a-zA-Z0-9_]{0,63}$/;
 
 // Maximum searchable data paths permitted per v2 entry across runtime, discovery, and Manifest v2.
 export const MAX_SEARCHABLE_PATHS = 32;
@@ -28,8 +40,8 @@ export const SUPPORTED_SDK_LANGUAGES = new Set<string>(["typescript", "python", 
 // RFC 9110 token syntax for HTTP header names shared between Manifest v2 and AST lowering.
 export const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-// Dotted identifier path grammar for public app export keys shared across compiler passes.
-export const EXPORT_PATH_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+// Dotted identifier path grammar for public app export keys shared across compiler passes and v2 SDK emitters.
+export const EXPORT_PATH_PATTERN = /^[a-z][a-zA-Z0-9_]{0,63}(\.[a-z][a-zA-Z0-9_]{0,63})*$/;
 
 // Transport and auth-smuggling headers forbidden in static defaultHeaders declarations.
 export const PROTECTED_HEADERS = new Set([
@@ -83,7 +95,7 @@ export const RUNTIME_FACADE_NAMES = ["fetch", "callApp", "callBridge", "db", "fo
 export const SDK_RESERVED_NAMES = new Set([...RUNTIME_FACADE_NAMES, "snapshot", "entries", "exports"]);
 
 // These names belong to the runtime facade or JavaScript object machinery, never provider aliases.
-const RESERVED = new Set([...RUNTIME_FACADE_NAMES, ...PROTOTYPE_SEGMENTS, ...RESERVED_EXPORT_CONTROLS]);
+const RESERVED = new Set([...RUNTIME_FACADE_NAMES, ...PROTOTYPE_SEGMENTS, ...JS_OBJECT_CONTROLS]);
 
 // Check that a value is a non-empty, non-whitespace string without Node-specific helpers.
 export function isNonEmptyString(value: unknown): value is string {
@@ -111,7 +123,13 @@ export function exportEntryId(fullPath: string): string {
   return `entry_${fullPath.replace(/\./g, "_")}`;
 }
 
-// Validate one nested export path segment against dots, identifier grammar, prototypes, and JS controls.
+// Check whether a single segment satisfies the public export grammar and excludes prototype or reserved SDK names.
+export function isValidExportSegment(segment: string): boolean {
+  // Prototype keys, reserved cross-language controls, and non-matching identifiers cannot form public export segments.
+  return !PROTOTYPE_SEGMENTS.has(segment) && !RESERVED_EXPORT_CONTROLS.has(segment) && EXPORT_SEGMENT_PATTERN.test(segment);
+}
+
+// Validate one nested export path segment against dots, prototypes, reserved SDK keywords, and bounded identifier grammar.
 export function validateExportSegmentWith(
   segment: string,
   fullPath: string,
@@ -122,25 +140,33 @@ export function validateExportSegmentWith(
     onError("dots", `Export key "${segment}" cannot contain dots (use nested objects instead)`);
     return false;
   }
-  // Enforce safe identifier syntax for portable SDK and MCP tool names.
-  if (!SINGLE_SEGMENT_PATTERN.test(segment)) {
-    onError("invalid", `Invalid export key "${fullPath}"`);
-    return false;
-  }
-  // Prototype keys enable pollution when mapped onto generated client objects.
+  // Check prototype keys before lowercase grammar so "__proto__" preserves its dedicated prototype diagnostic code.
   if (PROTOTYPE_SEGMENTS.has(segment)) {
     onError("prototype", `Prototype export key "${segment}" is forbidden`);
     return false;
   }
-  // Reserved JS control names break Promise resolution and object introspection.
+  // Reserved JS controls, Python keywords, and thin-SDK client identifiers break generated client bindings.
   if (RESERVED_EXPORT_CONTROLS.has(segment)) {
     onError("reserved", `Reserved control export key "${segment}" is forbidden`);
+    return false;
+  }
+  // Enforce the exact lowercase-leading <=64-char segment grammar required by Registry and v2 SDK emitters.
+  if (!EXPORT_SEGMENT_PATTERN.test(segment)) {
+    onError("invalid", `Invalid export key "${fullPath}" (segments must match ^[a-z][a-zA-Z0-9_]{0,63}$)`);
     return false;
   }
   return true;
 }
 
 export type ExportReserveErrorKind = "invalid" | "duplicate" | "collision";
+
+// Check whether a candidate export path collides with a sibling Python `<op>_sync` companion method.
+function hasPythonSyncCollision(fullPath: string, exportsMap: Readonly<Record<string, string>>): boolean {
+  // Direct `<path>_sync` sibling collides when `<path>` is registered first.
+  if (Object.prototype.hasOwnProperty.call(exportsMap, `${fullPath}_sync`)) return true;
+  // Trailing `_sync` collides when its base async path `<base>` was registered first.
+  return fullPath.endsWith("_sync") && Object.prototype.hasOwnProperty.call(exportsMap, fullPath.slice(0, -5));
+}
 
 // Validate a flattened export path against grammar, duplicates, and SDK name collisions without mutating caller sets.
 export function validateExportReservationWith(
@@ -149,7 +175,7 @@ export function validateExportReservationWith(
   sdkNames: ReadonlySet<string>,
   onError: (kind: ExportReserveErrorKind, message: string) => void,
 ): { entryId: string; sdkName: string } | null {
-  // Dotted path grammar double-checks the assembled export key matches Manifest v2 rules.
+  // Dotted path grammar double-checks the assembled export key matches Manifest v2 and SDK emitter rules.
   if (!EXPORT_PATH_PATTERN.test(fullPath)) {
     onError("invalid", `Invalid export path "${fullPath}"`);
     return null;
@@ -160,8 +186,8 @@ export function validateExportReservationWith(
     return null;
   }
   const sdkName = operationIdentifier(fullPath, "op");
-  // Colliding normalized SDK names (e.g. foo_bar vs fooBar or reserved facade names) break client codegen.
-  if (SDK_RESERVED_NAMES.has(fullPath) || sdkNames.has(sdkName)) {
+  // Colliding normalized SDK names, reserved facade names, or Python _sync companions break client codegen.
+  if (SDK_RESERVED_NAMES.has(fullPath) || sdkNames.has(sdkName) || hasPythonSyncCollision(fullPath, exportsMap)) {
     onError("collision", `Export path "${fullPath}" collides with reserved or sibling SDK name "${sdkName}"`);
     return null;
   }
@@ -204,28 +230,38 @@ export function validateSdkLanguagesWith(
 
 export type AppRefErrorKind = "invalid" | "conflict";
 
+// Parse a versioned "name@version" reference for useApp or useService and reject malformed or conflicting explicit pins.
+function resolveVersionedRefWith(
+  apiName: "useApp" | "useService",
+  rawRef: string,
+  explicitVersion: string | undefined,
+  onError: (kind: AppRefErrorKind, message: string) => void,
+): { name: string; version?: string } | null {
+  const parsed = parseAppRef(rawRef);
+  // Reject malformed refs with empty names or trailing '@' separators before recording dependencies.
+  if (!parsed) {
+    onError("invalid", `Invalid ${apiName} ref "${rawRef}"`);
+    return null;
+  }
+  // Conflicting inline "name@version" and explicit { version } pins cannot be merged silently.
+  if (parsed.version !== undefined && explicitVersion !== undefined && parsed.version !== explicitVersion) {
+    onError("conflict", `Conflicting version pins for ${apiName}("${parsed.name}"): "${parsed.version}" vs "${explicitVersion}"`);
+    return null;
+  }
+  // Prefer the inline "@version" pin when present, otherwise adopt the explicit options version.
+  return { name: parsed.name, version: parsed.version ?? explicitVersion };
+}
+
 // Parse an app reference and merge optional explicit version/team pins while flagging malformed or conflicting pins.
 export function resolveAppRefWith(
   rawName: string,
   opts: { version?: string; team?: string } | undefined,
   onError: (kind: AppRefErrorKind, message: string) => void,
 ): { name: string; version?: string; team?: string } | null {
-  const parsed = parseAppRef(rawName);
-  // Reject malformed refs such as "employee-directory@" before recording dependency state.
-  if (!parsed) {
-    onError("invalid", `Invalid useApp ref "${rawName}"`);
-    return null;
-  }
-  // Conflicting inline "name@version" and explicit { version } pins cannot be resolved silently.
-  if (parsed.version !== undefined && opts?.version !== undefined && parsed.version !== opts.version) {
-    onError("conflict", `Conflicting version pins for useApp("${parsed.name}"): "${parsed.version}" vs "${opts.version}"`);
-    return null;
-  }
-  return {
-    name: parsed.name,
-    version: parsed.version ?? opts?.version,
-    team: opts?.team,
-  };
+  const resolved = resolveVersionedRefWith("useApp", rawName, opts?.version, onError);
+  // Propagate null when the shared versioned ref parser reported an invalid ref or pin conflict.
+  if (!resolved) return null;
+  return { name: resolved.name, version: resolved.version, team: opts?.team };
 }
 
 // Accept only non-null, non-array plain objects from either realm so class instances cannot slip through.
@@ -322,9 +358,50 @@ export function parseAppRef(raw: string): { name: string; version?: string } | n
   return { name, version };
 }
 
+// Parse a service reference ("@scope/name@version" or "name") and merge optional explicit version pins.
+export function resolveServiceRefWith(
+  rawRef: string,
+  opts: { version?: string } | undefined,
+  onError: (kind: AppRefErrorKind, message: string) => void,
+): { ref: string; version?: string } | null {
+  const resolved = resolveVersionedRefWith("useService", rawRef, opts?.version, onError);
+  // Propagate null when the shared versioned ref parser reported an invalid ref or pin conflict.
+  if (!resolved) return null;
+  return { ref: resolved.name, version: resolved.version };
+}
+
+// Normalize an authored app variable or display name into an Engine-compatible lowercase attachment alias.
+export function normalizeAppLocalId(raw: string): string {
+  // Preserve already-valid lowercase aliases verbatim so existing localId pins never shift.
+  if (ALIAS_PATTERN.test(raw)) return raw;
+  const slug = raw.slice(raw.lastIndexOf("/") + 1);
+  const snake = slug
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[^A-Za-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .toLowerCase();
+  // Prefix non-alpha or empty normalized slugs so the resulting alias satisfies ^[a-z][a-z0-9_]{0,63}$.
+  const prefixed = /^[a-z]/.test(snake) ? snake : `app_${snake || "dep"}`;
+  return prefixed.slice(0, 64);
+}
+
 // Reject non-string, malformed, or routing-like names before resolving a reviewed alias.
 export function isValidAlias(value: unknown): value is string {
   return typeof value === "string" && ALIAS_PATTERN.test(value);
+}
+
+// Validate a callApp target supporting either bare "<alias>" or "<alias>:<exportPath>" dispatch syntax.
+export function isValidCallAppTarget(value: unknown): value is string {
+  // Reject non-strings upfront before splitting optional export selectors.
+  if (typeof value !== "string") return false;
+  const colon = value.indexOf(":");
+  // Bare aliases without an export selector follow the standard lowercase alias grammar.
+  if (colon < 0) return ALIAS_PATTERN.test(value);
+  const baseAlias = value.slice(0, colon);
+  const exportPath = value.slice(colon + 1);
+  // Both the attachment alias and target public export path must satisfy their respective grammars.
+  if (!ALIAS_PATTERN.test(baseAlias) || !EXPORT_PATH_PATTERN.test(exportPath)) return false;
+  return exportPath.split(".").every(isValidExportSegment);
 }
 
 // Normalize only presentation names; the generated method retains the exact dispatch identity.

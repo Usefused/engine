@@ -1419,3 +1419,262 @@ func TestOperationCache_StaleMemoryRefreshesFromDB(t *testing.T) {
 		}
 	})
 }
+
+// TestOperationCache_ScopePartitioningUserTenantGlobal verifies distinct partitioning rules for
+// "user", "tenant", and "global" cache scopes across caller principals, app versions, app families,
+// accounts, connected end_user_ref identities, and cross-scope clearedBy write invalidation.
+func TestOperationCache_ScopePartitioningUserTenantGlobal(t *testing.T) {
+	accountA := uuid.New()
+	accountB := uuid.New()
+	familyA := uuid.New()
+	familyB := uuid.New()
+	appA1 := uuid.New()
+	appA2 := uuid.New()
+	appB1 := uuid.New()
+	serviceID := uuid.New()
+	endpointID := uuid.New()
+	principal1 := uuid.New()
+	principal2 := uuid.New()
+	bucketID := uuid.NewString()
+	contractDigest := "sha256:l1-scope-contract-digest"
+
+	// makeKeyInput builds a workspace-credential cache key input parameterized by scope and caller identifiers.
+	makeKeyInput := func(acct, fam, app, principal uuid.UUID, scope string, creds map[string]any) OperationCacheKeyInput {
+		c := map[string]any{"fused_bucket_id": bucketID}
+		for k, v := range creds {
+			c[k] = v
+		}
+		return OperationCacheKeyInput{
+			AccountID:      acct,
+			AppFamilyID:    fam,
+			AppID:          app,
+			ServiceID:      serviceID,
+			EndpointID:     endpointID,
+			ContractDigest: contractDigest,
+			Policy: &OperationCachePolicy{
+				TTL:            time.Minute,
+				Stale:          time.Minute,
+				Scope:          scope,
+				ClearedBy:      []string{"updateIssue"},
+				ContractDigest: contractDigest,
+			},
+			Identity: auth.RuntimeIdentity{
+				AccountID:   acct,
+				AppFamilyID: fam,
+				AppID:       app,
+				PrincipalID: principal,
+			},
+			Credentials: c,
+			Environment: "prod",
+			Params:      map[string]any{"id": "42"},
+		}
+	}
+
+	t.Run("unknown_scope_fails_closed", func(t *testing.T) {
+		bad := makeKeyInput(accountA, familyA, appA1, principal1, "universe", nil)
+		// Unrecognized scope names must never fall back to global or tenant sharing.
+		if _, _, _, ok := ComputeOperationCacheKey(bad); ok {
+			t.Fatal("expected unknown cache scope to fail closed")
+		}
+	})
+
+	t.Run("user_scope_principal_isolation_and_fail_closed", func(t *testing.T) {
+		// Shared workspace credentials without end_user_ref or caller principal must fail closed.
+		unattributed := makeKeyInput(accountA, familyA, appA1, uuid.Nil, "user", nil)
+		if _, _, _, ok := ComputeOperationCacheKey(unattributed); ok {
+			t.Fatal("expected scope=user without end_user_ref or caller principal to fail closed")
+		}
+
+		// Distinct caller principals on shared workspace credentials must derive distinct cache keys.
+		u1, _, s1, ok1 := ComputeOperationCacheKey(makeKeyInput(accountA, familyA, appA1, principal1, "user", nil))
+		u2, _, s2, ok2 := ComputeOperationCacheKey(makeKeyInput(accountA, familyA, appA1, principal2, "user", nil))
+		if !ok1 || !ok2 {
+			t.Fatalf("expected attributed user-scope inputs to be cacheable: %v %v", ok1, ok2)
+		}
+		if u1 == u2 {
+			t.Fatalf("expected scope=user to isolate distinct PrincipalIDs, both got %q", u1)
+		}
+		// Both principals share the underlying workspace credential generation scope for clearedBy writes.
+		if s1 != s2 {
+			t.Fatalf("expected shared workspace credential connScopeKey to align for clearedBy: %q vs %q", s1, s2)
+		}
+
+		// Different app families for the same caller principal must also stay isolated under scope=user.
+		uFamB, _, _, okB := ComputeOperationCacheKey(makeKeyInput(accountA, familyB, appB1, principal1, "user", nil))
+		if !okB || uFamB == u1 {
+			t.Fatalf("expected scope=user to isolate distinct app families: ok=%v %q vs %q", okB, uFamB, u1)
+		}
+	})
+
+	t.Run("tenant_scope_shares_principals_and_versions_isolates_families", func(t *testing.T) {
+		t1, _, _, ok1 := ComputeOperationCacheKey(makeKeyInput(accountA, familyA, appA1, principal1, "tenant", nil))
+		t2, _, _, ok2 := ComputeOperationCacheKey(makeKeyInput(accountA, familyA, appA1, principal2, "tenant", nil))
+		tV2, _, _, okV2 := ComputeOperationCacheKey(makeKeyInput(accountA, familyA, appA2, principal1, "tenant", nil))
+		tFamB, _, _, okFamB := ComputeOperationCacheKey(makeKeyInput(accountA, familyB, appB1, principal1, "tenant", nil))
+		if !ok1 || !ok2 || !okV2 || !okFamB {
+			t.Fatal("expected all tenant-scope inputs to be cacheable")
+		}
+		// Distinct caller principals and compatible promoted versions in the same app family share tenant cache entries.
+		if t1 != t2 || t1 != tV2 {
+			t.Fatalf("expected scope=tenant to share across principals and family versions: p1=%q p2=%q v2=%q", t1, t2, tV2)
+		}
+		// Sibling app families in the same account must remain isolated under scope=tenant.
+		if t1 == tFamB {
+			t.Fatalf("expected scope=tenant to isolate across app families, both got %q", t1)
+		}
+	})
+
+	t.Run("global_scope_shares_workspace_across_families_never_accounts_or_users", func(t *testing.T) {
+		gFamA, _, sFamA, okA := ComputeOperationCacheKey(makeKeyInput(accountA, familyA, appA1, principal1, "global", nil))
+		gFamB, _, sFamB, okB := ComputeOperationCacheKey(makeKeyInput(accountA, familyB, appB1, principal2, "global", nil))
+		gAcctB, _, sAcctB, okAcctB := ComputeOperationCacheKey(makeKeyInput(accountB, familyA, appA1, principal1, "global", nil))
+		if !okA || !okB || !okAcctB {
+			t.Fatal("expected all global-scope inputs to be cacheable")
+		}
+		// Sibling app families in the same account sharing the identical non-user workspace bucket share global entries.
+		if gFamA != gFamB || sFamA != sFamB {
+			t.Fatalf("expected scope=global to share across app families in same account: keys=(%q,%q) scopes=(%q,%q)", gFamA, gFamB, sFamA, sFamB)
+		}
+		// Cross-account sharing is strictly prohibited even if bucket/family UUIDs were identical.
+		if gFamA == gAcctB || sFamA == sAcctB {
+			t.Fatal("scope=global must never share cache keys or connection scopes across accounts")
+		}
+
+		// Connected-user OAuth credentials (endUserRef != "") must NEVER share across users or app families even under scope=global.
+		connAlice := uuid.NewString()
+		connBob := uuid.NewString()
+		res1 := uuid.NewString()
+		res2 := uuid.NewString()
+		gAliceFamA, _, sAliceA, okAA := ComputeOperationCacheKey(makeKeyInput(accountA, familyA, appA1, principal1, "global", map[string]any{
+			"fused_end_user_ref":  "alice",
+			"fused_connection_id": connAlice,
+			"fused_resource_id":   res1,
+		}))
+		gBobFamA, _, sBobA, okBA := ComputeOperationCacheKey(makeKeyInput(accountA, familyA, appA1, principal1, "global", map[string]any{
+			"fused_end_user_ref":  "bob",
+			"fused_connection_id": connBob,
+			"fused_resource_id":   res1,
+		}))
+		gAliceRes2, _, sAliceRes2, okAR2 := ComputeOperationCacheKey(makeKeyInput(accountA, familyA, appA1, principal1, "global", map[string]any{
+			"fused_end_user_ref":  "alice",
+			"fused_connection_id": connAlice,
+			"fused_resource_id":   res2,
+		}))
+		gAliceFamB, _, _, okAB := ComputeOperationCacheKey(makeKeyInput(accountA, familyB, appB1, principal1, "global", map[string]any{
+			"fused_end_user_ref":  "alice",
+			"fused_connection_id": connAlice,
+			"fused_resource_id":   res1,
+		}))
+		if !okAA || !okBA || !okAR2 || !okAB {
+			t.Fatal("expected connected-user global inputs to be cacheable within their isolated user/app boundary")
+		}
+		// Alice and Bob must never share keys or generation scopes.
+		if gAliceFamA == gBobFamA || sAliceA == sBobA {
+			t.Fatal("connected-user OAuth cache leaked across distinct end_user_ref values under scope=global")
+		}
+		// Different connected resources for Alice must stay isolated.
+		if gAliceFamA == gAliceRes2 || sAliceA == sAliceRes2 {
+			t.Fatal("connected-user OAuth cache leaked across distinct resource_id values under scope=global")
+		}
+		// Different app families must not share Alice's connected-user OAuth response even under scope=global.
+		if gAliceFamA == gAliceFamB {
+			t.Fatal("connected-user OAuth cache must remain isolated per app_family_id even when scope=global")
+		}
+	})
+
+	t.Run("runtime_execution_sharing_and_cross_scope_cleared_by_invalidation", func(t *testing.T) {
+		var readHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			// Acknowledge mutating POST calls without advancing the read counter.
+			if r.Method == http.MethodPost {
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				return
+			}
+			n := readHits.Add(1)
+			_, _ = fmt.Fprintf(w, `{"seq":%d}`, n)
+		}))
+		defer srv.Close()
+
+		backing := newFakeOperationCacheStore()
+		masterKey := bytes.Repeat([]byte{0x33}, 32)
+		oc := NewOperationCache(OperationCacheConfig{Store: backing, MasterKey: masterKey})
+		baseID, readMatch, writeMatch, dispatcher := newOperationCacheTestHarness(t, srv)
+		opKey := readMatch.service.ID.String() + ":" + readMatch.endpoint.Name
+
+		idFamAPrincipal1 := baseID
+		idFamAPrincipal2 := baseID
+		idFamAPrincipal2.PrincipalID = uuid.New()
+		idFamBPrincipal2 := idFamAPrincipal2
+		idFamBPrincipal2.AppFamilyID = uuid.New()
+		idFamBPrincipal2.AppID = uuid.New()
+
+		globalPolicy := &OperationCachePolicy{TTL: time.Minute, Stale: time.Minute, Scope: "global", ClearedBy: []string{"updateIssue"}, ContractDigest: "sha256:l1-live"}
+		tenantPolicy := &OperationCachePolicy{TTL: time.Minute, Stale: time.Minute, Scope: "tenant", ClearedBy: []string{"updateIssue"}, ContractDigest: "sha256:l1-live"}
+		userPolicy := &OperationCachePolicy{TTL: time.Minute, Stale: time.Minute, Scope: "user", ClearedBy: []string{"updateIssue"}, ContractDigest: "sha256:l1-live"}
+
+		globalCtx := ContextWithOperationCacheKey(ContextWithOperationCachePolicy(ContextWithOperationCache(context.Background(), oc), globalPolicy), opKey)
+		tenantCtx := ContextWithOperationCacheKey(ContextWithOperationCachePolicy(ContextWithOperationCache(context.Background(), oc), tenantPolicy), opKey)
+		userCtx := ContextWithOperationCacheKey(ContextWithOperationCachePolicy(ContextWithOperationCache(context.Background(), oc), userPolicy), opKey)
+		writeCtx := ContextWithOperationCacheInvalidations(ContextWithOperationCache(context.Background(), oc), []string{opKey})
+
+		// 1. Global scope: Family A seeds seq=1; Family B hits seq=1 with 0 extra provider calls!
+		body, _, err := runOperationCacheCall(globalCtx, dispatcher, idFamAPrincipal1, readMatch, PhysicalExecutionRequest{})
+		if err != nil || body != `{"seq":1}` || readHits.Load() != 1 {
+			t.Fatalf("global seed failed: body=%s hits=%d err=%v", body, readHits.Load(), err)
+		}
+		body, _, err = runOperationCacheCall(globalCtx, dispatcher, idFamBPrincipal2, readMatch, PhysicalExecutionRequest{})
+		if err != nil || body != `{"seq":1}` || readHits.Load() != 1 {
+			t.Fatalf("global sibling family should hit cached seq=1: body=%s hits=%d err=%v", body, readHits.Load(), err)
+		}
+
+		// 2. Tenant scope: Family A Principal 1 seeds seq=2; Principal 2 hits seq=2; Family B misses and fetches seq=3.
+		body, _, err = runOperationCacheCall(tenantCtx, dispatcher, idFamAPrincipal1, readMatch, PhysicalExecutionRequest{})
+		if err != nil || body != `{"seq":2}` || readHits.Load() != 2 {
+			t.Fatalf("tenant seed failed: body=%s hits=%d err=%v", body, readHits.Load(), err)
+		}
+		body, _, err = runOperationCacheCall(tenantCtx, dispatcher, idFamAPrincipal2, readMatch, PhysicalExecutionRequest{})
+		if err != nil || body != `{"seq":2}` || readHits.Load() != 2 {
+			t.Fatalf("tenant second principal should share seq=2: body=%s hits=%d err=%v", body, readHits.Load(), err)
+		}
+		body, _, err = runOperationCacheCall(tenantCtx, dispatcher, idFamBPrincipal2, readMatch, PhysicalExecutionRequest{})
+		if err != nil || body != `{"seq":3}` || readHits.Load() != 3 {
+			t.Fatalf("tenant different family must isolate and fetch seq=3: body=%s hits=%d err=%v", body, readHits.Load(), err)
+		}
+
+		// 3. User scope: Principal 1 fetches seq=4; Principal 2 misses and fetches seq=5; EntryInvocation attribution fallback works when PrincipalID is nil.
+		body, _, err = runOperationCacheCall(userCtx, dispatcher, idFamAPrincipal1, readMatch, PhysicalExecutionRequest{})
+		if err != nil || body != `{"seq":4}` || readHits.Load() != 4 {
+			t.Fatalf("user principal 1 failed: body=%s hits=%d err=%v", body, readHits.Load(), err)
+		}
+		body, _, err = runOperationCacheCall(userCtx, dispatcher, idFamAPrincipal2, readMatch, PhysicalExecutionRequest{})
+		if err != nil || body != `{"seq":5}` || readHits.Load() != 5 {
+			t.Fatalf("user principal 2 must isolate and fetch seq=5: body=%s hits=%d err=%v", body, readHits.Load(), err)
+		}
+		idViaEntryAttr := idFamAPrincipal1
+		idViaEntryAttr.PrincipalID = uuid.Nil
+		attrCtx := WithInternalEntryInvocation(userCtx, InternalEntryInvocation{
+			EntryID:           "entry_read",
+			PublicPath:        "getIssue",
+			CallerAttribution: idFamAPrincipal1.PrincipalID.String(),
+		})
+		body, _, err = runOperationCacheCall(attrCtx, dispatcher, idViaEntryAttr, readMatch, PhysicalExecutionRequest{})
+		if err != nil || body != `{"seq":4}` || readHits.Load() != 5 {
+			t.Fatalf("entry invocation attribution fallback should hit principal 1's seq=4: body=%s hits=%d err=%v", body, readHits.Load(), err)
+		}
+
+		// 4. ClearedBy write on Family B's shared workspace credential invalidates global, tenant, AND user cached reads!
+		if _, wStatus, wErr := runOperationCacheCall(writeCtx, dispatcher, idFamBPrincipal2, writeMatch, PhysicalExecutionRequest{}); wErr != nil || wStatus != http.StatusOK {
+			t.Fatalf("clearedBy write failed: status=%d err=%v", wStatus, wErr)
+		}
+		if body, _, err = runOperationCacheCall(globalCtx, dispatcher, idFamAPrincipal1, readMatch, PhysicalExecutionRequest{}); err != nil || body != `{"seq":6}` {
+			t.Fatalf("global cache was not invalidated by clearedBy write: body=%s err=%v", body, err)
+		}
+		if body, _, err = runOperationCacheCall(tenantCtx, dispatcher, idFamAPrincipal1, readMatch, PhysicalExecutionRequest{}); err != nil || body != `{"seq":7}` {
+			t.Fatalf("tenant cache was not invalidated by clearedBy write: body=%s err=%v", body, err)
+		}
+		if body, _, err = runOperationCacheCall(userCtx, dispatcher, idFamAPrincipal1, readMatch, PhysicalExecutionRequest{}); err != nil || body != `{"seq":8}` {
+			t.Fatalf("user cache was not invalidated by clearedBy write: body=%s err=%v", body, err)
+		}
+	})
+}

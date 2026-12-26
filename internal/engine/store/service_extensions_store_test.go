@@ -142,4 +142,62 @@ func TestPublishedServiceStorePostgres(t *testing.T) {
 	if err != nil || gotExact.Version != "1.0.0" {
 		t.Fatalf("exact 1.0.0 got=%+v err=%v, want 1.0.0", gotExact, err)
 	}
+
+	// Publish 2.1.0 carrying full C2 policy and hook_bundle columns and verify round-trip decoding.
+	v210 := base
+	v210.Version = "2.1.0"
+	v210.SourceHash = "sha256:v210-full"
+	v210.DynamicHeaders = map[string]string{"x-region": "${bucket.values.REGION}"}
+	v210.AuthPolicy = map[string]any{"authConfigs": []any{map[string]any{"name": "bearer", "type": "http", "scheme": "bearer"}}}
+	v210.CachePolicy = map[string]any{"ttlMs": float64(60000), "scope": "tenant", "key": []any{}, "clearedBy": []any{"editIssue"}}
+	v210.OperationPolicies = map[string]map[string]any{
+		"getIssue": {"timeoutMs": float64(2000)},
+	}
+	v210.HookBundle = &PublishedServiceHookBundle{
+		EntryPath:        "fused/services/jira.ts",
+		ParentServiceRef: "@public/jira",
+		RootLine:         4,
+		RootColumn:       16,
+		Files:            []PublishedServiceSourceFile{{Path: "fused/services/jira.ts", Content: "export default {};"}},
+		Declarations: []PublishedServiceHookDecl{
+			{Phase: "connect", Operations: []string{"getMyself"}},
+			{Phase: "webhook_register", Operations: []string{"createWebhook"}},
+		},
+	}
+	// Persist the full C2 policy and hook_bundle record into PostgreSQL.
+	if _, err := s.PublishService(ctx, v210); err != nil {
+		t.Fatalf("PublishService 2.1.0 with C2 fields: %v", err)
+	}
+	got210, err := s.GetPublishedService(ctx, ref, "2.1.0")
+	// Fail immediately if the freshly inserted 2.1.0 row cannot be read back.
+	if err != nil {
+		t.Fatalf("GetPublishedService 2.1.0: %v", err)
+	}
+	// Verify every C2 JSONB column round-tripped through PostgreSQL without data loss.
+	if got210.DynamicHeaders["x-region"] != "${bucket.values.REGION}" ||
+		len(got210.AuthPolicy) == 0 ||
+		got210.CachePolicy["scope"] != "tenant" ||
+		got210.OperationPolicies["getIssue"]["timeoutMs"] != float64(2000) ||
+		got210.HookBundle == nil ||
+		len(got210.HookBundle.Declarations) != 2 {
+		t.Fatalf("C2 fields failed round-trip: %+v", got210)
+	}
+
+	// Protected dynamic headers must fail ValidatePublishedService before hitting SQL.
+	badDyn := v210
+	badDyn.Version = "2.1.1"
+	badDyn.DynamicHeaders = map[string]string{"Cookie": "${bucket.secrets.SESSION}"}
+	if _, err := s.PublishService(ctx, badDyn); !errors.Is(err, ErrInvalidPublishedService) {
+		t.Fatalf("expected ErrInvalidPublishedService for protected dynamic header, got %v", err)
+	}
+	badHook := v210
+	badHook.Version = "2.1.2"
+	badHook.HookBundle = &PublishedServiceHookBundle{
+		EntryPath:    "fused/services/jira.ts",
+		Declarations: []PublishedServiceHookDecl{{Phase: "unknown_phase"}},
+	}
+	// Unsupported lifecycle hook phases must fail closed during validation before SQL insertion.
+	if _, err := s.PublishService(ctx, badHook); !errors.Is(err, ErrInvalidPublishedService) {
+		t.Fatalf("expected ErrInvalidPublishedService for invalid hook phase, got %v", err)
+	}
 }

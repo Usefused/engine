@@ -103,8 +103,8 @@ var dynamicControlRequirements = map[string]dynamicRequirementKind{
 	// Readiness shares app read scope; the handler separately checks each bucket metadata permission.
 	http.MethodGet + " /apps/{app_id}/try-readiness": dynamicAppAccess,
 	// Source export additionally enforces app.manage in its handler.
-	http.MethodGet + " /apps/{app_id}/config":    dynamicAppAccess,
-	http.MethodGet + " /sdks/{app_id}/download":  dynamicAppAccess,
+	http.MethodGet + " /apps/{app_id}/config":         dynamicAppAccess,
+	http.MethodGet + " /sdks/{app_id}/download":       dynamicAppAccess,
 	http.MethodPost + " /workspace/app-tokens":        dynamicAppTokenAccess,
 	http.MethodPost + " /workspace/app-tokens/rotate": dynamicAppTokenAccess,
 	http.MethodDelete + " /workspace/app-tokens":      dynamicAppTokenAccess,
@@ -206,7 +206,10 @@ var controlRESTPolicies = []controlRoutePolicy{
 		pathRequirement(accesscontrol.PermissionServiceManage, accesscontrol.ResourceService, "service_id"),
 	}},
 	// Cross-repo published service extensions expose immutable versioned defaults;
-	// publishing requires catalogue.manage and listing requires catalogue.read.
+	// planning and publishing require catalogue.manage and listing requires catalogue.read.
+	{http.MethodPost, "/services/plan", false, []routeRequirement{
+		workspaceRequirement(accesscontrol.PermissionCatalogueManage),
+	}},
 	{http.MethodPost, "/services/publish", false, []routeRequirement{
 		workspaceRequirement(accesscontrol.PermissionCatalogueManage),
 	}},

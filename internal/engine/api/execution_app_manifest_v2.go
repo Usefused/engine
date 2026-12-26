@@ -3,9 +3,7 @@ package api
 import (
 	"bytes"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -59,21 +57,23 @@ const (
 )
 
 var (
-	manifestV2ExportPathPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
-	manifestV2PrototypeSegments = map[string]struct{}{
+	manifestV2ExportSegmentPattern = regexp.MustCompile(`^[a-z][a-zA-Z0-9_]{0,63}$`)
+	manifestV2PrototypeSegments    = map[string]struct{}{
 		"__proto__":   {},
 		"constructor": {},
 		"prototype":   {},
 	}
-	manifestV2ReservedExportControls = map[string]struct{}{
-		"then":                 {},
-		"toString":             {},
-		"valueOf":              {},
-		"hasOwnProperty":       {},
-		"isPrototypeOf":        {},
-		"propertyIsEnumerable": {},
-		"toLocaleString":       {},
-	}
+	// manifestV2ReservedExportControls mirrors the 49 non-prototype cross-language reserved export segments
+	// (52 total alongside manifestV2PrototypeSegments) shared across compiler passes and Registry v2 SDK emitters.
+	manifestV2ReservedExportControls = func() map[string]struct{} {
+		words := strings.Fields("then toString valueOf hasOwnProperty isPrototypeOf propertyIsEnumerable toLocaleString false true null none self cls async await and as assert break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield new close transport config")
+		out := make(map[string]struct{}, len(words))
+		// Populate the O(1) lookup set during package initialization so plan and runtime validation match v2 SDK codegen.
+		for _, word := range words {
+			out[word] = struct{}{}
+		}
+		return out
+	}()
 )
 
 // ManifestV2ValidationError reports a stable machine-readable rejection code alongside its field path.
@@ -237,30 +237,11 @@ type ManifestV2DeliveryConfig struct {
 	PublicContractDigest string                       `json:"publicContractDigest"`
 }
 
-// UnifiedAppApprovalGrant records one approved operation binding for a single compiled entry.
-type UnifiedAppApprovalGrant struct {
-	EntryID            string `json:"entryId"`
-	OperationID        string `json:"operationId"`
-	ServiceID          string `json:"serviceId"`
-	StableOperationKey string `json:"stableOperationKey"`
-	GrantSource        string `json:"grantSource"`
-	GrantID            string `json:"grantId,omitempty"`
-}
+// UnifiedAppApprovalGrant aliases the shared store grant record so store and API share one definition.
+type UnifiedAppApprovalGrant = store.UnifiedAppApprovalGrant
 
-// UnifiedAppApprovalRecord is the Engine-owned sealed approval payload attached to a v2 bundle.
-// It intentionally omits approvalDigest so the digest never becomes self-referential.
-type UnifiedAppApprovalRecord struct {
-	SchemaVersion    int                       `json:"schemaVersion"`
-	ManifestDigest   string                    `json:"manifestDigest"`
-	BundleDigest     string                    `json:"bundleDigest"`
-	SourceSetDigest  string                    `json:"sourceSetDigest"`
-	LockDigest       string                    `json:"lockDigest"`
-	CompilerRevision string                    `json:"compilerRevision"`
-	OwnerType        string                    `json:"ownerType"`
-	OwnerID          string                    `json:"ownerId"`
-	ApprovalRevision int                       `json:"approvalRevision"`
-	Grants           []UnifiedAppApprovalGrant `json:"grants"`
-}
+// UnifiedAppApprovalRecord aliases the shared Engine-owned sealed approval payload attached to a v2 bundle.
+type UnifiedAppApprovalRecord = store.UnifiedAppApprovalRecord
 
 // CanonicalManifestV2Digest validates raw Manifest v2 JSON and returns its lowercase sha256 digest
 // over fused-canonical-json-v1 bytes without canonicalizing the input twice.
@@ -327,101 +308,29 @@ func parseUnifiedAppManifestV2AfterHeader(raw []byte) (*UnifiedAppManifestV2, er
 
 // SealUnifiedAppApprovalRecord validates, canonicalizes, and hashes an Engine-owned approval record.
 func SealUnifiedAppApprovalRecord(record UnifiedAppApprovalRecord) (json.RawMessage, string, error) {
-	// Reject incomplete or non-v2 approval records before issuing a cryptographic seal.
-	if err := validateUnifiedAppApprovalRecord(&record); err != nil {
-		return nil, "", err
-	}
-	encoded, err := json.Marshal(record)
-	if err != nil {
-		return nil, "", fmt.Errorf("marshal approval record: %w", err)
-	}
-	canonical, err := canonicaljson.Canonicalize(encoded)
-	if err != nil {
-		return nil, "", fmt.Errorf("canonicalize approval record: %w", err)
-	}
-	// Hash already-canonicalized bytes directly instead of invoking canonicalization a second time.
-	return json.RawMessage(canonical), fmt.Sprintf("sha256:%x", sha256.Sum256(canonical)), nil
+	return store.SealUnifiedAppApprovalRecord(record)
 }
 
 // VerifyUnifiedAppApprovalRecord validates a sealed approval record and binds it to exact bundle and manifest digests.
 func VerifyUnifiedAppApprovalRecord(recordJSON []byte, digest, expectedBundleDigest, expectedManifestDigest string) (*UnifiedAppApprovalRecord, error) {
-	// Reject empty or oversized records before allocating JSON parser state.
-	if len(recordJSON) == 0 || len(recordJSON) > canonicaljson.MaxInputBytes {
-		return nil, errors.New("approval record size is invalid")
-	}
-	// Require canonical sha256 digest syntax on both pinned artifact identities before inspecting the record.
-	if !store.IsCanonicalUnifiedAppBundleDigest(expectedBundleDigest) ||
-		!store.IsCanonicalUnifiedAppBundleDigest(expectedManifestDigest) {
-		return nil, errors.New("approval digest format is invalid")
-	}
-	// Reuse the store verifier so digest syntax, canonical JSON rules, object root shape, and constant-time equality run in one pass.
-	if err := store.VerifyUnifiedAppApprovalDigest(json.RawMessage(recordJSON), digest); err != nil {
-		return nil, fmt.Errorf("approval record digest verification failed: %w", err)
-	}
-	// Reuse the shared header parser on raw bytes that passed canonicaljson validation to enforce literal integer schemaVersion 2.
-	version, err := parseRawSchemaVersion(recordJSON)
+	record, err := store.VerifyUnifiedAppApprovalRecord(recordJSON, digest, expectedBundleDigest, expectedManifestDigest)
+	// Map non-v2 schemaVersion failures onto typed ManifestV2ValidationError when outer canonical JSON is valid.
 	if err != nil {
+		if len(recordJSON) > 0 && len(recordJSON) <= canonicaljson.MaxInputBytes {
+			if _, canonErr := canonicaljson.Canonicalize(recordJSON); canonErr == nil {
+				version, verErr := parseRawSchemaVersion(recordJSON)
+				// Preserve typed ManifestV2ValidationError codes for malformed or unsupported schemaVersion headers.
+				if verErr != nil {
+					return nil, verErr
+				}
+				if version != UnifiedAppManifestV2SchemaVersion {
+					return nil, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion must be integer 2")
+				}
+			}
+		}
 		return nil, err
 	}
-	// Reject non-v2 approval envelopes even when their digest verifies.
-	if version != UnifiedAppManifestV2SchemaVersion {
-		return nil, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion must be integer 2")
-	}
-	var record UnifiedAppApprovalRecord
-	// Reuse strictjson so unknown fields (including a self-referential approvalDigest) are rejected.
-	if err := strictjson.Decode(recordJSON, &record, "unified app approval record"); err != nil {
-		return nil, fmt.Errorf("approval record decode failed: %w", err)
-	}
-	if err := validateUnifiedAppApprovalRecord(&record); err != nil {
-		return nil, err
-	}
-	// Bind the sealed record to the exact bundle bytes and compiled manifest being verified.
-	if subtle.ConstantTimeCompare([]byte(record.BundleDigest), []byte(expectedBundleDigest)) != 1 {
-		return nil, errors.New("approval record bundle digest mismatch")
-	}
-	if subtle.ConstantTimeCompare([]byte(record.ManifestDigest), []byte(expectedManifestDigest)) != 1 {
-		return nil, errors.New("approval record manifest digest mismatch")
-	}
-	return &record, nil
-}
-
-// validateUnifiedAppApprovalRecord enforces closed schemaVersion 2, digest syntax, owner metadata, and grant fields.
-func validateUnifiedAppApprovalRecord(record *UnifiedAppApprovalRecord) error {
-	// Reject non-v2 approval records so future or legacy shapes cannot bypass grant checks.
-	if record.SchemaVersion != UnifiedAppManifestV2SchemaVersion {
-		return errors.New("approval record schemaVersion must be 2")
-	}
-	// Both artifact digests must use canonical sha256 syntax before constant-time comparison.
-	if !store.IsCanonicalUnifiedAppBundleDigest(record.ManifestDigest) ||
-		!store.IsCanonicalUnifiedAppBundleDigest(record.BundleDigest) {
-		return errors.New("approval record manifestDigest and bundleDigest must be canonical sha256 digests")
-	}
-	// Provenance and ownership fields keep every seal attributable to one reviewed build and owner.
-	if !isNonEmptyTrimmed(record.SourceSetDigest) || !isNonEmptyTrimmed(record.LockDigest) ||
-		!isNonEmptyTrimmed(record.CompilerRevision) || !isNonEmptyTrimmed(record.OwnerType) ||
-		!isNonEmptyTrimmed(record.OwnerID) {
-		return errors.New("approval record provenance and owner fields are required")
-	}
-	// Revisions are strictly 1-based so zero-valued structs cannot pass validation.
-	if record.ApprovalRevision < 1 {
-		return errors.New("approval record approvalRevision must be >= 1")
-	}
-	// Require an explicit slice so omitted grants cannot masquerade as an approved zero-grant policy.
-	if record.Grants == nil {
-		return errors.New("approval record grants array is required")
-	}
-	for i, grant := range record.Grants {
-		// Every grant must identify entry, operation, stable key, and grant provenance.
-		if !isNonEmptyTrimmed(grant.EntryID) || !isNonEmptyTrimmed(grant.OperationID) ||
-			!isNonEmptyTrimmed(grant.StableOperationKey) || !isNonEmptyTrimmed(grant.GrantSource) {
-			return fmt.Errorf("approval record grants[%d] is missing required fields", i)
-		}
-		// Service identities are pinned strictly by UUID.
-		if !isValidUUID(grant.ServiceID) {
-			return fmt.Errorf("approval record grants[%d].serviceId must be a valid UUID", i)
-		}
-	}
-	return nil
+	return record, nil
 }
 
 // joinManifestField formats a dotted diagnostic path without producing leading dots for root keys.
@@ -581,117 +490,83 @@ func checkRawAppOptionals(raw json.RawMessage) error {
 	return checkRawOptionalNonEmptyStrings(obj, "app", "ownerRef")
 }
 
-// checkRawServiceOptionals rejects explicit null structured members and blank optional strings on services[].
-func checkRawServiceOptionals(raw json.RawMessage) error {
-	// Missing or null top-level services[] is reported by validateManifestV2AppAndSections.
+// forEachRawArrayObject iterates over objects in a raw JSON array section while deferring missing/null section checks to struct validation.
+func forEachRawArrayObject(raw json.RawMessage, section string, fn func(field string, obj map[string]json.RawMessage) error) error {
+	// Missing or null top-level sections are reported by validateManifestV2AppAndSections.
 	if len(raw) == 0 || isRawJSONNull(raw) {
 		return nil
 	}
-	items, err := decodeRawArrayItems(raw, "services")
+	items, err := decodeRawArrayItems(raw, section)
+	// Reject non-array section payloads before attempting element inspection.
 	if err != nil {
 		return err
 	}
 	for i, item := range items {
-		field := fmt.Sprintf("services[%d]", i)
+		field := fmt.Sprintf("%s[%d]", section, i)
 		obj, err := decodeRawObjectMap(item, field)
+		// Reject non-object elements so callers always receive a decoded raw key map.
 		if err != nil {
 			return err
 		}
+		// Stop at the first section-specific optional-field violation.
+		if err := fn(field, obj); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkRawServiceOptionals rejects explicit null structured members and blank optional strings on services[].
+func checkRawServiceOptionals(raw json.RawMessage) error {
+	return forEachRawArrayObject(raw, "services", func(field string, obj map[string]json.RawMessage) error {
 		// Reject explicit null on optional object/map/array fields before struct defaults hide it.
 		if err := rejectRawNullKeys(obj, field, "authPolicy", "defaultHeaders", "dynamicHeaders", "compiledPolicy", "parentLineage"); err != nil {
 			return err
 		}
+		// Reject explicit null or blank strings on optional service references.
 		if err := checkRawOptionalNonEmptyStrings(obj, field, "parentServiceRef", "bucketRef"); err != nil {
 			return err
 		}
+		// Reject explicit null or blank string elements inside parentLineage.
 		if err := checkRawOptionalNonEmptyStringSlice(obj, field, "parentLineage"); err != nil {
 			return err
 		}
+		// Reject explicit null header values inside defaultHeaders and dynamicHeaders.
 		if err := checkRawOptionalStringMap(obj, field, "defaultHeaders"); err != nil {
 			return err
 		}
-		if err := checkRawOptionalStringMap(obj, field, "dynamicHeaders"); err != nil {
-			return err
-		}
-	}
-	return nil
+		return checkRawOptionalStringMap(obj, field, "dynamicHeaders")
+	})
 }
 
 // checkRawOperationOptionals rejects explicit null on optional operation metadata objects.
 func checkRawOperationOptionals(raw json.RawMessage) error {
-	// Missing or null top-level operations[] is reported by validateManifestV2AppAndSections.
-	if len(raw) == 0 || isRawJSONNull(raw) {
-		return nil
-	}
-	items, err := decodeRawArrayItems(raw, "operations")
-	if err != nil {
-		return err
-	}
-	for i, item := range items {
-		field := fmt.Sprintf("operations[%d]", i)
-		obj, err := decodeRawObjectMap(item, field)
-		if err != nil {
-			return err
-		}
+	return forEachRawArrayObject(raw, "operations", func(field string, obj map[string]json.RawMessage) error {
 		// Prevent explicit null from silently decoding as a nil (omitted) policy or selector map.
-		if err := rejectRawNullKeys(obj, field, "protocolMeta", "selectors", "policy"); err != nil {
-			return err
-		}
-	}
-	return nil
+		return rejectRawNullKeys(obj, field, "protocolMeta", "selectors", "policy")
+	})
 }
 
 // checkRawEntryOptionals rejects explicit null structured members and blank optional identifiers on entries[].
 func checkRawEntryOptionals(raw json.RawMessage) error {
-	// Missing or null top-level entries[] is reported by validateManifestV2AppAndSections.
-	if len(raw) == 0 || isRawJSONNull(raw) {
-		return nil
-	}
-	items, err := decodeRawArrayItems(raw, "entries")
-	if err != nil {
-		return err
-	}
-	for i, item := range items {
-		field := fmt.Sprintf("entries[%d]", i)
-		obj, err := decodeRawObjectMap(item, field)
-		if err != nil {
-			return err
-		}
+	return forEachRawArrayObject(raw, "entries", func(field string, obj map[string]json.RawMessage) error {
 		// Reject explicit null on optional objects, arrays, boolean snapshot/stepRecovery, and prose description ("" remains valid).
 		if err := rejectRawNullKeys(obj, field, "recovery", "searchable", "dataCapabilities", "snapshot", "stepRecovery", "description"); err != nil {
 			return err
 		}
+		// Reject explicit null or blank strings on optional handler and native operation references.
 		if err := checkRawOptionalNonEmptyStrings(obj, field, "handlerId", "nativeOperationId"); err != nil {
 			return err
 		}
-		if err := checkRawOptionalNonEmptyStringSlice(obj, field, "dataCapabilities"); err != nil {
-			return err
-		}
-	}
-	return nil
+		return checkRawOptionalNonEmptyStringSlice(obj, field, "dataCapabilities")
+	})
 }
 
 // checkRawTriggerOptionals rejects null or blank optional eventName/scope strings on triggers[].
 func checkRawTriggerOptionals(raw json.RawMessage) error {
-	// Missing or null top-level triggers[] is reported by validateManifestV2AppAndSections.
-	if len(raw) == 0 || isRawJSONNull(raw) {
-		return nil
-	}
-	items, err := decodeRawArrayItems(raw, "triggers")
-	if err != nil {
-		return err
-	}
-	for i, item := range items {
-		field := fmt.Sprintf("triggers[%d]", i)
-		obj, err := decodeRawObjectMap(item, field)
-		if err != nil {
-			return err
-		}
-		if err := checkRawOptionalNonEmptyStrings(obj, field, "eventName", "scope"); err != nil {
-			return err
-		}
-	}
-	return nil
+	return forEachRawArrayObject(raw, "triggers", func(field string, obj map[string]json.RawMessage) error {
+		return checkRawOptionalNonEmptyStrings(obj, field, "eventName", "scope")
+	})
 }
 
 // checkRawDeliveryOptionals rejects explicit null on delivery.mcp, delivery.sdk, and delivery.mcp.description.
@@ -1119,27 +994,31 @@ func validateManifestV2Exports(exports map[string]string, entryIDs map[string]st
 		}
 		seen[path] = struct{}{}
 	}
-	// Reject ambiguous nesting such as exposing both "orders" and "orders.get".
-	if hasDottedPrefixCollision(seen) {
-		return newManifestV2Error(ManifestV2ErrAmbiguousExportPath, "exports", "export paths cannot contain ambiguous prefix collisions")
+	// Reject ambiguous nesting (e.g. "orders" and "orders.get") or Python _sync companion collisions ("orders.run" and "orders.run_sync").
+	if hasDottedPrefixCollision(seen) || hasPythonSyncExportCollision(seen) {
+		return newManifestV2Error(ManifestV2ErrAmbiguousExportPath, "exports", "export paths cannot contain ambiguous prefix or Python _sync companion collisions")
 	}
 	return nil
 }
 
-// validateExportKey enforces safe dotted path syntax and blocks JS prototype or reserved control names.
+// validateExportKey enforces safe dotted path syntax and blocks JS prototype or cross-language reserved SDK segment names.
 func validateExportKey(path string) error {
-	// Restrict keys to identifier-safe dotted segments so generated SDK/MCP namespaces stay portable.
-	if !manifestV2ExportPathPattern.MatchString(path) {
+	// Reject empty keys or malformed leading, trailing, or consecutive dot separators before inspecting segments.
+	if path == "" || strings.HasPrefix(path, ".") || strings.HasSuffix(path, ".") || strings.Contains(path, "..") {
 		return newManifestV2Error(ManifestV2ErrInvalidExportKey, "exports."+path, "export key must be a valid non-empty dotted path")
 	}
-	// Prototype segments enable pollution when mapped onto JS objects or proxies.
-	if hasPrototypeSegment(path) {
-		return newManifestV2Error(ManifestV2ErrPrototypeExportKey, "exports."+path, "export key cannot contain prototype segment")
-	}
 	for _, seg := range strings.Split(path, ".") {
-		// Reserved JS control names break Promise resolution and Object introspection in generated clients.
+		// Check prototype keys before lowercase segment grammar so "__proto__" preserves its dedicated prototype_export_key code.
+		if _, forbidden := manifestV2PrototypeSegments[seg]; forbidden {
+			return newManifestV2Error(ManifestV2ErrPrototypeExportKey, "exports."+path, "export key cannot contain prototype segment")
+		}
+		// Reserved JS controls, Python keywords, and thin-SDK client identifiers break generated client bindings.
 		if _, reserved := manifestV2ReservedExportControls[seg]; reserved {
 			return newManifestV2Error(ManifestV2ErrInvalidExportKey, "exports."+path, "export key cannot contain reserved control segment")
+		}
+		// Enforce the lowercase-leading <=64-char segment grammar shared across compiler passes and v2 SDK emitters.
+		if !manifestV2ExportSegmentPattern.MatchString(seg) {
+			return newManifestV2Error(ManifestV2ErrInvalidExportKey, "exports."+path, "export key segments must match ^[a-z][a-zA-Z0-9_]{0,63}$")
 		}
 	}
 	return nil
@@ -1288,6 +1167,17 @@ func hasDottedPrefixCollision(paths map[string]struct{}) bool {
 				break
 			}
 			idx += 1 + next
+		}
+	}
+	return false
+}
+
+// hasPythonSyncExportCollision detects when an export path collides with a sibling Python "<op>_sync" companion method.
+func hasPythonSyncExportCollision(paths map[string]struct{}) bool {
+	for path := range paths {
+		// Python v2 SDKs emit a synchronous "<op>_sync" wrapper alongside every async method.
+		if _, collides := paths[path+"_sync"]; collides {
+			return true
 		}
 	}
 	return false

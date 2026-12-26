@@ -25,7 +25,8 @@ const (
 	maxPublishedServiceTimeoutMs = 86_400_000
 	// publishedServiceColumns keeps SELECT/RETURNING projections aligned with scanPublishedService.
 	publishedServiceColumns = `service_ref, version, owner_team_id, owner_subject_id,
-		parent_service_id, parent_service_version_id, default_headers, retry_config, timeout_ms,
+		parent_service_id, parent_service_version_id, default_headers, dynamic_headers, auth_policy,
+		retry_config, timeout_ms, cache_policy, operation_policies, hook_bundle,
 		source_hash, created_at`
 )
 
@@ -41,20 +42,54 @@ var (
 	semverCorePattern = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 )
 
+// PublishedServiceSourceFile stores one validated UTF-8 source module belonging to a published service(...) package.
+type PublishedServiceSourceFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+// PublishedServiceHookDecl summarizes one compiled useConnect/useWebhook lifecycle hook exported by a published service.
+type PublishedServiceHookDecl struct {
+	Phase      string   `json:"phase"`
+	Operations []string `json:"operations,omitempty"`
+}
+
+// PublishedServiceHookBundle persists immutable lifecycle hook declarations and validated module source for cross-repo inheritance.
+type PublishedServiceHookBundle struct {
+	EntryPath        string                       `json:"entry_path"`
+	ParentServiceRef string                       `json:"parent_service_ref,omitempty"`
+	RootLine         int                          `json:"root_line,omitempty"`
+	RootColumn       int                          `json:"root_column,omitempty"`
+	Files            []PublishedServiceSourceFile `json:"files,omitempty"`
+	Declarations     []PublishedServiceHookDecl   `json:"declarations"`
+}
+
 // PublishedService stores an immutable versioned cross-repo service extension
 // inheriting from an activated parent service version.
 type PublishedService struct {
-	ServiceRef             string              `json:"service_ref"`
-	Version                string              `json:"version"`
-	OwnerTeamID            *uuid.UUID          `json:"owner_team_id,omitempty"`
-	OwnerSubjectID         *uuid.UUID          `json:"owner_subject_id,omitempty"`
-	ParentServiceID        uuid.UUID           `json:"parent_service_id"`
-	ParentServiceVersionID uuid.UUID           `json:"parent_service_version_id"`
-	DefaultHeaders         map[string]string   `json:"default_headers,omitempty"`
-	RetryConfig            *retrypolicy.Config `json:"retry_config,omitempty"`
-	TimeoutMs              *int                `json:"timeout_ms,omitempty"`
-	SourceHash             string              `json:"source_hash"`
-	CreatedAt              time.Time           `json:"created_at"`
+	ServiceRef             string                      `json:"service_ref"`
+	Version                string                      `json:"version"`
+	OwnerTeamID            *uuid.UUID                  `json:"owner_team_id,omitempty"`
+	OwnerSubjectID         *uuid.UUID                  `json:"owner_subject_id,omitempty"`
+	ParentServiceID        uuid.UUID                   `json:"parent_service_id"`
+	ParentServiceVersionID uuid.UUID                   `json:"parent_service_version_id"`
+	DefaultHeaders         map[string]string           `json:"default_headers,omitempty"`
+	DynamicHeaders         map[string]string           `json:"dynamic_headers,omitempty"`
+	AuthPolicy             map[string]any              `json:"auth_policy,omitempty"`
+	RetryConfig            *retrypolicy.Config         `json:"retry_config,omitempty"`
+	TimeoutMs              *int                        `json:"timeout_ms,omitempty"`
+	CachePolicy            map[string]any              `json:"cache_policy,omitempty"`
+	OperationPolicies      map[string]map[string]any   `json:"operation_policies,omitempty"`
+	HookBundle             *PublishedServiceHookBundle `json:"hook_bundle,omitempty"`
+	SourceHash             string                      `json:"source_hash"`
+	CreatedAt              time.Time                   `json:"created_at"`
+}
+
+// MatchesIdempotent reports whether two published service records share identical source content and owning principal.
+func (p PublishedService) MatchesIdempotent(other PublishedService) bool {
+	return p.SourceHash == other.SourceHash &&
+		equalOptionalUUIDPtr(p.OwnerTeamID, other.OwnerTeamID) &&
+		equalOptionalUUIDPtr(p.OwnerSubjectID, other.OwnerSubjectID)
 }
 
 // ServiceExtensionStore persists and resolves immutable cross-repo service extensions.
@@ -157,6 +192,17 @@ func ValidatePublishedService(svc *PublishedService) error {
 		}
 		svc.DefaultHeaders = merged
 	}
+	// Normalize and validate templated dynamic headers against the same protected-header and CR/LF rules.
+	if len(svc.DynamicHeaders) > 0 {
+		mergedDyn := models.MergeDefaultHeaders(nil, svc.DynamicHeaders)
+		for key, value := range mergedDyn {
+			// Prevent dynamic header templates from overriding protected transport/auth headers or injecting CR/LF.
+			if err := connectionprofile.ValidateResolvedHeader(key, value); err != nil {
+				return fmt.Errorf("%w: invalid dynamic header %q: %v", ErrInvalidPublishedService, key, err)
+			}
+		}
+		svc.DynamicHeaders = mergedDyn
+	}
 	// Validate retry policy through the canonical retrypolicy v3 validator.
 	if svc.RetryConfig != nil {
 		if err := retrypolicy.Validate(svc.RetryConfig); err != nil {
@@ -167,13 +213,83 @@ func ValidatePublishedService(svc *PublishedService) error {
 	if svc.TimeoutMs != nil && (*svc.TimeoutMs < minPublishedServiceTimeoutMs || *svc.TimeoutMs > maxPublishedServiceTimeoutMs) {
 		return fmt.Errorf("%w: timeout_ms must be between %d and %d", ErrInvalidPublishedService, minPublishedServiceTimeoutMs, maxPublishedServiceTimeoutMs)
 	}
+	// Validate optional per-operation policy entries so blank operation names or nil policy maps never persist.
+	if len(svc.OperationPolicies) > 0 {
+		for opName, pol := range svc.OperationPolicies {
+			// Require concrete trimmed operation identifiers and non-empty policy objects.
+			if strings.TrimSpace(opName) == "" || len(pol) == 0 {
+				return fmt.Errorf("%w: operation_policies entries require non-empty operation names and policy objects", ErrInvalidPublishedService)
+			}
+		}
+	}
+	// Validate optional lifecycle hook bundles against the closed phase set and unique phase invariant.
+	if svc.HookBundle != nil {
+		if err := validatePublishedServiceHookBundle(svc.HookBundle); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+// validatePublishedServiceHookBundle enforces closed lifecycle phases, unique phase bindings, and non-empty entry metadata.
+func validatePublishedServiceHookBundle(bundle *PublishedServiceHookBundle) error {
+	// Require at least one lifecycle hook declaration whenever a hook bundle is attached.
+	if bundle == nil || len(bundle.Declarations) == 0 {
+		return fmt.Errorf("%w: hook_bundle requires at least one lifecycle declaration", ErrInvalidPublishedService)
+	}
+	// Require a non-empty entry path when source files accompany the hook bundle.
+	if len(bundle.Files) > 0 && strings.TrimSpace(bundle.EntryPath) == "" {
+		return fmt.Errorf("%w: hook_bundle entry_path is required when files are present", ErrInvalidPublishedService)
+	}
+	seenPhases := make(map[string]struct{}, len(bundle.Declarations))
+	for _, decl := range bundle.Declarations {
+		// Restrict published hook declarations to the three Engine-managed service lifecycle phases.
+		switch decl.Phase {
+		case "connect", "webhook_register", "webhook_remove":
+		default:
+			return fmt.Errorf("%w: unsupported lifecycle hook phase %q", ErrInvalidPublishedService, decl.Phase)
+		}
+		// Reject duplicate hooks for the same phase on one published service extension.
+		if _, dup := seenPhases[decl.Phase]; dup {
+			return fmt.Errorf("%w: duplicate lifecycle hook phase %q", ErrInvalidPublishedService, decl.Phase)
+		}
+		seenPhases[decl.Phase] = struct{}{}
+	}
+	for _, f := range bundle.Files {
+		// Reject blank module paths inside persisted hook bundles.
+		if strings.TrimSpace(f.Path) == "" {
+			return fmt.Errorf("%w: hook_bundle file path must not be empty", ErrInvalidPublishedService)
+		}
+	}
+	return nil
+}
+
+// decodeOptionalPublishedJSON unmarshals non-empty, non-null JSONB column bytes into target.
+func decodeOptionalPublishedJSON(raw []byte, label string, target any) error {
+	// Leave optional struct fields unset when the stored JSONB column is SQL NULL or JSON null.
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	// Wrap decode failures with column context for operator diagnostics.
+	if err := json.Unmarshal(raw, target); err != nil {
+		return fmt.Errorf("decode published service %s: %w", label, err)
+	}
+	return nil
+}
+
+// encodeOptionalPublishedJSON serializes present optional maps/structs to JSONB while mapping empty values to SQL NULL.
+func encodeOptionalPublishedJSON(present bool, value any) ([]byte, error) {
+	// Persist SQL NULL rather than empty "{}" objects when an optional policy or bundle is unset.
+	if !present {
+		return nil, nil
+	}
+	return json.Marshal(value)
 }
 
 // scanPublishedService decodes one row from fused_published_services into a typed PublishedService.
 func scanPublishedService(row pgx.Row) (*PublishedService, error) {
 	var svc PublishedService
-	var rawHeaders, rawRetry []byte
+	var rawHeaders, rawDynamicHeaders, rawAuthPolicy, rawRetry, rawCachePolicy, rawOpPolicies, rawHookBundle []byte
 	err := row.Scan(
 		&svc.ServiceRef,
 		&svc.Version,
@@ -182,8 +298,13 @@ func scanPublishedService(row pgx.Row) (*PublishedService, error) {
 		&svc.ParentServiceID,
 		&svc.ParentServiceVersionID,
 		&rawHeaders,
+		&rawDynamicHeaders,
+		&rawAuthPolicy,
 		&rawRetry,
 		&svc.TimeoutMs,
+		&rawCachePolicy,
+		&rawOpPolicies,
+		&rawHookBundle,
 		&svc.SourceHash,
 		&svc.CreatedAt,
 	)
@@ -194,19 +315,37 @@ func scanPublishedService(row pgx.Row) (*PublishedService, error) {
 		}
 		return nil, err
 	}
-	// Decode optional default headers only when stored JSON is non-empty and non-null.
-	if len(rawHeaders) > 0 && string(rawHeaders) != "null" {
-		if err := json.Unmarshal(rawHeaders, &svc.DefaultHeaders); err != nil {
-			return nil, fmt.Errorf("decode published service default_headers: %w", err)
-		}
+	// Decode each optional JSONB policy/hook column when populated.
+	if err := decodeOptionalPublishedJSON(rawHeaders, "default_headers", &svc.DefaultHeaders); err != nil {
+		return nil, err
 	}
-	// Decode optional retry policy only when stored JSON is non-empty and non-null.
+	if err := decodeOptionalPublishedJSON(rawDynamicHeaders, "dynamic_headers", &svc.DynamicHeaders); err != nil {
+		return nil, err
+	}
+	if err := decodeOptionalPublishedJSON(rawAuthPolicy, "auth_policy", &svc.AuthPolicy); err != nil {
+		return nil, err
+	}
+	// Decode optional retry policy into a heap-allocated config pointer when present.
 	if len(rawRetry) > 0 && string(rawRetry) != "null" {
 		var cfg retrypolicy.Config
-		if err := json.Unmarshal(rawRetry, &cfg); err != nil {
-			return nil, fmt.Errorf("decode published service retry_config: %w", err)
+		if err := decodeOptionalPublishedJSON(rawRetry, "retry_config", &cfg); err != nil {
+			return nil, err
 		}
 		svc.RetryConfig = &cfg
+	}
+	if err := decodeOptionalPublishedJSON(rawCachePolicy, "cache_policy", &svc.CachePolicy); err != nil {
+		return nil, err
+	}
+	if err := decodeOptionalPublishedJSON(rawOpPolicies, "operation_policies", &svc.OperationPolicies); err != nil {
+		return nil, err
+	}
+	// Decode optional lifecycle hook bundle into a struct pointer when present.
+	if len(rawHookBundle) > 0 && string(rawHookBundle) != "null" {
+		var bundle PublishedServiceHookBundle
+		if err := decodeOptionalPublishedJSON(rawHookBundle, "hook_bundle", &bundle); err != nil {
+			return nil, err
+		}
+		svc.HookBundle = &bundle
 	}
 	return &svc, nil
 }
@@ -214,33 +353,47 @@ func scanPublishedService(row pgx.Row) (*PublishedService, error) {
 // PublishService inserts an immutable (service_ref, version) row or returns the existing row
 // when an identical source_hash is retried idempotently.
 func (s *postgresStore) PublishService(ctx context.Context, svc PublishedService) (*PublishedService, error) {
-	// Validate identity, principal XOR, headers, retry policy, and timeout bounds before SQL.
+	// Validate identity, principal XOR, headers, policies, hooks, and timeout bounds before SQL.
 	if err := ValidatePublishedService(&svc); err != nil {
 		return nil, err
 	}
-	var headersJSON, retryJSON []byte
-	var err error
-	// Serialize optional headers map to JSONB only when non-empty.
-	if len(svc.DefaultHeaders) > 0 {
-		headersJSON, err = json.Marshal(svc.DefaultHeaders)
-		if err != nil {
-			return nil, err
-		}
+	headersJSON, err := encodeOptionalPublishedJSON(len(svc.DefaultHeaders) > 0, svc.DefaultHeaders)
+	if err != nil {
+		return nil, err
 	}
-	// Serialize optional retry config to JSONB only when provided.
-	if svc.RetryConfig != nil {
-		retryJSON, err = json.Marshal(svc.RetryConfig)
-		if err != nil {
-			return nil, err
-		}
+	dynamicHeadersJSON, err := encodeOptionalPublishedJSON(len(svc.DynamicHeaders) > 0, svc.DynamicHeaders)
+	if err != nil {
+		return nil, err
+	}
+	authPolicyJSON, err := encodeOptionalPublishedJSON(len(svc.AuthPolicy) > 0, svc.AuthPolicy)
+	if err != nil {
+		return nil, err
+	}
+	retryJSON, err := encodeOptionalPublishedJSON(svc.RetryConfig != nil, svc.RetryConfig)
+	if err != nil {
+		return nil, err
+	}
+	cachePolicyJSON, err := encodeOptionalPublishedJSON(len(svc.CachePolicy) > 0, svc.CachePolicy)
+	if err != nil {
+		return nil, err
+	}
+	opPoliciesJSON, err := encodeOptionalPublishedJSON(len(svc.OperationPolicies) > 0, svc.OperationPolicies)
+	if err != nil {
+		return nil, err
+	}
+	hookBundleJSON, err := encodeOptionalPublishedJSON(svc.HookBundle != nil, svc.HookBundle)
+	if err != nil {
+		return nil, err
 	}
 	inserted, err := scanPublishedService(s.db.QueryRow(ctx, `
 		INSERT INTO fused_published_services (
 			service_ref, version, owner_team_id, owner_subject_id,
 			parent_service_id, parent_service_version_id,
-			default_headers, retry_config, timeout_ms, source_hash
+			default_headers, dynamic_headers, auth_policy,
+			retry_config, timeout_ms, cache_policy, operation_policies, hook_bundle,
+			source_hash
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 		ON CONFLICT (service_ref, version) DO NOTHING
 		RETURNING `+publishedServiceColumns,
 		svc.ServiceRef,
@@ -250,8 +403,13 @@ func (s *postgresStore) PublishService(ctx context.Context, svc PublishedService
 		svc.ParentServiceID,
 		svc.ParentServiceVersionID,
 		headersJSON,
+		dynamicHeadersJSON,
+		authPolicyJSON,
 		retryJSON,
 		svc.TimeoutMs,
+		cachePolicyJSON,
+		opPoliciesJSON,
+		hookBundleJSON,
 		svc.SourceHash,
 	))
 	// Successful insert returns the freshly persisted immutable row.
@@ -267,9 +425,7 @@ func (s *postgresStore) PublishService(ctx context.Context, svc PublishedService
 		return nil, err
 	}
 	// Allow idempotent republishing only when source content and owner match identically.
-	if existing.SourceHash != svc.SourceHash ||
-		!equalOptionalUUIDPtr(existing.OwnerTeamID, svc.OwnerTeamID) ||
-		!equalOptionalUUIDPtr(existing.OwnerSubjectID, svc.OwnerSubjectID) {
+	if !existing.MatchesIdempotent(svc) {
 		return nil, ErrPublishedServiceConflict
 	}
 	return existing, nil
@@ -277,6 +433,7 @@ func (s *postgresStore) PublishService(ctx context.Context, svc PublishedService
 
 // equalOptionalUUIDPtr compares two optional UUID pointers for value equality.
 func equalOptionalUUIDPtr(left, right *uuid.UUID) bool {
+	// Nil principals match only when both sides omit that principal kind.
 	if left == nil || right == nil {
 		return left == nil && right == nil
 	}

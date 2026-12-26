@@ -33,11 +33,13 @@ type webhookLifecycleTestStore struct {
 	reconnectErrorCode string
 	casRejectNext      bool
 
-	metadata   *fusedobject.ServiceMetadata
-	endpoints  map[string]*fusedobject.Endpoint
-	connection *store.AuthConnection
-	resource   *store.ConnectionResource
-	secrets    []store.WorkspaceSecret
+	metadata              *fusedobject.ServiceMetadata
+	endpoints             map[string]*fusedobject.Endpoint
+	connection            *store.AuthConnection
+	resource              *store.ConnectionResource
+	secrets               []store.WorkspaceSecret
+	lastContractVersionID uuid.UUID
+	lastBindingVersionID  uuid.UUID
 }
 
 // newWebhookLifecycleTestStore creates an empty in-memory lifecycle store fixture.
@@ -288,13 +290,19 @@ func (s *webhookLifecycleTestStore) ListWebhookSubscriptionSummaries(context.Con
 	return nil, nil
 }
 
-// GetServiceContractMetadata returns the pinned test service metadata.
-func (s *webhookLifecycleTestStore) GetServiceContractMetadata(context.Context, uuid.UUID, uuid.UUID) (*fusedobject.ServiceMetadata, error) {
+// GetServiceContractMetadata returns the pinned test service metadata and records the requested version ID.
+func (s *webhookLifecycleTestStore) GetServiceContractMetadata(_ context.Context, _ uuid.UUID, versionID uuid.UUID) (*fusedobject.ServiceMetadata, error) {
+	s.mu.Lock()
+	s.lastContractVersionID = versionID
+	s.mu.Unlock()
 	return s.metadata, nil
 }
 
-// GetServiceContractEndpointByName returns one pinned test endpoint by operation ID.
-func (s *webhookLifecycleTestStore) GetServiceContractEndpointByName(_ context.Context, _, _ uuid.UUID, name string) (*fusedobject.Endpoint, error) {
+// GetServiceContractEndpointByName returns one pinned test endpoint by operation ID and records the requested version ID.
+func (s *webhookLifecycleTestStore) GetServiceContractEndpointByName(_ context.Context, _ uuid.UUID, versionID uuid.UUID, name string) (*fusedobject.Endpoint, error) {
+	s.mu.Lock()
+	s.lastContractVersionID = versionID
+	s.mu.Unlock()
 	ep, ok := s.endpoints[name]
 	if !ok {
 		return nil, store.ErrServiceContractEndpointNotFound
@@ -336,6 +344,14 @@ func (s *webhookLifecycleTestStore) GetConnectionResourceForExecution(_ context.
 // GetFirstCompleteSecretSet returns preconfigured static workspace secrets.
 func (s *webhookLifecycleTestStore) GetFirstCompleteSecretSet(context.Context, uuid.UUID, uuid.UUID, []store.SecretKeyAlternative) ([]store.WorkspaceSecret, error) {
 	return append([]store.WorkspaceSecret(nil), s.secrets...), nil
+}
+
+// ListWorkspaceBindingsForExecution records the requested serviceVersionID so tests verify binding queries pin sub.ServiceVersionID.
+func (s *webhookLifecycleTestStore) ListWorkspaceBindingsForExecution(_ context.Context, _, _, versionID uuid.UUID, _, _ string) ([]store.WorkspaceConnectionBinding, error) {
+	s.mu.Lock()
+	s.lastBindingVersionID = versionID
+	s.mu.Unlock()
+	return nil, nil
 }
 
 // ClaimAuthConnectionsForRefresh satisfies store.AuthConnectionRefreshStore.
@@ -900,12 +916,12 @@ func TestWebhookLifecycleAuthFailureTransitionsToReconnectRequired(t *testing.T)
 	webhookID := uuid.New()
 
 	webhook := store.WorkspaceWebhook{
-		ID:              webhookID,
-		ServiceID:       uuid.New(),
+		ID:               webhookID,
+		ServiceID:        uuid.New(),
 		ServiceVersionID: uuid.New(),
-		CallbackURL:     "https://engine.example.com/webhook/drive",
-		LifecyclePolicy: driveV3LifecycleContract(),
-		ManagedBucketID: &bucketID,
+		CallbackURL:      "https://engine.example.com/webhook/drive",
+		LifecyclePolicy:  driveV3LifecycleContract(),
+		ManagedBucketID:  &bucketID,
 	}
 	sub := store.WebhookSubscription{
 		ID:               uuid.New(),
@@ -961,11 +977,11 @@ func TestWebhookLifecycleDrainingMissingConnectionStopsCleanly(t *testing.T) {
 	now := time.Date(2026, 9, 4, 11, 0, 0, 0, time.UTC)
 	memStore := newWebhookLifecycleTestStore()
 	webhook := store.WorkspaceWebhook{
-		ID:              uuid.New(),
-		ServiceID:       uuid.New(),
+		ID:               uuid.New(),
+		ServiceID:        uuid.New(),
 		ServiceVersionID: uuid.New(),
-		CallbackURL:     "https://engine.example.com/webhook/drive",
-		LifecyclePolicy: driveV3LifecycleContract(),
+		CallbackURL:      "https://engine.example.com/webhook/drive",
+		LifecyclePolicy:  driveV3LifecycleContract(),
 	}
 	sub := store.WebhookSubscription{
 		ID:         uuid.New(),
@@ -1103,6 +1119,18 @@ func TestWebhookLifecyclePinnedDispatcherAndHydrateExecution(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"newStartPageToken":"2002"`) {
 		t.Fatalf("hydrate response body = %s", string(body))
+	}
+
+	// Verify executePinnedOperation prefers sub.ServiceVersionID over an upgraded webhook.ServiceVersionID across both contract and binding lookups.
+	upgradedWebhook := webhook
+	upgradedWebhook.ServiceVersionID = uuid.New()
+	status2, _, execErr2 := coord.ExecuteHydrateOperation(context.Background(), upgradedWebhook, sub, "drive.changes.list", map[string]any{
+		"pageToken": "2002",
+	})
+	// Require both contract lookup and workspace connection-profile binding lookup to query sub.ServiceVersionID.
+	if execErr2 != nil || status2 != http.StatusOK || memStore.lastContractVersionID != versionID || memStore.lastBindingVersionID != versionID {
+		t.Fatalf("expected executePinnedOperation to pin sub.ServiceVersionID=%s, got contract=%s binding=%s status=%d err=%v",
+			versionID, memStore.lastContractVersionID, memStore.lastBindingVersionID, status2, execErr2)
 	}
 }
 
@@ -1244,4 +1272,165 @@ func (s *authRefreshWebhookPropagationStore) ListWebhookSubscriptionSummaries(co
 func jsonIntString(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// TestWebhookLifecycleAppHookRecreateRotationAndPatch404SelfHealing verifies that both scheduled
+// recreate rotation and 404/410 patch-renewal self-healing on app-owned useWebhook subscriptions
+// dispatch through RegisterWebhookHook, preserve cursor state and registering attribution on the
+// replacement row, encrypt extracted secrets, and tear down superseded channels via RemoveWebhookHook.
+func TestWebhookLifecycleAppHookRecreateRotationAndPatch404SelfHealing(t *testing.T) {
+	now := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	masterKey := testWebhookLifecycleMasterKey()
+	familyID := uuid.New()
+	appID := uuid.New()
+	regEntry := "entry_lc_webhook_register_1"
+	remEntry := "entry_lc_webhook_remove_2"
+
+	recreateLifecycle := &webhooklifecycle.Config{
+		Version: webhooklifecycle.Version,
+		Scope:   webhooklifecycle.ScopeWorkspace,
+		Verify:  &webhooklifecycle.VerifyConfig{Mode: webhooklifecycle.VerifyInherited},
+		Register: webhooklifecycle.OperationStep{
+			OperationID: "createHook",
+			Extract:     &webhooklifecycle.ResponseExtract{RemoteIDPath: "$.id", SigningSecretPath: "$.signing_secret"},
+		},
+		Renewal: &webhooklifecycle.RenewalConfig{
+			Strategy:            webhooklifecycle.RenewalRecreate,
+			RequestedTTLSeconds: 3600,
+			DefaultTTLSeconds:   3600,
+			RenewBeforeSeconds:  300,
+			GraceWindowSeconds:  120,
+		},
+	}
+
+	mem := newWebhookLifecycleTestStore()
+	origID := uuid.New()
+	webhookID := uuid.New()
+	serviceID := uuid.New()
+	versionID := uuid.New()
+	bucketID := uuid.New()
+	origSub := store.WebhookSubscription{
+		ID:                     origID,
+		WebhookID:              webhookID,
+		ServiceID:              serviceID,
+		ServiceVersionID:       versionID,
+		BucketID:               bucketID,
+		Scope:                  webhooklifecycle.ScopeWorkspace,
+		Status:                 store.WebhookSubscriptionStatusActive,
+		ChannelID:              "chan-orig-1",
+		RemoteID:               "rem-orig-1",
+		State:                  json.RawMessage(`{"page_token":"1042"}`),
+		LeaseOwner:             "worker-rot-1",
+		RegisteringAppFamilyID: &familyID,
+		RegisteringAppID:       &appID,
+		RegisterHookEntryID:    &regEntry,
+		RemoveHookEntryID:      &remEntry,
+	}
+	mem.putSub(origSub)
+
+	var registeredChannels []string
+	var removedRemoteIDs []string
+	hookExec := &stage53HookExecutor{
+		registerFn: func(_ context.Context, req WebhookLifecycleHookRegisterRequest) (WebhookLifecycleHookRegisterResult, error) {
+			registeredChannels = append(registeredChannels, req.ChannelID)
+			exp := now.Add(time.Hour)
+			return WebhookLifecycleHookRegisterResult{
+				RemoteID:         "rem-rot-" + req.ChannelID[:8],
+				ResourceID:       "res-rot-1",
+				ExpiresAt:        &exp,
+				StatusCode:       http.StatusCreated,
+				ExtractedSecrets: []string{"whsec_rotated_secret"},
+			}, nil
+		},
+		removeFn: func(_ context.Context, req WebhookLifecycleHookRemoveRequest) (WebhookLifecycleHookRemoveResult, error) {
+			// Ensure teardown stays pinned strictly to the original registering app version and remove hook entry.
+			if req.RegisteringAppID != appID || req.RemoveHookEntryID != remEntry {
+				t.Fatalf("unexpected remove pin: %+v", req)
+			}
+			removedRemoteIDs = append(removedRemoteIDs, req.RemoteSubscriptionID)
+			return WebhookLifecycleHookRemoveResult{StatusCode: http.StatusNoContent}, nil
+		},
+	}
+
+	coord := NewWebhookLifecycleCoordinator(mem, masterKey,
+		WithWebhookLifecycleClock(func() time.Time { return now }),
+		WithWebhookLifecycleOperationExecutor(func(_ context.Context, _ store.WorkspaceWebhook, _ store.WebhookSubscription, opID string, _ map[string]any) (int, json.RawMessage, error) {
+			// Only patch renewal's renew_step may invoke operationExecutor; recreate register must never call it directly.
+			if opID == "subscriptions.update" {
+				return http.StatusGone, nil, errors.New("gone")
+			}
+			t.Fatalf("unexpected direct operationExecutor call %q bypassing RegisterWebhookHook", opID)
+			return 0, nil, nil
+		}),
+		WithWebhookLifecycleHookExecutor(hookExec),
+	)
+
+	webhook := store.WorkspaceWebhook{
+		ID:               webhookID,
+		ServiceID:        serviceID,
+		ServiceVersionID: versionID,
+		CallbackURL:      "https://engine.example.com/webhook/rot",
+		LifecyclePolicy:  recreateLifecycle,
+		ManagedConfig:    &store.WebhookManagedConfig{Events: []string{"issue.created"}},
+		ManagedBucketID:  &bucketID,
+	}
+
+	// 1. Scheduled recreate rotation calls RegisterWebhookHook, carries cursor state, and encrypts secret.
+	rotRes, rotErr := coord.ProcessClaimedSubscription(context.Background(), store.WebhookSubscriptionClaim{
+		Subscription: origSub,
+		Webhook:      webhook,
+	})
+	if rotErr != nil || rotRes.Outcome != WebhookLifecycleOutcomeRotated || len(registeredChannels) != 1 {
+		t.Fatalf("recreate rotation res=%+v err=%v channels=%v", rotRes, rotErr, registeredChannels)
+	}
+	drainingOrig := mem.getSub(origID)
+	// Predecessor must transition to draining and reference the new active replacement row.
+	if drainingOrig.Status != store.WebhookSubscriptionStatusDraining || drainingOrig.SupersededBy == nil {
+		t.Fatalf("expected draining predecessor with superseded_by, got %+v", drainingOrig)
+	}
+	replacement := mem.getSub(*drainingOrig.SupersededBy)
+	// Replacement must carry forward state, encrypted signing secret, and all four app attribution columns.
+	if string(replacement.State) != `{"page_token":"1042"}` {
+		t.Fatalf("replacement cursor state = %s, want page_token 1042", string(replacement.State))
+	}
+	decrypted, decErr := DecryptWebhookSubscriptionSecret(masterKey, replacement.SecretCiphertext)
+	if decErr != nil || decrypted != "whsec_rotated_secret" {
+		t.Fatalf("replacement decrypted secret = %q err=%v", decrypted, decErr)
+	}
+	if replacement.RegisteringAppFamilyID == nil || *replacement.RegisteringAppFamilyID != familyID ||
+		replacement.RegisteringAppID == nil || *replacement.RegisteringAppID != appID ||
+		replacement.RegisterHookEntryID == nil || *replacement.RegisterHookEntryID != regEntry ||
+		replacement.RemoveHookEntryID == nil || *replacement.RemoveHookEntryID != remEntry {
+		t.Fatalf("replacement lost registering attribution: %+v", replacement)
+	}
+
+	// 2. Draining the superseded predecessor invokes RemoveWebhookHook with rem-orig-1.
+	drainingOrig.LeaseOwner = "worker-drain-1"
+	mem.putSub(drainingOrig)
+	drainRes, drainErr := coord.ProcessClaimedSubscription(context.Background(), store.WebhookSubscriptionClaim{
+		Subscription: drainingOrig,
+		Webhook:      webhook,
+	})
+	if drainErr != nil || drainRes.Outcome != WebhookLifecycleOutcomeStopped || !reflect.DeepEqual(removedRemoteIDs, []string{"rem-orig-1"}) {
+		t.Fatalf("drain predecessor res=%+v err=%v removed=%v", drainRes, drainErr, removedRemoteIDs)
+	}
+
+	// 3. Patch renewal receiving 410 Gone on the replacement self-heals via RegisterWebhookHook.
+	patchWebhook := webhook
+	patchLifecycle := *msGraphLifecycleContract()
+	patchLifecycle.Scope = webhooklifecycle.ScopeWorkspace
+	patchLifecycle.Verify = &webhooklifecycle.VerifyConfig{Mode: webhooklifecycle.VerifyInherited}
+	patchLifecycle.Register.Bindings = nil
+	patchLifecycle.Register.Extract = &webhooklifecycle.ResponseExtract{RemoteIDPath: "$.id", SigningSecretPath: "$.signing_secret"}
+	patchWebhook.LifecyclePolicy = &patchLifecycle
+
+	replacement.LeaseOwner = "worker-patch-410"
+	mem.putSub(replacement)
+	healRes, healErr := coord.ProcessClaimedSubscription(context.Background(), store.WebhookSubscriptionClaim{
+		Subscription: replacement,
+		Webhook:      patchWebhook,
+	})
+	if healErr != nil || healRes.Outcome != WebhookLifecycleOutcomeRotated || len(registeredChannels) != 2 {
+		t.Fatalf("410 patch self-heal res=%+v err=%v channels=%v", healRes, healErr, registeredChannels)
+	}
 }

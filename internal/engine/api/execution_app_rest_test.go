@@ -133,7 +133,32 @@ func (fixture *capabilityRouteStore) GetUnifiedAppBundle(_ context.Context, appI
 	if appID != fixture.bundle.AppID {
 		return nil, store.ErrUnifiedAppBundleNotFound
 	}
-	return &fixture.bundle, nil
+	copied := fixture.bundle
+	// Synthesize a valid v2 approval seal dynamically when in-memory route tests mutate BundleJS or Manifest directly.
+	if len(copied.ApprovalRecord) == 0 && copied.ApprovalDigest == "" {
+		// Leave invalid or non-v2 manifests unsealed so negative manifest validation tests still fail closed.
+		if manifestDigest, err := CanonicalManifestV2Digest(copied.Manifest); err == nil {
+			bundleDigest := store.UnifiedAppBundleDigest([]byte(copied.BundleJS))
+			recordRaw, approvalDigest, sealErr := SealUnifiedAppApprovalRecord(UnifiedAppApprovalRecord{
+				SchemaVersion:    store.UnifiedAppApprovalSchemaVersion,
+				ManifestDigest:   manifestDigest,
+				BundleDigest:     bundleDigest,
+				SourceSetDigest:  "sha256:" + strings.Repeat("a", 64),
+				LockDigest:       "sha256:" + strings.Repeat("b", 64),
+				CompilerRevision: "fused-compiler-v2.0.0",
+				OwnerType:        "team",
+				OwnerID:          "route-fixture-team",
+				ApprovalRevision: 1,
+				Grants:           []UnifiedAppApprovalGrant{},
+			})
+			// Attach the computed seal whenever fixture metadata is well-formed.
+			if sealErr == nil {
+				copied.ApprovalRecord = recordRaw
+				copied.ApprovalDigest = approvalDigest
+			}
+		}
+	}
+	return &copied, nil
 }
 
 // CreateUnifiedAppBundle is unused because deployment is a separate control mutation.

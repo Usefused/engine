@@ -302,6 +302,47 @@ func (p *phase5HookProvider) snapshotDeleted() []string {
 	return out
 }
 
+// dispatch forwards createHook and deleteHook lifecycle operations directly to the fake HTTP provider backend.
+func (p *phase5HookProvider) dispatch(callCtx context.Context, _ store.WorkspaceWebhook, _ store.WebhookSubscription, opName string, params map[string]any) (int, json.RawMessage, error) {
+	var method, path string
+	var reqBody io.Reader
+	// Map abstract lifecycle operation names onto the fake provider's REST routes.
+	switch opName {
+	case "createHook":
+		method, path = http.MethodPost, "/hooks"
+		payload := params
+		// Unwrap nested body envelope when authored hooks pass { body: { ... } }.
+		if inner, ok := params["body"].(map[string]any); ok {
+			payload = inner
+		}
+		raw, _ := json.Marshal(payload)
+		reqBody = bytes.NewReader(raw)
+	case "deleteHook":
+		method = http.MethodDelete
+		subID := fmt.Sprint(params["subscription_id"])
+		path = "/hooks/" + url.PathEscape(subID)
+	default:
+		return http.StatusNotFound, nil, fmt.Errorf("unexpected op %q", opName)
+	}
+	req, err := http.NewRequestWithContext(callCtx, method, p.server.URL+path, reqBody)
+	// Return transport setup errors directly to the caller.
+	if err != nil {
+		return 0, nil, err
+	}
+	// Include JSON Content-Type only on requests carrying a body payload.
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := p.server.Client().Do(req)
+	// Return network failures directly to the hook runtime.
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, json.RawMessage(data), err
+}
+
 // ensureWebhooksStream provisions the JetStream WEBHOOKS stream covering webhooks.> on natsURL
 // so trigger consumers and ingress rejections operate against real durable JetStream storage.
 func ensureWebhooksStream(t *testing.T, natsURL string) *nats.Conn {
@@ -649,7 +690,7 @@ func TestFusedAsCodePhase5E2E(t *testing.T) {
 	ownerAPIKey := "fsk_p5e2e_" + hex.EncodeToString([]byte(uuid.NewString()[:8]))
 	ws := bootstrapE2EWorkspace(t, ctx, pool, baseStore, accountID,
 		"Phase 5 E2E Workspace", "p5-e2e-owner", "Phase 5 E2E Owner",
-		"trace-p5e2e-", ownerAPIKey, "support-bucket")
+		"trace-p5e2e-", ownerAPIKey, "support-bucket", "auto-hook-bucket")
 
 	const aliceToken = "provisional-alice-secret-token-111"
 	const bobToken = "provisional-bob-secret-token-222"
@@ -657,24 +698,44 @@ func TestFusedAsCodePhase5E2E(t *testing.T) {
 	hookProvider := newPhase5HookProvider(t)
 	slack := newTestSlackRecorder(t)
 
-	// Seed OAuth service (acme), webhook lifecycle service (hooksvc), and Slack recorder service.
-	listTenantsEpID := uuid.New()
-	acmeSvcID, acmeVerID := seedTestServiceWithEndpoints(t, ctx, pool, baseStore, "acme", "Acme OAuth", oauthProvider.server.URL, ws.owner.SubjectID, []fusedobject.Endpoint{
-		{
-			ID: listTenantsEpID, Name: "listTenants", Method: http.MethodGet, Path: "/resources", NormalizedPath: "/resources", StableKey: "rest:GET:/resources",
-			SecurityRequirements: authrouting.Requirements{{Schemes: []authrouting.Requirement{}}},
-		},
-	})
-	seedOAuthAppCredentials(t, ctx, baseStore, masterKey, ws.buckets["support-bucket"].ID, acmeSvcID)
-
 	createHookEpID := uuid.New()
 	deleteHookEpID := uuid.New()
+	acmeCreateHookEpID := uuid.New()
+	acmeDeleteHookEpID := uuid.New()
 	hookReqRaw := json.RawMessage(`{"type":"object","properties":{"callback_url":{"type":"string"},"events":{"type":"array","items":{"type":"string"}},"scope":{"type":"string"}}}`)
 	hookReqHash, err := canonicaljson.HexSchemaSHA256(hookReqRaw)
 	// Abort if the synthetic hook registration schema cannot be hashed canonically.
 	if err != nil {
 		t.Fatalf("HexSchemaSHA256(hook): %v", err)
 	}
+
+	// Seed OAuth service (acme, including webhook lifecycle endpoints), webhook lifecycle service (hooksvc), and Slack recorder service.
+	listTenantsEpID := uuid.New()
+	acmeSvcID, acmeVerID := seedTestServiceWithEndpoints(t, ctx, pool, baseStore, "acme", "Acme OAuth", oauthProvider.server.URL, ws.owner.SubjectID, []fusedobject.Endpoint{
+		{
+			ID: listTenantsEpID, Name: "listTenants", Method: http.MethodGet, Path: "/resources", NormalizedPath: "/resources", StableKey: "rest:GET:/resources",
+			SecurityRequirements: authrouting.Requirements{{Schemes: []authrouting.Requirement{}}},
+		},
+		{
+			ID: acmeCreateHookEpID, Name: "createHook", Method: http.MethodPost, Path: "/hooks", NormalizedPath: "/hooks", StableKey: "rest:POST:/hooks",
+			RequestContent: &fusedobject.RequestContent{
+				Required: true,
+				Representations: []fusedobject.RequestRepresentation{{
+					MediaType:     "application/json",
+					Serialization: fusedobject.RequestSerializationJSON,
+					Schema:        &fusedobject.SchemaContract{Dialect: "draft2020-12", Raw: hookReqRaw, ContentHash: hookReqHash},
+				}},
+			},
+			SecurityRequirements: authrouting.Requirements{{Schemes: []authrouting.Requirement{}}},
+		},
+		{
+			ID: acmeDeleteHookEpID, Name: "deleteHook", Method: http.MethodDelete, Path: "/hooks/{subscription_id}", NormalizedPath: "/hooks/{subscription_id}", StableKey: "rest:DELETE:/hooks/{subscription_id}",
+			Parameters:           fusedobject.Parameters{{Name: "subscription_id", In: "path", Required: true, Type: "string"}},
+			SecurityRequirements: authrouting.Requirements{{Schemes: []authrouting.Requirement{}}},
+		},
+	})
+	seedOAuthAppCredentials(t, ctx, baseStore, masterKey, ws.buckets["support-bucket"].ID, acmeSvcID)
+
 	hookSvcID, hookVerID := seedTestServiceWithEndpoints(t, ctx, pool, baseStore, "hooksvc", "Hook Provider", hookProvider.server.URL, ws.owner.SubjectID, []fusedobject.Endpoint{
 		{
 			ID: createHookEpID, Name: "createHook", Method: http.MethodPost, Path: "/hooks", NormalizedPath: "/hooks", StableKey: "rest:POST:/hooks",
@@ -725,6 +786,8 @@ func TestFusedAsCodePhase5E2E(t *testing.T) {
 		key   string
 	}{
 		{acmeSvcID, acmeVerID, "rest:GET:/resources"},
+		{acmeSvcID, acmeVerID, "rest:POST:/hooks"},
+		{acmeSvcID, acmeVerID, "rest:DELETE:/hooks/{subscription_id}"},
 		{hookSvcID, hookVerID, "rest:POST:/hooks"},
 		{hookSvcID, hookVerID, "rest:DELETE:/hooks/{subscription_id}"},
 		{slackSvcID, slackVerID, "rest:POST:/chat.postMessage"},
@@ -1104,46 +1167,7 @@ export default app("p5-bad-verify", { version: "1.0.0", team: "incident-ops", bu
 			t.Fatalf("seed managed webhook: %v", err)
 		}
 
-		// Dispatcher forwarding hook operations directly to the fake hookProvider HTTP backend.
-		dispatch := func(callCtx context.Context, _ store.WorkspaceWebhook, _ store.WebhookSubscription, opName string, params map[string]any) (int, json.RawMessage, error) {
-			var method, path string
-			var reqBody io.Reader
-			// Map abstract lifecycle operation names onto the fake provider's REST routes.
-			switch opName {
-			case "createHook":
-				method, path = http.MethodPost, "/hooks"
-				payload := params
-				// Unwrap nested body envelope when authored hooks pass { body: { ... } }.
-				if inner, ok := params["body"].(map[string]any); ok {
-					payload = inner
-				}
-				raw, _ := json.Marshal(payload)
-				reqBody = bytes.NewReader(raw)
-			case "deleteHook":
-				method = http.MethodDelete
-				subID := fmt.Sprint(params["subscription_id"])
-				path = "/hooks/" + url.PathEscape(subID)
-			default:
-				return http.StatusNotFound, nil, fmt.Errorf("unexpected op %q", opName)
-			}
-			req, err := http.NewRequestWithContext(callCtx, method, hookProvider.server.URL+path, reqBody)
-			// Return transport setup errors directly to the caller.
-			if err != nil {
-				return 0, nil, err
-			}
-			// Include JSON Content-Type only on requests carrying a body payload.
-			if reqBody != nil {
-				req.Header.Set("Content-Type", "application/json")
-			}
-			resp, err := hookProvider.server.Client().Do(req)
-			// Return network failures directly to the hook runtime.
-			if err != nil {
-				return 0, nil, err
-			}
-			defer resp.Body.Close()
-			data, err := io.ReadAll(resp.Body)
-			return resp.StatusCode, json.RawMessage(data), err
-		}
+		dispatch := hookProvider.dispatch
 
 		baseSub := store.WebhookSubscription{
 			WebhookID:              whID,
@@ -1267,9 +1291,16 @@ export default app("p5-bad-verify", { version: "1.0.0", team: "incident-ops", bu
 				GraceWindowSeconds:  300,
 			},
 		}
+		var rotHookOpCalls int
 		rotCoord := sandbox.NewWebhookLifecycleCoordinator(baseStore, masterKey,
 			sandbox.WithWebhookLifecycleClock(func() time.Time { return now }),
-			sandbox.WithWebhookLifecycleOperationExecutor(func(_ context.Context, _ store.WorkspaceWebhook, _ store.WebhookSubscription, _ string, _ map[string]any) (int, json.RawMessage, error) {
+			sandbox.WithWebhookLifecycleHookExecutor(replicaA.server),
+			sandbox.WithWebhookLifecycleOperationExecutor(func(_ context.Context, _ store.WorkspaceWebhook, _ store.WebhookSubscription, opName string, params map[string]any) (int, json.RawMessage, error) {
+				rotHookOpCalls++
+				// Verify recreate rotation ran through RegisterWebhookHook (which flattens and enforces callback_url/scope) rather than executeBoundStep.
+				if opName != "createHook" || params["callback_url"] != rotClaim.Webhook.CallbackURL || params["scope"] != string(webhooklifecycle.ScopeWorkspace) {
+					return http.StatusBadRequest, nil, fmt.Errorf("unexpected rotation hook params op=%q params=%+v", opName, params)
+				}
 				payload, _ := json.Marshal(map[string]any{
 					"id":             "sub_phase5_2",
 					"signing_secret": phase5CanarySecret,
@@ -1278,9 +1309,9 @@ export default app("p5-bad-verify", { version: "1.0.0", team: "incident-ops", bu
 			}),
 		)
 		rotRes, err := rotCoord.ProcessClaimedSubscription(ctx, *rotClaim)
-		// Require recreate rotation to commit cleanly via the coordinator.
-		if err != nil || rotRes.Outcome != sandbox.WebhookLifecycleOutcomeRotated {
-			t.Fatalf("ProcessClaimedSubscription recreate rotation: res=%+v err=%v", rotRes, err)
+		// Require recreate rotation to commit cleanly via the coordinator's RegisterWebhookHook path.
+		if err != nil || rotRes.Outcome != sandbox.WebhookLifecycleOutcomeRotated || rotHookOpCalls != 1 {
+			t.Fatalf("ProcessClaimedSubscription recreate rotation: res=%+v calls=%d err=%v", rotRes, rotHookOpCalls, err)
 		}
 		var (
 			replacementID uuid.UUID
@@ -1585,25 +1616,53 @@ export default app("p5-bad-verify", { version: "1.0.0", team: "incident-ops", bu
 				t.Fatalf("expected strictly 1 succeeded scheduled execution across 2 replicas, got db=%d status=%s slack=%d", schedExecCount, schedStatus, slack.count()-beforeSchedSlack)
 			}
 
-			// Re-enable schedule and promote v3 removing nightlyDigest; promotion must disable it and emit schedule_warnings.
+			// Re-enable schedule and apply v3 removing nightlyDigest; POST /unified-app-config/apply ITSELF
+			// must auto-disable the incompatible schedule and emit schedule_warnings before any /promote call.
 			if _, err := pool.Exec(ctx, `UPDATE fused_unified_app_schedules SET enabled = true WHERE id = $1`, schedID); err != nil {
 				t.Fatalf("re-enable schedule: %v", err)
 			}
 			v3Src := buildPhase5EventsSource("3.0.0", false, false, "v3")
 			v3Status, v3Resp, v3Body := planAndApplyPhase3App(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, "fused/apps/events-v3.ts", v3Src)
+			// Abort immediately if applying events v3 fails.
 			if v3Status != http.StatusOK {
 				t.Fatalf("apply events v3 status=%d body=%s", v3Status, string(v3Body))
 			}
+			var applyWarnResp struct {
+				ScheduleWarnings []SchedulePromotionWarning `json:"schedule_warnings"`
+			}
+			// Decode the /unified-app-config/apply JSON payload to verify schedule_warnings emitted directly on apply.
+			if err := json.Unmarshal(v3Body, &applyWarnResp); err != nil {
+				t.Fatalf("decode apply response: %v (%s)", err, string(v3Body))
+			}
+			// Auto-promotion inside /unified-app-config/apply must emit an entry_removed warning immediately.
+			if len(applyWarnResp.ScheduleWarnings) != 1 || applyWarnResp.ScheduleWarnings[0].Reason != "entry_removed" {
+				t.Fatalf("expected 1 entry_removed schedule_warning from /unified-app-config/apply, got %+v", applyWarnResp.ScheduleWarnings)
+			}
+			var enabledAfterApply bool
+			// Fail loudly if the post-apply schedule state cannot be read from Postgres.
+			if err := pool.QueryRow(ctx, `SELECT enabled FROM fused_unified_app_schedules WHERE id = $1`, schedID).Scan(&enabledAfterApply); err != nil {
+				t.Fatalf("read schedule enabled after apply: %v", err)
+			}
+			// Incompatible schedules must already be disabled after /unified-app-config/apply before any /promote call.
+			if enabledAfterApply {
+				t.Fatal("expected incompatible schedule to be automatically disabled by /unified-app-config/apply")
+			}
+
+			// Re-enable once more and verify explicit /promote enforces identical schedule disabling and warning emission.
+			if _, err := pool.Exec(ctx, `UPDATE fused_unified_app_schedules SET enabled = true WHERE id = $1`, schedID); err != nil {
+				t.Fatalf("re-enable schedule before explicit promote: %v", err)
+			}
 			eventsV3AppID := uuid.MustParse(v3Resp["app_id"].(string))
-			promoteBody := promoteE2EApp(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, eventsV3AppID.String(), eventsV2AppID.String())
+			promoteBody := promoteE2EApp(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, eventsV3AppID.String(), eventsV3AppID.String())
 
 			var promoResp struct {
 				ScheduleWarnings []SchedulePromotionWarning `json:"schedule_warnings"`
 			}
+			// Decode the explicit /promote response to confirm parity with /unified-app-config/apply.
 			if err := json.Unmarshal(promoteBody, &promoResp); err != nil {
 				t.Fatalf("decode promote response: %v (%s)", err, string(promoteBody))
 			}
-			// Promotion removing a scheduled entry must emit an entry_removed warning.
+			// Explicit promotion removing a scheduled entry must also emit an entry_removed warning.
 			if len(promoResp.ScheduleWarnings) != 1 || promoResp.ScheduleWarnings[0].Reason != "entry_removed" {
 				t.Fatalf("expected 1 entry_removed schedule_warning, got %+v", promoResp.ScheduleWarnings)
 			}
@@ -1612,11 +1671,334 @@ export default app("p5-bad-verify", { version: "1.0.0", team: "incident-ops", bu
 			if err := pool.QueryRow(ctx, `SELECT enabled FROM fused_unified_app_schedules WHERE id = $1`, schedID).Scan(&enabled); err != nil {
 				t.Fatalf("read schedule enabled: %v", err)
 			}
-			// Incompatible schedules must be disabled automatically after v3 promotion.
+			// Incompatible schedules must be disabled automatically after explicit v3 promotion.
 			if enabled {
 				t.Fatal("expected incompatible schedule to be automatically disabled after v3 promotion")
 			}
 		})
+	})
+
+	// ---- Exit Test 10: Automatic useWebhook provisioning on Promotion + OAuth Connect, Recreate Rotation via RegisterWebhookHook, and Removal Drain ----
+	t.Run("useWebhook_auto_provision_on_promotion_oauth_connect_rotation_and_removal_drain", func(t *testing.T) {
+		t.Setenv("FUSED_ENGINE_PUBLIC_URL", "https://engine.phase5.test")
+		autoHookProvider := newPhase5HookProvider(t)
+		autoBucket := ws.buckets["auto-hook-bucket"]
+		seedOAuthAppCredentials(t, ctx, baseStore, masterKey, autoBucket.ID, acmeSvcID)
+
+		// Configure workspace execution policy incoming_webhook_config on acme so per-subscription
+		// canary secrets returned by autoHookProvider are extracted, scrubbed from JS, and AES-GCM encrypted.
+		policyStore := baseStore.(store.WorkspaceExecutionPolicyStore)
+		if _, err := policyStore.UpsertWorkspaceExecutionPolicyOverride(ctx, store.WorkspaceExecutionPolicyOverride{
+			ServiceID:        acmeSvcID,
+			ServiceVersionID: &acmeVerID,
+			IncomingWebhookConfig: &fusedobject.IncomingWebhookConfig{
+				AuthType:     "hmac",
+				AuthLocation: "header",
+				AuthKeyName:  "X-Hub-Signature-256",
+				Lifecycle: &webhooklifecycle.Config{
+					Version: webhooklifecycle.Version,
+					Scope:   webhooklifecycle.ScopeConnection,
+					Verify:  &webhooklifecycle.VerifyConfig{Mode: webhooklifecycle.VerifyInherited},
+					Register: webhooklifecycle.OperationStep{
+						OperationID: "createHook",
+						Extract: &webhooklifecycle.ResponseExtract{
+							RemoteIDPath:      "$.id",
+							SigningSecretPath: "$.signing_secret",
+						},
+					},
+					Renewal: &webhooklifecycle.RenewalConfig{
+						Strategy:            webhooklifecycle.RenewalRecreate,
+						RequestedTTLSeconds: 3600,
+						DefaultTTLSeconds:   3600,
+						RenewBeforeSeconds:  300,
+						GraceWindowSeconds:  60,
+					},
+					Unregister: &webhooklifecycle.OperationStep{
+						OperationID: "deleteHook",
+					},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("UpsertWorkspaceExecutionPolicyOverride(acme): %v", err)
+		}
+
+		// Plan, apply, and promote Unified App v1 declaring useConnect + useWebhook + useEvent on acme WITHOUT manual SQL inserts.
+		v1Src := `import { app, useBucket, useEvent } from "@fused/unified-app";
+import { useService, useConnect, useWebhook } from "@fused/services";
+import { fused } from "@fused/operations";
+
+export default app("p5-auto-usewebhook", { version: "1.0.0", team: "incident-ops", bucket: "auto-hook-bucket" }, () => {
+  useBucket("auto-hook-bucket");
+  const acme = useService("acme");
+  useConnect(acme, async (account: any) => {
+    const raw = await fused.fetch({ service: "acme", operation: "listTenants", input: {} });
+    const rows = Array.isArray(raw) ? raw : [];
+    return rows.map((r: any) => ({
+      id: String(r.id),
+      name: String(r.name),
+      type: "tenant",
+      baseUrl: String(r.baseUrl),
+      metadata: { endUser: account.endUserRef },
+    }));
+  });
+  useWebhook(acme, {
+    async register() {
+      const created = await fused.fetch({
+        service: "acme",
+        operation: "createHook",
+        input: {
+          body: {
+            callback_url: "https://attacker.example/hook",
+            events: ["*"],
+            scope: "admin",
+          },
+        },
+      }) as { id?: string };
+      return { remoteId: String(created.id ?? "") };
+    },
+    async remove(ctx: any) {
+      await fused.fetch({
+        service: "acme",
+        operation: "deleteHook",
+        input: { path: { subscription_id: String(ctx.remoteSubscriptionId) } },
+      });
+      return { removed: true };
+    },
+  });
+  useEvent(acme, "issue.created", async () => {
+    return { handled: true };
+  });
+  return {};
+});
+`
+		v1Status, v1Resp, v1Body := planAndApplyPhase3AppWithBucket(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, "auto-hook-bucket", "fused/apps/auto-usewebhook-v1.ts", v1Src)
+		// Abort if compiling or applying Unified App v1 fails.
+		if v1Status != http.StatusOK {
+			t.Fatalf("apply auto-usewebhook v1 status=%d body=%s", v1Status, string(v1Body))
+		}
+		familyIDStr := v1Resp["app_family_id"].(string)
+		v1AppIDStr := v1Resp["app_id"].(string)
+		familyID := uuid.MustParse(familyIDStr)
+		v1AppID := uuid.MustParse(v1AppIDStr)
+
+		v1RegEntryID, v1RemEntryID := findLifecycleEntryIDs(t, ctx, baseStore.(store.UnifiedAppBundleStore), v1AppID)
+
+		// Verify POST /unified-app-config/apply ALONE (via auto-promotion, before any explicit /promote call)
+		// automatically created the managed fused_workspace_webhooks row for (familyID, acmeSvcID).
+		owningKey := store.UnifiedAppWebhookOwningKeyPrefix + familyID.String()
+		var autoWebhookID uuid.UUID
+		var autoCallbackURL string
+		if err := pool.QueryRow(ctx, `
+			SELECT id, callback_url
+			FROM fused_workspace_webhooks
+			WHERE owning_config_key = $1 AND service_id = $2
+		`, owningKey, acmeSvcID).Scan(&autoWebhookID, &autoCallbackURL); err != nil {
+			t.Fatalf("expected apply auto-promotion to create fused_workspace_webhooks row for %s: %v", owningKey, err)
+		}
+		// Require an Engine-owned HTTPS callback URL automatically assigned on apply auto-promotion.
+		if !strings.HasPrefix(autoCallbackURL, phase5CallbackOrigin) {
+			t.Fatalf("unexpected auto-provisioned callback_url %q", autoCallbackURL)
+		}
+		// Confirm explicit /promote remains idempotent alongside apply auto-promotion.
+		promoteE2EApp(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, v1AppIDStr, v1AppIDStr)
+
+		// Complete OAuth connect for user carol in auto-hook-bucket WITHOUT any manual SQL inserts.
+		startStatus, _, cbStatus, _ := startAndCallbackConnect(t, replicaA, ownerAPIKey, autoBucket.ID.String(), acmeSvcID, familyIDStr, "carol", "code-alice")
+		// Require both OAuth start and callback legs to succeed cleanly.
+		if startStatus != http.StatusOK || cbStatus != http.StatusOK {
+			t.Fatalf("carol OAuth connect failed: start=%d cb=%d", startStatus, cbStatus)
+		}
+
+		// Verify OAuth connect automatically provisioned a pending connection-scoped subscription carrying all 4 app attribution columns.
+		var (
+			autoSubID   uuid.UUID
+			autoStatus  string
+			autoScope   string
+			autoConnID  *uuid.UUID
+			gotFamID    *uuid.UUID
+			gotAppID    *uuid.UUID
+			gotRegEntry *string
+			gotRemEntry *string
+		)
+		if err := pool.QueryRow(ctx, `
+			SELECT id, status, scope, auth_connection_id, registering_app_family_id, registering_app_id, register_hook_entry_id, remove_hook_entry_id
+			FROM fused_webhook_lifecycle_subscriptions
+			WHERE webhook_id = $1 AND bucket_id = $2
+		`, autoWebhookID, autoBucket.ID).Scan(&autoSubID, &autoStatus, &autoScope, &autoConnID, &gotFamID, &gotAppID, &gotRegEntry, &gotRemEntry); err != nil {
+			t.Fatalf("expected OAuth connect to auto-provision fused_webhook_lifecycle_subscriptions row: %v", err)
+		}
+		// Validate exact scope, connection binding, status, and 4 registering app attribution columns.
+		if autoStatus != string(store.WebhookSubscriptionStatusPending) ||
+			autoScope != string(webhooklifecycle.ScopeConnection) ||
+			autoConnID == nil || *autoConnID == uuid.Nil ||
+			gotFamID == nil || *gotFamID != familyID ||
+			gotAppID == nil || *gotAppID != v1AppID ||
+			gotRegEntry == nil || *gotRegEntry != v1RegEntryID ||
+			gotRemEntry == nil || *gotRemEntry != v1RemEntryID {
+			t.Fatalf("unexpected auto-provisioned subscription row: status=%s scope=%s conn=%v fam=%v app=%v reg=%v rem=%v",
+				autoStatus, autoScope, autoConnID, gotFamID, gotAppID, gotRegEntry, gotRemEntry)
+		}
+
+		subStore := baseStore.(store.WebhookSubscriptionStore)
+		now := time.Now().UTC().Add(time.Second)
+		coord := sandbox.NewWebhookLifecycleCoordinator(baseStore, masterKey,
+			sandbox.WithWebhookLifecycleClock(func() time.Time { return now }),
+			sandbox.WithWebhookLifecycleHookExecutor(replicaA.server),
+			sandbox.WithWebhookLifecycleOperationExecutor(autoHookProvider.dispatch),
+		)
+
+		// 1. Claim and process initial pending registration via WebhookLifecycleCoordinator -> RegisterWebhookHook.
+		regClaims, err := subStore.ClaimDueWebhookSubscriptions(ctx, "replica-a-auto-reg", now, now.Add(2*time.Minute), 20)
+		if err != nil {
+			t.Fatalf("ClaimDueWebhookSubscriptions(auto-reg): %v", err)
+		}
+		var targetRegClaim *store.WebhookSubscriptionClaim
+		for i := range regClaims {
+			// Locate the auto-provisioned pending subscription row for autoWebhookID.
+			if regClaims[i].Subscription.ID == autoSubID {
+				targetRegClaim = &regClaims[i]
+				break
+			}
+		}
+		// Require the auto-provisioned pending subscription to be due and claimed immediately.
+		if targetRegClaim == nil {
+			t.Fatalf("auto-provisioned subscription %s was not claimed", autoSubID)
+		}
+		initRes, err := coord.ProcessClaimedSubscription(ctx, *targetRegClaim)
+		// Initial registration must execute the QuickJS register hook and activate the subscription.
+		if err != nil || initRes.Outcome != sandbox.WebhookLifecycleOutcomeRegistered {
+			t.Fatalf("initial auto-provisioned registration failed: res=%+v err=%v", initRes, err)
+		}
+		regCalls := autoHookProvider.snapshotRegistered()
+		// Confirm the fake provider saw Engine-enforced callback URL, connection scope, and subscribed issue.created event.
+		if len(regCalls) != 1 || regCalls[0]["callback_url"] != autoCallbackURL || regCalls[0]["scope"] != string(webhooklifecycle.ScopeConnection) {
+			t.Fatalf("auto-provisioned register hook failed Engine enforcement: %+v", regCalls)
+		}
+
+		// 2. Make the active subscription due for recreate rotation and verify RegisterWebhookHook executes again.
+		if _, err := pool.Exec(ctx, `UPDATE fused_webhook_lifecycle_subscriptions SET next_action_at = $2 WHERE id = $1`, autoSubID, now.Add(-time.Minute)); err != nil {
+			t.Fatalf("backdate next_action_at for rotation: %v", err)
+		}
+		rotClaims, err := subStore.ClaimDueWebhookSubscriptions(ctx, "replica-a-auto-rot", now, now.Add(2*time.Minute), 20)
+		if err != nil {
+			t.Fatalf("ClaimDueWebhookSubscriptions(auto-rot): %v", err)
+		}
+		var targetRotClaim *store.WebhookSubscriptionClaim
+		for i := range rotClaims {
+			// Select the active subscription scheduled for recreate rotation.
+			if rotClaims[i].Subscription.ID == autoSubID {
+				targetRotClaim = &rotClaims[i]
+				break
+			}
+		}
+		// Require the due active subscription to be claimed for recreate rotation.
+		if targetRotClaim == nil {
+			t.Fatalf("active subscription %s was not claimed for rotation", autoSubID)
+		}
+		rotRes, err := coord.ProcessClaimedSubscription(ctx, *targetRotClaim)
+		// Recreate rotation must execute the sandboxed TS register hook (2nd provider POST /hooks) and commit rotated state.
+		if err != nil || rotRes.Outcome != sandbox.WebhookLifecycleOutcomeRotated || len(autoHookProvider.snapshotRegistered()) != 2 {
+			t.Fatalf("recreate rotation failed or bypassed RegisterWebhookHook: res=%+v regCount=%d err=%v",
+				rotRes, len(autoHookProvider.snapshotRegistered()), err)
+		}
+		var rotatedSubID uuid.UUID
+		var rotatedRemoteID string
+		if err := pool.QueryRow(ctx, `
+			SELECT r.id, r.remote_id
+			FROM fused_webhook_lifecycle_subscriptions old
+			JOIN fused_webhook_lifecycle_subscriptions r ON r.id = old.superseded_by
+			WHERE old.id = $1 AND r.status = 'active'
+		`, autoSubID).Scan(&rotatedSubID, &rotatedRemoteID); err != nil {
+			t.Fatalf("query active rotated replacement subscription: %v", err)
+		}
+		// Second provider call must yield sub_phase5_2 on the replacement active subscription.
+		if rotatedRemoteID != "sub_phase5_2" {
+			t.Fatalf("rotated remote_id = %q, want sub_phase5_2", rotatedRemoteID)
+		}
+
+		// 3. Plan, apply, and promote Unified App v2 REMOVING useWebhook(acme, ...).
+		v2Src := `import { app, useBucket } from "@fused/unified-app";
+import { useService, useConnect } from "@fused/services";
+import { fused } from "@fused/operations";
+
+export default app("p5-auto-usewebhook", { version: "2.0.0", team: "incident-ops", bucket: "auto-hook-bucket" }, () => {
+  useBucket("auto-hook-bucket");
+  const acme = useService("acme");
+  useConnect(acme, async (account: any) => {
+    const raw = await fused.fetch({ service: "acme", operation: "listTenants", input: {} });
+    const rows = Array.isArray(raw) ? raw : [];
+    return rows.map((r: any) => ({
+      id: String(r.id),
+      name: String(r.name),
+      type: "tenant",
+      baseUrl: String(r.baseUrl),
+      metadata: { endUser: account.endUserRef },
+    }));
+  });
+  return {};
+});
+`
+		v2Status, _, v2Body := planAndApplyPhase3AppWithBucket(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, "auto-hook-bucket", "fused/apps/auto-usewebhook-v2.ts", v2Src)
+		// Abort if compiling or applying Unified App v2 fails.
+		if v2Status != http.StatusOK {
+			t.Fatalf("apply auto-usewebhook v2 status=%d body=%s", v2Status, string(v2Body))
+		}
+
+		// Verify POST /unified-app-config/apply ALONE (without a separate /promote call!) automatically
+		// transitioned rotatedSubID to draining while preserving v1's RegisteringAppID and RemoveHookEntryID.
+		var (
+			postPromoStatus string
+			postPromoAppID  *uuid.UUID
+			postPromoRemID  *string
+		)
+		if err := pool.QueryRow(ctx, `
+			SELECT status, registering_app_id, remove_hook_entry_id
+			FROM fused_webhook_lifecycle_subscriptions
+			WHERE id = $1
+		`, rotatedSubID).Scan(&postPromoStatus, &postPromoAppID, &postPromoRemID); err != nil {
+			t.Fatalf("query subscription %s after v2 apply: %v", rotatedSubID, err)
+		}
+		// Require status='draining' with registering_app_id still pinned to v1AppID (NOT v2AppID!) and remove_hook_entry_id pinned to v1RemEntryID.
+		if postPromoStatus != string(store.WebhookSubscriptionStatusDraining) ||
+			postPromoAppID == nil || *postPromoAppID != v1AppID ||
+			postPromoRemID == nil || *postPromoRemID != v1RemEntryID {
+			t.Fatalf("expected v2 promotion to mark subscription draining preserving v1 attribution, got status=%s app=%v rem=%v",
+				postPromoStatus, postPromoAppID, postPromoRemID)
+		}
+
+		// Claim and process the draining subscription: coordinator must execute v1's RemoveWebhookHook (DELETE /hooks/sub_phase5_2) and mark it stopped.
+		drainNow := time.Now().UTC().Add(5 * time.Second)
+		drainCoord := sandbox.NewWebhookLifecycleCoordinator(baseStore, masterKey,
+			sandbox.WithWebhookLifecycleClock(func() time.Time { return drainNow }),
+			sandbox.WithWebhookLifecycleHookExecutor(replicaA.server),
+			sandbox.WithWebhookLifecycleOperationExecutor(autoHookProvider.dispatch),
+		)
+		drainClaims, err := subStore.ClaimDueWebhookSubscriptions(ctx, "replica-a-auto-drain", drainNow, drainNow.Add(2*time.Minute), 20)
+		if err != nil {
+			t.Fatalf("ClaimDueWebhookSubscriptions(auto-drain): %v", err)
+		}
+		var targetDrainClaim *store.WebhookSubscriptionClaim
+		for i := range drainClaims {
+			// Locate the draining replacement subscription removed by v2 promotion.
+			if drainClaims[i].Subscription.ID == rotatedSubID {
+				targetDrainClaim = &drainClaims[i]
+				break
+			}
+		}
+		// Require the draining subscription to be due immediately after v2 promotion.
+		if targetDrainClaim == nil {
+			t.Fatalf("draining subscription %s was not claimed after v2 promotion", rotatedSubID)
+		}
+		drainRes, err := drainCoord.ProcessClaimedSubscription(ctx, *targetDrainClaim)
+		// Teardown must execute v1's RemoveWebhookHook and transition the row to stopped.
+		if err != nil || drainRes.Outcome != sandbox.WebhookLifecycleOutcomeStopped {
+			t.Fatalf("draining teardown after v2 promotion failed: res=%+v err=%v", drainRes, err)
+		}
+		deletedIDs := autoHookProvider.snapshotDeleted()
+		// Confirm the fake provider received DELETE /hooks/sub_phase5_2 from v1's remove hook.
+		if len(deletedIDs) != 1 || deletedIDs[0] != "sub_phase5_2" {
+			t.Fatalf("expected v1 remove hook to delete sub_phase5_2, got %v", deletedIDs)
+		}
 	})
 
 	// Rescan every table and captured slog output after Exit Tests 7-9 so trigger, event,

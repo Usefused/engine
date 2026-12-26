@@ -12,6 +12,11 @@ import {
   isNonEmptyString,
   isPlainObject,
   isValidAlias,
+  isValidCallAppTarget,
+  isValidExportSegment,
+  normalizeAppLocalId,
+  operationAliases,
+  parseAppRef,
   resolveAppRefWith,
   resolveStepRecoveryFlag,
   validateExportReservationWith,
@@ -24,18 +29,23 @@ export { applyEntryRecoveryFields, computePublicContractDigest };
 import {
   beginBuildContext,
   freezeBuildContext,
+  isBuildContextActive,
   isNativeOperationRef,
   isValidTriggerId,
   materializeGlobalPolicies,
+  peekBuildContext,
   recordTriggerHandler,
+  registerNativeOperationDispatcher,
   requireBuildContext,
   type LifecyclePhase,
+  type NativeOperationCallOptions,
+  type NativeOperationHandle,
   type NativeOperationRef,
   type RegisteredLifecycleHandler,
   type RegisteredTriggerHandler,
   type ServiceRef,
 } from "./services";
-export type { NativeOperationRef };
+export type { NativeOperationCallOptions, NativeOperationHandle, NativeOperationRef };
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
@@ -82,6 +92,9 @@ export interface ExecutionContext<Input> {
   snapshot: JsonValue;
 }
 
+/** Combined execution argument allowing authors to destructure either `{ key }` directly or `{ input, snapshot }`. */
+export type ExecutionArgument<Input> = ExecutionContext<Input> & Omit<Input, keyof ExecutionContext<Input>>;
+
 export interface RecoveryPolicy {
   mode: "manual" | "automatic";
   maxAttempts: number;
@@ -108,10 +121,11 @@ export interface FunctionDefinition<Input extends $ZodType = $ZodType, Output ex
   stepRecovery?: boolean;
   /** Hard upper bound on dynamic provider operations when AST analysis cannot narrow them. */
   uses?: readonly string[];
-  execute: (context: ExecutionContext<output<Input>>) => Promise<input<Output>> | input<Output>;
+  execute: (context: ExecutionArgument<output<Input>>, executionContext: ExecutionContext<output<Input>>) => Promise<input<Output>> | input<Output>;
 }
 
 export interface RegisteredFunction<Input extends $ZodType = $ZodType, Output extends $ZodType = $ZodType> {
+  (rawInput: input<Input>): Promise<output<Output>>;
   readonly kind: "function";
   readonly input: Input;
   readonly output: Output;
@@ -136,7 +150,8 @@ export interface AppDependencyHandle {
   readonly name: string;
   readonly version?: string;
   readonly team?: string;
-  readonly [key: string]: unknown;
+  readonly localId?: string;
+  readonly [key: string]: any;
 }
 
 export interface BucketHandle {
@@ -180,6 +195,7 @@ export interface V2UnifiedApp {
   readonly services: readonly ServiceRef[];
   readonly triggers: readonly Readonly<{ id: string; service: string; eventName: string }>[];
   readonly lifecycle: readonly Readonly<{ entryId: string; phase: LifecyclePhase; service: string }>[];
+  readonly privateFunctions?: readonly RegisteredFunction[];
 }
 
 export interface RunnableEntry {
@@ -196,6 +212,69 @@ export interface RunnableApp {
 
 const MAX_JSON_BYTES = 512 * 1024;
 const HANDLE_OBJECT_KINDS = new Set(["service_ref", "app_ref", "bucket_ref"]);
+const APP_REF_OWN_KEYS = new Set(["kind", "name", "version", "team"]);
+const ISSUED_FUNCTIONS = new WeakSet<object>();
+const ISSUED_APP_REFS = new WeakSet<object>();
+
+export interface RuntimePinnedOperation {
+  readonly service: string;
+  readonly operation: string;
+}
+
+export interface RuntimeManifestServiceInfo {
+  readonly localId: string;
+  readonly serviceKey: string;
+  readonly parentServiceRef?: string;
+  readonly parentLineage?: readonly string[];
+}
+
+export interface RuntimeManifestAppInfo {
+  readonly localId: string;
+  readonly name: string;
+}
+
+export interface RuntimeBindingsConfig {
+  readonly pinnedOperations: readonly RuntimePinnedOperation[];
+  readonly manifest?: {
+    readonly services?: readonly RuntimeManifestServiceInfo[];
+    readonly apps?: readonly RuntimeManifestAppInfo[];
+  } | null;
+}
+
+let activeHandlerDepth = 0;
+let runtimeBindingsConfig: RuntimeBindingsConfig | null = null;
+
+// Configure bundle-level pinned operations and manifest tables before handler execution begins.
+export function configureRuntimeBindings(config: RuntimeBindingsConfig | null): void {
+  runtimeBindingsConfig = config;
+}
+
+// Run a root handler callback within an admitted execution frame so service/app handles permit host calls.
+export async function withActiveHandler<T>(fn: () => Promise<T> | T): Promise<T> {
+  // Never admit handler execution while app() or service() setup declarations are still open.
+  if (isBuildContextActive()) {
+    throw new Error("Fused handlers cannot execute while app() or service() setup is active");
+  }
+  activeHandlerDepth += 1;
+  try {
+    return await fn();
+  } finally {
+    activeHandlerDepth -= 1;
+  }
+}
+
+// Guard host-effect handles so calls outside an active handler invocation fail closed immediately.
+function requireActiveHandlerInvocation(label: string): void {
+  // Reject top-level module calls, setup-time calls, and post-handler calls with no active Engine frame.
+  if (isBuildContextActive() || activeHandlerDepth <= 0) {
+    throw new Error(`${label} can only be invoked inside an active Fused handler execution`);
+  }
+}
+
+// Check whether a value is an authentic cross-app dependency handle returned by useApp().
+export function isAppDependencyHandle(value: unknown): value is AppDependencyHandle {
+  return typeof value === "object" && value !== null && ISSUED_APP_REFS.has(value);
+}
 
 // Identify values that need no recursive JSON validation.
 function isJsonScalar(value: unknown): value is null | string | boolean {
@@ -284,8 +363,16 @@ function flattenNamespace(
       continue;
     }
     if (isNativeOperationRef(value)) {
-      nativeEntries[reserveExportId(fullPath, exportsMap, sdkNames)] = value;
+      nativeEntries[reserveExportId(fullPath, exportsMap, sdkNames)] = Object.freeze({
+        kind: "native_op",
+        service: value.service,
+        operation: value.operation,
+      });
       continue;
+    }
+    // Reject raw useApp() dependency handles explicitly so cross-app references never masquerade as public exports.
+    if (isAppDependencyHandle(value)) {
+      throw new Error(`Export "${fullPath}" cannot re-export a useApp() dependency handle`);
     }
     // Nested plain objects establish sub-namespaces, except Fused dependency handles which are never namespaces.
     if (isPlainObject(value) && !(typeof value.kind === "string" && HANDLE_OBJECT_KINDS.has(value.kind))) {
@@ -296,9 +383,31 @@ function flattenNamespace(
   }
 }
 
-// Check whether an object value represents a registered useFunction() entry.
+// Check whether a function or descriptor object represents a registered useFunction() entry.
 function isRegisteredFunction(value: unknown): value is RegisteredFunction {
+  // Fast-path branded callable handles created by buildRegisteredFunction.
+  if ((typeof value === "function" || typeof value === "object") && value !== null && ISSUED_FUNCTIONS.has(value)) {
+    return true;
+  }
   return isPlainObject(value) && value.kind === "function" && value.input instanceof $ZodType && value.output instanceof $ZodType && typeof value.execute === "function";
+}
+
+// Construct the dual-mode execution argument combining direct input fields with `{ input, snapshot }`.
+function buildExecutionArg<T>(inputValue: T, snapshotValue: JsonValue): { arg: ExecutionArgument<T>; ctx: ExecutionContext<T> } {
+  const ctx: ExecutionContext<T> = { input: inputValue, snapshot: snapshotValue };
+  // Merge plain object input keys beneath `{ input, snapshot }` so both `{ key }` and `{ input }` destructuring work.
+  const arg = (isPlainObject(inputValue) ? { ...inputValue, input: inputValue, snapshot: snapshotValue } : ctx) as ExecutionArgument<T>;
+  return { arg, ctx };
+}
+
+// Invoke an authored function execute() body with both direct-field and context-wrapped parameters.
+function invokeFunctionExecute<Input extends $ZodType, Output extends $ZodType>(
+  executeFn: FunctionDefinition<Input, Output>["execute"],
+  inputValue: output<Input>,
+  snapshotValue: JsonValue,
+): Promise<input<Output>> | input<Output> {
+  const { arg, ctx } = buildExecutionArg(inputValue, snapshotValue);
+  return executeFn(arg, ctx);
 }
 
 // Declare a typed, Engine-validated function entry exposed through the app's setup() return object.
@@ -350,15 +459,33 @@ function resolveFunctionRecovery(def: FunctionDefinition<any, any>): {
   return { stepRecovery: false, snapshot: def.snapshot === true, recovery };
 }
 
-// Validate optional function policy fields and freeze the registered entry descriptor.
+// Validate optional function policy fields and freeze a callable registered entry handle.
 function buildRegisteredFunction<Input extends $ZodType, Output extends $ZodType>(
   def: FunctionDefinition<Input, Output>,
 ): RegisteredFunction<Input, Output> {
+  // Default omitted searchable lists to empty before validating dotted field paths.
   const searchable = validateSearchablePaths(def.searchable ?? []);
   const { stepRecovery, snapshot, recovery } = resolveFunctionRecovery(def);
+  // Preserve undefined when entry-level idempotency is omitted so app-level defaults apply cleanly.
   const idempotency = def.idempotency !== undefined ? assertIdempotency(def.idempotency, "useFunction idempotency") : undefined;
-  return Object.freeze({
-    kind: "function",
+  const uses = validateUsesList(def.uses);
+  // Direct intra-app calls validate input and output via Zod without triggering outer snapshot loads.
+  const callable = async (rawInput: input<Input>): Promise<output<Output>> => {
+    // Reject setup-time invocations so declarations stay pure and deterministic.
+    if (isBuildContextActive()) {
+      throw new Error("useFunction handles cannot be invoked during app() or service() setup");
+    }
+    const parsedInput = await parseAsync(def.input, rawInput);
+    const rawOutput = await invokeFunctionExecute(def.execute, parsedInput, null);
+    const parsedOutput = await parseAsync(def.output, rawOutput);
+    encodeJson(parsedOutput, "Unified App output");
+    return parsedOutput;
+  };
+  // Coerce omitted snapshot context values to null so execute() always sees JsonValue | null.
+  const wrappedExecute = (context: ExecutionContext<output<Input>>) =>
+    invokeFunctionExecute(def.execute, context.input, context.snapshot ?? null);
+  const fnHandle = Object.assign(callable, {
+    kind: "function" as const,
     input: def.input,
     output: def.output,
     description: def.description,
@@ -367,9 +494,17 @@ function buildRegisteredFunction<Input extends $ZodType, Output extends $ZodType
     recovery,
     snapshot,
     stepRecovery,
-    uses: validateUsesList(def.uses),
-    execute: def.execute,
-  });
+    uses,
+    execute: wrappedExecute,
+  }) as RegisteredFunction<Input, Output>;
+  Object.freeze(fnHandle);
+  ISSUED_FUNCTIONS.add(fnHandle);
+  const buildCtx = peekBuildContext();
+  // Track declared functions on the active app build context so private intra-app helpers stay addressable.
+  if (buildCtx && buildCtx.kind === "app") {
+    buildCtx.registeredFunctions.push(fnHandle);
+  }
+  return fnHandle;
 }
 
 // Validate an optional explicit operation upper-bound list on useFunction().
@@ -391,8 +526,10 @@ function normalizeAppRefArgs(
   ref: string | AppRefOptions,
   opts?: Omit<AppRefOptions, "name">,
 ): { name: string; version?: string; team?: string } {
+  // Support both shorthand string refs and object `{ name, version, team }` declarations.
   const rawName = typeof ref === "string" ? ref : ref?.name;
   assertNonEmptyString(rawName, "useApp ref");
+  // Pull explicit version/team pins from the object ref itself or from the optional second argument.
   const explicitOpts = typeof ref === "object" ? ref : opts;
   // Share ref parsing and inline-vs-options conflict detection with Pass 1 AST discovery.
   return resolveAppRefWith(rawName, explicitOpts, (_kind, message) => {
@@ -400,7 +537,81 @@ function normalizeAppRefArgs(
   })!;
 }
 
-// Declare a cross-app dependency handle inside setup(); callable members are enforced by AST analysis.
+// Resolve the attachment localId for a useApp handle from the bundle manifest when present, falling back to normalized name.
+function resolveRuntimeAppLocalId(name: string, defaultLocalId: string): string {
+  const matched = runtimeBindingsConfig?.manifest?.apps?.find((dep) => dep.name === name);
+  // Prefer the manifest's variable-derived localId when available, otherwise use the normalized app name.
+  return matched ? matched.localId : defaultLocalId;
+}
+
+// Validate an export segment name against reserved SDK/JS controls and memoize its nested callable proxy.
+function getOrCreateAppNamespaceChild(
+  children: Map<string, unknown>,
+  appName: string,
+  defaultLocalId: string,
+  parentSegments: readonly string[],
+  prop: string,
+): unknown {
+  // Block prototype keys, JS/Promise controls, and reserved SDK words (close, transport, config) from minting proxies.
+  if (!isValidExportSegment(prop)) return undefined;
+  let child = children.get(prop);
+  // Memoize child namespace proxies for stable reference identity across repeated accesses.
+  if (!child) {
+    child = createAppNamespaceCallable(appName, defaultLocalId, [...parentSegments, prop]);
+    children.set(prop, child);
+  }
+  return child;
+}
+
+// Create a memoized recursive callable proxy for nested export namespaces on a useApp() handle.
+function createAppNamespaceCallable(
+  appName: string,
+  defaultLocalId: string,
+  segments: readonly string[],
+): unknown {
+  const children = new Map<string, unknown>();
+  const exportPath = segments.join(".");
+  // Dispatch the accumulated dotted export path through invokeAppExport inside an active handler frame.
+  const targetFn = async (rawInput?: JsonObject): Promise<unknown> => {
+    requireActiveHandlerInvocation(`useApp("${appName}").${exportPath}`);
+    // Default omitted call arguments to an empty JSON object matching Engine app execution contracts.
+    const payload = rawInput === undefined ? {} : rawInput;
+    const localId = resolveRuntimeAppLocalId(appName, defaultLocalId);
+    return invokeAppExport(localId, exportPath, payload);
+  };
+  return new Proxy(targetFn, {
+    // Mint nested namespace callables for dotted export paths while blocking thenable/prototype/reserved traps.
+    get(_obj, prop) {
+      // Ignore symbol probes so inspection and Promise assimilation never synthesize export segments.
+      if (typeof prop !== "string") return undefined;
+      return getOrCreateAppNamespaceChild(children, appName, defaultLocalId, segments, prop);
+    },
+  });
+}
+
+// Wrap a plain frozen AppDependencyHandle in a Proxy that preserves deepEqual metadata and mints callable export proxies.
+function wrapAppDependencyHandle(
+  base: Readonly<{ kind: "app_ref"; name: string; version?: string; team?: string }>,
+  defaultLocalId: string,
+): AppDependencyHandle {
+  const children = new Map<string, unknown>();
+  const proxy = new Proxy(base, {
+    // Serve root metadata keys verbatim, expose resolved localId, and lazily mint callable export namespaces.
+    get(obj, prop, receiver) {
+      // Forward symbol lookups directly to the underlying frozen plain object.
+      if (typeof prop !== "string") return Reflect.get(obj, prop, receiver);
+      // Preserve exact own properties so assert.deepEqual sees { kind, name, version, team }.
+      if (APP_REF_OWN_KEYS.has(prop)) return Reflect.get(obj, prop, receiver);
+      // Expose the effective lowercase attachment localId on demand without polluting enumerable keys.
+      if (prop === "localId") return resolveRuntimeAppLocalId(obj.name, defaultLocalId);
+      return getOrCreateAppNamespaceChild(children, obj.name, defaultLocalId, [], prop);
+    },
+  }) as AppDependencyHandle;
+  ISSUED_APP_REFS.add(proxy);
+  return proxy;
+}
+
+// Declare a cross-app dependency handle inside setup() returning a recursive callable public-export proxy.
 export function useApp(ref: string | AppRefOptions, opts?: Omit<AppRefOptions, "name">): AppDependencyHandle {
   const ctx = requireBuildContext("useApp");
   const { name, version, team } = normalizeAppRefArgs(ref, opts);
@@ -411,7 +622,8 @@ export function useApp(ref: string | AppRefOptions, opts?: Omit<AppRefOptions, "
     throw new Error(`Conflicting useApp declaration for ${name}`);
   }
   ctx.apps.set(name, fingerprint);
-  return Object.freeze({ kind: "app_ref", name, version, team });
+  const base = Object.freeze({ kind: "app_ref" as const, name, version, team });
+  return wrapAppDependencyHandle(base, normalizeAppLocalId(name));
 }
 
 // Create a symbolic handle for bucket values/secrets templates used in service header bindings.
@@ -483,8 +695,8 @@ export function useSdk(...args: [opts: { readonly languages: readonly string[] }
 // Resolve and validate trigger ID and callback from either 3-arg or 4-arg useEvent() invocation.
 function resolveUseEventArgs(
   ctx: ReturnType<typeof requireBuildContext>,
-  optsOrHandler: UseEventOptions | ((...args: unknown[]) => unknown),
-  maybeHandler: ((...args: unknown[]) => unknown) | undefined,
+  optsOrHandler: UseEventOptions | ((event: any) => unknown),
+  maybeHandler: ((event: any) => unknown) | undefined,
 ): { id: string; handler: (...args: unknown[]) => unknown } {
   // Handle the default 3-arg form useEvent(service, eventName, handler).
   if (typeof optsOrHandler === "function") {
@@ -492,7 +704,7 @@ function resolveUseEventArgs(
     if (maybeHandler !== undefined) {
       throw new Error("useEvent accepts (service, eventName, handler) or (service, eventName, { id }, handler)");
     }
-    return { id: `trg_${ctx.triggerHandlers.length + 1}`, handler: optsOrHandler };
+    return { id: `trg_${ctx.triggerHandlers.length + 1}`, handler: optsOrHandler as (...args: unknown[]) => unknown };
   }
   // Handle the 4-arg form useEvent(service, eventName, { id }, handler) with explicit stable trigger ID.
   if (!isPlainObject(optsOrHandler) || typeof optsOrHandler.id !== "string" || !isValidTriggerId(optsOrHandler.id)) {
@@ -502,26 +714,26 @@ function resolveUseEventArgs(
   if (typeof maybeHandler !== "function") {
     throw new Error("useEvent requires a handler function");
   }
-  return { id: optsOrHandler.id, handler: maybeHandler };
+  return { id: optsOrHandler.id, handler: maybeHandler as (...args: unknown[]) => unknown };
 }
 
 // Register a provider event trigger handler inside the active app setup context.
 export function useEvent(
   serviceRef: string | ServiceRef,
   eventName: string,
-  handler: (...args: unknown[]) => unknown,
+  handler: (event: any) => unknown,
 ): void;
 export function useEvent(
   serviceRef: string | ServiceRef,
   eventName: string,
   opts: UseEventOptions,
-  handler: (...args: unknown[]) => unknown,
+  handler: (event: any) => unknown,
 ): void;
 export function useEvent(
   serviceRef: string | ServiceRef,
   eventName: string,
-  optsOrHandler: UseEventOptions | ((...args: unknown[]) => unknown),
-  maybeHandler?: (...args: unknown[]) => unknown,
+  optsOrHandler: UseEventOptions | ((event: any) => unknown),
+  maybeHandler?: (event: any) => unknown,
 ): void {
   const ctx = requireBuildContext("useEvent");
   const target = typeof serviceRef === "string" ? serviceRef : serviceRef?.ref;
@@ -623,7 +835,9 @@ export function app(name: string, opts: AppOptions, setup: () => Record<string, 
   const triggerEntries = buildTriggerEntries(ctx.triggerHandlers);
   const lifecycleEntries = buildLifecycleEntries(ctx.lifecycleHandlers);
   assertUniqueEntryIds(entries, nativeEntries, triggerEntries, lifecycleEntries);
-  return Object.freeze({
+  const exportedSet = new Set<unknown>(Object.values(entries));
+  const unexportedFns = (ctx.registeredFunctions as RegisteredFunction[]).filter((fn) => !exportedSet.has(fn));
+  const appDef: V2UnifiedApp = {
     kind: "app",
     name,
     version,
@@ -638,7 +852,12 @@ export function app(name: string, opts: AppOptions, setup: () => Record<string, 
     services: Object.freeze([...ctx.services]),
     triggers: Object.freeze(ctx.triggers.map((item) => Object.freeze(item))),
     lifecycle: Object.freeze(ctx.lifecycle.map((item) => Object.freeze(item))),
+  };
+  Object.defineProperty(appDef, "privateFunctions", {
+    value: Object.freeze(unexportedFns),
+    enumerable: false,
   });
+  return Object.freeze(appDef);
 }
 
 // Load only explicitly saved JSON progress; a fresh run returns null.
@@ -655,9 +874,11 @@ export const snapshot = Object.freeze({ load: loadSnapshot, save: saveSnapshot }
 
 // Restore explicit progress only in manual checkpoint mode; automatic provider replay stays inside Engine.
 export async function executeWithSnapshot(entry: RunnableEntry, inputValue: unknown): Promise<unknown> {
-  // Automatic checkpoints live in Engine provider results; authored code always restarts with ordinary input.
-  const restored = entry.snapshot ? null : await loadSnapshot();
-  return entry.execute({ input: inputValue, snapshot: restored });
+  return withActiveHandler(async () => {
+    // Automatic checkpoints live in Engine provider results; authored code always restarts with ordinary input.
+    const restored = entry.snapshot ? null : await loadSnapshot();
+    return entry.execute({ input: inputValue, snapshot: restored });
+  });
 }
 
 // Ensure host-bound effects cannot run while build declarations are evaluated.
@@ -735,23 +956,121 @@ async function callHostTarget<T>(
   return JSON.parse(response) as T;
 }
 
-// Call an explicitly attached app through the recorded host bridge without exposing its token.
+// Call an explicitly attached app (or "<alias>:<exportPath>") through the recorded host bridge without exposing its token.
 export async function callApp(alias: string, inputValue: JsonObject): Promise<UnifiedAppCallResult> {
-  return callHostTarget<UnifiedAppCallResult>(
-    alias,
-    { unifiedApp: alias, input: inputValue },
-    "fused.callApp",
-    "fused.callApp requires a selected Unified App alias",
-    undefined,
-    // Validate the child payload shape before encoding so malformed calls fail locally.
-    () => {
-      // Hosted app contracts have object roots, matching their normal execution API.
-      if (!isPlainObject(inputValue)) {
-        throw new Error("fused.callApp input must be a JSON object");
-      }
-    },
-  );
+  // Accept both bare "<alias>" and "<alias>:<exportPath>" targets while rejecting arbitrary URLs or malformed paths.
+  if (!isValidCallAppTarget(alias)) {
+    throw new Error("fused.callApp requires a selected Unified App alias");
+  }
+  // Hosted app contracts have object roots, matching their normal execution API.
+  if (!isPlainObject(inputValue)) {
+    throw new Error("fused.callApp input must be a JSON object");
+  }
+  const response = await host().fetch(encodeJson({ unifiedApp: alias, input: inputValue }, "fused.callApp request"));
+  return JSON.parse(response) as UnifiedAppCallResult;
 }
+
+// Invoke a specific exported operation on an attached Unified App via "<localId>:<exportPath>" and unwrap its .output payload.
+export async function invokeAppExport(localId: string, exportPath: string, inputValue: JsonObject = {}): Promise<JsonValue> {
+  const res = await callApp(`${localId}:${exportPath}`, inputValue);
+  // Fail closed when the host bridge returns null or a non-object instead of an execution envelope.
+  if (!isPlainObject(res)) {
+    throw new Error(`Unified App call "${localId}:${exportPath}" returned an invalid execution envelope`);
+  }
+  // Propagate non-succeeded child envelopes as explicit execution errors rather than resolving undefined outputs.
+  if (typeof res.status === "string" && res.status !== "succeeded") {
+    // Surface structured child error messages when available, otherwise synthesize a status failure message.
+    const errMsg = isPlainObject(res.error) && typeof res.error.message === "string"
+      ? res.error.message
+      : `Unified App call "${localId}:${exportPath}" failed with status "${res.status}"`;
+    throw new Error(errMsg);
+  }
+  // Unwrap .output when an execution envelope is returned while tolerating direct object test stub values.
+  return ("output" in res ? (res as { output: JsonValue }).output : res) as JsonValue;
+}
+
+// Check whether a manifest service binding matches a raw or stripped service reference (including published parent lineage).
+function matchesManifestService(svc: RuntimeManifestServiceInfo, cleanRef: string): boolean {
+  // Match direct serviceKey, localId, or immediate parentServiceRef bindings first.
+  if (svc.serviceKey === cleanRef || svc.localId === cleanRef || svc.parentServiceRef === cleanRef) return true;
+  // Walk transitive parentLineage entries (including "@version"-suffixed pins) for multi-hop service extensions.
+  return svc.parentLineage?.some((item) => item === cleanRef || item.startsWith(`${cleanRef}@`)) ?? false;
+}
+
+// Match a serviceRef against manifest service bindings, exact pinned service keys, or unambiguous slugs/aliases.
+function resolvePinnedServiceKey(rawServiceRef: string, cfg: RuntimeBindingsConfig): string | null {
+  // Strip any inline "@version" suffix before matching against resolved service keys.
+  const cleanRef = parseAppRef(rawServiceRef)?.name ?? rawServiceRef;
+  const pinnedServices = [...new Set(cfg.pinnedOperations.map((op) => op.service))];
+  // Exact serviceKey match takes top priority.
+  if (pinnedServices.includes(cleanRef)) return cleanRef;
+  const manifestMatch = cfg.manifest?.services?.find((svc) => matchesManifestService(svc, cleanRef));
+  // Published service extensions and local aliases map back to their resolved Manifest v2 serviceKey.
+  if (manifestMatch && pinnedServices.includes(manifestMatch.serviceKey)) return manifestMatch.serviceKey;
+  const slugMatches = pinnedServices.filter((svc) => svc.slice(svc.lastIndexOf("/") + 1) === cleanRef);
+  // Unambiguous slug matches resolve bare refs such as "jira" -> "@atlassian/jira".
+  if (slugMatches.length === 1) return slugMatches[0];
+  const aliases = operationAliases(pinnedServices, true);
+  for (const [svcKey, alias] of aliases.entries()) {
+    // Match generated camelCase service aliases as a final deterministic fallback.
+    if (alias === cleanRef) return svcKey;
+  }
+  return null;
+}
+
+// Match an accessed operation property on a ServiceRef to its exact pinned provider operation name.
+function resolvePinnedOperationName(serviceKey: string, accessedOp: string, cfg: RuntimeBindingsConfig): string | null {
+  const opNames = cfg.pinnedOperations.filter((op) => op.service === serviceKey).map((op) => op.operation);
+  // Prefer exact provider operation name matches first.
+  if (opNames.includes(accessedOp)) return accessedOp;
+  const aliases = operationAliases(opNames, false);
+  for (const [exactOp, alias] of aliases.entries()) {
+    // Match the normalized camelCase operation alias (e.g. getIssue -> GetIssue) used by @fused/operations.
+    if (alias === accessedOp) return exactOp;
+  }
+  const lower = accessedOp.toLowerCase();
+  const ciMatches = opNames.filter((op) => op.toLowerCase() === lower);
+  // Permit case-insensitive operation matching only when a single pinned operation matches unambiguously.
+  return ciMatches.length === 1 ? ciMatches[0] : null;
+}
+
+// Dispatch a callable useService operation handle through the active host bridge inside an admitted handler execution.
+async function dispatchServiceOperation(
+  serviceRef: string,
+  _serviceLocalId: string,
+  operation: string,
+  input: Record<string, unknown> | undefined,
+  callOpts: NativeOperationCallOptions | undefined,
+): Promise<unknown> {
+  requireActiveHandlerInvocation(`${serviceRef}.${operation}`);
+  // Default omitted operation input arguments to an empty JSON object.
+  const payload = input === undefined ? {} : input;
+  // Require plain JSON object operation inputs matching fused.fetch contract validation.
+  if (!isPlainObject(payload)) {
+    throw new Error(`${serviceRef}.${operation} input must be a JSON object`);
+  }
+  const cfg = runtimeBindingsConfig;
+  // Standalone in-process tests without a compiled bundle forward the stripped service key directly to fused.fetch.
+  if (!cfg) {
+    // Strip optional inline "@version" pins so standalone test bridges receive the bare service key.
+    const cleanRef = parseAppRef(serviceRef)?.name ?? serviceRef;
+    return fetch({ ...(callOpts ?? {}), service: cleanRef, operation, input: payload as JsonObject });
+  }
+  const resolvedService = resolvePinnedServiceKey(serviceRef, cfg);
+  // Fail closed when the target service has zero admitted operations in the compiled bundle.
+  if (!resolvedService) {
+    throw new Error(`Service "${serviceRef}" has no admitted operations in this bundle`);
+  }
+  const resolvedOperation = resolvePinnedOperationName(resolvedService, operation, cfg);
+  // Fail closed when the specific operation was not admitted during compile-time permission analysis.
+  if (!resolvedOperation) {
+    throw new Error(`Operation "${serviceRef}.${operation}" is not admitted in this bundle`);
+  }
+  // Forward optional per-call selector, pagination, and idempotency options alongside the resolved target.
+  return fetch({ ...(callOpts ?? {}), service: resolvedService, operation: resolvedOperation, input: payload as JsonObject });
+}
+
+registerNativeOperationDispatcher(dispatchServiceOperation);
 
 // Call an explicitly selected Bridge capability through the recorded host effect channel.
 export async function callBridge(alias: string, inputValue: JsonValue): Promise<JsonValue> {

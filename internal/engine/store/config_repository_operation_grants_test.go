@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
+	"github.com/Usefused/engine/internal/shared/canonicaljson"
 	"github.com/Usefused/engine/internal/shared/models"
 )
 
@@ -83,7 +84,13 @@ func newOperationGrantTestAppParams(
 	if err != nil {
 		t.Fatalf("marshal selections: %v", err)
 	}
-	manifestDigest := testSHA256Digest("manifest-" + appID.String())
+	manifestRaw := json.RawMessage(`{"schemaVersion":2}`)
+	manifestHex, err := canonicaljson.HexSHA256(manifestRaw)
+	// Fail setup early if canonical manifest digest computation fails.
+	if err != nil {
+		t.Fatalf("canonicalize manifest: %v", err)
+	}
+	manifestDigest := "sha256:" + manifestHex
 	return ApplyAppConfigPlanParams{
 		Plan: ApplyConfigPlanParams{
 			State: UpsertConfigStateParams{
@@ -121,11 +128,11 @@ func newOperationGrantTestAppParams(
 			AppID:      appID,
 			SourceHash: sourceHash,
 			BundleJS:   bundleJS,
-			Manifest:   json.RawMessage(`{"schemaVersion":2}`),
+			Manifest:   manifestRaw,
 		},
 		OperationGrantCheck: &OperationGrantApplyInput{
-			ActorSubjectID: actorSubjectID,
-			ManifestDigest: manifestDigest,
+			ActorSubjectID:   actorSubjectID,
+			ManifestDigest:   manifestDigest,
 			ApprovalRevision: approvalRevision,
 			Requirements: []OperationGrantRequirement{{
 				EntryID:            "listInvoicesEntry",
@@ -136,9 +143,23 @@ func newOperationGrantTestAppParams(
 				SourceSpan:         "src/app.ts:4:1",
 			}},
 			SealApproval: func(res *OperationGrantCheckResult, ownerTeam, ownerSubject *uuid.UUID) (json.RawMessage, string, error) {
-				record := json.RawMessage(`{"owner":"team","revision":1}`)
-				digest := "sha256:" + canonicalTestHex(record)
-				return record, digest, nil
+				ownerID := ownerTeamID.String()
+				// Prefer the resolved transactional owner team UUID when present.
+				if ownerTeam != nil {
+					ownerID = ownerTeam.String()
+				}
+				return SealUnifiedAppApprovalRecord(UnifiedAppApprovalRecord{
+					SchemaVersion:    UnifiedAppApprovalSchemaVersion,
+					ManifestDigest:   manifestDigest,
+					BundleDigest:     bundleDigest,
+					SourceSetDigest:  sourceHash,
+					LockDigest:       sourceHash,
+					CompilerRevision: "test-compiler-v2",
+					OwnerType:        "team",
+					OwnerID:          ownerID,
+					ApprovalRevision: int(res.ApprovalRevision),
+					Grants:           []UnifiedAppApprovalGrant{},
+				})
 			},
 		},
 	}

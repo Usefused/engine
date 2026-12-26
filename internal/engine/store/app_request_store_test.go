@@ -405,17 +405,17 @@ func TestAppRequestStoreHardening(t *testing.T) {
 		ExecutionKind:        "function",
 		ExecutionID:          &reqExecID,
 	}, &ExecutionResult{
-		ID:              resExecID,
-		AccountID:       accountID,
-		AppFamilyID:     familyID,
-		AppID:           appID,
-		AppVersion:      "1.0.0",
-		AppTokenID:      tokenID,
-		PrincipalID:     principalID,
-		ReadHandleHash:  sha256Hex("handle-mismatch"),
-		Status:          "queued",
-		Input:           json.RawMessage(`{}`),
-		Mode:            "live",
+		ID:             resExecID,
+		AccountID:      accountID,
+		AppFamilyID:    familyID,
+		AppID:          appID,
+		AppVersion:     "1.0.0",
+		AppTokenID:     tokenID,
+		PrincipalID:    principalID,
+		ReadHandleHash: sha256Hex("handle-mismatch"),
+		Status:         "queued",
+		Input:          json.RawMessage(`{}`),
+		Mode:           "live",
 	})
 	if !errors.Is(err, ErrExecutionResultInvalid) {
 		t.Fatalf("expected ErrExecutionResultInvalid for mismatched ExecutionID, got %v", err)
@@ -537,5 +537,222 @@ func TestAppRequestStoreHardening(t *testing.T) {
 	listed, err := st.ListUnifiedAppSteps(ctx, appID, runID, "entry_hardening")
 	if err != nil || len(listed) != 1 || len(listed[0].Response) != 0 {
 		t.Fatalf("expected metadata-only ListUnifiedAppSteps to succeed without masterKey, got %+v err=%v", listed, err)
+	}
+}
+
+// TestAppRequestStoreReconcileDispositionsAndImmediateExpiry verifies operator reconciliation
+// dispositions (allow_retry, record_outcome, fail_closed), immediate reuse of expired terminal
+// rows before background cleanup sweeps run, and effective default-bucket authorization checks.
+func TestAppRequestStoreReconcileDispositionsAndImmediateExpiry(t *testing.T) {
+	ctx, st, accountID, familyID, appID, _, principalID := seedAppRequestFixture(t)
+	operatorID := uuid.New()
+	if _, err := st.db.Exec(ctx, `INSERT INTO fused_subjects (id, kind, display_name, status) VALUES ($1, 'user', 'Operator', 'active')`, operatorID); err != nil {
+		t.Fatalf("seed operator subject: %v", err)
+	}
+
+	// reserveUnresolvedNative creates and marks one native request fence unresolved for reconciliation tests.
+	reserveUnresolvedNative := func(rawKey string) *AppRequest {
+		t.Helper()
+		row, created, err := st.ReserveAppRequest(ctx, AppRequest{
+			AccountID:            accountID,
+			AppFamilyID:          familyID,
+			PublicOperation:      "orders.create",
+			CallerPrincipalID:    principalID,
+			IdempotencyKeyHash:   sha256Hex(rawKey),
+			RequestFingerprint:   sha256Hex("fp-" + rawKey),
+			OriginalAppID:        appID,
+			OriginalAppVersion:   "1.0.0",
+			OriginalEntryID:      "entry_orders_create",
+			OriginalSchemaDigest: "sha256:" + sha256Hex("schema"),
+			AuthScopeJSON:        json.RawMessage(`{"allow_all":true}`),
+			ExecutionKind:        "native",
+		}, nil)
+		// Abort if the fresh native fence fails to reserve cleanly.
+		if err != nil || !created {
+			t.Fatalf("ReserveAppRequest(%s): created=%v err=%v", rawKey, created, err)
+		}
+		if err := st.MarkAppRequestRunning(ctx, row.ID); err != nil {
+			t.Fatalf("MarkAppRequestRunning(%s): %v", rawKey, err)
+		}
+		if err := st.MarkAppRequestUnresolved(ctx, row.ID, "execution_interrupted", "provider timeout"); err != nil {
+			t.Fatalf("MarkAppRequestUnresolved(%s): %v", rawKey, err)
+		}
+		return row
+	}
+
+	// 1. Validation rejections for unknown disposition or contradictory allow_retry payload.
+	badFence := reserveUnresolvedNative("reconcile-bad-disp")
+	if _, err := st.ReconcileAppRequest(ctx, AppRequestReconcileParams{
+		AccountID:   accountID,
+		AppFamilyID: familyID,
+		RequestID:   badFence.ID,
+		SubjectID:   operatorID,
+		Disposition: "unknown_mode",
+	}); !errors.Is(err, ErrExecutionResultInvalid) {
+		t.Fatalf("expected ErrExecutionResultInvalid for unknown disposition, got %v", err)
+	}
+	status200 := 200
+	if _, err := st.ReconcileAppRequest(ctx, AppRequestReconcileParams{
+		AccountID:      accountID,
+		AppFamilyID:    familyID,
+		RequestID:      badFence.ID,
+		SubjectID:      operatorID,
+		Disposition:    AppRequestReconcileAllowRetry,
+		ResponseStatus: &status200,
+		ResponseBody:   json.RawMessage(`{"ok":true}`),
+	}); !errors.Is(err, ErrExecutionResultInvalid) {
+		t.Fatalf("expected ErrExecutionResultInvalid when allow_retry carries response body, got %v", err)
+	}
+
+	// 2. allow_retry retires the unresolved fence from identity lookups and allows a fresh reservation.
+	retryKey := "reconcile-allow-retry"
+	retryFence := reserveUnresolvedNative(retryKey)
+	recRetry, err := st.ReconcileAppRequest(ctx, AppRequestReconcileParams{
+		AccountID:   accountID,
+		AppFamilyID: familyID,
+		RequestID:   retryFence.ID,
+		SubjectID:   operatorID,
+		Disposition: AppRequestReconcileAllowRetry,
+		Note:        "provider confirmed write was never received",
+		TraceID:     strings.Repeat("b", 32),
+	})
+	if err != nil || recRetry.Status != "reconciled" || recRetry.ReconciliationAuditID == nil {
+		t.Fatalf("ReconcileAppRequest(allow_retry) failed: rec=%+v err=%v", recRetry, err)
+	}
+	// Identity lookup must report not-found so retries proceed directly to fresh reservation.
+	if _, err := st.GetAppRequestByIdentity(ctx, AppRequestIdentity{
+		AccountID:          accountID,
+		AppFamilyID:        familyID,
+		PublicOperation:    "orders.create",
+		CallerPrincipalID:  principalID,
+		IdempotencyKeyHash: sha256Hex(retryKey),
+	}); !errors.Is(err, ErrAppRequestNotFound) {
+		t.Fatalf("expected ErrAppRequestNotFound after allow_retry reconcile, got %v", err)
+	}
+	freshAfterReconcile, created, err := st.ReserveAppRequest(ctx, AppRequest{
+		AccountID:            accountID,
+		AppFamilyID:          familyID,
+		PublicOperation:      "orders.create",
+		CallerPrincipalID:    principalID,
+		IdempotencyKeyHash:   sha256Hex(retryKey),
+		RequestFingerprint:   sha256Hex("fp-" + retryKey),
+		OriginalAppID:        appID,
+		OriginalAppVersion:   "1.0.0",
+		OriginalEntryID:      "entry_orders_create",
+		OriginalSchemaDigest: "sha256:" + sha256Hex("schema"),
+		AuthScopeJSON:        json.RawMessage(`{"allow_all":true}`),
+		ExecutionKind:        "native",
+	}, nil)
+	if err != nil || !created || freshAfterReconcile.ID == retryFence.ID {
+		t.Fatalf("expected fresh reservation after allow_retry reconcile, got created=%v id=%v err=%v", created, freshAfterReconcile, err)
+	}
+
+	// 3. record_outcome persists response_status and response_body and remains visible to GetAppRequestByIdentity.
+	outcomeKey := "reconcile-record-outcome"
+	outcomeFence := reserveUnresolvedNative(outcomeKey)
+	recOutcome, err := st.ReconcileAppRequest(ctx, AppRequestReconcileParams{
+		AccountID:      accountID,
+		AppFamilyID:    familyID,
+		RequestID:      outcomeFence.ID,
+		SubjectID:      operatorID,
+		Disposition:    AppRequestReconcileRecordOutcome,
+		ResponseStatus: &status200,
+		ResponseBody:   json.RawMessage(`{"order_id":"ord_999"}`),
+		Note:           "provider committed ord_999",
+	})
+	var outcomePayload map[string]string
+	if err != nil || recOutcome.ResponseStatus == nil || *recOutcome.ResponseStatus != 200 || json.Unmarshal(recOutcome.ResponseBody, &outcomePayload) != nil || outcomePayload["order_id"] != "ord_999" {
+		t.Fatalf("ReconcileAppRequest(record_outcome) unexpected: rec=%+v err=%v", recOutcome, err)
+	}
+	foundOutcome, err := st.GetAppRequestByIdentity(ctx, AppRequestIdentity{
+		AccountID:          accountID,
+		AppFamilyID:        familyID,
+		PublicOperation:    "orders.create",
+		CallerPrincipalID:  principalID,
+		IdempotencyKeyHash: sha256Hex(outcomeKey),
+	})
+	if err != nil || foundOutcome.ID != outcomeFence.ID {
+		t.Fatalf("expected recorded outcome row returned by identity lookup, got %+v err=%v", foundOutcome, err)
+	}
+
+	// 4. fail_closed persists deterministic 409 status + error code without empty-body 502 ambiguity.
+	closedKey := "reconcile-fail-closed"
+	closedFence := reserveUnresolvedNative(closedKey)
+	recClosed, err := st.ReconcileAppRequest(ctx, AppRequestReconcileParams{
+		AccountID:   accountID,
+		AppFamilyID: familyID,
+		RequestID:   closedFence.ID,
+		SubjectID:   operatorID,
+		Disposition: AppRequestReconcileFailClosed,
+		Note:        "permanently reject reuse of ambiguous key",
+	})
+	if err != nil || recClosed.ResponseStatus == nil || *recClosed.ResponseStatus != 409 || recClosed.ErrorCode != "idempotency_reconciled_closed" {
+		t.Fatalf("ReconcileAppRequest(fail_closed) unexpected: rec=%+v err=%v", recClosed, err)
+	}
+
+	// 5. Immediate expiry check: backdating expires_at <= NOW() hides the row from GetAppRequestByIdentity
+	// and allows ReserveAppRequest to atomically replace it before DeleteExpiredAppRequests runs.
+	expiredKey := "immediate-expiry-key"
+	expRow, created, err := st.ReserveAppRequest(ctx, AppRequest{
+		AccountID:            accountID,
+		AppFamilyID:          familyID,
+		PublicOperation:      "orders.create",
+		CallerPrincipalID:    principalID,
+		IdempotencyKeyHash:   sha256Hex(expiredKey),
+		RequestFingerprint:   sha256Hex("fp-exp-1"),
+		OriginalAppID:        appID,
+		OriginalAppVersion:   "1.0.0",
+		OriginalEntryID:      "entry_orders_create",
+		OriginalSchemaDigest: "sha256:" + sha256Hex("schema"),
+		AuthScopeJSON:        json.RawMessage(`{"allow_all":true}`),
+		ExecutionKind:        "native",
+	}, nil)
+	if err != nil || !created {
+		t.Fatalf("reserve expiry fixture failed: created=%v err=%v", created, err)
+	}
+	if err := st.CompleteAppRequest(ctx, expRow.ID, "succeeded", 200, json.RawMessage(`{"first":true}`), "", "", time.Hour); err != nil {
+		t.Fatalf("complete expiry fixture: %v", err)
+	}
+	if _, err := st.db.Exec(ctx, `UPDATE fused_app_requests SET completed_at = NOW() - INTERVAL '25 hours', expires_at = NOW() - INTERVAL '1 second' WHERE id = $1`, expRow.ID); err != nil {
+		t.Fatalf("backdate expires_at: %v", err)
+	}
+	if _, err := st.GetAppRequestByIdentity(ctx, AppRequestIdentity{
+		AccountID:          accountID,
+		AppFamilyID:        familyID,
+		PublicOperation:    "orders.create",
+		CallerPrincipalID:  principalID,
+		IdempotencyKeyHash: sha256Hex(expiredKey),
+	}); !errors.Is(err, ErrAppRequestNotFound) {
+		t.Fatalf("expected expired row hidden from GetAppRequestByIdentity, got %v", err)
+	}
+	replacedRow, created, err := st.ReserveAppRequest(ctx, AppRequest{
+		AccountID:            accountID,
+		AppFamilyID:          familyID,
+		PublicOperation:      "orders.create",
+		CallerPrincipalID:    principalID,
+		IdempotencyKeyHash:   sha256Hex(expiredKey),
+		RequestFingerprint:   sha256Hex("fp-exp-2"),
+		OriginalAppID:        appID,
+		OriginalAppVersion:   "1.0.0",
+		OriginalEntryID:      "entry_orders_create",
+		OriginalSchemaDigest: "sha256:" + sha256Hex("schema"),
+		AuthScopeJSON:        json.RawMessage(`{"allow_all":true}`),
+		ExecutionKind:        "native",
+	}, nil)
+	if err != nil || !created || replacedRow.ID == expRow.ID || replacedRow.Status != "queued" {
+		t.Fatalf("expected expired row atomically replaced by fresh reservation: created=%v row=%+v err=%v", created, replacedRow, err)
+	}
+
+	// 6. AuthorizeAppFamilyEffectiveBucket denies missing buckets and archived families immediately.
+	bucket, err := st.CreateBucket(ctx, "eff-bucket-"+uuid.NewString()[:8], false)
+	if err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	t.Cleanup(func() { _, _ = st.db.Exec(context.Background(), `DELETE FROM fused_buckets WHERE id = $1`, bucket.ID) })
+	if allowed, err := st.AuthorizeAppFamilyEffectiveBucket(ctx, accountID, uuid.New(), bucket.ID); err != nil || allowed {
+		t.Fatalf("expected unknown family denied default bucket: allowed=%v err=%v", allowed, err)
+	}
+	if allowed, err := st.AuthorizeAppFamilyEffectiveBucket(ctx, accountID, familyID, uuid.New()); err != nil || allowed {
+		t.Fatalf("expected deleted/nonexistent bucket denied: allowed=%v err=%v", allowed, err)
 	}
 }

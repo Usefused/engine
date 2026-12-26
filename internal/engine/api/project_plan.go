@@ -26,6 +26,7 @@ import (
 	"github.com/Usefused/engine/internal/shared/canonicaljson"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/models"
+	"github.com/Usefused/engine/internal/shared/schemacontract"
 	"github.com/Usefused/engine/internal/shared/strictjson"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
@@ -106,16 +107,23 @@ type compilerPolicyDecl struct {
 }
 
 type compilerServiceRef struct {
-	LocalName      string               `json:"localName,omitempty"`
-	Ref            string               `json:"ref"`
-	ParentRef      string               `json:"parentRef,omitempty"`
-	Version        string               `json:"version,omitempty"`
-	Bucket         string               `json:"bucket,omitempty"`
-	AuthPolicy     map[string]any       `json:"authPolicy,omitempty"`
-	DefaultHeaders map[string]string    `json:"defaultHeaders,omitempty"`
-	DynamicHeaders map[string]string    `json:"dynamicHeaders,omitempty"`
-	Policies       []compilerPolicyDecl `json:"policies"`
-	Span           ManifestV2SourceSpan `json:"span"`
+	LocalName         string                          `json:"localName,omitempty"`
+	Ref               string                          `json:"ref"`
+	ParentRef         string                          `json:"parentRef,omitempty"`
+	Version           string                          `json:"version,omitempty"`
+	Bucket            string                          `json:"bucket,omitempty"`
+	AuthPolicy        map[string]any                  `json:"authPolicy,omitempty"`
+	DefaultHeaders    map[string]string               `json:"defaultHeaders,omitempty"`
+	DynamicHeaders    map[string]string               `json:"dynamicHeaders,omitempty"`
+	Policies          []compilerPolicyDecl            `json:"policies"`
+	OperationPolicies map[string][]compilerPolicyDecl `json:"operationPolicies,omitempty"`
+	Span              ManifestV2SourceSpan            `json:"span"`
+}
+
+type compilerLifecycleDecl struct {
+	Phase      string               `json:"phase"`
+	ServiceRef string               `json:"serviceRef"`
+	Span       ManifestV2SourceSpan `json:"span"`
 }
 
 type compilerAppRef struct {
@@ -134,6 +142,7 @@ type compilerDiscoverResult struct {
 	Imports         map[string][]string       `json:"imports"`
 	Services        []compilerServiceRef      `json:"services"`
 	Apps            []compilerAppRef          `json:"apps"`
+	Lifecycle       []compilerLifecycleDecl   `json:"lifecycle,omitempty"`
 	Policies        []compilerPolicyDecl      `json:"policies"`
 	Diagnostics     []compilerDiagnostic      `json:"diagnostics"`
 }
@@ -145,6 +154,7 @@ type resolvedOperationContract struct {
 	EndpointID     string         `json:"endpointId"`
 	Protocol       string         `json:"protocol"`
 	ContractDigest string         `json:"contractDigest"`
+	Description    string         `json:"description,omitempty"`
 	ProtocolMeta   map[string]any `json:"protocolMeta,omitempty"`
 	Selectors      map[string]any `json:"selectors,omitempty"`
 	Policy         map[string]any `json:"policy,omitempty"`
@@ -153,19 +163,20 @@ type resolvedOperationContract struct {
 }
 
 type resolvedServiceContract struct {
-	LocalID          string                      `json:"localId"`
-	ServiceKey       string                      `json:"serviceKey"`
-	ServiceID        string                      `json:"serviceId"`
-	ServiceVersionID string                      `json:"serviceVersionId"`
-	ContractDigest   string                      `json:"contractDigest"`
-	ParentServiceRef string                      `json:"parentServiceRef,omitempty"`
-	ParentLineage    []string                    `json:"parentLineage,omitempty"`
-	AuthPolicy       map[string]any              `json:"authPolicy,omitempty"`
-	DefaultHeaders   map[string]string           `json:"defaultHeaders,omitempty"`
-	DynamicHeaders   map[string]string           `json:"dynamicHeaders,omitempty"`
-	BucketRef        string                      `json:"bucketRef,omitempty"`
-	CompiledPolicy   map[string]any              `json:"compiledPolicy,omitempty"`
-	Operations       []resolvedOperationContract `json:"operations"`
+	LocalID             string                            `json:"localId"`
+	ServiceKey          string                            `json:"serviceKey"`
+	ServiceID           string                            `json:"serviceId"`
+	ServiceVersionID    string                            `json:"serviceVersionId"`
+	ContractDigest      string                            `json:"contractDigest"`
+	ParentServiceRef    string                            `json:"parentServiceRef,omitempty"`
+	ParentLineage       []string                          `json:"parentLineage,omitempty"`
+	AuthPolicy          map[string]any                    `json:"authPolicy,omitempty"`
+	DefaultHeaders      map[string]string                 `json:"defaultHeaders,omitempty"`
+	DynamicHeaders      map[string]string                 `json:"dynamicHeaders,omitempty"`
+	BucketRef           string                            `json:"bucketRef,omitempty"`
+	CompiledPolicy      map[string]any                    `json:"compiledPolicy,omitempty"`
+	Operations          []resolvedOperationContract       `json:"operations"`
+	inheritedHookBundle *store.PublishedServiceHookBundle `json:"-"`
 }
 
 type resolvedAppExportContract struct {
@@ -602,8 +613,20 @@ func planUnifiedAppProject(
 	if err != nil {
 		return nil, err
 	}
+	// Populate provider descriptions onto exported native entries when omitted by the author.
+	if err := enrichNativeManifestEntries(analysis, manifest, resolvedServices); err != nil {
+		// Propagate manifest re-serialization errors rather than planning against stale bytes.
+		return nil, err
+	}
+	// Merge non-overridden useConnect/useWebhook lifecycle hooks inherited from published service(...) extensions.
+	inheritedHookScripts, err := mergeInheritedPublishedServiceHooks(ctx, analysis, manifest, resolvedServices, req.DisabledFeatures)
+	// Abort before grant checks if any inherited published hook bundle fails compilation.
+	if err != nil {
+		return nil, err
+	}
 	// Validate strict Manifest v2 rules on Engine before evaluating grants or bundling.
 	parsedManifest, err := ParseUnifiedAppManifestV2(analysis.Manifest)
+	// Surface Manifest v2 structural or schema violations as 400 Bad Request.
 	if err != nil {
 		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
 	}
@@ -628,23 +651,41 @@ func planUnifiedAppProject(
 		return nil, err
 	}
 
-	// Check same-version immutability and compute promoted-version comparison diff.
-	diff, err := computeProjectPlanDiff(ctx, s, actor.AccountID, manifest, policyEntries, req.Project.SourceHash)
-	if err != nil {
-		return nil, err
-	}
-
-	// Pass 3: Bundle v2 project without invoking author code, then inspect in QuickJS WASM.
+	// Pass 3: Bundle v2 project without invoking author code, attach any inherited published-service hooks,
+	// and inspect in QuickJS WASM BEFORE computing promoted-version schema diffs or persisting the plan.
 	bundle, err := runBundlePass(ctx, fileMap, req.Project.EntryPath, analysis, resolvedApps)
+	// Surface TypeScript or esbuild bundling diagnostics immediately before QuickJS inspection.
 	if err != nil {
 		return nil, err
 	}
-	inspectedManifest, err := sandbox.InspectCapabilityBundle(ctx, []byte(bundle.Code))
+	// Splice non-overridden published-service lifecycle hook handlers into the bundle prior to QuickJS inspection.
+	if len(inheritedHookScripts) > 0 {
+		attachInheritedHooksToBundle(bundle, inheritedHookScripts)
+	}
+	inspectedRaw, err := sandbox.InspectCapabilityBundle(ctx, []byte(bundle.Code))
+	// Translate QuickJS runtime evaluation failures into structured bundle-inspection errors.
 	if err != nil {
 		return nil, unifiedAppBundleInspectionError(err)
 	}
 	// Verify every entry edge AND the union of all operations against Engine-resolved pins.
-	if err := validateCompiledExecutionPinsV2(inspectedManifest, analysis.AdmittedOperations, manifest); err != nil {
+	if err := validateCompiledExecutionPinsV2(inspectedRaw, analysis.AdmittedOperations, manifest); err != nil {
+		return nil, err
+	}
+	// Hydrate real QuickJS-extracted Zod schemas and canonical publicContractDigest onto manifest and analysis
+	// so diffing, plan response, desired state, and the sealed bundle share one identical public contract.
+	hydratedManifest, canonicalInspected, hydratedDigest, err := hydrateManifestFromInspectedBundle(inspectedRaw)
+	// Fail closed if the QuickJS-inspected manifest fails strict Manifest v2 canonicalization.
+	if err != nil {
+		return nil, err
+	}
+	manifest = hydratedManifest
+	analysis.Manifest = canonicalInspected
+	analysis.ManifestDigest = hydratedDigest
+
+	// Check same-version immutability and compute promoted-version comparison diff against real Zod & native schemas.
+	diff, err := computeProjectPlanDiff(ctx, s, actor.AccountID, manifest, policyEntries, req.Project.SourceHash)
+	// Surface immutable same-version conflicts or promoted baseline lookup errors before persisting the plan.
+	if err != nil {
 		return nil, err
 	}
 
@@ -682,7 +723,7 @@ func planUnifiedAppProject(
 	}
 
 	// Persist reviewed plan payload with project envelope and sealed compiler artifact.
-	plan, err := persistProjectPlan(ctx, configStore, s, actor, owner, configKey, currentState, req, manifest, analysis, bundle, inspectedManifest, svcSelections, contractBindings, appBindings, approvalRev, sdkLanguages, defaultEngineURL, planWarnings)
+	plan, err := persistProjectPlan(ctx, configStore, s, actor, owner, configKey, currentState, req, manifest, analysis, bundle, canonicalInspected, svcSelections, contractBindings, appBindings, approvalRev, sdkLanguages, defaultEngineURL, planWarnings)
 	if err != nil {
 		return nil, err
 	}
@@ -710,8 +751,22 @@ func planUnifiedAppProject(
 	}, nil
 }
 
-// runDiscoverPass executes compiler Pass 1 (--mode discover) and fails on error diagnostics.
+// runDiscoverPass executes compiler Pass 1 (--mode discover) and enforces an app() root declaration.
 func runDiscoverPass(ctx context.Context, files map[string]string, entryFile string, disabled []string) (*compilerDiscoverResult, error) {
+	result, err := runProjectDiscoverPassRaw(ctx, files, entryFile, disabled)
+	// Propagate compiler infrastructure failures and source diagnostics unchanged.
+	if err != nil {
+		return nil, err
+	}
+	// Reject non-app top-level declarations (including legacy v1 bundles) with migration guidance.
+	if result.Kind != "app" || result.Identity == nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: v1MigrationHintMessage}
+	}
+	return result, nil
+}
+
+// runProjectDiscoverPassRaw executes compiler Pass 1 (--mode discover) for either app() or service() project roots.
+func runProjectDiscoverPassRaw(ctx context.Context, files map[string]string, entryFile string, disabled []string) (*compilerDiscoverResult, error) {
 	payload, err := json.Marshal(map[string]any{
 		"files":            files,
 		"entryFile":        entryFile,
@@ -737,10 +792,6 @@ func runDiscoverPass(ctx context.Context, files map[string]string, entryFile str
 	// Preserve nonzero compiler infrastructure/exit errors when stdout parsed as JSON without error diagnostics.
 	if passErr != nil {
 		return nil, passErr
-	}
-	// Reject non-app top-level declarations (including legacy v1 bundles) with migration guidance.
-	if result.Kind != "app" || result.Identity == nil {
-		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: v1MigrationHintMessage}
 	}
 	return &result, nil
 }
@@ -1014,62 +1065,32 @@ func resolveProjectServices(
 			serviceKey = lookupKey
 		}
 
-		matches, err := endpointRepo.ListServiceContractEndpointsForSelections(ctx, []store.ServiceContractEndpointSelection{{
-			SelectionIndex:   0,
-			ServiceID:        serviceID,
-			ServiceVersionID: serviceVersionID,
-			SelectAll:        true,
-		}}, nil)
+		ops, opNames, endpointIDs, contractDigest, err := loadServiceSnapshotOperations(
+			ctx, endpointRepo, metaRepo, fmt.Sprintf("service %q", svcRef.Ref), localID, serviceID, serviceVersionID, published,
+		)
+		// Abort planning when immutable endpoint or metadata snapshots cannot be loaded.
 		if err != nil {
-			return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to load contracts for service %q", svcRef.Ref)}
+			return nil, nil, nil, nil, err
 		}
 
 		// Merge policy layers in precedence order: parent/published defaults -> global app -> service ref.
 		resolvedPol, layerEntries, err := mergeServicePolicyLayers(svcRef.Ref, published, discovery.Policies, svcRef)
+		// Reject invalid header, retry, or timeout overrides as 400 Bad Request.
 		if err != nil {
 			return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
 		}
+		effectiveDefaultHeaders, effectiveDynamicHeaders, effectiveAuthPolicy, extraPolicyEntries := mergePublishedServiceExtensions(
+			svcRef.Ref, published, discovery.Policies, svcRef, resolvedPol.DefaultHeaders,
+		)
 		policyEntries = append(policyEntries, layerEntries...)
+		policyEntries = append(policyEntries, extraPolicyEntries...)
+		sortPlanPolicyEntries(policyEntries)
 
-		ops := make([]resolvedOperationContract, 0, len(matches))
-		opNames := make([]string, 0, len(matches))
-		endpointIDs := make([]uuid.UUID, 0, len(matches))
-		for _, m := range matches {
-			stableKey := endpointStableKey(m.Endpoint)
-			digest := hashJSONContract(m.Endpoint)
-			ops = append(ops, resolvedOperationContract{
-				ID:             fmt.Sprintf("op_%s_%s", sanitizeIdentifier(localID), sanitizeIdentifier(m.Endpoint.Name)),
-				Operation:      m.Endpoint.Name,
-				StableKey:      stableKey,
-				EndpointID:     m.Endpoint.ID.String(),
-				Protocol:       "rest",
-				ContractDigest: digest,
-				ProtocolMeta: map[string]any{
-					"method":    m.Endpoint.Method,
-					"sse":       endpointDeclaresSSE(m.Endpoint),
-					"paginated": m.Endpoint.Pagination != nil,
-				},
-			})
-			opNames = append(opNames, m.Endpoint.Name)
-			endpointIDs = append(endpointIDs, m.Endpoint.ID)
+		var publishedCache map[string]any
+		// Seed published cache defaults when present so analyze.ts preserves them unless overridden locally.
+		if published != nil && len(published.CachePolicy) > 0 {
+			publishedCache = published.CachePolicy
 		}
-		var contractDigest string
-		// Anchor service contract digest to the snapshot hash when metadata batching is supported.
-		if metaRepo != nil {
-			metas, err := metaRepo.ListServiceContractMetadata(ctx, []store.ServiceContractMetadataRef{{ServiceID: serviceID, ServiceVersionID: serviceVersionID}})
-			// Propagate metadata lookup failures as 503 instead of silently changing the contract digest source.
-			if err != nil {
-				return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to load contract metadata for service %q", svcRef.Ref)}
-			}
-			if meta := metas[store.ServiceContractMetadataRef{ServiceID: serviceID, ServiceVersionID: serviceVersionID}]; meta != nil {
-				contractDigest = hashJSONContract(meta)
-			}
-		}
-		// Fall back to hashing resolved operations when metadata rows are absent or produce an empty digest.
-		if contractDigest == "" {
-			contractDigest = hashJSONContract(ops)
-		}
-
 		binding := resolvedServiceContract{
 			LocalID:          localID,
 			ServiceKey:       serviceKey,
@@ -1077,26 +1098,20 @@ func resolveProjectServices(
 			ServiceVersionID: serviceVersionID.String(),
 			ContractDigest:   contractDigest,
 			ParentServiceRef: svcRef.ParentRef,
-			AuthPolicy:       svcRef.AuthPolicy,
-			DefaultHeaders:   resolvedPol.DefaultHeaders,
-			DynamicHeaders:   svcRef.DynamicHeaders,
+			AuthPolicy:       effectiveAuthPolicy,
+			DefaultHeaders:   effectiveDefaultHeaders,
+			DynamicHeaders:   effectiveDynamicHeaders,
+			CompiledPolicy:   buildServiceCompiledPolicy(resolvedPol, publishedCache),
 			BucketRef:        svcRef.Bucket,
 			Operations:       ops,
 		}
-		// Record the published extension lineage so downstream plans and runtime audit traces preserve origin.
+		// Record the published extension lineage and attach any published lifecycle hook bundle for inheritance.
 		if published != nil {
 			binding.ParentLineage = []string{published.ServiceRef + "@" + published.Version}
-		}
-		// Surface compiled policy metadata when retry or timeout is configured.
-		if resolvedPol.TimeoutMs != nil || resolvedPol.RetryConfig != nil {
-			polMap := map[string]any{}
-			if resolvedPol.TimeoutMs != nil {
-				polMap["timeoutMs"] = *resolvedPol.TimeoutMs
+			// Carry forward the published HookBundle only when it declares at least one lifecycle hook.
+			if published.HookBundle != nil && len(published.HookBundle.Declarations) > 0 {
+				binding.inheritedHookBundle = published.HookBundle
 			}
-			if resolvedPol.RetryConfig != nil {
-				polMap["retryConfig"] = resolvedPol.RetryConfig
-			}
-			binding.CompiledPolicy = polMap
 		}
 		out = append(out, binding)
 		selections = append(selections, models.SDKSelection{
@@ -1668,15 +1683,10 @@ func persistProjectPlan(
 		}
 		bucket = *foundBucket
 	}
-	// Reconcile the persisted bundle manifest's delivery.publicContractDigest with the canonical Pass 2 analyzed digest.
-	persistedManifest, err := reconcileManifestPublicContractDigest(inspectedManifest, manifest.Delivery.PublicContractDigest)
-	if err != nil {
-		return nil, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to reconcile manifest public contract digest"}
-	}
 	artifact := &executionPlanArtifact{
 		Digest:   bundle.BundleDigest,
 		BundleJS: bundle.Code,
-		Manifest: persistedManifest,
+		Manifest: inspectedManifest,
 	}
 	description := ""
 	// Persist authored MCP server description onto fused_apps so hosted MCP sessions pass metadata validation.
@@ -2444,35 +2454,918 @@ func lookupMetaString(key string, pinMeta, opMeta map[string]any) string {
 	return ""
 }
 
-// reconcileManifestPublicContractDigest preserves the canonical Pass 2 analyzed
-// delivery.publicContractDigest on the persisted bundle manifest.
-func reconcileManifestPublicContractDigest(inspectedManifest json.RawMessage, canonicalDigest string) (json.RawMessage, error) {
-	// Skip rewriting when Pass 2 supplied no digest (e.g. direct unit test fixtures).
-	if strings.TrimSpace(canonicalDigest) == "" {
-		return inspectedManifest, nil
-	}
-	var doc map[string]json.RawMessage
-	// Preserve inspected bytes unchanged if the raw payload is null or not a JSON object.
-	if err := json.Unmarshal(inspectedManifest, &doc); err != nil || doc == nil {
-		return inspectedManifest, nil
-	}
-	var delivery map[string]any
-	// Require a delivery object before replacing its publicContractDigest field.
-	if rawDelivery, ok := doc["delivery"]; !ok || json.Unmarshal(rawDelivery, &delivery) != nil || delivery == nil {
-		return inspectedManifest, nil
-	}
-	// Avoid re-marshaling when the inspected digest already matches Pass 2 analysis.
-	if existing, _ := delivery["publicContractDigest"].(string); existing == canonicalDigest {
-		return inspectedManifest, nil
-	}
-	delivery["publicContractDigest"] = canonicalDigest
-	encodedDelivery, err := json.Marshal(delivery)
-	// Fail cleanly if encoding the updated delivery object fails.
+// hydrateManifestFromInspectedBundle validates and canonical-hashes the QuickJS-inspected Manifest v2 bytes,
+// returning the decoded manifest (carrying real Zod and native provider schemas), standard JSON bytes, and canonical digest.
+func hydrateManifestFromInspectedBundle(inspectedRaw json.RawMessage) (*UnifiedAppManifestV2, json.RawMessage, string, error) {
+	parsed, canonical, err := parseUnifiedAppManifestV2Canonical(inspectedRaw)
+	// Fail closed if the QuickJS-inspected manifest fails strict Manifest v2 validation or canonicalization.
 	if err != nil {
-		return nil, err
+		return nil, nil, "", workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "unified app bundle inspection produced invalid manifest v2"}
 	}
-	doc["delivery"] = encodedDelivery
-	return json.Marshal(doc)
+	sum := sha256.Sum256(canonical)
+	// Preserve inspectedRaw (standard JSON integer formatting) rather than canonicaljson's scientific-notation integers (e.g. 2e1)
+	// so downstream encoding/json int struct decoders parse stored manifests cleanly while CanonicalManifestV2Digest matches 1-for-1.
+	return parsed, append(json.RawMessage(nil), inspectedRaw...), "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+// loadServiceSnapshotOperations loads all immutable endpoints and optional version metadata for (serviceID, serviceVersionID),
+// deriving self-contained H2 input/output JSON Schemas, inherited per-operation policies, and the canonical contract digest.
+func loadServiceSnapshotOperations(
+	ctx context.Context,
+	endpointRepo store.ServiceContractEndpointSelectionBatchStore,
+	metaRepo store.ServiceContractMetadataBatchStore,
+	targetLabel string,
+	localID string,
+	serviceID, serviceVersionID uuid.UUID,
+	published *store.PublishedService,
+) ([]resolvedOperationContract, []string, []uuid.UUID, string, error) {
+	matches, err := endpointRepo.ListServiceContractEndpointsForSelections(ctx, []store.ServiceContractEndpointSelection{{
+		SelectionIndex:   0,
+		ServiceID:        serviceID,
+		ServiceVersionID: serviceVersionID,
+		SelectAll:        true,
+	}}, nil)
+	// Surface endpoint storage outages as 503 rather than planning against empty operation lists.
+	if err != nil {
+		return nil, nil, nil, "", workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to load contracts for %s", targetLabel)}
+	}
+	var svcMeta *fusedobject.ServiceMetadata
+	var contractDigest string
+	// Load version-pinned service metadata upfront so shared schema $defs resolve for H2 operation schemas
+	// and the service contract digest stays anchored to the immutable snapshot hash.
+	if metaRepo != nil {
+		metas, metaErr := metaRepo.ListServiceContractMetadata(ctx, []store.ServiceContractMetadataRef{{ServiceID: serviceID, ServiceVersionID: serviceVersionID}})
+		// Propagate metadata lookup failures as 503 instead of silently changing the contract digest source.
+		if metaErr != nil {
+			return nil, nil, nil, "", workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to load contract metadata for %s", targetLabel)}
+		}
+		svcMeta = metas[store.ServiceContractMetadataRef{ServiceID: serviceID, ServiceVersionID: serviceVersionID}]
+		// Initialize shared definition lookup indices for stores that do not pre-populate DefinitionIndex on read.
+		if svcMeta != nil {
+			// Prepare the definition index lazily when reading raw unindexed metadata fixtures.
+			if svcMeta.DefinitionIndex == nil {
+				_ = schemacontract.PrepareDefinitions(svcMeta)
+			}
+			contractDigest = hashJSONContract(svcMeta)
+		}
+	}
+	ops := make([]resolvedOperationContract, 0, len(matches))
+	opNames := make([]string, 0, len(matches))
+	endpointIDs := make([]uuid.UUID, 0, len(matches))
+	for _, m := range matches {
+		inSchema, outSchema := deriveResolvedEndpointSchemas(m.Endpoint, svcMeta)
+		var inheritedOpPolicy map[string]any
+		// Inherit published per-operation .use(...) policy defaults unless overridden later in Pass 2 by local .use(...).
+		if published != nil && len(published.OperationPolicies) > 0 {
+			inheritedOpPolicy = cloneJSONMap(lookupPublishedOperationPolicy(published.OperationPolicies, m.Endpoint.Name))
+		}
+		ops = append(ops, resolvedOperationContract{
+			ID:             fmt.Sprintf("op_%s_%s", sanitizeIdentifier(localID), sanitizeIdentifier(m.Endpoint.Name)),
+			Operation:      m.Endpoint.Name,
+			StableKey:      endpointStableKey(m.Endpoint),
+			EndpointID:     m.Endpoint.ID.String(),
+			Protocol:       "rest",
+			ContractDigest: hashJSONContract(m.Endpoint),
+			Description:    strings.TrimSpace(m.Endpoint.Description),
+			ProtocolMeta: map[string]any{
+				"method":    m.Endpoint.Method,
+				"sse":       endpointDeclaresSSE(m.Endpoint),
+				"paginated": m.Endpoint.Pagination != nil,
+			},
+			Policy:       inheritedOpPolicy,
+			InputSchema:  inSchema,
+			OutputSchema: outSchema,
+		})
+		opNames = append(opNames, m.Endpoint.Name)
+		endpointIDs = append(endpointIDs, m.Endpoint.ID)
+	}
+	// Fall back to hashing resolved operations when metadata rows are absent or produce an empty digest.
+	if contractDigest == "" {
+		contractDigest = hashJSONContract(ops)
+	}
+	return ops, opNames, endpointIDs, contractDigest, nil
+}
+
+// buildServiceCompiledPolicy materializes the optional Manifest v2 service compiledPolicy map
+// when timeout, retry, or inherited cache defaults are present, returning nil when all are unset.
+func buildServiceCompiledPolicy(resolvedPol *ResolvedOperationPolicy, publishedCache map[string]any) map[string]any {
+	// Return nil so Manifest v2 omits compiledPolicy entirely when zero service-level policies apply.
+	if (resolvedPol == nil || (resolvedPol.TimeoutMs == nil && resolvedPol.RetryConfig == nil)) && len(publishedCache) == 0 {
+		return nil
+	}
+	polMap := map[string]any{}
+	// Attach merged timeout in milliseconds when configured.
+	if resolvedPol != nil && resolvedPol.TimeoutMs != nil {
+		polMap["timeoutMs"] = *resolvedPol.TimeoutMs
+	}
+	// Attach merged retry policy configuration when configured.
+	if resolvedPol != nil && resolvedPol.RetryConfig != nil {
+		polMap["retryConfig"] = resolvedPol.RetryConfig
+	}
+	// Seed published cache defaults so Pass 2 preserves them unless overridden locally.
+	if len(publishedCache) > 0 {
+		polMap["cache"] = cloneJSONMap(publishedCache)
+	}
+	return polMap
+}
+
+// deriveResolvedEndpointSchemas projects a pinned provider endpoint's flat execution input schema
+// and 2xx JSON output schema into self-contained JSON Schema objects matching Engine runtime execution 1-for-1.
+func deriveResolvedEndpointSchemas(endpoint fusedobject.Endpoint, svcMeta *fusedobject.ServiceMetadata) (map[string]any, map[string]any) {
+	// fallback mints a fresh unconstrained JSON Schema object whenever an endpoint omits structured parameters or responses.
+	fallback := func() map[string]any { return map[string]any{"type": "object"} }
+
+	inExport := &appOpenAPIExport{components: make(map[string]any)}
+	inScope := &appOpenAPISchemaScope{export: inExport, namespace: "Def_"}
+	// Bind the immutable version's shared definition dictionary when available.
+	if svcMeta != nil {
+		inScope.index = svcMeta.DefinitionIndex
+	}
+	rawIn, inErr := physicalOpenAPIInputSchema(endpoint, inScope)
+	inSchema := fallback()
+	// Materialize the flat parameter + request-body schema into a standalone JSON Schema when projection succeeds.
+	if inErr == nil && inExport.err == nil && len(rawIn) > 0 {
+		// Replace the generic object fallback only when component expansion yields a non-empty schema object.
+		if resolved := standaloneJSONSchemaFromOpenAPIScope(rawIn, inExport.components); len(resolved) > 0 {
+			inSchema = resolved
+		}
+	}
+
+	outExport := &appOpenAPIExport{components: make(map[string]any)}
+	outScope := &appOpenAPISchemaScope{export: outExport, namespace: "Def_"}
+	// Share the same version-pinned definition dictionary for 2xx response schema resolution.
+	if svcMeta != nil {
+		outScope.index = svcMeta.DefinitionIndex
+	}
+	successSchemas := physicalSuccessSchemas(endpoint, outScope)
+	outSchema := fallback()
+	// Combine documented 2xx representations into a self-contained JSON Schema, falling back only when absent or unstructured.
+	if outExport.err == nil && len(successSchemas) > 0 {
+		combined := combineSuccessResultSchemas(successSchemas, fallback())
+		// Replace the generic object fallback only when standalone component expansion yields a non-empty schema object.
+		if resolved := standaloneJSONSchemaFromOpenAPIScope(combined, outExport.components); len(resolved) > 0 {
+			outSchema = resolved
+		}
+	}
+	return inSchema, outSchema
+}
+
+// standaloneJSONSchemaFromOpenAPIScope inlines non-cyclic OpenAPI component references into root
+// while rewriting cyclic back-edges onto local "#/$defs/<key>" entries so the returned JSON Schema is self-contained.
+func standaloneJSONSchemaFromOpenAPIScope(root map[string]any, components map[string]any) map[string]any {
+	// Nil roots normalize to an empty map for caller fallback handling.
+	if root == nil {
+		return nil
+	}
+	active := make(map[string]bool)
+	neededDefs := make(map[string]bool)
+	defs := make(map[string]any)
+
+	var expand func(node any) any
+	// expandComponent resolves one "#/components/schemas/<key>" target with cycle detection.
+	expandComponent := func(key string) any {
+		// Break recursive schema cycles by emitting a local JSON Schema $defs pointer.
+		if active[key] {
+			neededDefs[key] = true
+			return map[string]any{"$ref": "#/$defs/" + key}
+		}
+		target, exists := components[key]
+		// Unknown component references degrade safely to an unconstrained object map rather than dangling pointers.
+		if !exists {
+			return map[string]any{}
+		}
+		active[key] = true
+		expanded := expand(target)
+		delete(active, key)
+		// Record the expanded definition in root $defs whenever a descendant hit a recursive back-edge to this key.
+		if neededDefs[key] {
+			defs[key] = expanded
+		}
+		return expanded
+	}
+
+	// expand recursively rewrites hoisted OpenAPI "#/components/schemas/<key>" pointers into inline objects or local $defs refs.
+	expand = func(node any) any {
+		// Dispatch traversal by JSON value kind so booleans, objects, and arrays normalize recursively.
+		switch typed := node.(type) {
+		case bool:
+			// Represent boolean JSON Schemas as equivalent object schemas for strict map-typed Manifest v2 consumers.
+			if typed {
+				return map[string]any{}
+			}
+			return map[string]any{"not": map[string]any{}}
+		case map[string]any:
+			// Follow hoisted OpenAPI component pointers directly when "$ref" is the sole or primary schema reference.
+			if ref, ok := typed["$ref"].(string); ok && strings.HasPrefix(ref, "#/components/schemas/") {
+				key := strings.TrimPrefix(ref, "#/components/schemas/")
+				resolved := expandComponent(key)
+				// When the referrer carried no sibling annotations, return the resolved target directly.
+				if len(typed) == 1 {
+					return resolved
+				}
+				merged := make(map[string]any, len(typed)+4)
+				// Copy resolved target keywords first so sibling referrer annotations (such as description) take precedence.
+				if resMap, isMap := resolved.(map[string]any); isMap {
+					for k, v := range resMap {
+						merged[k] = v
+					}
+				}
+				for k, v := range typed {
+					// Omit the consumed OpenAPI component $ref while preserving sibling keywords (e.g. description).
+					if k == "$ref" {
+						continue
+					}
+					merged[k] = expand(v)
+				}
+				return merged
+			}
+			out := make(map[string]any, len(typed))
+			for k, v := range typed {
+				out[k] = expand(v)
+			}
+			return out
+		case []any:
+			out := make([]any, len(typed))
+			for i := range typed {
+				out[i] = expand(typed[i])
+			}
+			return out
+		default:
+			return node
+		}
+	}
+
+	expandedRoot, ok := expand(root).(map[string]any)
+	// Guard against non-map roots even though callers always pass a JSON Schema map.
+	if !ok || expandedRoot == nil {
+		return nil
+	}
+	// Attach local $defs only when at least one recursive cycle required a named definition anchor.
+	if len(defs) > 0 {
+		existingDefs, _ := expandedRoot["$defs"].(map[string]any)
+		mergedDefs := make(map[string]any, len(existingDefs)+len(defs))
+		for k, v := range existingDefs {
+			mergedDefs[k] = v
+		}
+		for k, v := range defs {
+			mergedDefs[k] = v
+		}
+		expandedRoot["$defs"] = mergedDefs
+	}
+	return expandedRoot
+}
+
+// enrichNativeManifestEntries populates provider endpoint descriptions onto exported kind: "native"
+// entries when the author did not specify a custom description, keeping analysis.Manifest synchronized.
+func enrichNativeManifestEntries(
+	analysis *compilerAnalyzeResult,
+	manifest *UnifiedAppManifestV2,
+	resolvedServices []resolvedServiceContract,
+) error {
+	// Nothing to enrich when either manifest or resolved service contracts are empty.
+	if analysis == nil || manifest == nil || len(resolvedServices) == 0 {
+		return nil
+	}
+	descByOpID := make(map[string]string)
+	for _, svc := range resolvedServices {
+		for _, op := range svc.Operations {
+			// Index non-empty endpoint descriptions by operation ID for O(1) lookup.
+			if op.ID != "" && op.Description != "" {
+				descByOpID[op.ID] = op.Description
+			}
+		}
+	}
+	// Skip re-marshaling when no resolved endpoints carry descriptions.
+	if len(descByOpID) == 0 {
+		return nil
+	}
+	changed := false
+	for i := range manifest.Entries {
+		entry := &manifest.Entries[i]
+		// Only hydrate missing descriptions on native passthrough entries.
+		if entry.Kind != "native" || entry.Description != "" {
+			continue
+		}
+		// Copy the pinned endpoint description when available.
+		if desc := descByOpID[entry.NativeOperationID]; desc != "" {
+			entry.Description = desc
+			changed = true
+		}
+	}
+	// Keep raw analysis.Manifest bytes aligned with manifest before Pass 3 embeds prebuiltManifest.
+	if changed {
+		raw, err := json.Marshal(manifest)
+		// Propagate unexpected serialization failures rather than leaving analysis.Manifest out of sync.
+		if err != nil {
+			return err
+		}
+		analysis.Manifest = raw
+	}
+	return nil
+}
+
+var asciiAlnumWordsPattern = regexp.MustCompile(`[A-Za-z0-9]+`)
+
+// camelCaseOperationAlias mirrors execution/src/aliases.ts operationIdentifier(value, "op")
+// so per-operation .use(...) and clearedBy aliases resolve identically between TypeScript and Go.
+func camelCaseOperationAlias(value string) string {
+	words := asciiAlnumWordsPattern.FindAllString(value, -1)
+	// Fallback prefix matches operationIdentifier(value, "op") when an identifier lacks ASCII alphanumerics.
+	if len(words) == 0 {
+		return "op"
+	}
+	var b strings.Builder
+	for i, w := range words {
+		// Lowercase the leading character of the first word and uppercase subsequent word boundaries.
+		if i == 0 {
+			b.WriteString(strings.ToLower(w[:1]))
+		} else {
+			b.WriteString(strings.ToUpper(w[:1]))
+		}
+		b.WriteString(w[1:])
+	}
+	out := b.String()
+	// Prefix leading digits with "op" so the identifier remains dot-accessible in TypeScript.
+	if out[0] >= '0' && out[0] <= '9' {
+		return "op" + out
+	}
+	return out
+}
+
+// matchByOperationNameOrAlias resolves candidate against items using 3-tier precedence:
+// (1) exact name match, (2) unambiguous camelCase operation alias match, and (3) unambiguous case-insensitive match.
+func matchByOperationNameOrAlias[T any](items []T, nameOf func(T) string, candidate string) (T, bool) {
+	var zero T
+	for _, item := range items {
+		// Tier 1: exact provider operation name match takes highest precedence.
+		if nameOf(item) == candidate {
+			return item, true
+		}
+	}
+	candidateAlias := camelCaseOperationAlias(candidate)
+	var aliasMatch T
+	aliasCount := 0
+	for _, item := range items {
+		name := nameOf(item)
+		// Tier 2: match camelCase ServiceRef property aliases in either direction (e.g. getIssue <-> GetIssue).
+		if camelCaseOperationAlias(name) == candidate || name == candidateAlias {
+			aliasMatch = item
+			aliasCount++
+		}
+	}
+	// Accept camelCase alias fallback only when unambiguous across all candidate items.
+	if aliasCount == 1 {
+		return aliasMatch, true
+	}
+	var ciMatch T
+	ciCount := 0
+	for _, item := range items {
+		// Tier 3: allow case-insensitive fallback only when unambiguous across all candidate items.
+		if strings.EqualFold(nameOf(item), candidate) {
+			ciMatch = item
+			ciCount++
+		}
+	}
+	// Fail closed when zero items matched or multiple items collided case-insensitively.
+	if ciCount == 1 {
+		return ciMatch, true
+	}
+	return zero, false
+}
+
+// lookupPublishedOperationPolicy matches an endpoint name against published per-operation policies
+// using the shared 3-tier exact / camelCase alias / unambiguous case-insensitive matcher.
+func lookupPublishedOperationPolicy(policies map[string]map[string]any, endpointName string) map[string]any {
+	// Fast-path empty policy maps without allocating sorted key slices.
+	if len(policies) == 0 {
+		return nil
+	}
+	keys := sortedMapKeys(policies)
+	matchedKey, ok := matchByOperationNameOrAlias(keys, func(k string) string { return k }, endpointName)
+	// Return nil when no unambiguous policy entry matches endpointName.
+	if !ok {
+		return nil
+	}
+	return policies[matchedKey]
+}
+
+// cloneJSONMap deep-copies a JSON-compatible map via JSON round-trip so callers never mutate shared policy maps.
+func cloneJSONMap(src map[string]any) map[string]any {
+	// Preserve nil vs non-nil omission semantics on optional Manifest v2 maps.
+	if len(src) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(src)
+	// Return nil if src contains non-JSON-serializable values.
+	if err != nil {
+		return nil
+	}
+	var dst map[string]any
+	// Return nil if JSON round-trip decoding fails unexpectedly.
+	if json.Unmarshal(raw, &dst) != nil {
+		return nil
+	}
+	return dst
+}
+
+// sortPlanPolicyEntries orders plan policy provenance rows deterministically by service then field.
+func sortPlanPolicyEntries(entries []planPolicyEntry) {
+	sort.Slice(entries, func(i, j int) bool {
+		// Primary sort groups policy provenance rows by service reference.
+		if entries[i].Service != entries[j].Service {
+			return entries[i].Service < entries[j].Service
+		}
+		return entries[i].Field < entries[j].Field
+	})
+}
+
+// mergePublishedServiceExtensions merges published dynamic_headers, auth_policy, cache_policy,
+// and operation_policies with local useService(...) overrides while recording plan provenance rows.
+func mergePublishedServiceExtensions(
+	serviceRef string,
+	published *store.PublishedService,
+	globalPolicies []compilerPolicyDecl,
+	svcRef compilerServiceRef,
+	mergedDefaultHeaders map[string]string,
+) (map[string]string, map[string]string, map[string]any, []planPolicyEntry) {
+	extraEntries := make([]planPolicyEntry, 0)
+	pubSource := ""
+	// Construct the canonical published-service provenance label when inheriting from an extension.
+	if published != nil {
+		pubSource = "published_service:" + published.ServiceRef + "@" + published.Version
+	}
+	localSource := "use_service:" + serviceRef
+
+	// Merge dynamic headers case-insensitively: published dynamic headers -> local useService dynamic headers,
+	// ensuring local static defaultHeaders supersede inherited dynamicHeaders of the same header name and vice versa.
+	outDefault := mergedDefaultHeaders
+	dynByLower := make(map[string]struct {
+		key    string
+		val    string
+		source string
+	})
+	// Seed published dynamic headers as the base layer before applying local useService overrides.
+	if published != nil {
+		for k, v := range published.DynamicHeaders {
+			lower := strings.ToLower(strings.TrimSpace(k))
+			// Drop inherited dynamic headers when the local useService declaration overrode that header with a static value.
+			if hasHeaderCaseInsensitive(svcRef.DefaultHeaders, lower) {
+				continue
+			}
+			dynByLower[lower] = struct {
+				key    string
+				val    string
+				source string
+			}{key: strings.TrimSpace(k), val: v, source: pubSource}
+		}
+	}
+	for k, v := range svcRef.DynamicHeaders {
+		lower := strings.ToLower(strings.TrimSpace(k))
+		// Local dynamic headers supersede any inherited static default header sharing the same name.
+		outDefault = deleteHeaderCaseInsensitive(outDefault, lower)
+		dynByLower[lower] = struct {
+			key    string
+			val    string
+			source string
+		}{key: strings.TrimSpace(k), val: v, source: localSource}
+	}
+	var outDynamic map[string]string
+	// Materialize the merged dynamic header map and record provenance entries only when non-empty.
+	if len(dynByLower) > 0 {
+		outDynamic = make(map[string]string, len(dynByLower))
+		for lower, item := range dynByLower {
+			outDynamic[item.key] = item.val
+			extraEntries = append(extraEntries, planPolicyEntry{
+				Service: serviceRef,
+				Field:   "dynamic_headers." + lower,
+				Value:   item.val,
+				Source:  item.source,
+			})
+		}
+	}
+
+	// Merge auth policy: explicit local useService({ auth }) overrides published auth_policy defaults.
+	var outAuth map[string]any
+	if len(svcRef.AuthPolicy) > 0 {
+		outAuth = cloneJSONMap(svcRef.AuthPolicy)
+		extraEntries = append(extraEntries, planPolicyEntry{
+			Service: serviceRef,
+			Field:   "auth",
+			Value:   outAuth,
+			Source:  localSource,
+		})
+	} else if published != nil && len(published.AuthPolicy) > 0 {
+		outAuth = cloneJSONMap(published.AuthPolicy)
+		extraEntries = append(extraEntries, planPolicyEntry{
+			Service: serviceRef,
+			Field:   "auth",
+			Value:   outAuth,
+			Source:  pubSource,
+		})
+	}
+
+	// Record cache policy provenance across published defaults, app-global cache(), and inline useService cache().
+	hasInlineCache := hasPolicyCategory(svcRef.Policies, "cache")
+	hasGlobalCache := hasPolicyCategory(globalPolicies, "cache")
+	if !hasInlineCache && !hasGlobalCache && published != nil && len(published.CachePolicy) > 0 {
+		extraEntries = append(extraEntries, planPolicyEntry{
+			Service: serviceRef,
+			Field:   "cache",
+			Value:   cloneJSONMap(published.CachePolicy),
+			Source:  pubSource,
+		})
+	}
+	return outDefault, outDynamic, outAuth, extraEntries
+}
+
+// hasPolicyCategory reports whether decls contains a policy entry matching category.
+func hasPolicyCategory(decls []compilerPolicyDecl, category string) bool {
+	for _, d := range decls {
+		// Match exact lowered compiler policy category names ("cache", "retry", "timeout").
+		if d.Category == category {
+			return true
+		}
+	}
+	return false
+}
+
+// hasHeaderCaseInsensitive reports whether headers defines a key matching lowerKey case-insensitively.
+func hasHeaderCaseInsensitive(headers map[string]string, lowerKey string) bool {
+	for k := range headers {
+		// Compare trimmed lowercase RFC 9110 header names.
+		if strings.ToLower(strings.TrimSpace(k)) == lowerKey {
+			return true
+		}
+	}
+	return false
+}
+
+// deleteHeaderCaseInsensitive removes any header matching lowerKey without mutating the input map in place.
+func deleteHeaderCaseInsensitive(headers map[string]string, lowerKey string) map[string]string {
+	// Return early when there are no headers or no matching key to remove.
+	if len(headers) == 0 || !hasHeaderCaseInsensitive(headers, lowerKey) {
+		return headers
+	}
+	out := make(map[string]string, len(headers))
+	for k, v := range headers {
+		// Copy all headers except the superseded case-insensitive key.
+		if strings.ToLower(strings.TrimSpace(k)) != lowerKey {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+type inheritedCompiledHookScript struct {
+	bundleJS string
+	mappings [][2]string // [origEntryID, targetEntryID]
+}
+
+// mergeInheritedPublishedServiceHooks compiles and merges non-overridden useConnect/useWebhook lifecycle
+// hooks from consumed PublishedService extensions into analysis and manifest prior to grant checking and bundling.
+func mergeInheritedPublishedServiceHooks(
+	ctx context.Context,
+	analysis *compilerAnalyzeResult,
+	manifest *UnifiedAppManifestV2,
+	resolvedServices []resolvedServiceContract,
+	disabledFeatures []string,
+) ([]inheritedCompiledHookScript, error) {
+	// Skip hook compilation when no manifest exists or no consumed service carries a published hook bundle.
+	if analysis == nil || manifest == nil {
+		return nil, nil
+	}
+	localPhases := make(map[string]bool, len(manifest.Lifecycle))
+	for _, lc := range manifest.Lifecycle {
+		localPhases[lc.ServiceLocalID+"\x00"+lc.Phase] = true
+	}
+
+	scripts := make([]inheritedCompiledHookScript, 0)
+	manifestChanged := false
+	for _, svc := range resolvedServices {
+		hb := svc.inheritedHookBundle
+		// Only services backed by a published HookBundle with embedded source files can contribute executable hooks.
+		if hb == nil || len(hb.Declarations) == 0 || len(hb.Files) == 0 {
+			continue
+		}
+		missingPhases := make(map[string]bool)
+		for _, decl := range hb.Declarations {
+			// Inherit a published lifecycle hook phase only when the consuming app did not override it locally.
+			if !localPhases[svc.LocalID+"\x00"+decl.Phase] {
+				missingPhases[decl.Phase] = true
+			}
+		}
+		// Skip compiling the published service bundle when the app overrode every declared hook phase locally.
+		if len(missingPhases) == 0 {
+			continue
+		}
+		script, changed, err := compileAndMergeSingleServiceHooks(ctx, analysis, manifest, svc, hb, missingPhases, disabledFeatures)
+		// Abort planning if a consumed published service's hook bundle fails compilation against the pinned contract.
+		if err != nil {
+			return nil, err
+		}
+		// Record the compiled hook bundle only when at least one non-overridden lifecycle phase was spliced in.
+		if changed {
+			manifestChanged = true
+			scripts = append(scripts, script)
+		}
+	}
+	// Re-encode analysis.Manifest so grant extraction and Pass 3 prebuiltManifest include inherited lifecycle entries.
+	if manifestChanged {
+		raw, err := json.Marshal(manifest)
+		// Surface unexpected manifest marshaling errors rather than continuing with unsynchronized bytes.
+		if err != nil {
+			return nil, err
+		}
+		analysis.Manifest = raw
+	}
+	return scripts, nil
+}
+
+// compileAndMergeSingleServiceHooks compiles one published service(...) hook bundle against svc's pinned contract
+// and merges only the non-overridden lifecycle phases into the consuming app's Manifest v2 and admitted operations.
+func compileAndMergeSingleServiceHooks(
+	ctx context.Context,
+	analysis *compilerAnalyzeResult,
+	manifest *UnifiedAppManifestV2,
+	svc resolvedServiceContract,
+	hb *store.PublishedServiceHookBundle,
+	missingPhases map[string]bool,
+	disabledFeatures []string,
+) (inheritedCompiledHookScript, bool, error) {
+	hookFiles := make(map[string]string, len(hb.Files))
+	for _, f := range hb.Files {
+		hookFiles[f.Path] = f.Content
+	}
+	svcForHooks := svc
+	cleanInnerRef := stripInlineServiceVersion(hb.ParentServiceRef)
+	// Analyze the published service's hook source against its authored inner service ref (e.g. "@public/jira")
+	// so Pass 2 AST effect tracing resolves inner useService(...) operation calls cleanly.
+	if cleanInnerRef != "" {
+		svcForHooks.ServiceKey = cleanInnerRef
+	}
+	hookAnalysis, hookManifest, err := runAnalyzePass(ctx, hookFiles, hb.EntryPath, disabledFeatures, []resolvedServiceContract{svcForHooks}, nil)
+	// Surface Pass 2 compiler errors if the published hook source no longer resolves against the parent contract.
+	if err != nil {
+		return inheritedCompiledHookScript{}, false, err
+	}
+
+	// Re-bind the compiled hook manifest and admitted pins onto the consuming app's serviceKey while keeping
+	// cleanInnerRef in parentLineage so QuickJS runtime dispatch sends fetch({ service: svc.ServiceKey, ... }).
+	for i := range hookManifest.Services {
+		hookManifest.Services[i].ServiceKey = svc.ServiceKey
+		hookManifest.Services[i].ParentServiceRef = svc.ParentServiceRef
+		// Append the authored inner parent ref so runtime resolvePinnedServiceKey maps inner handles back to svc.ServiceKey.
+		if cleanInnerRef != "" {
+			hookManifest.Services[i].ParentLineage = append(append([]string(nil), svc.ParentLineage...), cleanInnerRef)
+		}
+	}
+	for i := range hookManifest.Operations {
+		hookManifest.Operations[i].Service = svc.ServiceKey
+	}
+	for i := range hookAnalysis.AdmittedOperations {
+		hookAnalysis.AdmittedOperations[i].Service = svc.ServiceKey
+	}
+	reboundHookManifest, err := json.Marshal(hookManifest)
+	// Fail closed if re-encoding the rebound hook manifest fails unexpectedly.
+	if err != nil {
+		return inheritedCompiledHookScript{}, false, err
+	}
+	hookAnalysis.Manifest = reboundHookManifest
+
+	wrappedFiles, err := wrapServiceFilesForHookBundle(hookFiles, hb.EntryPath, hb.RootLine, hb.RootColumn)
+	// Fail closed if the persisted hook entry module cannot be wrapped for Pass 3 bundling.
+	if err != nil {
+		return inheritedCompiledHookScript{}, false, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: err.Error()}
+	}
+	hookBundle, err := runBundlePass(ctx, wrappedFiles, hb.EntryPath, hookAnalysis, nil)
+	// Propagate esbuild or TypeScript bundling errors on the inherited hook module.
+	if err != nil {
+		return inheritedCompiledHookScript{}, false, err
+	}
+
+	hookEntriesByID := indexEntriesByID(hookManifest.Entries)
+	hookOpsByID := indexOperationsByID(hookManifest.Operations)
+	appOpIDByPair := make(map[string]string, len(manifest.Operations))
+	for _, op := range manifest.Operations {
+		appOpIDByPair[executionOperationKey(op.Service, op.Operation)] = op.ID
+	}
+	admittedSet := make(map[string]bool, len(analysis.AdmittedOperations))
+	for _, adm := range analysis.AdmittedOperations {
+		admittedSet[executionOperationKey(adm.Service, adm.Operation)] = true
+	}
+	svcOpsByName := make(map[string]resolvedOperationContract, len(svc.Operations))
+	for _, op := range svc.Operations {
+		svcOpsByName[op.Operation] = op
+	}
+
+	mappings := make([][2]string, 0, len(missingPhases))
+	for _, lc := range hookManifest.Lifecycle {
+		// Skip lifecycle phases that the consuming app already implemented locally.
+		if !missingPhases[lc.Phase] {
+			continue
+		}
+		origEntry, ok := hookEntriesByID[lc.HandlerEntryID]
+		// Ignore malformed lifecycle bindings whose handler entry is missing from hookManifest.Entries.
+		if !ok {
+			continue
+		}
+		// remapOpID translates operation IDs from the published service's isolated manifest into the consuming app's manifest.
+		remapOpID := func(hookOpID string) string {
+			hPin, exists := hookOpsByID[hookOpID]
+			// Preserve unknown IDs verbatim so downstream Manifest v2 validation catches any dangling reference.
+			if !exists {
+				return hookOpID
+			}
+			pair := executionOperationKey(svc.ServiceKey, hPin.Operation)
+			// Reuse the consuming app's existing operation pin ID whenever the app already calls the same operation.
+			if existingID, found := appOpIDByPair[pair]; found {
+				return existingID
+			}
+			newOpID := fmt.Sprintf("op_%s_%s", sanitizeIdentifier(svc.LocalID), sanitizeIdentifier(hPin.Operation))
+			// Disambiguate if an operation ID string already exists under another service alias.
+			if _, idTaken := indexOperationsByID(manifest.Operations)[newOpID]; idTaken {
+				newOpID = fmt.Sprintf("op_inh_%s_%s", sanitizeIdentifier(svc.LocalID), sanitizeIdentifier(hPin.Operation))
+			}
+			newPin := hPin
+			newPin.ID = newOpID
+			newPin.ServiceLocalID = svc.LocalID
+			newPin.Service = svc.ServiceKey
+			manifest.Operations = append(manifest.Operations, newPin)
+			appOpIDByPair[pair] = newOpID
+			// Admit the newly referenced hook operation into Pass 3 selectedOperations if not already present.
+			if !admittedSet[pair] {
+				resolvedOp := svcOpsByName[hPin.Operation]
+				analysis.AdmittedOperations = append(analysis.AdmittedOperations, compilerBundleSelection{
+					executionCompilerSelection: executionCompilerSelection{
+						Service:          svc.ServiceKey,
+						Operation:        hPin.Operation,
+						ServiceID:        hPin.ServiceID,
+						ServiceVersionID: hPin.ServiceVersionID,
+						EndpointID:       hPin.EndpointID,
+					},
+					InputSchema:  resolvedOp.InputSchema,
+					OutputSchema: resolvedOp.OutputSchema,
+				})
+				admittedSet[pair] = true
+			}
+			return newOpID
+		}
+
+		direct := make([]string, 0, len(origEntry.DirectOperationIds))
+		for _, id := range origEntry.DirectOperationIds {
+			direct = append(direct, remapOpID(id))
+		}
+		transitive := make([]string, 0, len(origEntry.TransitiveOperationIds))
+		for _, id := range origEntry.TransitiveOperationIds {
+			transitive = append(transitive, remapOpID(id))
+		}
+		lcOps := make([]string, 0, len(lc.OperationIDs))
+		for _, id := range lc.OperationIDs {
+			lcOps = append(lcOps, remapOpID(id))
+		}
+
+		targetEntryID := fmt.Sprintf("entry_lc_inherited_%s_%s", sanitizeIdentifier(svc.LocalID), lc.Phase)
+		newEntry := origEntry
+		newEntry.ID = targetEntryID
+		newEntry.HandlerID = targetEntryID
+		newEntry.DirectOperationIds = direct
+		newEntry.TransitiveOperationIds = transitive
+		newEntry.CalledAppExports = []string{}
+		newEntry.ApprovedEntryCalls = []string{}
+		manifest.Entries = append(manifest.Entries, newEntry)
+		manifest.Lifecycle = append(manifest.Lifecycle, ManifestV2LifecycleBinding{
+			Phase:          lc.Phase,
+			ServiceLocalID: svc.LocalID,
+			HandlerEntryID: targetEntryID,
+			OperationIDs:   lcOps,
+		})
+		mappings = append(mappings, [2]string{lc.HandlerEntryID, targetEntryID})
+	}
+	// Report unchanged when zero missing lifecycle entries were materialized.
+	if len(mappings) == 0 {
+		return inheritedCompiledHookScript{}, false, nil
+	}
+	return inheritedCompiledHookScript{bundleJS: hookBundle.Code, mappings: mappings}, true, nil
+}
+
+// stripInlineServiceVersion removes an optional trailing "@<version>" constraint from a service reference
+// while preserving leading "@scope/" namespace prefixes.
+func stripInlineServiceVersion(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	// Return empty strings immediately.
+	if trimmed == "" {
+		return ""
+	}
+	lastAt := strings.LastIndexByte(trimmed, '@')
+	// Preserve bare refs and leading "@scope/name" prefixes when no trailing version suffix is present.
+	if lastAt <= 0 {
+		return trimmed
+	}
+	return trimmed[:lastAt]
+}
+
+// wrapServiceFilesForHookBundle clones the published service file map and wraps the root service(...) call
+// in an app(...) adapter for Pass 3 bundling so lifecycle handlers register into runtimeEntries cleanly.
+func wrapServiceFilesForHookBundle(
+	files map[string]string,
+	entryPath string,
+	rootLine, rootCol int,
+) (map[string]string, error) {
+	cloned := make(map[string]string, len(files))
+	for k, v := range files {
+		cloned[k] = v
+	}
+	src, ok := cloned[entryPath]
+	// Fail closed if the persisted hook bundle omits its declared entry file.
+	if !ok {
+		return nil, fmt.Errorf("published service hook bundle is missing entry file %q", entryPath)
+	}
+	const wrapperExpr = `((__n: string, __o: any, __fn: () => unknown) => __fused_svc_hook_app(__n, __o, () => { __fn(); return {}; }))(`
+	const importTrailer = "\nimport { app as __fused_svc_hook_app } from \"@fused/unified-app\";\n"
+
+	offset := lineColumnByteOffset(src, rootLine, rootCol)
+	// Prefer exact 1-based AST span replacement when rootLine/rootCol point at the service(...) call.
+	if offset >= 0 {
+		rem := src[offset:]
+		// Bound the opening-paren scan to the root call identifier (including optional alias qualifiers).
+		if idx := strings.Index(rem, "("); idx >= 0 && idx <= 64 {
+			cloned[entryPath] = src[:offset] + wrapperExpr + rem[idx+1:] + importTrailer
+			return cloned, nil
+		}
+	}
+	// Fallback for direct fixtures without recorded span coordinates: replace export default service( once.
+	const marker = "export default service("
+	if idx := strings.Index(src, marker); idx >= 0 {
+		cloned[entryPath] = src[:idx] + "export default " + wrapperExpr + src[idx+len(marker):] + importTrailer
+		return cloned, nil
+	}
+	return nil, fmt.Errorf("unable to locate root service(...) declaration in %q", entryPath)
+}
+
+// lineColumnByteOffset converts 1-based UTF-8/UTF-16 line and column coordinates into a byte offset within src.
+func lineColumnByteOffset(src string, line, col int) int {
+	// Zero or negative coordinates indicate omitted span metadata.
+	if line < 1 || col < 1 {
+		return -1
+	}
+	curLine := 1
+	lineStart := 0
+	for i := 0; i < len(src) && curLine < line; i++ {
+		// Advance line tracking at each LF boundary.
+		if src[i] == '\n' {
+			curLine++
+			lineStart = i + 1
+		}
+	}
+	// Reject out-of-range line numbers beyond the end of the source text.
+	if curLine != line {
+		return -1
+	}
+	// Advance col-1 runes from lineStart to reach the target token start.
+	pos := lineStart
+	for c := 1; c < col && pos < len(src); c++ {
+		// Abort if the requested column crosses past the end of the target line.
+		if src[pos] == '\n' {
+			return -1
+		}
+		_, width := utf8.DecodeRuneInString(src[pos:])
+		pos += width
+	}
+	// Reject column coordinates pointing at or past EOF.
+	if pos >= len(src) {
+		return -1
+	}
+	return pos
+}
+
+// attachInheritedHooksToBundle appends an isolated IIFE registering inherited lifecycle hook handlers
+// onto globalThis.FusedUnifiedApp.entries while preserving the consuming app's manifest and globals,
+// then refreshes bundle.BundleDigest.
+func attachInheritedHooksToBundle(bundle *compilerBundleResult, scripts []inheritedCompiledHookScript) {
+	var b strings.Builder
+	b.WriteString(bundle.Code)
+	for _, script := range scripts {
+		b.WriteString("\n;(() => {\n")
+		b.WriteString("  const __mainApp = globalThis.FusedUnifiedApp;\n")
+		b.WriteString("  const __mainManifestDesc = Object.getOwnPropertyDescriptor(globalThis, \"FusedExecutionManifest\");\n")
+		b.WriteString(script.bundleJS)
+		b.WriteString("\n  const __hookApp = globalThis.FusedUnifiedApp;\n")
+		b.WriteString("  if (__mainApp && __mainApp.entries && __hookApp && __hookApp.entries) {\n")
+		for _, pair := range script.mappings {
+			origJSON, _ := json.Marshal(pair[0])
+			targetJSON, _ := json.Marshal(pair[1])
+			fmt.Fprintf(&b, "    if (__hookApp.entries[%s]) __mainApp.entries[%s] = __hookApp.entries[%s];\n", origJSON, targetJSON, origJSON)
+		}
+		b.WriteString("  }\n")
+		b.WriteString("  globalThis.FusedUnifiedApp = __mainApp;\n")
+		b.WriteString("  if (__mainManifestDesc) Object.defineProperty(globalThis, \"FusedExecutionManifest\", __mainManifestDesc);\n")
+		b.WriteString("})();\n")
+	}
+	bundle.Code = b.String()
+	bundle.BundleDigest = store.UnifiedAppBundleDigest([]byte(bundle.Code))
 }
 
 // hasErrorDiagnostics reports whether any compiler diagnostic carries severity "error".

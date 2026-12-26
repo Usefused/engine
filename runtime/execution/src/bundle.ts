@@ -165,13 +165,14 @@ function syntheticV2Entry(entryRel: string, spec: VirtualBundleSpec): string {
   const entryRelJson = JSON.stringify(entryRel);
   return `
 import authored from ${JSON.stringify(`./${entryRel}`)};
-import { toPublicSchema, executeWithSnapshot, computePublicContractDigest, applyEntryRecoveryFields } from "@fused/unified-app";
+import { toPublicSchema, executeWithSnapshot, computePublicContractDigest, applyEntryRecoveryFields, configureRuntimeBindings, withActiveHandler } from "@fused/unified-app";
 const appDef = authored;
 if (!appDef || appDef.kind !== "app" || !appDef.entries || !appDef.exports) {
   throw new Error("Missing default v2 app() export");
 }
 const pinnedOperations = ${opsJson};
 const prebuiltManifest = ${embeddedManifest};
+configureRuntimeBindings({ pinnedOperations, manifest: prebuiltManifest });
 // Index prebuilt manifest entries by ID so runtime recovery settings align with Pass 2 analysis.
 const prebuiltById = Object.create(null);
 if (prebuiltManifest && Array.isArray(prebuiltManifest.entries)) {
@@ -181,10 +182,8 @@ if (prebuiltManifest && Array.isArray(prebuiltManifest.entries)) {
   }
 }
 const runtimeEntries = Object.create(null);
-for (const entryId of Object.keys(appDef.entries)) {
-  const entry = appDef.entries[entryId];
-  // Only authored function entries carry executable handlers; native operations dispatch through pinned bindings.
-  if (!entry || entry.kind !== "function") continue;
+// Register one authored useFunction descriptor into runtimeEntries while honoring prebuilt manifest overrides.
+function registerRuntimeFunctionEntry(entryId, entry) {
   const analyzed = prebuiltById[entryId];
   // Align runtime recovery and snapshot flags with the analyzed manifest so implicit downgrades
   // (e.g., for nested useApp calls) take effect during execution rather than using raw defaults.
@@ -202,6 +201,33 @@ for (const entryId of Object.keys(appDef.entries)) {
     searchable: entry.searchable,
     execute: ({ input }) => executeWithSnapshot({ ...entry, snapshot: effectiveSnapshot }, input),
   };
+}
+for (const entryId of Object.keys(appDef.entries)) {
+  const entry = appDef.entries[entryId];
+  // Only authored function entries carry executable handlers; native operations dispatch through pinned bindings.
+  if (!entry || entry.kind !== "function") continue;
+  registerRuntimeFunctionEntry(entryId, entry);
+}
+// Bind unexported private useFunction() entries in declaration order when prebuiltManifest lists them.
+if (prebuiltManifest && Array.isArray(prebuiltManifest.entries)) {
+  // Normalize optional privateFunctions so older or empty app descriptors default to zero private entries.
+  const privateFns = Array.isArray(appDef.privateFunctions) ? appDef.privateFunctions : [];
+  const unmatchedFnIds = [];
+  for (const item of prebuiltManifest.entries) {
+    // Collect manifest function entries that were not bound via public appDef.entries exports.
+    if (item && item.kind === "function" && !runtimeEntries[item.id]) {
+      unmatchedFnIds.push(item.id);
+    }
+  }
+  // Fail closed if compile-time unexported function entries ever diverge from runtime setup() declarations.
+  if (unmatchedFnIds.length !== privateFns.length) {
+    throw new Error(
+      "Unexported useFunction() count mismatch between manifest (" + unmatchedFnIds.length + ") and runtime setup (" + privateFns.length + ")",
+    );
+  }
+  for (let i = 0; i < unmatchedFnIds.length; i++) {
+    registerRuntimeFunctionEntry(unmatchedFnIds[i], privateFns[i]);
+  }
 }
 const fallbackSourceSpan = { file: ${entryRelJson}, line: 1, column: 1 };
 const explicitPublicContractDigest = ${explicitPublicContractDigest};
@@ -317,7 +343,7 @@ for (const entryId of Object.keys(triggerEntriesMap)) {
     kind: "trigger",
     input: passThroughSchema,
     output: passThroughSchema,
-    execute: async ({ input }) => trg.handler(input),
+    execute: async ({ input }) => withActiveHandler(() => trg.handler(input)),
   };
 }
 const lifecycleEntriesMap = appDef.lifecycleEntries || {};
@@ -332,12 +358,13 @@ for (const entryId of Object.keys(lifecycleEntriesMap)) {
     output: passThroughSchema,
     // useConnect handlers receive an account view exposing reject(reason) for structured rejections.
     execute: isConnect
-      ? async ({ input }) => {
+      ? async ({ input }) => withActiveHandler(() => {
+          // Coerce non-object connect payloads to an empty object before attaching the reject helper.
           const base = input && typeof input === "object" && !Array.isArray(input) ? input : {};
           const account = { ...base, reject: (reason) => ({ rejected: true, reason: String(reason ?? "") }) };
           return lc.handler(account);
-        }
-      : async ({ input }) => lc.handler(input),
+        })
+      : async ({ input }) => withActiveHandler(() => lc.handler(input)),
   };
 }
 // Build Manifest v2 entries and bindings for trigger/lifecycle hooks in the no-manifest fallback path.

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
+	"github.com/Usefused/engine/internal/shared/retrypolicy"
 	"github.com/Usefused/engine/internal/shared/strictjson"
 	"github.com/google/uuid"
 )
@@ -246,11 +248,17 @@ func (s *EngineGRPCServer) RunConnectHook(ctx context.Context, req ConnectHookRe
 	if err != nil {
 		return plan, connectRuntimeHTTPError{status: http.StatusServiceUnavailable, code: "connect_hook_unavailable", message: "connect lifecycle hook runtime is unavailable"}
 	}
+	cacheMeta := buildManifestOperationCacheMeta(manifest)
 	host := &connectHookHost{
+		store:       s.store,
+		masterKey:   s.masterKey,
+		accountID:   app.AccountID,
+		appID:       *session.AppID,
 		session:     session,
 		metadata:    req.ServiceMeta,
 		token:       req.Token,
 		allowedOps:  allowedOps,
+		cacheMeta:   cacheMeta,
 		pinnedBase:  parseOptionalURL(req.ServiceMeta.BaseURL),
 		allowedHost: connectHookAllowedHosts(req.ServiceMeta),
 	}
@@ -410,10 +418,15 @@ func buildConnectHookInput(session *store.ConnectSession, token oauthTokenRespon
 }
 
 type connectHookHost struct {
+	store       store.Store
+	masterKey   []byte
+	accountID   uuid.UUID
+	appID       uuid.UUID
 	session     *store.ConnectSession
 	metadata    *fusedobject.ServiceMetadata
 	token       oauthTokenResponse
 	allowedOps  map[string]connectHookOperation
+	cacheMeta   map[string]operationCacheMeta
 	pinnedBase  *url.URL
 	allowedHost []string
 	mu          sync.Mutex
@@ -441,7 +454,8 @@ func (h *connectHookHost) Fetch(ctx context.Context, raw json.RawMessage) (json.
 	if calls > maxConnectHookCalls {
 		return nil, errors.New("connect hook operation limit exceeded")
 	}
-	return h.dispatchApprovedOperation(ctx, op.endpoint, request.Input)
+	callCtx := attachManifestPinExecutionMeta(ctx, h.appID, h.cacheMeta, op.pin, h.masterKey)
+	return h.dispatchApprovedOperation(callCtx, op.endpoint, request.Input)
 }
 
 // DBGet rejects durable state reads because connect hooks execute strictly before connection persistence.
@@ -454,13 +468,57 @@ func (h *connectHookHost) DBSet(context.Context, json.RawMessage) error {
 	return errors.New("connect hook cannot access durable state")
 }
 
-// dispatchApprovedOperation resolves the pinned endpoint contract, validates the target origin,
+// dispatchApprovedOperation resolves the pinned endpoint contract, enforces Manifest v2 service/operation
+// policies (AuthPolicy, DefaultHeaders, DynamicHeaders, TimeoutMs, RetryConfig), validates the target origin,
 // applies the provisional OAuth token via connectresource placement, and returns bounded JSON.
 func (h *connectHookHost) dispatchApprovedOperation(ctx context.Context, endpoint *fusedobject.Endpoint, input map[string]any) (json.RawMessage, error) {
 	// Refuse dispatch if the service lacks a pinned base URL or endpoint method.
 	if h.metadata == nil || strings.TrimSpace(h.metadata.BaseURL) == "" || strings.TrimSpace(endpoint.Method) == "" {
 		return nil, errors.New("connect hook service endpoint is invalid")
 	}
+	execPolicy := sandbox.ManifestOperationExecutionPolicyFromContext(ctx)
+	var wsOverride *store.WorkspaceExecutionPolicyOverride
+	// Consult any workspace operator execution policy override without mutating h.metadata.
+	if h.session != nil {
+		wsOverride = sandbox.LookupWorkspaceExecutionPolicyOverride(ctx, h.store, h.session.ServiceID, h.session.ServiceVersionID.String())
+	}
+	// Verify the connect session's provisional OAuth/OIDC scheme satisfies any Manifest v2 service AuthPolicy.
+	if execPolicy != nil && h.session != nil {
+		if err := sandbox.ValidateManifestAuthPolicyForScheme(h.metadata.AuthConfigs, endpoint.SecurityRequirements, execPolicy, h.session.AuthType, h.session.AuthName); err != nil {
+			return nil, errors.New("connect hook auth policy incompatible with session scheme")
+		}
+	}
+	effectiveHeaders, dynamicValues, err := h.prepareConnectHookHeaders(ctx, execPolicy, wsOverride)
+	// Abort before URL construction or token injection when authored/dynamic headers fail validation.
+	if err != nil {
+		return nil, err
+	}
+	var rawPolicyTimeout *int
+	// Extract any authored service or per-operation timeout budget from the manifest overlay.
+	if execPolicy != nil {
+		rawPolicyTimeout = execPolicy.TimeoutMs
+	}
+	effectiveTimeoutMs, err := sandbox.ResolveEffectiveManifestTimeoutMs(rawPolicyTimeout, wsOverride)
+	// Reject out-of-range manifest timeout declarations fail-closed.
+	if err != nil {
+		return nil, err
+	}
+	// Bound per-call execution deadline by min(effectiveTimeoutMs, connectHookTimeout) and remaining parent ctx deadline.
+	if effectiveTimeoutMs != nil && *effectiveTimeoutMs > 0 {
+		budget := time.Duration(*effectiveTimeoutMs) * time.Millisecond
+		if budget > connectHookTimeout {
+			budget = connectHookTimeout
+		}
+		var cancelCall context.CancelFunc
+		ctx, cancelCall = context.WithTimeout(ctx, budget)
+		defer cancelCall()
+	}
+	effectiveRetry, err := sandbox.ResolveEffectiveManifestRetryConfig(*endpoint, effectiveTimeoutMs, execPolicy, wsOverride)
+	// Reject malformed manifest retry policies fail-closed before network dispatch.
+	if err != nil {
+		return nil, err
+	}
+
 	renderedPath, queryValues, bodyBytes, err := buildConnectHookRequestParts(endpoint, input)
 	// Stop before URL resolution when required params or traversal checks fail.
 	if err != nil {
@@ -480,55 +538,232 @@ func (h *connectHookHost) dispatchApprovedOperation(ctx context.Context, endpoin
 	if len(queryValues) > 0 {
 		parsedURL.RawQuery = mergeQuery(parsedURL.Query(), queryValues).Encode()
 	}
-	var bodyReader io.Reader
-	// Attach a body reader only when request serialization produced payload bytes.
-	if len(bodyBytes) > 0 {
-		bodyReader = bytes.NewReader(bodyBytes)
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, endpoint.Method, parsedURL.String(), bodyReader)
-	// Guard against invalid HTTP methods or URL syntax after query merging.
-	if err != nil {
-		return nil, errors.New("connect hook request is invalid")
-	}
-	// Apply only Registry-owned default headers; authored code cannot inject arbitrary auth headers.
-	for key, value := range h.metadata.DefaultHeaders {
-		httpReq.Header.Set(key, value)
-	}
-	// Label JSON request bodies explicitly so strict provider APIs parse them properly.
-	if len(bodyBytes) > 0 {
-		httpReq.Header.Set("Content-Type", "application/json")
+	authName := ""
+	// Read the pinned session scheme name for connectresource token placement lookup.
+	if h.session != nil {
+		authName = h.session.AuthName
 	}
 	// Reuse connectresource token placement so custom OAuth delivery rules match standard discovery.
-	placement, err := connectresource.DiscoveryTokenPlacement(h.metadata, h.session.AuthName)
+	placement, err := connectresource.DiscoveryTokenPlacement(h.metadata, authName)
 	// Abort if the service profile defines an unsupported or missing token placement.
 	if err != nil {
 		return nil, errors.New("connect hook token placement is unavailable")
 	}
-	// Fail before dispatch if provisional token injection cannot complete cleanly.
-	if err := placement.Apply(httpReq, h.token.AccessToken, connectresource.DefaultTokenType(h.token.TokenType)); err != nil {
-		return nil, errors.New("connect hook token application failed")
-	}
-	// Reuse connectresource's same-origin redirect guard so provisional tokens never follow cross-host redirects.
-	resp, err := connectresource.DiscoveryHTTPClient(httpReq.URL).Do(httpReq)
-	// Return a static error so transport diagnostics cannot expose provisional tokens or internal host details.
+
+	targetURL := parsedURL.String()
+	client := connectresource.DiscoveryHTTPClient(parsedURL)
+	return executeConnectHookAttempts(ctx, effectiveRetry, endpoint.Method, endpoint.OperationKind, func(attemptCtx context.Context) (int, []byte, error) {
+		var bodyReader io.Reader
+		// Allocate a fresh body reader on every attempt so safe retries never send an exhausted reader.
+		if len(bodyBytes) > 0 {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		httpReq, reqErr := http.NewRequestWithContext(attemptCtx, endpoint.Method, targetURL, bodyReader)
+		// Guard against invalid HTTP methods or URL syntax after query merging.
+		if reqErr != nil {
+			return 0, nil, errors.New("connect hook request is invalid")
+		}
+		// Apply resolved DynamicHeaders first so explicit static/operator DefaultHeaders retain precedence.
+		for _, bv := range dynamicValues {
+			if bv.Location == "header" && len(httpReq.Header.Values(bv.KeyName)) == 0 {
+				httpReq.Header.Set(bv.KeyName, bv.Value)
+			}
+		}
+		// Apply immutable merged DefaultHeaders (Registry + Manifest v2 + workspace operator overrides).
+		for key, value := range effectiveHeaders {
+			// Preserve headers already populated by DynamicHeaders when not overridden by operator policy.
+			if len(httpReq.Header.Values(key)) == 0 {
+				httpReq.Header.Set(key, value)
+			}
+		}
+		// Label JSON request bodies explicitly so strict provider APIs parse them properly.
+		if len(bodyBytes) > 0 {
+			httpReq.Header.Set("Content-Type", "application/json")
+		}
+		// Fail before dispatch if provisional token injection cannot complete cleanly.
+		if applyErr := placement.Apply(httpReq, h.token.AccessToken, connectresource.DefaultTokenType(h.token.TokenType)); applyErr != nil {
+			return 0, nil, errors.New("connect hook token application failed")
+		}
+		resp, doErr := client.Do(httpReq)
+		// Return a static transport error so diagnostics never expose provisional tokens or internal hosts.
+		if doErr != nil {
+			return 0, nil, errConnectHookTransport
+		}
+		defer resp.Body.Close()
+		// Skip reading error response bodies on non-2xx outcomes so provider error details remain private.
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return resp.StatusCode, nil, nil
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxConnectHookResponseBytes+1))
+		// Bound response memory identically to standard resource discovery.
+		if readErr != nil || len(body) > maxConnectHookResponseBytes {
+			return resp.StatusCode, nil, errors.New("connect hook response exceeded size limit")
+		}
+		return resp.StatusCode, body, nil
+	})
+}
+
+var errConnectHookTransport = errors.New("connect hook outbound request failed")
+
+// prepareConnectHookHeaders builds an immutable per-call DefaultHeaders map (with workspace operator
+// override precedence) and resolves any Manifest v2 DynamicHeaders against the authorized bucket.
+func (h *connectHookHost) prepareConnectHookHeaders(
+	ctx context.Context,
+	execPolicy *sandbox.ManifestOperationExecutionPolicy,
+	wsOverride *store.WorkspaceExecutionPolicyOverride,
+) (map[string]string, []store.BucketValue, error) {
+	effective, err := sandbox.ResolveEffectiveManifestDefaultHeaders(h.metadata.DefaultHeaders, execPolicy, wsOverride)
+	// Reject connect hook execution fail-closed when authored static DefaultHeaders fail validation.
 	if err != nil {
-		return nil, errors.New("connect hook outbound request failed")
+		return nil, nil, err
 	}
-	defer resp.Body.Close()
-	// Return only status codes on non-2xx responses so provider error bodies cannot leak sensitive details.
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("connect hook operation returned status %d", resp.StatusCode)
+	// Resolve optional Manifest v2 DynamicHeaders against the session's (or service BucketRef's) bucket.
+	if execPolicy == nil || len(execPolicy.DynamicHeaders) == 0 {
+		return effective, nil, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxConnectHookResponseBytes+1))
-	// Bound response memory identically to standard resource discovery.
-	if err != nil || len(body) > maxConnectHookResponseBytes {
-		return nil, errors.New("connect hook response exceeded size limit")
+	bucketID := uuid.Nil
+	serviceID := uuid.Nil
+	serviceVersionID := uuid.Nil
+	familyID := uuid.Nil
+	// Extract target service and default bucket coordinates from the pinned connect session.
+	if h.session != nil {
+		bucketID = h.session.BucketID
+		serviceID = h.session.ServiceID
+		serviceVersionID = h.session.ServiceVersionID
+		// Preserve the owning family UUID when present so effective-family bucket RBAC runs.
+		if h.session.AppFamilyID != nil {
+			familyID = *h.session.AppFamilyID
+		}
 	}
-	// Require valid JSON so malformed provider payloads fail before entering the JS handler.
-	if !json.Valid(body) {
-		return nil, errors.New("connect hook response is not valid JSON")
+	// Honor per-service Manifest v2 BucketRef (with live owner bucket.use check) when specified.
+	if strings.TrimSpace(execPolicy.BucketRef) != "" {
+		resolvedBucket, err := sandbox.ResolveAndAuthorizeManifestBucketRef(ctx, h.store, h.accountID, familyID, h.appID, uuid.Nil, execPolicy.BucketRef, false)
+		// Abort hook header resolution fail-closed when the authored BucketRef is missing or unauthorized.
+		if err != nil {
+			return nil, nil, err
+		}
+		bucketID = resolvedBucket
 	}
-	return json.RawMessage(body), nil
+	dynValues, err := sandbox.ResolveLifecycleDynamicHeaders(ctx, h.store, h.masterKey, bucketID, serviceID, serviceVersionID, nil, execPolicy.DynamicHeaders)
+	// Fail closed when a referenced bucket value/secret or pre-persistence resource attribute is missing or invalid.
+	if err != nil {
+		return nil, nil, err
+	}
+	return effective, dynValues, nil
+}
+
+// executeConnectHookAttempts executes attemptFn with optional retrypolicy.Config retries while
+// respecting HTTP method idempotency safety (never retrying rules requiring an Idempotency-Key).
+func executeConnectHookAttempts(
+	ctx context.Context,
+	retryCfg *retrypolicy.Config,
+	rawMethod, rawOpKind string,
+	attemptFn func(context.Context) (int, []byte, error),
+) (json.RawMessage, error) {
+	method := strings.ToUpper(strings.TrimSpace(rawMethod))
+	opKind := retrypolicy.OperationKind(strings.ToLower(strings.TrimSpace(rawOpKind)))
+	started := time.Now()
+	for attempt := 1; ; attempt++ {
+		status, body, err := attemptFn(ctx)
+		// Non-transport deterministic validation errors (bad request, oversized body) abort without retry.
+		if err != nil && !errors.Is(err, errConnectHookTransport) {
+			return nil, err
+		}
+		// Successful 2xx responses validate JSON once and return immediately.
+		if err == nil && status >= 200 && status < 300 {
+			// Require valid JSON so malformed provider payloads fail before entering the JS handler.
+			if !json.Valid(body) {
+				return nil, errors.New("connect hook response is not valid JSON")
+			}
+			return json.RawMessage(body), nil
+		}
+		delay, shouldRetry := matchConnectHookRetryRule(retryCfg, method, opKind, status, errors.Is(err, errConnectHookTransport), attempt, time.Since(started))
+		// Stop retrying once no safe retry rule permits another attempt or the parent context expired.
+		if !shouldRetry || ctx.Err() != nil {
+			// Return a sanitized transport failure rather than exposing raw network error internals.
+			if err != nil {
+				return nil, errors.New("connect hook outbound request failed")
+			}
+			return nil, fmt.Errorf("connect hook operation returned status %d", status)
+		}
+		// Wait for the bounded backoff interval while respecting hook deadline cancellation.
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, errors.New("connect hook outbound request failed")
+			case <-timer.C:
+			}
+		}
+	}
+}
+
+// matchConnectHookRetryRule evaluates retryCfg rules for a keyless connect hook call, never matching
+// rules with IdempotencyKeyRequired so non-idempotent POST/PUT/PATCH/mutations are never retried.
+func matchConnectHookRetryRule(
+	cfg *retrypolicy.Config,
+	method string,
+	opKind retrypolicy.OperationKind,
+	status int,
+	isTransportErr bool,
+	attempt int,
+	elapsed time.Duration,
+) (time.Duration, bool) {
+	// Disabled or absent retry policies stop after the initial attempt.
+	if cfg == nil || len(cfg.Rules) == 0 {
+		return 0, false
+	}
+	for _, rule := range cfg.Rules {
+		// Connect hook calls carry no Idempotency-Key, so rules requiring one never match.
+		if rule.Predicates.IdempotencyKey.Requirement == retrypolicy.IdempotencyKeyRequired {
+			continue
+		}
+		// Enforce HTTP method predicates case-insensitively when declared on the rule.
+		if len(rule.Predicates.Methods) > 0 && !slices.ContainsFunc(rule.Predicates.Methods, func(item string) bool {
+			return strings.EqualFold(strings.TrimSpace(item), method)
+		}) {
+			continue
+		}
+		// Enforce operation-kind predicates when both rule and endpoint specify one.
+		if len(rule.Predicates.OperationKinds) > 0 && opKind != "" && !slices.Contains(rule.Predicates.OperationKinds, opKind) {
+			continue
+		}
+		matchedOutcome := false
+		// Match either transport error kinds or HTTP status ranges according to the observed failure.
+		if isTransportErr {
+			matchedOutcome = len(rule.Predicates.Errors) > 0
+		} else if status > 0 {
+			for _, sr := range rule.Predicates.Statuses {
+				// Stop scanning once any inclusive status range matches the observed HTTP status code.
+				if status >= sr.Min && status <= sr.Max {
+					matchedOutcome = true
+					break
+				}
+			}
+		}
+		// Skip rules whose failure predicates did not match this attempt's outcome.
+		if !matchedOutcome {
+			continue
+		}
+		// Enforce both MaxAttempts and MaxElapsedMs ceilings before scheduling another attempt.
+		if attempt >= rule.Action.MaxAttempts || elapsed.Milliseconds() >= rule.Action.MaxElapsedMs {
+			return 0, false
+		}
+		delayMs := rule.Action.Backoff.BaseDelayMs
+		// Scale exponential backoff bounded by MaxDelayMs and remaining MaxElapsedMs budget.
+		if rule.Action.Backoff.Strategy == retrypolicy.BackoffExponential && attempt > 1 {
+			shift := min(attempt-1, 10)
+			delayMs = min(delayMs*(int64(1)<<shift), rule.Action.Backoff.MaxDelayMs)
+		}
+		remainingMs := rule.Action.MaxElapsedMs - elapsed.Milliseconds()
+		// Clamp sleep delay to the remaining MaxElapsedMs budget so retries never exceed rule bounds.
+		if delayMs > remainingMs {
+			delayMs = max(int64(0), remainingMs)
+		}
+		return time.Duration(delayMs) * time.Millisecond, true
+	}
+	return 0, false
 }
 
 // buildConnectHookRequestParts renders path placeholders, declared query params, and optional JSON body

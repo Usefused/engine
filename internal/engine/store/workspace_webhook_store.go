@@ -82,25 +82,25 @@ type workspaceWebhookQueryer interface {
 }
 
 type workspaceWebhookBatchRow struct {
-	RelayConfig         json.RawMessage         `json:"relay_config"`
-	ServiceID           uuid.UUID               `json:"service_id"`
-	ServiceVersionID    uuid.UUID               `json:"service_version_id"`
-	Label               string                  `json:"label"`
-	Slug                string                  `json:"slug"`
-	AuthType            string                  `json:"auth_type"`
-	AuthLocation        string                  `json:"auth_location"`
-	AuthKeyName         string                  `json:"auth_key_name"`
-	SignatureHeader     string                  `json:"signature_header"`
-	VerificationHeaders []string                `json:"verification_headers"`
+	RelayConfig         json.RawMessage          `json:"relay_config"`
+	ServiceID           uuid.UUID                `json:"service_id"`
+	ServiceVersionID    uuid.UUID                `json:"service_version_id"`
+	Label               string                   `json:"label"`
+	Slug                string                   `json:"slug"`
+	AuthType            string                   `json:"auth_type"`
+	AuthLocation        string                   `json:"auth_location"`
+	AuthKeyName         string                   `json:"auth_key_name"`
+	SignatureHeader     string                   `json:"signature_header"`
+	VerificationHeaders []string                 `json:"verification_headers"`
 	EventExtractionPath string                   `json:"event_extraction_path"`
 	SignaturePolicy     *signaturepolicy.Config  `json:"signature_policy"`
 	LifecyclePolicy     *webhooklifecycle.Config `json:"lifecycle_policy"`
 	ManagedConfig       *WebhookManagedConfig    `json:"managed_config"`
 	ManagedBucketID     *uuid.UUID               `json:"managed_bucket_id"`
 	CallbackURL         string                   `json:"callback_url"`
-	SecretRef           string                  `json:"secret_ref"`
-	SecretBucketID      *uuid.UUID              `json:"secret_bucket_id"`
-	OwningConfigKey     string                  `json:"owning_config_key"`
+	SecretRef           string                   `json:"secret_ref"`
+	SecretBucketID      *uuid.UUID               `json:"secret_bucket_id"`
+	OwningConfigKey     string                   `json:"owning_config_key"`
 }
 
 // upsertWorkspaceWebhooks sends the complete reconciliation batch to
@@ -158,7 +158,7 @@ func marshalWorkspaceWebhookBatch(registrations []WorkspaceWebhook) ([]byte, err
 			SignaturePolicy: registration.SignaturePolicy, LifecyclePolicy: registration.LifecyclePolicy,
 			ManagedConfig: registration.ManagedConfig, ManagedBucketID: registration.ManagedBucketID,
 			CallbackURL: registration.CallbackURL,
-			SecretRef: registration.SecretRef, SecretBucketID: registration.SecretBucketID,
+			SecretRef:   registration.SecretRef, SecretBucketID: registration.SecretBucketID,
 			OwningConfigKey: registration.OwningConfigKey,
 		}
 	}
@@ -442,9 +442,10 @@ const upsertWorkspaceWebhooksSQL = `
 			verification_headers = EXCLUDED.verification_headers,
 			event_extraction_path = EXCLUDED.event_extraction_path,
 			signature_policy = EXCLUDED.signature_policy,
-			-- Keep the existing slug in callback_url on conflict so provider registrations never point at a throwaway slug.
+			-- Keep the existing slug and non-empty callback_url on conflict so provider registrations never point at a throwaway slug or lose their base origin.
 			callback_url = CASE
-				WHEN EXCLUDED.callback_url <> '' AND right(EXCLUDED.callback_url, length(EXCLUDED.slug) + 1) = '/' || EXCLUDED.slug
+				WHEN EXCLUDED.callback_url = '' THEN fused_workspace_webhooks.callback_url
+				WHEN right(EXCLUDED.callback_url, length(EXCLUDED.slug) + 1) = '/' || EXCLUDED.slug
 				THEN left(EXCLUDED.callback_url, length(EXCLUDED.callback_url) - length(EXCLUDED.slug)) || fused_workspace_webhooks.slug
 				ELSE EXCLUDED.callback_url
 			END,

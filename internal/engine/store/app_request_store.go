@@ -1,10 +1,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +26,14 @@ const (
 	// maxExecutionErrorCodeBytes and maxExecutionErrorMessageBytes bound stored diagnostic text.
 	maxExecutionErrorCodeBytes    = 128
 	maxExecutionErrorMessageBytes = 65536
+	// AppRequestReconcileAllowRetry retires an unresolved fence so the next retry reserves a fresh execution.
+	AppRequestReconcileAllowRetry = "allow_retry"
+	// AppRequestReconcileRecordOutcome persists an operator-confirmed replayable HTTP status and response payload.
+	AppRequestReconcileRecordOutcome = "record_outcome"
+	// AppRequestReconcileFailClosed pins a deterministic terminal conflict so retries never re-execute or emit 502.
+	AppRequestReconcileFailClosed = "fail_closed"
+	// AppRequestReconciledAllowRetryCode marks a reconciled row eligible for atomic replacement on retry.
+	AppRequestReconciledAllowRetryCode = "reconciled_allow_retry"
 )
 
 // boundUTF8Bytes truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.
@@ -120,16 +130,27 @@ type AppRequestIdentity struct {
 	IdempotencyKeyHash string
 }
 
-// AppRequestReconcileParams carries operator identity and audit metadata for resolving
-// an unresolved request fence.
+// AppRequestReconcileParams carries operator identity, explicit reconciliation disposition,
+// optional synthetic replay outcome, and audit metadata for resolving an unresolved request fence.
 type AppRequestReconcileParams struct {
-	AccountID    uuid.UUID
-	AppFamilyID  uuid.UUID
-	RequestID    uuid.UUID
-	SubjectID    uuid.UUID
-	CredentialID uuid.UUID
-	Note         string
-	TraceID      string
+	AccountID      uuid.UUID
+	AppFamilyID    uuid.UUID
+	RequestID      uuid.UUID
+	SubjectID      uuid.UUID
+	CredentialID   uuid.UUID
+	Note           string
+	Disposition    string
+	ResponseStatus *int
+	ResponseBody   json.RawMessage
+	ErrorCode      string
+	ErrorMessage   string
+	TraceID        string
+}
+
+// AppRequestDefaultBucketAuthorizer checks live owner bucket.use authority for an app family's
+// effective default bucket on idempotency replay so revoking default-bucket access denies replay.
+type AppRequestDefaultBucketAuthorizer interface {
+	AuthorizeAppFamilyEffectiveBucket(ctx context.Context, accountID, appFamilyID, bucketID uuid.UUID) (bool, error)
 }
 
 // ExecutionReadHandle mirrors one short-lived principal-bound row in fused_execution_read_handles.
@@ -244,6 +265,22 @@ func (s *postgresStore) ReserveAppRequest(ctx context.Context, req AppRequest, r
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// Atomically retire any already-expired terminal row or an allow_retry reconciled row
+	// for this exact identity before attempting reservation so reuse never waits for background sweeps.
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM fused_app_requests
+		WHERE account_id=$1 AND app_family_id=$2 AND public_operation=$3
+		  AND caller_principal_id=$4 AND idempotency_key_hash=$5
+		  AND (
+			  (expires_at IS NOT NULL AND expires_at <= NOW())
+			  OR (status = 'reconciled' AND error_code = $6 AND response_body IS NULL)
+		  )`,
+		req.AccountID, req.AppFamilyID, req.PublicOperation, req.CallerPrincipalID, req.IdempotencyKeyHash,
+		AppRequestReconciledAllowRetryCode,
+	); err != nil {
+		return nil, false, err
+	}
+
 	inserted, err := scanAppRequest(tx.QueryRow(ctx, `
 		INSERT INTO fused_app_requests (
 			id, account_id, app_family_id, public_operation, caller_principal_id,
@@ -291,7 +328,8 @@ func (s *postgresStore) ReserveAppRequest(ctx context.Context, req AppRequest, r
 	return inserted, true, nil
 }
 
-// GetAppRequestByIdentity performs an authoritative lookup by idempotency scope.
+// GetAppRequestByIdentity performs an authoritative lookup by idempotency scope,
+// excluding rows whose retention TTL has already elapsed or whose fence was retired for retry.
 func (s *postgresStore) GetAppRequestByIdentity(ctx context.Context, id AppRequestIdentity) (*AppRequest, error) {
 	// Reject malformed key digests without touching the database.
 	if !validExecutionReadHash(id.IdempotencyKeyHash) {
@@ -300,8 +338,11 @@ func (s *postgresStore) GetAppRequestByIdentity(ctx context.Context, id AppReque
 	rec, err := scanAppRequest(s.db.QueryRow(ctx, `
 		SELECT `+appRequestColumns+` FROM fused_app_requests
 		WHERE account_id=$1 AND app_family_id=$2 AND public_operation=$3
-		  AND caller_principal_id=$4 AND idempotency_key_hash=$5`,
+		  AND caller_principal_id=$4 AND idempotency_key_hash=$5
+		  AND (expires_at IS NULL OR expires_at > NOW())
+		  AND NOT (status = 'reconciled' AND error_code = $6 AND response_body IS NULL)`,
 		id.AccountID, id.AppFamilyID, id.PublicOperation, id.CallerPrincipalID, id.IdempotencyKeyHash,
+		AppRequestReconciledAllowRetryCode,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrAppRequestNotFound
@@ -397,12 +438,113 @@ func (s *postgresStore) MarkAppRequestUnresolved(ctx context.Context, id uuid.UU
 	return nil
 }
 
+// resolveAppRequestReconciliation validates and normalizes operator reconciliation disposition
+// and outcome columns before opening a database transaction.
+func resolveAppRequestReconciliation(params AppRequestReconcileParams) (disposition string, respStatus *int, respBody []byte, errCode, errMsg string, err error) {
+	trimmedBody := bytes.TrimSpace(params.ResponseBody)
+	// Reject oversized replay payloads before touching PostgreSQL JSONB columns.
+	if len(trimmedBody) > MaxAppRequestResponseBytes {
+		return "", nil, nil, "", "", ErrAppRequestResponseTooLarge
+	}
+	// Require syntactically valid JSON whenever a replay body is supplied.
+	if len(trimmedBody) > 0 && !json.Valid(trimmedBody) {
+		return "", nil, nil, "", "", ErrExecutionResultInvalid
+	}
+	disposition = strings.ToLower(strings.TrimSpace(params.Disposition))
+	// Infer record_outcome when an explicit status/body is supplied without a disposition label,
+	// and default plain note-only reconciliations to allow_retry so retries never crash with 502.
+	if disposition == "" {
+		if params.ResponseStatus != nil || len(trimmedBody) > 0 {
+			disposition = AppRequestReconcileRecordOutcome
+		} else {
+			disposition = AppRequestReconcileAllowRetry
+		}
+	}
+	switch disposition {
+	case AppRequestReconcileAllowRetry:
+		// Contradictory synthetic response fields are rejected when releasing a fence for retry.
+		if params.ResponseStatus != nil || len(trimmedBody) > 0 {
+			return "", nil, nil, "", "", ErrExecutionResultInvalid
+		}
+		errCode, errMsg = boundExecutionError(AppRequestReconciledAllowRetryCode, "")
+		return disposition, nil, nil, errCode, errMsg, nil
+	case AppRequestReconcileRecordOutcome:
+		status := 0
+		// Carry forward caller-provided HTTP status and validate standard HTTP bounds.
+		if params.ResponseStatus != nil {
+			status = *params.ResponseStatus
+			if status < 200 || status > 599 {
+				return "", nil, nil, "", "", ErrExecutionResultInvalid
+			}
+		} else if len(trimmedBody) > 0 {
+			// Default body-bearing outcomes to HTTP 200 when status was omitted.
+			status = 200
+		} else {
+			// Recording an outcome requires at least a response body or an explicit HTTP status.
+			return "", nil, nil, "", "", ErrExecutionResultInvalid
+		}
+		// Require a JSON payload on 2xx/3xx recorded outcomes so replay always emits a valid body.
+		if status < 400 && len(trimmedBody) == 0 {
+			return "", nil, nil, "", "", ErrExecutionResultInvalid
+		}
+		code := strings.TrimSpace(params.ErrorCode)
+		msg := strings.TrimSpace(params.ErrorMessage)
+		// Supply deterministic error diagnostics for >=400 recorded outcomes when omitted.
+		if status >= 400 && code == "" {
+			code = "request_reconciled_failed"
+		}
+		if status >= 400 && msg == "" {
+			msg = strings.TrimSpace(params.Note)
+			if msg == "" {
+				msg = "request failed per operator reconciliation"
+			}
+		}
+		errCode, errMsg = boundExecutionError(code, msg)
+		var bodyOut []byte
+		if len(trimmedBody) > 0 {
+			bodyOut = append([]byte(nil), trimmedBody...)
+		}
+		return disposition, optionalPositiveInt(status), bodyOut, errCode, errMsg, nil
+	case AppRequestReconcileFailClosed:
+		status := 409
+		// Permit an explicit 4xx status override when closing a fence permanently.
+		if params.ResponseStatus != nil {
+			if *params.ResponseStatus < 400 || *params.ResponseStatus > 499 {
+				return "", nil, nil, "", "", ErrExecutionResultInvalid
+			}
+			status = *params.ResponseStatus
+		}
+		code := strings.TrimSpace(params.ErrorCode)
+		if code == "" {
+			code = "idempotency_reconciled_closed"
+		}
+		msg := strings.TrimSpace(params.ErrorMessage)
+		if msg == "" {
+			msg = "request fence was closed by operator reconciliation"
+		}
+		errCode, errMsg = boundExecutionError(code, msg)
+		var bodyOut []byte
+		if len(trimmedBody) > 0 {
+			bodyOut = append([]byte(nil), trimmedBody...)
+		}
+		return disposition, optionalPositiveInt(status), bodyOut, errCode, errMsg, nil
+	default:
+		return "", nil, nil, "", "", ErrExecutionResultInvalid
+	}
+}
+
 // ReconcileAppRequest performs audited operator reconciliation on an unresolved request,
-// atomically writing a fused_audit_events row and setting expires_at = completed_at + 24h.
+// atomically writing a fused_audit_events row and recording the validated disposition
+// with expires_at = completed_at + 24h.
 func (s *postgresStore) ReconcileAppRequest(ctx context.Context, params AppRequestReconcileParams) (*AppRequest, error) {
 	// Require explicit actor identity before modifying a write fence.
 	if params.RequestID == uuid.Nil || params.AccountID == uuid.Nil || params.AppFamilyID == uuid.Nil || params.SubjectID == uuid.Nil {
 		return nil, ErrExecutionResultInvalid
+	}
+	disposition, respStatus, respBody, errCode, errMsg, err := resolveAppRequestReconciliation(params)
+	// Reject invalid dispositions or malformed synthetic replay outcomes before opening a transaction.
+	if err != nil {
+		return nil, err
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -441,11 +583,16 @@ func (s *postgresStore) ReconcileAppRequest(ctx context.Context, params AppReque
 		) VALUES (
 			$1, $2, 'app.request.reconcile', $3,
 			'app', $4, $5, 'succeeded',
-			jsonb_build_object('request_id', $6::text, 'previous_status', $7::text, 'note_present', $8::bool)
+			jsonb_build_object(
+				'request_id', $6::text,
+				'previous_status', $7::text,
+				'disposition', $8::text,
+				'note_present', $9::bool
+			)
 		)
 		RETURNING id`,
 		nullableUUID(params.SubjectID), nullableUUID(params.CredentialID), permission,
-		params.AppFamilyID, params.TraceID, params.RequestID.String(), current.Status, note != "",
+		params.AppFamilyID, params.TraceID, params.RequestID.String(), current.Status, disposition, note != "",
 	).Scan(&auditID)
 	// Audit durability is mandatory; abort reconciliation if the audit row fails.
 	if err != nil {
@@ -454,6 +601,10 @@ func (s *postgresStore) ReconcileAppRequest(ctx context.Context, params AppReque
 	updated, err := scanAppRequest(tx.QueryRow(ctx, `
 		UPDATE fused_app_requests
 		SET status='reconciled',
+		    response_status=$5,
+		    response_body=$6::jsonb,
+		    error_code=$7,
+		    error_message=$8,
 		    reconciled_by_subject_id=$2,
 		    reconciled_at=NOW(),
 		    reconciliation_audit_id=$3,
@@ -463,7 +614,7 @@ func (s *postgresStore) ReconcileAppRequest(ctx context.Context, params AppReque
 		    updated_at=NOW()
 		WHERE id=$1 AND status='unresolved'
 		RETURNING `+appRequestColumns,
-		params.RequestID, params.SubjectID, auditID, note,
+		params.RequestID, params.SubjectID, auditID, note, respStatus, respBody, errCode, errMsg,
 	))
 	if err != nil {
 		return nil, err
@@ -656,5 +807,64 @@ func (s *cachedStore) DeleteExpiredExecutionReadHandles(ctx context.Context, bef
 	return repo.DeleteExpiredExecutionReadHandles(ctx, before, limit)
 }
 
+const appFamilyEffectiveBucketAuthSQL = `
+WITH family_bucket AS (
+	SELECT family.owner_subject_id, family.owner_team_id, workspace.id AS workspace_id
+	FROM fused_app_families family
+	JOIN fused_buckets bucket ON bucket.id = $3
+	LEFT JOIN fused_workspaces workspace ON workspace.account_id = family.account_id AND workspace.singleton_key = 1
+	WHERE family.account_id = $1 AND family.app_family_id = $2 AND family.archived_at IS NULL
+), principals(subject_type, subject_id) AS (
+	SELECT 'subject'::text, subject.id FROM family_bucket fb JOIN fused_subjects subject ON subject.id = fb.owner_subject_id AND subject.status = 'active'
+	UNION
+	SELECT 'team'::text, membership.team_id FROM family_bucket fb
+	JOIN fused_subjects subject ON subject.id = fb.owner_subject_id AND subject.status = 'active'
+	JOIN fused_team_memberships membership ON membership.member_subject_id = subject.id
+	JOIN fused_teams team ON team.id = membership.team_id AND team.status = 'active'
+	UNION
+	SELECT 'team'::text, team.id FROM family_bucket fb JOIN fused_teams team ON team.id = fb.owner_team_id AND team.status = 'active'
+	UNION
+	SELECT 'workspace'::text, fb.workspace_id FROM family_bucket fb WHERE fb.workspace_id IS NOT NULL AND (
+		EXISTS (SELECT 1 FROM fused_subjects subject WHERE subject.id = fb.owner_subject_id AND subject.status = 'active') OR
+		EXISTS (SELECT 1 FROM fused_teams team WHERE team.id = fb.owner_team_id AND team.status = 'active')
+	)
+)
+SELECT EXISTS (
+	SELECT 1 FROM family_bucket fb
+	WHERE fb.workspace_id IS NULL
+	   OR EXISTS (
+		   SELECT 1 FROM principals principal
+		   JOIN fused_role_bindings binding ON binding.subject_type = principal.subject_type AND binding.subject_id = principal.subject_id
+		   JOIN fused_roles role ON role.id = binding.role_id AND role.scope_type = binding.resource_type
+		   JOIN fused_role_permissions permission ON permission.role_id = role.id AND permission.permission = 'bucket.use'
+		   WHERE (binding.resource_type = 'bucket' AND binding.resource_id = $3)
+		      OR (binding.resource_type = 'workspace' AND binding.resource_id = fb.workspace_id)
+	   )
+)`
+
+// AuthorizeAppFamilyEffectiveBucket verifies that the app family's active owner currently holds
+// live bucket.use permission on bucketID (and that both family and bucket remain active).
+func (s *postgresStore) AuthorizeAppFamilyEffectiveBucket(ctx context.Context, accountID, appFamilyID, bucketID uuid.UUID) (bool, error) {
+	// Reject nil UUIDs immediately without issuing a database query.
+	if accountID == uuid.Nil || appFamilyID == uuid.Nil || bucketID == uuid.Nil {
+		return false, nil
+	}
+	var allowed bool
+	err := s.db.QueryRow(ctx, appFamilyEffectiveBucketAuthSQL, accountID, appFamilyID, bucketID).Scan(&allowed)
+	return allowed, err
+}
+
+// AuthorizeAppFamilyEffectiveBucket delegates uncached live owner bucket.use checks directly to PostgreSQL.
+func (s *cachedStore) AuthorizeAppFamilyEffectiveBucket(ctx context.Context, accountID, appFamilyID, bucketID uuid.UUID) (bool, error) {
+	repo, ok := s.Store.(AppRequestDefaultBucketAuthorizer)
+	// Fail closed when wrapped storage cannot verify live default-bucket authority.
+	if !ok {
+		return false, errors.New("app family effective bucket authorization unavailable")
+	}
+	return repo.AuthorizeAppFamilyEffectiveBucket(ctx, accountID, appFamilyID, bucketID)
+}
+
 var _ AppRequestStore = (*postgresStore)(nil)
 var _ AppRequestStore = (*cachedStore)(nil)
+var _ AppRequestDefaultBucketAuthorizer = (*postgresStore)(nil)
+var _ AppRequestDefaultBucketAuthorizer = (*cachedStore)(nil)

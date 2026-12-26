@@ -1,24 +1,26 @@
 import { PROTECTED_HEADERS, isNonEmptyString, isPlainObject, isValidHeaderNameValue } from "./aliases";
 
+export interface CanonicalOAuth2Flow {
+  authorization_url?: string;
+  device_authorization_url?: string;
+  token_url?: string;
+  refresh_url?: string;
+  scopes: Record<string, string>;
+}
+
 export interface CanonicalAuthConfig {
   name: string;
   type: "http" | "apiKey" | "oauth2" | "openIdConnect" | "mutualTLS";
   scheme?: "bearer" | "basic";
-  bearer_format?: string;
   basic_password_mode?: "empty";
-  in?: "header" | "query" | "cookie";
-  param_name?: string;
+  location?: "header" | "query" | "cookie";
+  key_name?: string;
   token_endpoint_auth_method?: string;
   pkce_required?: boolean;
   scopes_delimiter?: "space" | "comma";
-  oauth2_flows?: Record<string, {
-    authorization_url?: string;
-    token_url?: string;
-    refresh_url?: string;
-    scopes?: Record<string, string>;
-  }>;
-  openid_connect_url?: string;
-  issuer_url?: string;
+  oauth2_metadata_url?: string;
+  oauth2_flows?: Record<string, CanonicalOAuth2Flow>;
+  open_id_connect_url?: string;
 }
 
 export interface CanonicalSecuritySchemeRef {
@@ -68,35 +70,47 @@ function defaultSchemeName(spec: Record<string, unknown>, index: number): string
   return `${type}_${index}`;
 }
 
-// Lower OAuth2 flow metadata into canonical snake_case fields matching Registry/Engine fixtures.
-function lowerOAuth2Flows(rawFlows: unknown): CanonicalAuthConfig["oauth2_flows"] {
+// Lower one OAuth2 flow object into canonical snake_case fields with a non-nil scopes map.
+function lowerOneOAuth2Flow(flowName: string, flowVal: unknown): CanonicalOAuth2Flow {
+  // Reject non-object flow entries before reading endpoint URLs.
+  if (!isPlainObject(flowVal)) throw new Error(`oauth2 flow "${flowName}" must be an object`);
+  // Registry securitycontract requires scopes to be non-nil on every OAuth2 flow.
+  const scopes = isPlainObject(flowVal.scopes) ? { ...(flowVal.scopes as Record<string, string>) } : {};
+  const entry: CanonicalOAuth2Flow = { scopes };
+  // Preserve optional OAuth2 endpoint URLs when authored as literals.
+  if (typeof flowVal.authorizationUrl === "string") entry.authorization_url = flowVal.authorizationUrl;
+  if (typeof flowVal.deviceAuthorizationUrl === "string") entry.device_authorization_url = flowVal.deviceAuthorizationUrl;
+  if (typeof flowVal.tokenUrl === "string") entry.token_url = flowVal.tokenUrl;
+  if (typeof flowVal.refreshUrl === "string") entry.refresh_url = flowVal.refreshUrl;
+  return entry;
+}
+
+// Lower OAuth2 flow metadata into canonical snake_case fields matching Registry/Engine models.AuthConfig.
+function lowerOAuth2Flows(rawFlows: unknown): Record<string, CanonicalOAuth2Flow> {
   // Require a plain flows map so malformed declarations fail loudly.
   if (!isPlainObject(rawFlows) || Object.keys(rawFlows).length === 0) {
     throw new Error("oauth2 auth requires at least one flow definition");
   }
-  const lowered: NonNullable<CanonicalAuthConfig["oauth2_flows"]> = {};
+  const lowered: Record<string, CanonicalOAuth2Flow> = {};
   for (const [flowName, flowVal] of Object.entries(rawFlows)) {
-    // Reject non-object flow entries before reading endpoint URLs.
-    if (!isPlainObject(flowVal)) throw new Error(`oauth2 flow "${flowName}" must be an object`);
-    const entry: NonNullable<CanonicalAuthConfig["oauth2_flows"]>[string] = {};
-    // Preserve optional OAuth2 endpoint URLs and scope descriptions when authored as literals.
-    if (typeof flowVal.authorizationUrl === "string") entry.authorization_url = flowVal.authorizationUrl;
-    if (typeof flowVal.tokenUrl === "string") entry.token_url = flowVal.tokenUrl;
-    if (typeof flowVal.refreshUrl === "string") entry.refresh_url = flowVal.refreshUrl;
-    if (isPlainObject(flowVal.scopes)) entry.scopes = { ...(flowVal.scopes as Record<string, string>) };
-    lowered[flowName] = entry;
+    lowered[flowName] = lowerOneOAuth2Flow(flowName, flowVal);
   }
   return lowered;
 }
 
-// Lower an HTTP bearer/basic auth declaration into the canonical AuthConfig shape.
+// Lower an HTTP bearer/basic auth declaration into the canonical models.AuthConfig shape.
 function lowerHttpAuth(name: string, type: string, spec: Record<string, unknown>): CanonicalAuthConfig {
-  // Bearer maps to HTTP scheme "bearer" with optional format hint.
+  // Bearer maps to HTTP scheme "bearer" matching Registry models.AuthConfig.
   if (type === "bearer") {
-    const cfg: CanonicalAuthConfig = { name, type: "http", scheme: "bearer" };
-    // Preserve optional bearer format hint (e.g. JWT) for downstream auth configuration.
-    if (typeof spec.bearerFormat === "string") cfg.bearer_format = spec.bearerFormat;
-    return cfg;
+    // Reject mismatched explicit scheme hints such as { bearer: { scheme: "basic" } }.
+    if (spec.scheme !== undefined && spec.scheme !== "bearer") {
+      throw new Error(`bearer auth "${name}" scheme must be "bearer"`);
+    }
+    return { name, type: "http", scheme: "bearer" };
+  }
+  // Reject mismatched explicit scheme hints on basic auth declarations.
+  if (spec.scheme !== undefined && spec.scheme !== "basic") {
+    throw new Error(`basic auth "${name}" scheme must be "basic"`);
   }
   const cfg: CanonicalAuthConfig = { name, type: "http", scheme: "basic" };
   // Preserve explicit empty-password basic auth semantics used by key-as-username providers.
@@ -104,41 +118,45 @@ function lowerHttpAuth(name: string, type: string, spec: Record<string, unknown>
   return cfg;
 }
 
-// Lower an apiKey auth declaration with validated location and parameter name.
+// Lower an apiKey auth declaration with validated location and key_name matching models.AuthConfig.
 function lowerApiKeyAuth(name: string, spec: Record<string, unknown>): CanonicalAuthConfig {
-  const loc = spec.in;
+  const loc = spec.in ?? spec.location;
   // Restrict API key transport to standard header, query, or cookie locations.
   if (loc !== "header" && loc !== "query" && loc !== "cookie") {
     throw new Error(`apiKey auth "${name}" requires in: "header" | "query" | "cookie"`);
   }
+  const keyName = spec.paramName ?? spec.keyName;
   // Reject blank parameter names that cannot bind credentials to requests.
-  if (!isNonEmptyString(spec.paramName)) {
+  if (!isNonEmptyString(keyName)) {
     throw new Error(`apiKey auth "${name}" requires a non-empty paramName`);
   }
-  return { name, type: "apiKey", in: loc, param_name: spec.paramName };
+  return { name, type: "apiKey", location: loc, key_name: keyName };
 }
 
-// Lower an oauth2 auth declaration while preserving token endpoint and PKCE settings.
+// Lower an oauth2 auth declaration while preserving token endpoint, metadata URL, and PKCE settings.
 function lowerOAuth2Auth(name: string, spec: Record<string, unknown>): CanonicalAuthConfig {
   const cfg: CanonicalAuthConfig = {
     name,
     type: "oauth2",
     oauth2_flows: lowerOAuth2Flows(spec.flows),
   };
-  // Preserve optional OAuth2 token endpoint, PKCE, and scope delimiter settings when present.
+  // Preserve optional OAuth2 token endpoint, metadata URL, PKCE, and scope delimiter settings when present.
   if (typeof spec.tokenEndpointAuthMethod === "string") cfg.token_endpoint_auth_method = spec.tokenEndpointAuthMethod;
   if (typeof spec.pkceRequired === "boolean") cfg.pkce_required = spec.pkceRequired;
   if (spec.scopesDelimiter === "space" || spec.scopesDelimiter === "comma") cfg.scopes_delimiter = spec.scopesDelimiter;
+  if (isNonEmptyString(spec.oauth2MetadataUrl)) cfg.oauth2_metadata_url = spec.oauth2MetadataUrl;
   return cfg;
 }
 
-// Lower an OIDC auth declaration preserving optional discovery and issuer URLs.
+// Lower an OIDC auth declaration into models.AuthConfig open_id_connect_url form.
 function lowerOidcAuth(name: string, spec: Record<string, unknown>): CanonicalAuthConfig {
   const cfg: CanonicalAuthConfig = { name, type: "openIdConnect" };
-  // Preserve explicit discovery URL when authors provide one.
-  if (typeof spec.openIdConnectUrl === "string") cfg.openid_connect_url = spec.openIdConnectUrl;
-  // Preserve issuer URL when providers use OIDC issuer discovery.
-  if (typeof spec.issuerUrl === "string") cfg.issuer_url = spec.issuerUrl;
+  // Prefer an explicit discovery document URL; otherwise derive standard OIDC discovery from issuerUrl.
+  if (isNonEmptyString(spec.openIdConnectUrl)) {
+    cfg.open_id_connect_url = spec.openIdConnectUrl;
+  } else if (isNonEmptyString(spec.issuerUrl)) {
+    cfg.open_id_connect_url = `${spec.issuerUrl.replace(/\/+$/, "")}/.well-known/openid-configuration`;
+  }
   return cfg;
 }
 
@@ -198,10 +216,44 @@ function lowerSecurityTuple(tuple: unknown, knownSchemes: Set<string>): Canonica
   throw new Error("security requirement tuple must be an array or object");
 }
 
+// Expand one entry from an ergonomic keyed auth map such as { bearer: { scheme: "bearer" } }.
+function expandKeyedAuthEntry(key: string, val: unknown): Record<string, unknown> {
+  const isKnownKind = Object.prototype.hasOwnProperty.call(AUTH_LOWERERS, key);
+  // Support boolean shorthand `{ bearer: true }` or `{ mtls: true }` for parameterless schemes.
+  if (isKnownKind && val === true) return { type: key, name: key };
+  // Support object shorthand `{ bearer: { scheme: "bearer" } }` or `{ apiKey: { in: "header", paramName: "X-Key" } }`.
+  if (isKnownKind && isPlainObject(val)) {
+    const type = typeof val.type === "string" ? val.type : key;
+    const name = isNonEmptyString(val.name) ? val.name : key;
+    return { ...val, type, name };
+  }
+  // Support named scheme maps `{ primaryAuth: { type: "bearer" } }` where the key supplies the default scheme name.
+  if (isPlainObject(val) && typeof val.type === "string") {
+    const name = isNonEmptyString(val.name) ? val.name : key;
+    return { ...val, name };
+  }
+  throw new Error(`Unsupported auth declaration entry "${key}"`);
+}
+
+// Normalize tagged objects, arrays, or ergonomic keyed maps into an ordered list of tagged auth objects.
+function normalizeAuthDeclarations(rawAuth: unknown): unknown[] {
+  // Arrays already list explicit auth scheme declarations in author order.
+  if (Array.isArray(rawAuth)) return rawAuth;
+  // Plain objects without a top-level `type` string represent ergonomic keyed auth maps (e.g. { bearer: { ... } }).
+  if (isPlainObject(rawAuth) && typeof rawAuth.type !== "string") {
+    const entries = Object.entries(rawAuth);
+    // Empty auth objects declare zero schemes and must fail loudly rather than leaving operations anonymous.
+    if (entries.length === 0) throw new Error("auth declaration cannot be empty");
+    return entries.map(([key, val]) => expandKeyedAuthEntry(key, val));
+  }
+  return [rawAuth];
+}
+
 // Lower authored auth declarations and optional OR-of-AND security tuples into canonical policy form.
 export function lowerAuthPolicy(rawAuth: unknown, rawSecurity?: unknown): LoweredAuthPolicy {
-  // Accept either a single scheme declaration or an array of schemes.
-  const list = Array.isArray(rawAuth) ? rawAuth : [rawAuth];
+  const list = normalizeAuthDeclarations(rawAuth);
+  // Empty auth arrays leave authentication undefined and are rejected explicitly.
+  if (list.length === 0) throw new Error("auth declaration requires at least one scheme");
   const authConfigs: CanonicalAuthConfig[] = [];
   const knownSchemes = new Set<string>();
   for (let i = 0; i < list.length; i++) {
@@ -222,6 +274,11 @@ export function lowerAuthPolicy(rawAuth: unknown, rawSecurity?: unknown): Lowere
   if (!Array.isArray(rawSecurity)) throw new Error("security must be an array of requirement tuples");
   const securityRequirements = rawSecurity.map((tuple) => lowerSecurityTuple(tuple, knownSchemes));
   return { authConfigs, securityRequirements };
+}
+
+// Deterministically lower ergonomic TypeScript defineServiceSource auth + security into canonical Registry ImportOverlay v2 metadata.
+export function lowerServiceSourceAuth(rawAuth: unknown, rawSecurity?: unknown): LoweredAuthPolicy {
+  return lowerAuthPolicy(rawAuth, rawSecurity);
 }
 
 // Check whether a static header value looks like a hardcoded credential literal.

@@ -105,7 +105,9 @@ func seedRecoveryApp(t *testing.T, fixture mcpOperationPostgresFixture, artifact
 	sourceHash := "sha256:" + strings.Repeat("a", 64)
 	_, err = fixture.pool.Exec(fixture.ctx, `INSERT INTO fused_apps(app_id,app_family_id,account_id,version,config_key,source_hash,bundle_digest,status,scope_schema_version,selections) VALUES($1,$2,$3,'1.0.0',$4,$5,$6,'active',$7,'[]')`, fixture.appID, fixture.familyID, fixture.accountID, "unified_app:recovery:"+fixture.appID.String(), sourceHash, artifact.Digest, models.AppScopeSchemaVersion)
 	recoveryAPIMust(t, err)
-	recoveryAPIMust(t, fixture.repository.(store.UnifiedAppBundleStore).CreateUnifiedAppBundle(fixture.ctx, store.UnifiedAppBundle{AppID: fixture.appID, SourceHash: sourceHash, BundleJS: artifact.BundleJS, Manifest: artifact.Manifest}))
+	sealed := sealTestManifestV2Bundle(t, nil, sourceHash, artifact.Manifest, artifact.BundleJS)
+	sealed.AppID = fixture.appID
+	recoveryAPIMust(t, fixture.repository.(store.UnifiedAppBundleStore).CreateUnifiedAppBundle(fixture.ctx, *sealed))
 }
 
 // recoverCompiledAttempt drives the selected trigger and checks PostgreSQL after the replacement process exits.

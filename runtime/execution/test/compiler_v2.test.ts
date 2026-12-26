@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { z } from "zod";
 import { analyzeProject, computePublicContractDigest, type ResolvedServiceContract } from "../src/analyze";
-import { lowerAuthPolicy, splitAndValidateHeaders } from "../src/auth_headers";
+import { lowerAuthPolicy, lowerServiceSourceAuth, splitAndValidateHeaders } from "../src/auth_headers";
 import { buildVirtualExecutionBundle } from "../src/bundle";
 import { parseGraphQLDocument } from "../src/graphql_ast";
 import { app, runUnifiedApp, useApp, useEvent, useFunction, useSdk } from "../src/index";
@@ -211,7 +211,7 @@ test("GraphQL literal AST parser handles queries, mutations, aliases, directives
   assert.deepEqual(anon.rootFields, ["viewer"]);
 });
 
-// Verify Pass 1 discovery runs purely in memory, rejects mcp/a2a, non-determinism, and gates Phase 5/6.
+// Verify Pass 1 discovery supports all 5 service source protocols (including shorthand), auth/headers lowering, and feature gates.
 test("Pass 1 discovery validates adapters, auth/headers, non-determinism, and feature gates", () => {
   const res = discoverProject({
     files: {
@@ -219,12 +219,14 @@ test("Pass 1 discovery validates adapters, auth/headers, non-determinism, and fe
         import { service, defineServiceSource, cache, useConnect, useWebhook } from "@fused/services";
         export default service("payments", { version: "1.0.0" }, () => {
           defineServiceSource("openapi_src", {
-            from: { kind: "openapi", location: "./openapi.yaml" },
-            auth: { type: "bearer", name: "tok" },
+            from: { openapi: "./openapi.yaml" },
+            auth: { bearer: { scheme: "bearer" } },
             headers: { "X-Env": "prod", "X-Bad": "sk_live_1234567890abcdef" },
           });
-          defineServiceSource("mcp_src", { from: { kind: "mcp", location: "https://mcp.example" } });
+          defineServiceSource("mcp_src", { from: { mcp: "https://mcp.example" } });
           defineServiceSource("a2a_src", { from: { kind: "a2a", location: "https://a2a.example" } });
+          defineServiceSource("gql_src", { from: { graphql: "./schema.graphql" } });
+          defineServiceSource("gdisc_src", { from: { googleDiscovery: "https://discovery.example" } });
           cache("10s", { clearedBy: ["orders.write"] });
           useConnect("payments", () => undefined);
           useWebhook("payments", { register: () => undefined });
@@ -236,10 +238,11 @@ test("Pass 1 discovery validates adapters, auth/headers, non-determinism, and fe
   });
   const codes = new Set(res.diagnostics.map((d) => d.code));
   assert.ok(codes.has("inline_secret_header"));
-  assert.ok(codes.has("unsupported_source_adapter"));
+  assert.equal(codes.has("unsupported_source_adapter"), false);
   assert.ok(codes.has("feature_disabled"));
-  assert.equal(res.serviceSources.length, 1);
-  assert.equal(res.serviceSources[0].authPolicy?.authConfigs[0].type, "http");
+  assert.deepEqual(res.serviceSources.map((s) => s.fromKind), ["openapi", "mcp", "a2a", "graphql", "googleDiscovery"]);
+  assert.deepEqual(res.serviceSources[0].authConfigs, [{ name: "bearer", type: "http", scheme: "bearer" }]);
+  assert.deepEqual(res.serviceSources[0].securityRequirements, [{ schemes: [{ scheme: "bearer", scopes: [] }] }]);
   assert.equal(res.diagnostics.filter((d) => d.code === "feature_disabled").length, 3);
 });
 
@@ -1978,4 +1981,513 @@ test("runtime policy scoping does not mask setup exceptions with deferred policy
   );
   // Ensure the failed build still froze and cleared the active build context.
   assert.throws(() => cache("1m"), /inside app\(\) or service\(\)/);
+});
+
+// Verify lowerServiceSourceAuth lowers all 6 ergonomic TS auth forms into canonical Registry models.AuthConfig fields.
+test("lowerServiceSourceAuth lowers ergonomic keyed auth maps and canonical models.AuthConfig fields", () => {
+  const lowered = lowerServiceSourceAuth({
+    bearer: { scheme: "bearer" },
+    basic: { emptyPassword: true },
+    apiKey: { in: "header", paramName: "X-Vendor-Key" },
+    oauth2: { pkceRequired: true, flows: { authorizationCode: { authorizationUrl: "https://a.example", tokenUrl: "https://t.example" } } },
+    oidc: { issuerUrl: "https://issuer.example/" },
+    mtls: true,
+  });
+  assert.deepEqual(lowered.authConfigs, [
+    { name: "bearer", type: "http", scheme: "bearer" },
+    { name: "basic", type: "http", scheme: "basic", basic_password_mode: "empty" },
+    { name: "apiKey", type: "apiKey", location: "header", key_name: "X-Vendor-Key" },
+    {
+      name: "oauth2",
+      type: "oauth2",
+      pkce_required: true,
+      oauth2_flows: { authorizationCode: { authorization_url: "https://a.example", token_url: "https://t.example", scopes: {} } },
+    },
+    { name: "oidc", type: "openIdConnect", open_id_connect_url: "https://issuer.example/.well-known/openid-configuration" },
+    { name: "mtls", type: "mutualTLS" },
+  ]);
+  assert.equal(lowered.securityRequirements.length, 6);
+
+  const built = service("@acme/billing", { version: "1.0.0" }, () =>
+    defineServiceSource("@acme/billing", {
+      from: { mcp: "https://mcp.billing.example" },
+      auth: { bearer: { scheme: "bearer" } },
+      headers: { "X-Api-Version": "2026-01" },
+    }),
+  );
+  assert.deepEqual(built.sources[0].from, { kind: "mcp", location: "https://mcp.billing.example" });
+  assert.deepEqual(built.sources[0].defaultHeaders, { "X-Api-Version": "2026-01" });
+
+  // Reject dynamic ${bucket.*} or ${resource.*} header templates on defineServiceSource at both runtime and Pass 1.
+  assert.throws(
+    () =>
+      service("@acme/bad-src", { version: "1.0.0" }, () =>
+        defineServiceSource("@acme/bad-src", {
+          from: { openapi: "./spec.yaml" },
+          headers: { "X-Tenant": "${bucket.values.tenant}" },
+        }),
+      ),
+    /dynamic templates are only supported on useService/,
+  );
+  const badSrcDisc = discoverProject({
+    files: {
+      "service.ts": `
+        import { defineServiceSource, service } from "@fused/services";
+        export default service("@acme/bad-src", { version: "1.0.0" }, () =>
+          defineServiceSource("@acme/bad-src", {
+            from: { openapi: "./spec.yaml" },
+            headers: { "X-Tenant": "\${resource.tenant_id}" },
+          }),
+        );
+      `,
+    },
+  });
+  assert.ok(badSrcDisc.diagnostics.some((d) => d.code === "dynamic_service_source_header"));
+});
+
+// Verify useService operation handles attach per-operation .use() policies, accept handle clearedBy, and reject duplicates or post-freeze calls.
+test("useService operation handles support .use() policy chaining, handle clearedBy, and post-freeze guards", () => {
+  let leakedHandle: any;
+  let savedTimeout: any;
+  const built = app("op-policies", { version: "1.0.0" }, () => {
+    savedTimeout = timeout("5s");
+    const jira = useService("@atlassian/jira@3", { policies: [savedTimeout] });
+    leakedHandle = jira.getIssue.use(
+      cache("5m", { stale: "10m", clearedBy: [jira.editIssue] }),
+      retry(5),
+    );
+    assert.equal(leakedHandle, jira.getIssue);
+    assert.equal(typeof jira.getIssue, "function");
+    assert.equal(isNativeOperationRef(jira.getIssue), true);
+    assert.throws(() => jira.getIssue.use(retry(5), retry(2)), /Duplicate retry policy in the same layer/);
+    return { getIssue: jira.getIssue };
+  });
+  assert.equal(built.services[0].ref, "@atlassian/jira");
+  assert.equal(built.services[0].version, "3");
+  assert.equal(leakedHandle.policies.length, 2);
+  assert.deepEqual(leakedHandle.policies[0].clearedBy, ["editIssue"]);
+  assert.throws(() => leakedHandle.use(savedTimeout), /frozen/);
+});
+
+// Verify callable useService and useApp handles fail closed outside an active handler invocation and block reserved SDK segments.
+test("callable useService and useApp handles fail closed outside an active handler invocation", async () => {
+  let getIssueFn: any;
+  let lookupFn: any;
+  let dirHandle: any;
+  app("guard-app", { version: "1.0.0" }, () => {
+    const jira = useService("@atlassian/jira@3");
+    const dir = useApp("employee-directory@1");
+    dirHandle = dir;
+    getIssueFn = jira.getIssue;
+    lookupFn = dir.lookupOnCall;
+    return { getIssue: jira.getIssue };
+  });
+  // Reserved SDK client and JS control properties must resolve to undefined rather than minting bogus export proxies.
+  for (const reserved of ["close", "transport", "config", "then", "hasOwnProperty"]) {
+    assert.equal(dirHandle[reserved], undefined);
+    assert.equal(dirHandle.users[reserved], undefined);
+  }
+  assert.throws(
+    () => app("reexport-app-handle", { version: "1.0.0" }, () => ({ dir: useApp("employee-directory@1") })),
+    /cannot re-export a useApp\(\) dependency handle/,
+  );
+  await assert.rejects(() => getIssueFn({ key: "ISS-1" }), /active Fused handler execution/);
+  await assert.rejects(() => lookupFn({ team: "support" }), /active Fused handler execution/);
+});
+
+// Build resolved Jira, Slack, and Directory fixtures matching plans/plan-fused-as-code.md:65-118.
+function supportPlanContracts() {
+  const jiraSvc: ResolvedServiceContract = {
+    localId: "jira",
+    serviceKey: "@atlassian/jira",
+    serviceId: "11111111-1111-4111-8111-000000000010",
+    serviceVersionId: "22222222-2222-4222-8222-000000000010",
+    contractDigest: `sha256:${"a".repeat(64)}`,
+    operations: [
+      { id: "op_jira_get", operation: "GetIssue", stableKey: "rest:GET:/issue", endpointId: "33333333-3333-4333-8333-000000000011", protocol: "http", contractDigest: `sha256:${"b".repeat(64)}` },
+      { id: "op_jira_search", operation: "SearchIssues", stableKey: "rest:GET:/search", endpointId: "33333333-3333-4333-8333-000000000012", protocol: "http", contractDigest: `sha256:${"c".repeat(64)}` },
+      { id: "op_jira_edit", operation: "EditIssue", stableKey: "rest:PUT:/issue", endpointId: "33333333-3333-4333-8333-000000000013", protocol: "http", contractDigest: `sha256:${"d".repeat(64)}` },
+    ],
+  };
+  const slackSvc: ResolvedServiceContract = {
+    localId: "slack",
+    serviceKey: "@slack/web-api",
+    serviceId: "11111111-1111-4111-8111-000000000020",
+    serviceVersionId: "22222222-2222-4222-8222-000000000020",
+    contractDigest: `sha256:${"e".repeat(64)}`,
+    operations: [
+      { id: "op_slack_post", operation: "postMessage", stableKey: "rest:POST:/chat.postMessage", endpointId: "33333333-3333-4333-8333-000000000021", protocol: "http", contractDigest: `sha256:${"f".repeat(64)}` },
+    ],
+  };
+  const directoryApp = {
+    localId: "directory",
+    name: "employee-directory",
+    targetFamilyId: "44444444-4444-4444-8444-000000000030",
+    versionConstraint: "1",
+    contractDigest: `sha256:${"9".repeat(64)}`,
+    exports: {
+      lookupOnCall: { inputSchema: { type: "object" }, outputSchema: { type: "object" } },
+      "users.lookup": { inputSchema: { type: "object" }, outputSchema: { type: "object" } },
+    },
+  };
+  return { jiraSvc, slackSvc, directoryApp };
+}
+
+// Build the multi-file support app source from plans/plan-fused-as-code.md:65-118.
+function supportPlanFiles(): Record<string, string> {
+  return {
+    "services/jira.ts": `
+      import { cache, retry, service, timeout, useService } from "@fused/services";
+      export function useJira() {
+        const jira = useService("@atlassian/jira@3", {
+          headers: { "X-Atlassian-Token": "no-check" },
+        });
+        jira.getIssue.use(cache("5m", { stale: "10m", clearedBy: [jira.editIssue] }), retry(5));
+        jira.searchIssues.use(retry(3), timeout("20s"));
+        return jira;
+      }
+      export default service("@acme/jira", { team: "platform", version: "1.0.0" }, () => useJira());
+    `,
+    "apps/support.ts": `
+      import * as z from "zod/mini";
+      import { cache, useService } from "@fused/services";
+      import { app, useApp, useBucket, useEvent, useFunction, useMcp, useSdk } from "@fused/unified-app";
+      import { useJira } from "../services/jira";
+      export default app("support", { team: "support", version: "2.0.0", idempotency: "on" }, () => {
+        const jira = useJira();
+        const slack = useService("@slack/web-api@2");
+        const directory = useApp("employee-directory@1");
+        useBucket("support-prod");
+        useMcp("Triage and escalate support issues.");
+        useSdk("typescript", "python");
+        jira.searchIssues.use(cache("30s"));
+        const escalate = useFunction({
+          input: z.object({ key: z.string() }),
+          output: z.object({ ts: z.string() }),
+          idempotency: "on",
+          async execute({ key }) {
+            const issue = await jira.getIssue({ key });
+            const owner = await directory.lookupOnCall({ team: "support" });
+            const user = await directory.users.lookup({ id: owner.id });
+            const sent = await slack.postMessage({
+              channel: "#incidents",
+              text: \`\${issue.key} (\${user.handle}): \${issue.summary}\`,
+            });
+            return { ts: sent.ts };
+          },
+        });
+        useEvent(jira, "issue.created", (event) => escalate({ key: event.issue.key }));
+        return { jira: { getIssue: jira.getIssue, searchIssues: jira.searchIssues }, escalate };
+      });
+    `,
+  };
+}
+
+// Verify Pass 1 & Pass 2 trace useJira() factory, per-op .use() overrides, useApp exports, and useEvent -> useFunction edges.
+test("multi-file authoring contract traces useJira factory, per-op .use() overrides, useApp, and sibling useFunction calls", () => {
+  const { jiraSvc, slackSvc, directoryApp } = supportPlanContracts();
+  const analyzed = analyzeProject({
+    files: supportPlanFiles(),
+    entryFile: "apps/support.ts",
+    resolvedServices: [jiraSvc, slackSvc],
+    resolvedApps: [directoryApp],
+  });
+  assert.deepEqual(analyzed.diagnostics, []);
+  const byId = new Map(analyzed.manifest.entries.map((e) => [e.id, e]));
+  const escalateEntry = byId.get("entry_escalate")!;
+  assert.deepEqual(escalateEntry.directOperationIds, ["op_jira_get", "op_slack_post"]);
+  assert.deepEqual(escalateEntry.calledAppExports, ["directory.lookupOnCall", "directory.users.lookup"]);
+
+  const triggerEntry = byId.get("entry_trg_1")!;
+  assert.deepEqual(triggerEntry.approvedEntryCalls, ["entry_escalate"]);
+  assert.deepEqual(triggerEntry.directOperationIds, []);
+  assert.deepEqual(triggerEntry.transitiveOperationIds, ["op_jira_get", "op_slack_post"]);
+  assert.deepEqual(triggerEntry.calledAppExports, ["directory.lookupOnCall", "directory.users.lookup"]);
+  assert.deepEqual(analyzed.manifest.triggers[0].operationIds, ["op_jira_get", "op_slack_post"]);
+  assert.deepEqual(analyzed.manifest.apps[0].calledExports, ["lookupOnCall", "users.lookup"]);
+
+  // Verify clearedBy: [jira.editIssue] resolves to EditIssue without admitting op_jira_edit for execution.
+  assert.equal(analyzed.manifest.operations.some((o) => o.id === "op_jira_edit"), false);
+  const getPin = analyzed.manifest.operations.find((o) => o.id === "op_jira_get")!;
+  const searchPin = analyzed.manifest.operations.find((o) => o.id === "op_jira_search")!;
+  assert.deepEqual(getPin.policy, {
+    cache: { ttlMs: 300_000, staleMs: 600_000, scope: "global", key: [], clearedBy: ["EditIssue"] },
+    retry: { attempts: 5 },
+  });
+  assert.deepEqual(searchPin.policy, {
+    cache: { ttlMs: 30_000, scope: "global", key: [], clearedBy: [] },
+    retry: { attempts: 3 },
+    timeoutMs: 20_000,
+  });
+});
+
+// Verify Pass 3 bundles and executes callable useService, nested useApp, and useEvent -> useFunction handles in VM.
+test("bundled VM executes callable useService, nested useApp, and useEvent -> useFunction handles end to end", async () => {
+  const { jiraSvc, slackSvc, directoryApp } = supportPlanContracts();
+  const files = supportPlanFiles();
+  const analyzed = analyzeProject({
+    files,
+    entryFile: "apps/support.ts",
+    resolvedServices: [jiraSvc, slackSvc],
+    resolvedApps: [directoryApp],
+  });
+  const bundle = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "apps/support.ts",
+    selectedOperations: analyzed.admittedOperations,
+    selectedAppExports: analyzed.admittedAppExports,
+    manifest: analyzed.manifest,
+  });
+  const hostCalls: Array<Record<string, any>> = [];
+  const host = createMockHost((req) => {
+    hostCalls.push(req);
+    // Simulate each admitted provider operation and cross-app execution envelope in sequence.
+    if (req.operation === "GetIssue") return { key: req.input.key, summary: "Login broken" };
+    if (req.unifiedApp === "directory:lookupOnCall") return { status: "succeeded", output: { id: "u_42" } };
+    if (req.unifiedApp === "directory:users.lookup") return { status: "succeeded", output: { handle: "@alice" } };
+    if (req.operation === "postMessage") return { ts: "1700000000.001" };
+    throw new Error(`Unexpected host call: ${JSON.stringify(req)}`);
+  });
+  const vmApp = executeBundleInVm(bundle.code, host);
+  const res = await vmApp.execute({ issue: { key: "SUP-99" } }, { entry: "entry_trg_1" });
+  assert.deepEqual(JSON.parse(JSON.stringify(res)), { ts: "1700000000.001" });
+  assert.equal(hostCalls.length, 4);
+  assert.equal(hostCalls[3].input.text, "SUP-99 (@alice): Login broken");
+});
+
+// Verify cyclic intra-app useFunction calls fail Pass 2 with entry_call_cycle diagnostic.
+test("Pass 2 rejects cyclic intra-app useFunction calls with entry_call_cycle diagnostic", () => {
+  const analyzed = analyzeProject({
+    files: {
+      "app.ts": `
+        import * as z from "zod/mini";
+        import { app, useFunction } from "@fused/unified-app";
+        export default app("cycle-app", { version: "1.0.0" }, () => {
+          const first: any = useFunction({
+            input: z.object({ n: z.number() }),
+            output: z.object({ n: z.number() }),
+            execute: ({ n }) => second({ n }),
+          });
+          const second: any = useFunction({
+            input: z.object({ n: z.number() }),
+            output: z.object({ n: z.number() }),
+            execute: ({ n }) => first({ n }),
+          });
+          return { first, second };
+        });
+      `,
+    },
+    resolvedServices: [],
+  });
+  assert.ok(analyzed.diagnostics.some((d) => d.code === "entry_call_cycle"));
+});
+
+// Verify @fused/operations apps proxy forwards "<localId>:<exportPath>" and unwraps .output.
+test("@fused/operations apps proxy forwards <localId>:<exportPath> and unwraps .output", async () => {
+  const files = {
+    "app.ts": `
+      import * as z from "zod/mini";
+      import { app, useFunction } from "@fused/unified-app";
+      import { apps } from "@fused/operations";
+      export default app("ops-apps", { version: "1.0.0" }, () => ({
+        run: useFunction({
+          input: z.object({ id: z.string() }),
+          output: z.object({ handle: z.string() }),
+          async execute({ id }) {
+            const res = await apps.directory.users.lookup({ id }) as { handle: string };
+            return { handle: res.handle };
+          },
+        }),
+      }));
+    `,
+  };
+  const bundle = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: [],
+    selectedAppExports: [{
+      localId: "directory",
+      exportPath: "users.lookup",
+      inputSchema: { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+      outputSchema: { type: "object", properties: { handle: { type: "string" } }, required: ["handle"] },
+    }],
+  });
+  const requests: Array<Record<string, any>> = [];
+  const host = createMockHost((req) => {
+    requests.push(req);
+    return { status: "succeeded", output: { handle: "@bob" } };
+  });
+  const vmApp = executeBundleInVm(bundle.code, host);
+  const out = await vmApp.execute({ id: "u_7" }, { entry: "run" });
+  assert.deepEqual(JSON.parse(JSON.stringify(out)), { handle: "@bob" });
+  assert.deepEqual(requests, [{ unifiedApp: "directory:users.lookup", input: { id: "u_7" } }]);
+});
+
+// Verify export path grammar rejects uppercase, underscore-leading, >64-char, reserved SDK words, and _sync collisions.
+test("export segment grammar rejects uppercase, underscore-leading, >64-char, reserved SDK words, and _sync collisions", () => {
+  const fnDef = () => useFunction({ input: z.object({}), output: z.object({}), execute: () => ({}) });
+  const badSegments = ["GetIssue", "_helper", "a".repeat(65), "close", "transport", "config", "from", "async"];
+  // Check both runtime app() export flattening and Pass 1 AST export discovery for every forbidden segment.
+  for (const bad of badSegments) {
+    assert.throws(() => app("bad-exp", { version: "1.0.0" }, () => ({ [bad]: fnDef() })), /Invalid export|Reserved control/);
+    const disc = discoverProject({
+      files: {
+        "app.ts": `
+          import * as z from "zod/mini";
+          import { app, useFunction } from "@fused/unified-app";
+          export default app("bad-exp", { version: "1.0.0" }, () => ({
+            ${JSON.stringify(bad)}: useFunction({ input: z.object({}), output: z.object({}), execute: () => ({}) }),
+          }));
+        `,
+      },
+    });
+    assert.ok(disc.diagnostics.some((d) => d.code === "invalid_export_key"), `expected invalid_export_key for "${bad}"`);
+  }
+  assert.throws(
+    () => app("sync-col", { version: "1.0.0" }, () => ({ orders: { run: fnDef(), run_sync: fnDef() } })),
+    /collides/,
+  );
+});
+
+// Verify cross-layer .use(retry(1)) overrides factory .use(retry(3)), distinct useService handles on the same ref do not collide, and top-level useFunction is rejected.
+test("service factory .use() override, distinct same-ref useService handles, and top-level useFunction guard", async () => {
+  // Runtime cross-layer override: useJira() sets retry(3), outer app() overrides with retry(1) cleanly.
+  const useJiraRuntime = () => {
+    const internalJira = useService("@atlassian/jira@3");
+    internalJira.searchIssues.use(retry(3));
+    return internalJira;
+  };
+  let runtimeSearchHandle: any;
+  app("override-runtime", { version: "1.0.0" }, () => {
+    const jira = useJiraRuntime();
+    jira.searchIssues.use(retry(1));
+    runtimeSearchHandle = jira.searchIssues;
+    // Two distinct useService handles on the same ref in one setup() keep independent operation policy layers.
+    const jiraRead = useService("@atlassian/jira@3");
+    const jiraWrite = useService("@atlassian/jira@3");
+    jiraRead.getIssue.use(retry(2));
+    jiraWrite.getIssue.use(retry(4));
+    assert.deepEqual(jiraRead.getIssue.policies, [{ category: "retry", attempts: 2 }]);
+    assert.deepEqual(jiraWrite.getIssue.policies, [{ category: "retry", attempts: 4 }]);
+    return { search: jira.searchIssues };
+  });
+  assert.deepEqual(runtimeSearchHandle.policies, [{ category: "retry", attempts: 1 }]);
+
+  // Pass 1 + Pass 2: factory retry(3) overridden by app retry(1), and two distinct handles on @atlassian/jira@3 do not collide.
+  const { jiraSvc } = supportPlanContracts();
+  const analyzed = analyzeProject({
+    files: {
+      "services/jira.ts": `
+        import { retry, useService } from "@fused/services";
+        export function useJira() {
+          const privateHelperJira = useService("@atlassian/jira@3");
+          privateHelperJira.searchIssues.use(retry(3));
+          return privateHelperJira;
+        }
+      `,
+      "app.ts": `
+        import { retry, useService } from "@fused/services";
+        import { app } from "@fused/unified-app";
+        import { useJira } from "./services/jira";
+        export default app("override-ast", { version: "1.0.0" }, () => {
+          const jira = useJira();
+          jira.searchIssues.use(retry(1));
+          const secondJira = useService("@atlassian/jira@3");
+          secondJira.searchIssues.use(retry(4));
+          return { search: jira.searchIssues };
+        });
+      `,
+    },
+    entryFile: "app.ts",
+    resolvedServices: [jiraSvc],
+  });
+  assert.deepEqual(analyzed.diagnostics, []);
+  const searchPin = analyzed.manifest.operations.find((o) => o.id === "op_jira_search")!;
+  assert.deepEqual(searchPin.policy, { retry: { attempts: 1 } });
+
+  // Private service variable names inside helper files must stay scoped to boundFile and never leak into entryFile.
+  const isolatedVarAnalysis = analyzeProject({
+    files: {
+      "services/jira.ts": `
+        import { useService } from "@fused/services";
+        export function initJiraSideEffect() {
+          const privateHelperJira = useService("@atlassian/jira@3");
+          return privateHelperJira;
+        }
+      `,
+      "app.ts": `
+        import * as z from "zod/mini";
+        import { app, useFunction } from "@fused/unified-app";
+        import { initJiraSideEffect } from "./services/jira";
+        export default app("no-leak-app", { version: "1.0.0" }, () => {
+          initJiraSideEffect();
+          const probe = useFunction({
+            input: z.object({}),
+            output: z.object({}),
+            async execute() {
+              await privateHelperJira.getIssue();
+              return {};
+            },
+          });
+          return { probe };
+        });
+      `,
+    },
+    entryFile: "app.ts",
+    resolvedServices: [jiraSvc],
+  });
+  assert.deepEqual(isolatedVarAnalysis.manifest.operations, []);
+
+  // Duplicate separate .use(retry(...)) calls on the same handle within the same lexical layer still emit duplicate_policy.
+  const dupSameLayer = discoverProject({
+    files: {
+      "app.ts": `
+        import { retry, useService } from "@fused/services";
+        import { app } from "@fused/unified-app";
+        export default app("dup-layer", { version: "1.0.0" }, () => {
+          const jira = useService("@atlassian/jira@3");
+          jira.getIssue.use(retry(3));
+          jira.getIssue.use(retry(1));
+          return { getIssue: jira.getIssue };
+        });
+      `,
+    },
+  });
+  assert.ok(dupSameLayer.diagnostics.some((d) => d.code === "duplicate_policy"));
+
+  // Top-level useFunction() outside app() setup() fails Pass 1 with hook_outside_setup.
+  const outsideSetup = discoverProject({
+    files: {
+      "app.ts": `
+        import * as z from "zod/mini";
+        import { app, useFunction } from "@fused/unified-app";
+        const rogue = useFunction({ input: z.object({}), output: z.object({}), execute: () => ({}) });
+        export default app("rogue-app", { version: "1.0.0" }, () => ({ rogue }));
+      `,
+    },
+  });
+  assert.ok(outsideSetup.diagnostics.some((d) => d.code === "hook_outside_setup"));
+
+  // Synthetic manifest mismatch on unexported private useFunction() entries fails closed during bundle initialization.
+  const mismatchBundle = await buildVirtualExecutionBundle({
+    files: {
+      "app.ts": `
+        import * as z from "zod/mini";
+        import { app, useFunction } from "@fused/unified-app";
+        export default app("mismatch-app", { version: "1.0.0" }, () => ({
+          run: useFunction({ input: z.object({}), output: z.object({}), execute: () => ({}) }),
+        }));
+      `,
+    },
+    entryFile: "app.ts",
+    selectedOperations: [],
+    manifest: {
+      ...analyzed.manifest,
+      entries: [
+        { id: "entry_run", kind: "function", handlerId: "entry_run", inputSchema: { type: "object" }, outputSchema: { type: "object" }, idempotency: "on", directOperationIds: [], transitiveOperationIds: [], calledAppExports: [], approvedEntryCalls: [], sourceSpan: { file: "app.ts", line: 1, column: 1 } },
+        { id: "entry_fn_phantom", kind: "function", handlerId: "entry_fn_phantom", inputSchema: { type: "object" }, outputSchema: { type: "object" }, idempotency: "on", directOperationIds: [], transitiveOperationIds: [], calledAppExports: [], approvedEntryCalls: [], sourceSpan: { file: "app.ts", line: 1, column: 1 } },
+      ],
+    },
+  });
+  assert.throws(() => executeBundleInVm(mismatchBundle.code, createMockHost(() => ({}))), /Unexported useFunction\(\) count mismatch/);
 });

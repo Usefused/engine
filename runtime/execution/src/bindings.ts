@@ -36,6 +36,65 @@ function appExportTypes(appExports: readonly SelectedAppExport[]): string {
   return appExports.map((exp, index) => renderIoTypes(exp.inputSchema, exp.outputSchema, `AppExport${index}`)).join("\n");
 }
 
+interface AppNamespaceTree {
+  leaves: Map<string, number>;
+  children: Map<string, AppNamespaceTree>;
+}
+
+// Insert one dotted cross-app export path into a nested namespace tree for typed dot-access emission.
+function insertAppExportNode(root: AppNamespaceTree, segments: readonly string[], index: number): void {
+  let cursor = root;
+  for (let i = 0; i < segments.length - 1; i++) {
+    const seg = segments[i];
+    // Allocate intermediate namespace nodes on first encounter.
+    if (!cursor.children.has(seg)) {
+      cursor.children.set(seg, { leaves: new Map(), children: new Map() });
+    }
+    cursor = cursor.children.get(seg)!;
+  }
+  cursor.leaves.set(segments[segments.length - 1], index);
+}
+
+// Render one callable leaf member for a cross-app export as either a declaration signature or frozen runtime method.
+function renderAppExportMember(
+  localId: string,
+  keyName: string,
+  exportPath: string,
+  index: number,
+  declaration: boolean,
+): string {
+  const key = JSON.stringify(keyName);
+  // Declarations emit typed async method signatures; runtime methods forward "<localId>:<exportPath>" and unwrap .output.
+  return declaration
+    ? `readonly ${key}: (input: AppExport${index}Input) => Promise<AppExport${index}Output>;`
+    : `[${key}]: (input: AppExport${index}Input): Promise<AppExport${index}Output> => invokeAppExport(${JSON.stringify(localId)}, ${JSON.stringify(exportPath)}, input as JsonObject) as Promise<unknown> as Promise<AppExport${index}Output>`;
+}
+
+// Render one nested cross-app namespace node as either TypeScript declarations or frozen runtime functions.
+function renderAppTreeMembers(
+  localId: string,
+  node: AppNamespaceTree,
+  allExports: readonly SelectedAppExport[],
+  declaration: boolean,
+): string[] {
+  const members: string[] = [];
+  for (const [leafName, index] of node.leaves.entries()) {
+    const exp = allExports[index];
+    members.push(renderAppExportMember(localId, leafName, exp.exportPath, index, declaration));
+  }
+  for (const [childName, childNode] of node.children.entries()) {
+    const inner = renderAppTreeMembers(localId, childNode, allExports, declaration);
+    const key = JSON.stringify(childName);
+    // Emit nested namespace objects as readonly type literals in declarations and frozen objects at runtime.
+    members.push(
+      declaration
+        ? `readonly ${key}: { ${inner.join(" ")} };`
+        : `[${key}]: Object.freeze({ ${inner.join(", ")} })`,
+    );
+  }
+  return members;
+}
+
 // Emit callable runtime or declaration bindings strictly for Engine-admitted cross-app exports.
 function renderAppBindings(appExports: readonly SelectedAppExport[], declaration: boolean): string {
   const byApp = new Map<string, Array<[SelectedAppExport, number]>>();
@@ -45,17 +104,23 @@ function renderAppBindings(appExports: readonly SelectedAppExport[], declaration
     byApp.get(exp.localId)!.push([exp, index]);
   }
   const entries = [...byApp].map(([localId, items]) => {
-    const methods = items.map(([exp, index]) => {
-      const key = JSON.stringify(exp.exportPath);
-      // Declarations emit callable signatures; runtime bindings forward directly through runtime.callApp.
-      if (declaration) return `readonly ${key}: (input: AppExport${index}Input) => Promise<AppExport${index}Output>;`;
-      return `[${key}]: (input: AppExport${index}Input): Promise<AppExport${index}Output> => runtime.callApp(${JSON.stringify(localId)}, input as JsonObject) as Promise<unknown> as Promise<AppExport${index}Output>`;
-    });
+    const tree: AppNamespaceTree = { leaves: new Map(), children: new Map() };
+    const flatMembers: string[] = [];
+    for (const [exp, index] of items) {
+      const segments = exp.exportPath.split(".");
+      insertAppExportNode(tree, segments, index);
+      // Preserve flat dotted bracket access alongside nested namespaces when exportPath contains dots.
+      if (segments.length > 1) {
+        flatMembers.push(renderAppExportMember(localId, exp.exportPath, exp.exportPath, index, declaration));
+      }
+    }
+    const methods = [...renderAppTreeMembers(localId, tree, appExports, declaration), ...flatMembers];
     // Declaration surfaces remain readonly types while runtime namespaces are frozen objects.
     return declaration
       ? `readonly ${JSON.stringify(localId)}: { ${methods.join(" ")} };`
       : `[${JSON.stringify(localId)}]: Object.freeze({ ${methods.join(", ")} })`;
   });
+  // Emit either the ambient module declaration or the frozen runtime `apps` binding object.
   return declaration
     ? `export const apps: { ${entries.join(" ")} };`
     : `export const apps = Object.freeze({ ${entries.join(", ")} });`;
@@ -103,7 +168,7 @@ export function generateExecutionBindingsSource(
   const types = operations.map(operationTypes).join("\n");
   const appTypes = appExportTypes(appExports);
   const exact = [...serviceGroups(operations)].map(([service, entries]) => serviceSource(service, entries, false)).join(", ");
-  return `import { fused as runtime, type JsonObject, type JsonValue, type WorkspaceOperationRequest } from "@fused/unified-app";
+  return `import { fused as runtime, invokeAppExport, type JsonObject, type JsonValue, type WorkspaceOperationRequest } from "@fused/unified-app";
 ${types}
 ${appTypes}
 ${generateBridgeBindings(bridges)}

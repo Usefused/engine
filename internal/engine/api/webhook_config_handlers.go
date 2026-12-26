@@ -691,13 +691,17 @@ func fetchWebhookMetadata(ctx context.Context, verifier ServiceVerifier, refs []
 	return map[string]*fusedobject.ServiceMetadata{sandbox.ServiceMetadataRefKey(refs[0]): metadata}, nil
 }
 
+// applyWebhookPolicyOverride overlays workspace execution policy overrides onto a resolved webhook auth shape.
 func applyWebhookPolicyOverride(shape *webhookAuthShape, override *store.WorkspaceExecutionPolicyOverride) {
+	// Leave base contract metadata unchanged when no workspace override exists for this service version.
 	if override == nil {
 		return
 	}
+	// Workspace extraction path overrides supersede the base contract event path.
 	if override.EventExtractionPath != nil {
 		shape.EventExtractionPath = *override.EventExtractionPath
 	}
+	// Workspace incoming webhook config overrides supersede the base contract verification/lifecycle block.
 	if override.IncomingWebhookConfig != nil {
 		shape.Auth = *override.IncomingWebhookConfig
 	}

@@ -40,8 +40,13 @@ export function normalizeProjectPath(raw: string): string {
   for (const part of slashes.split("/")) {
     // Skip redundant empty and current-directory segments.
     if (!part || part === ".") continue;
-    // Reject upward traversal so virtual projects cannot escape their root.
-    if (part === "..") throw new Error(`Project path cannot escape root: ${raw}`);
+    // Resolve parent-directory segments within the virtual project root while rejecting root escapes.
+    if (part === "..") {
+      // Disallow climbing above the synthetic project root directory.
+      if (parts.length === 0) throw new Error(`Project path cannot escape root: ${raw}`);
+      parts.pop();
+      continue;
+    }
     parts.push(part);
   }
   // Empty normalized paths cannot identify a source file.
@@ -263,6 +268,45 @@ export function findObjectProp(obj: ts.ObjectLiteralExpression, key: string): ts
 // Return whether a source file contains any triple-slash directive forbidden in isolated builds.
 export function hasReferenceDirective(source: ts.SourceFile): boolean {
   return source.referencedFiles.length > 0 || source.typeReferenceDirectives.length > 0 || source.libReferenceDirectives.length > 0 || source.hasNoDefaultLib;
+}
+
+export interface CollectedTopLevelFunction {
+  id: string;
+  name: string;
+  isExported: boolean;
+  node: ts.FunctionLikeDeclaration;
+  declNode: ts.Node;
+}
+
+// Extract an arrow or function-expression initializer from a variable declaration when present.
+function extractVarFunctionLike(decl: ts.VariableDeclaration): ts.FunctionLikeDeclaration | null {
+  const init = decl.initializer ? unwrapExpression(decl.initializer) : undefined;
+  // Only identifier-bound arrow or function expressions establish callable module-level helpers.
+  if (!ts.isIdentifier(decl.name) || !init) return null;
+  return ts.isArrowFunction(init) || ts.isFunctionExpression(init) ? init : null;
+}
+
+// Collect top-level named function and function-valued variable declarations inside one virtual source file.
+export function collectTopLevelFunctions(sf: ts.SourceFile, rel: string): CollectedTopLevelFunction[] {
+  const out: CollectedTopLevelFunction[] = [];
+  for (const stmt of sf.statements) {
+    const isExported = !!ts.canHaveModifiers(stmt) && !!ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    // Standard `function foo() {}` declarations carry their body directly on the statement node.
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      out.push({ id: `${rel}#${stmt.name.text}`, name: stmt.name.text, isExported, node: stmt, declNode: stmt });
+      continue;
+    }
+    // Skip non-variable statements that cannot declare top-level arrow or function-expression helpers.
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      const fn = extractVarFunctionLike(decl);
+      // Record only declarations initialized to static arrow or function expressions.
+      if (fn && ts.isIdentifier(decl.name)) {
+        out.push({ id: `${rel}#${decl.name.text}`, name: decl.name.text, isExported, node: fn, declNode: decl });
+      }
+    }
+  }
+  return out;
 }
 
 // Return the declaration node when a statement exports the retired v1 fusedConfig binding.

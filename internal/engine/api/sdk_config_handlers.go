@@ -253,14 +253,14 @@ type appResolvedPayload struct {
 	// SDKLanguages declares requested per-language v2 app SDK artifacts for kind: unified_app.
 	SDKLanguages []string `json:"sdk_languages,omitempty"`
 	// PublicContractDigest pins the canonical Manifest v2 public contract hash shared across all v2 artifacts.
-	PublicContractDigest       string                             `json:"public_contract_digest,omitempty"`
-	DefaultEngineURL           string                             `json:"default_engine_url,omitempty"`
-	SkipSandbox                bool                               `json:"skip_sandbox,omitempty"`
-	SkipPackaging              bool                               `json:"skip_packaging,omitempty"`
-	ContractBindings           []sdkContractBinding               `json:"contract_bindings,omitempty"`
-	CredentialSourceBindings   []sdkContractBinding               `json:"credential_source_bindings,omitempty"`
-	ExecutionBundle            *executionPlanArtifact             `json:"execution_bundle,omitempty"`
-	Project                    *ProjectSourceEnvelope             `json:"project,omitempty"`
+	PublicContractDigest     string                 `json:"public_contract_digest,omitempty"`
+	DefaultEngineURL         string                 `json:"default_engine_url,omitempty"`
+	SkipSandbox              bool                   `json:"skip_sandbox,omitempty"`
+	SkipPackaging            bool                   `json:"skip_packaging,omitempty"`
+	ContractBindings         []sdkContractBinding   `json:"contract_bindings,omitempty"`
+	CredentialSourceBindings []sdkContractBinding   `json:"credential_source_bindings,omitempty"`
+	ExecutionBundle          *executionPlanArtifact `json:"execution_bundle,omitempty"`
+	Project                  *ProjectSourceEnvelope `json:"project,omitempty"`
 	// ApprovalRevision pins the authorization revision verified at plan time for Manifest v2 operation grants.
 	ApprovalRevision int64 `json:"approval_revision,omitempty"`
 	// MCPSkill pins the served Agent Skill's scope and optional AI prose to the reviewed MCP plan.
@@ -323,7 +323,9 @@ type sdkApplyCall struct {
 	// skipToken carries SDKConfigApplyRequest.SkipToken through to
 	// applyAppConfigRuntime, the one function shared by SDK and MCP apply
 	// that issues a family's first execution token.
-	skipToken bool
+	skipToken        bool
+	masterKey        []byte
+	scheduleWarnings *[]SchedulePromotionWarning
 }
 
 // applyConfigKind preserves SDK defaults for internal callers while honoring the explicit Execution route.
@@ -477,13 +479,25 @@ func SDKConfigApplyHandler(configStore store.ConfigRepository, s store.Store, pr
 }
 
 // UnifiedAppConfigApplyHandler publishes a hosted execute and stages optional per-language v2 SDK artifacts via proxy.
-func UnifiedAppConfigApplyHandler(configStore store.ConfigRepository, s store.Store, proxy Forwarder, registryClient sandbox.RegistryClient) http.HandlerFunc {
-	return appConfigApplyHandler(store.ConfigTypeUnifiedApp, configStore, s, proxy, registryClient)
+func UnifiedAppConfigApplyHandler(configStore store.ConfigRepository, s store.Store, proxy Forwarder, registryClient sandbox.RegistryClient, masterKeys ...[]byte) http.HandlerFunc {
+	var masterKey []byte
+	// Accept the Engine master key optionally so older test callers keep compiling while production apply validates schedules.
+	if len(masterKeys) > 0 {
+		masterKey = masterKeys[0]
+	}
+	return appConfigApplyHandlerWithMasterKey(store.ConfigTypeUnifiedApp, configStore, s, proxy, masterKey, registryClient)
 }
 
 // appConfigApplyHandler retains the same plan lease and token lifecycle for both distinct App kinds.
 func appConfigApplyHandler(kind store.ConfigType, configStore store.ConfigRepository, s store.Store, proxy Forwarder, clients ...sandbox.RegistryClient) http.HandlerFunc {
+	return appConfigApplyHandlerWithMasterKey(kind, configStore, s, proxy, nil, clients...)
+}
+
+// appConfigApplyHandlerWithMasterKey executes plan-leased apply for SDK or Unified App configs,
+// forwarding optional masterKey encryption material for post-promotion schedule input validation.
+func appConfigApplyHandlerWithMasterKey(kind store.ConfigType, configStore store.ConfigRepository, s store.Store, proxy Forwarder, masterKey []byte, clients ...sandbox.RegistryClient) http.HandlerFunc {
 	var registryClient sandbox.RegistryClient
+	// Unpack the optional Registry client when wired by the route builder.
 	if len(clients) > 0 {
 		registryClient = clients[0]
 	}
@@ -496,12 +510,16 @@ func appConfigApplyHandler(kind store.ConfigType, configStore store.ConfigReposi
 		if !ok {
 			return
 		}
+		var scheduleWarnings []SchedulePromotionWarning
+		call.masterKey = masterKey
+		call.scheduleWarnings = &scheduleWarnings
 		planID := call.planID
 		span.SetAttributes(
 			attribute.String("plan_id", planID.String()),
 			attribute.String("actor.type", string(call.actor.Kind)),
 		)
 		result, err := executeSDKConfigApply(ctx, configStore, s, proxy, registryClient, call)
+		// Surface structured apply execution diagnostics whenever publication fails.
 		if err != nil {
 			writeSDKConfigError(w, withWorkspaceConfigErrorMetadata(err, "apply_execution", planID.String(), "unknown"), ctx)
 			return
@@ -509,6 +527,7 @@ func appConfigApplyHandler(kind store.ConfigType, configStore store.ConfigReposi
 
 		span.SetAttributes(attribute.String("outcome", "success"))
 		status := "applied"
+		// Preserve pending status when external SDK package generation continues asynchronously.
 		if result.Status == models.SDKGenerationStatusPending {
 			status = models.SDKGenerationStatusPending
 		}
@@ -520,6 +539,7 @@ func appConfigApplyHandler(kind store.ConfigType, configStore store.ConfigReposi
 			"app_id":            result.AppID.String(),
 			"job_id":            result.JobID,
 		}
+		// Return newly minted execution tokens once with no-store secret headers.
 		if result.ExecutionToken != "" {
 			resp["execution_token"] = result.ExecutionToken
 			setOneTimeSecretResponseHeaders(w)
@@ -530,6 +550,10 @@ func appConfigApplyHandler(kind store.ConfigType, configStore store.ConfigReposi
 			stableID := result.AppID
 			resp["hosted_mcp"] = true
 			resp["mcp_transport_urls"] = mcpTransportURLsForApp(r, result.AppFamilyID, result.AppID, stableID)
+		}
+		// Include schedule_warnings when Unified App auto-promotion disabled incompatible schedules.
+		if len(scheduleWarnings) > 0 {
+			resp["schedule_warnings"] = scheduleWarnings
 		}
 		writeJSON(w, resp)
 	}
@@ -4756,6 +4780,15 @@ func applyAppConfigRuntime(ctx context.Context, configStore store.ConfigReposito
 	// reusing the shared GraphQL revision-sink helper.
 	invalidateAuthorizationRevision(ctx, result.ApprovalRevision, result.ApprovalRevision > 0, nil)
 	notifyAppRuntimeChanged(ctx, s, scope.AppID)
+	// Reconcile post-promotion hooks (schedule compatibility + managed useWebhook provisioning/draining)
+	// immediately when applyAppConfigPlanTx auto-promoted a compiled Unified App version.
+	if scope.Kind == store.AppKindUnifiedApp && generation.executionBundle != nil {
+		warnings := runUnifiedAppPostPromotionHooks(ctx, s, call.accountID, result.AppFamilyID, result.AppID, call.masterKey)
+		// Propagate disabled-schedule warnings back to the HTTP apply response when a sink is attached.
+		if call.scheduleWarnings != nil && len(warnings) > 0 {
+			*call.scheduleWarnings = warnings
+		}
+	}
 	if !result.TokenCreated {
 		return "", result.AppFamilyID, result.AppID, result.VersionCreated, nil
 	}

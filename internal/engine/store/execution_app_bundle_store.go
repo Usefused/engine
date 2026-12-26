@@ -7,21 +7,31 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Usefused/engine/internal/shared/canonicaljson"
+	"github.com/Usefused/engine/internal/shared/strictjson"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
-const maxUnifiedAppBundleBytes = 2 << 20
+const (
+	maxUnifiedAppBundleBytes = 2 << 20
+	// UnifiedAppApprovalSchemaVersion pins the closed schemaVersion for Engine-sealed v2 approval records.
+	UnifiedAppApprovalSchemaVersion = 2
+)
 
 var (
 	ErrUnifiedAppBundleNotFound       = errors.New("unified app bundle not found")
 	ErrUnifiedAppBundleImmutable      = errors.New("unified app bundle is immutable")
 	ErrUnifiedAppBundleDigestMismatch = errors.New("unified app bundle digest does not match planned version")
+	// ErrManifestRootNotObject distinguishes non-object JSON roots from malformed schemaVersion fields.
+	ErrManifestRootNotObject = errors.New("manifest root must be a JSON object")
 )
 
 var canonicalUnifiedAppBundleDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -45,6 +55,31 @@ type UnifiedAppBundle struct {
 	ApprovalRecord json.RawMessage
 	ApprovalDigest string
 	CreatedAt      time.Time
+}
+
+// UnifiedAppApprovalGrant records one approved operation binding for a single compiled entry.
+type UnifiedAppApprovalGrant struct {
+	EntryID            string `json:"entryId"`
+	OperationID        string `json:"operationId"`
+	ServiceID          string `json:"serviceId"`
+	StableOperationKey string `json:"stableOperationKey"`
+	GrantSource        string `json:"grantSource"`
+	GrantID            string `json:"grantId,omitempty"`
+}
+
+// UnifiedAppApprovalRecord is the Engine-owned sealed approval payload attached to a v2 bundle.
+// It intentionally omits approvalDigest so the digest never becomes self-referential.
+type UnifiedAppApprovalRecord struct {
+	SchemaVersion    int                       `json:"schemaVersion"`
+	ManifestDigest   string                    `json:"manifestDigest"`
+	BundleDigest     string                    `json:"bundleDigest"`
+	SourceSetDigest  string                    `json:"sourceSetDigest"`
+	LockDigest       string                    `json:"lockDigest"`
+	CompilerRevision string                    `json:"compilerRevision"`
+	OwnerType        string                    `json:"ownerType"`
+	OwnerID          string                    `json:"ownerId"`
+	ApprovalRevision int                       `json:"approvalRevision"`
+	Grants           []UnifiedAppApprovalGrant `json:"grants"`
 }
 
 // UnifiedAppBundleStore is the narrow persistence contract for hosted capability bundles.
@@ -95,9 +130,9 @@ func (s *postgresStore) CreateUnifiedAppBundle(ctx context.Context, bundle Unifi
 
 // createUnifiedAppBundleTx preserves immutable bytes while the caller owns promotion's family lock.
 func createUnifiedAppBundleTx(ctx context.Context, tx pgx.Tx, bundle UnifiedAppBundle) error {
-	// Reject half-sealed or tampered approval payloads before inserting even when called directly from ApplyAppConfigPlan.
-	if err := validateUnifiedAppApprovalPair(bundle.ApprovalRecord, bundle.ApprovalDigest); err != nil {
-		return err
+	// Reject unsealed Manifest v2 bundles and tampered approval payloads before inserting even when called from ApplyAppConfigPlan.
+	if err := verifyPersistedUnifiedAppBundleApproval(bundle); err != nil {
+		return fmt.Errorf("%w: %v", ErrUnifiedAppBundleDigestMismatch, err)
 	}
 	digest := UnifiedAppBundleDigest([]byte(bundle.BundleJS))
 	var approvalRecordParam any
@@ -224,8 +259,8 @@ func (s *postgresStore) GetUnifiedAppBundle(ctx context.Context, appID uuid.UUID
 	if approvalDigest != nil {
 		bundle.ApprovalDigest = *approvalDigest
 	}
-	// Reject half-sealed or tampered approval records read back from PostgreSQL.
-	if err := validateUnifiedAppApprovalPair(bundle.ApprovalRecord, bundle.ApprovalDigest); err != nil {
+	// Reject unsealed Manifest v2 bundles and half-sealed or tampered approval records read back from PostgreSQL.
+	if err := verifyPersistedUnifiedAppBundleApproval(bundle); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnifiedAppBundleDigestMismatch, err)
 	}
 	return &bundle, nil
@@ -254,8 +289,222 @@ func validateUnifiedAppBundle(bundle UnifiedAppBundle) error {
 	if err := validateUnifiedAppBundleCore(bundle); err != nil {
 		return err
 	}
-	// Approval record and digest must be either both absent (legacy v1) or canonically sealed together.
-	return validateUnifiedAppApprovalPair(bundle.ApprovalRecord, bundle.ApprovalDigest)
+	// When an approval seal is already attached prior to transaction start, verify full v2 binding or pair integrity.
+	if len(bundle.ApprovalRecord) > 0 || bundle.ApprovalDigest != "" {
+		return verifyPersistedUnifiedAppBundleApproval(bundle)
+	}
+	return nil
+}
+
+// SealUnifiedAppApprovalRecord validates, canonicalizes, and hashes an Engine-owned approval record.
+func SealUnifiedAppApprovalRecord(record UnifiedAppApprovalRecord) (json.RawMessage, string, error) {
+	// Reject incomplete or non-v2 approval records before issuing a cryptographic seal.
+	if err := validateUnifiedAppApprovalRecord(&record); err != nil {
+		return nil, "", err
+	}
+	encoded, err := json.Marshal(record)
+	// Abort sealing if Go JSON encoding fails unexpectedly.
+	if err != nil {
+		return nil, "", fmt.Errorf("marshal approval record: %w", err)
+	}
+	canonical, err := canonicaljson.Canonicalize(encoded)
+	// Abort sealing if canonicalization fails bounds or UTF-8 validation.
+	if err != nil {
+		return nil, "", fmt.Errorf("canonicalize approval record: %w", err)
+	}
+	// Hash already-canonicalized bytes directly instead of invoking canonicalization a second time.
+	return json.RawMessage(canonical), fmt.Sprintf("sha256:%x", sha256.Sum256(canonical)), nil
+}
+
+// VerifyUnifiedAppApprovalRecord validates a sealed approval record and binds it to exact bundle and manifest digests.
+func VerifyUnifiedAppApprovalRecord(recordJSON []byte, digest, expectedBundleDigest, expectedManifestDigest string) (*UnifiedAppApprovalRecord, error) {
+	// Reject empty or oversized records before allocating JSON parser state.
+	if len(recordJSON) == 0 || len(recordJSON) > canonicaljson.MaxInputBytes {
+		return nil, errors.New("approval record size is invalid")
+	}
+	// Require canonical sha256 digest syntax on both pinned artifact identities before inspecting the record.
+	if !IsCanonicalUnifiedAppBundleDigest(expectedBundleDigest) ||
+		!IsCanonicalUnifiedAppBundleDigest(expectedManifestDigest) {
+		return nil, errors.New("approval digest format is invalid")
+	}
+	// Verify digest syntax, canonical JSON rules, object root shape, and constant-time equality in one pass.
+	if err := VerifyUnifiedAppApprovalDigest(json.RawMessage(recordJSON), digest); err != nil {
+		return nil, fmt.Errorf("approval record digest verification failed: %w", err)
+	}
+	version, hasVersion, err := ParseManifestSchemaVersion(recordJSON)
+	// Reject malformed or missing literal integer schemaVersion headers before struct decoding.
+	if err != nil {
+		return nil, err
+	}
+	// Reject non-v2 approval envelopes even when their outer digest verifies.
+	if !hasVersion || version != UnifiedAppApprovalSchemaVersion {
+		return nil, errors.New("approval record schemaVersion must be integer 2")
+	}
+	var wire struct {
+		SchemaVersion    int                       `json:"schemaVersion"`
+		ManifestDigest   string                    `json:"manifestDigest"`
+		BundleDigest     string                    `json:"bundleDigest"`
+		SourceSetDigest  string                    `json:"sourceSetDigest"`
+		LockDigest       string                    `json:"lockDigest"`
+		CompilerRevision string                    `json:"compilerRevision"`
+		OwnerType        string                    `json:"ownerType"`
+		OwnerID          string                    `json:"ownerId"`
+		ApprovalRevision json.Number               `json:"approvalRevision"`
+		Grants           []UnifiedAppApprovalGrant `json:"grants"`
+	}
+	// Reuse strictjson so unknown fields (including a self-referential approvalDigest) are rejected,
+	// while decoding approvalRevision via json.Number because fused-canonical-json-v1 emits scientific notation (e.g. 1.4e1) for integers >= 10.
+	if err := strictjson.Decode(recordJSON, &wire, "unified app approval record"); err != nil {
+		return nil, fmt.Errorf("approval record decode failed: %w", err)
+	}
+	approvalRevision, err := parseExactCanonicalJSONInt(wire.ApprovalRevision)
+	// Reject non-integral, malformed, or out-of-range approvalRevision tokens fail-closed.
+	if err != nil {
+		return nil, fmt.Errorf("approval record decode failed: %w", err)
+	}
+	record := UnifiedAppApprovalRecord{
+		SchemaVersion:    wire.SchemaVersion,
+		ManifestDigest:   wire.ManifestDigest,
+		BundleDigest:     wire.BundleDigest,
+		SourceSetDigest:  wire.SourceSetDigest,
+		LockDigest:       wire.LockDigest,
+		CompilerRevision: wire.CompilerRevision,
+		OwnerType:        wire.OwnerType,
+		OwnerID:          wire.OwnerID,
+		ApprovalRevision: approvalRevision,
+		Grants:           wire.Grants,
+	}
+	// Validate required provenance, revision bounds, and per-grant fields.
+	if err := validateUnifiedAppApprovalRecord(&record); err != nil {
+		return nil, err
+	}
+	// Bind the sealed record to the exact compiled bundle bytes under constant-time comparison.
+	if subtle.ConstantTimeCompare([]byte(record.BundleDigest), []byte(expectedBundleDigest)) != 1 {
+		return nil, errors.New("approval record bundle digest mismatch")
+	}
+	// Bind the sealed record to the exact canonical manifest bytes under constant-time comparison.
+	if subtle.ConstantTimeCompare([]byte(record.ManifestDigest), []byte(expectedManifestDigest)) != 1 {
+		return nil, errors.New("approval record manifest digest mismatch")
+	}
+	return &record, nil
+}
+
+// parseExactCanonicalJSONInt converts a decimal or fused-canonical-json-v1 scientific integer
+// (such as "14" or "1.4e1") into a Go int using exact rational arithmetic, rejecting fractions or overflow.
+func parseExactCanonicalJSONInt(num json.Number) (int, error) {
+	trimmed := strings.TrimSpace(string(num))
+	// Reject empty number tokens before invoking rational parsing.
+	if trimmed == "" {
+		return 0, errors.New("integer number is required")
+	}
+	rat, ok := new(big.Rat).SetString(trimmed)
+	// Reject malformed numeric syntax or non-integral fractional values (such as 1.5 or 1.45e1).
+	if !ok || !rat.IsInt() {
+		return 0, fmt.Errorf("invalid integer number %q", trimmed)
+	}
+	val := rat.Num()
+	// Bound parsed integer values to Go int limits on the running architecture.
+	if !val.IsInt64() || val.Int64() < int64(math.MinInt) || val.Int64() > int64(math.MaxInt) {
+		return 0, fmt.Errorf("integer number %q out of range", trimmed)
+	}
+	return int(val.Int64()), nil
+}
+
+// validateUnifiedAppApprovalRecord enforces closed schemaVersion 2, digest syntax, owner metadata, and grant fields.
+func validateUnifiedAppApprovalRecord(record *UnifiedAppApprovalRecord) error {
+	// Reject non-v2 approval records so future or legacy shapes cannot bypass grant checks.
+	if record.SchemaVersion != UnifiedAppApprovalSchemaVersion {
+		return errors.New("approval record schemaVersion must be 2")
+	}
+	// Both artifact digests must use canonical sha256 syntax before constant-time comparison.
+	if !IsCanonicalUnifiedAppBundleDigest(record.ManifestDigest) ||
+		!IsCanonicalUnifiedAppBundleDigest(record.BundleDigest) {
+		return errors.New("approval record manifestDigest and bundleDigest must be canonical sha256 digests")
+	}
+	// Provenance and ownership fields keep every seal attributable to one reviewed build and owner.
+	if strings.TrimSpace(record.SourceSetDigest) == "" || strings.TrimSpace(record.LockDigest) == "" ||
+		strings.TrimSpace(record.CompilerRevision) == "" || strings.TrimSpace(record.OwnerType) == "" ||
+		strings.TrimSpace(record.OwnerID) == "" {
+		return errors.New("approval record provenance and owner fields are required")
+	}
+	// Revisions are strictly 1-based so zero-valued structs cannot pass validation.
+	if record.ApprovalRevision < 1 {
+		return errors.New("approval record approvalRevision must be >= 1")
+	}
+	// Require an explicit slice so omitted grants cannot masquerade as an approved zero-grant policy.
+	if record.Grants == nil {
+		return errors.New("approval record grants array is required")
+	}
+	for i, grant := range record.Grants {
+		// Every grant must identify entry, operation, stable key, and grant provenance.
+		if strings.TrimSpace(grant.EntryID) == "" || strings.TrimSpace(grant.OperationID) == "" ||
+			strings.TrimSpace(grant.StableOperationKey) == "" || strings.TrimSpace(grant.GrantSource) == "" {
+			return fmt.Errorf("approval record grants[%d] is missing required fields", i)
+		}
+		// Service identities are pinned strictly by UUID.
+		if _, err := uuid.Parse(grant.ServiceID); err != nil {
+			return fmt.Errorf("approval record grants[%d].serviceId must be a valid UUID", i)
+		}
+	}
+	return nil
+}
+
+// ParseManifestSchemaVersion extracts a literal non-negative integer schemaVersion when present on a JSON object.
+func ParseManifestSchemaVersion(raw []byte) (int, bool, error) {
+	var envelope map[string]json.RawMessage
+	// Non-object roots cannot represent a valid manifest or approval envelope.
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope == nil {
+		return 0, false, ErrManifestRootNotObject
+	}
+	rawVersion, ok := envelope["schemaVersion"]
+	// Omitted schemaVersion is reported distinctly so legacy v1 fixtures remain distinguishable.
+	if !ok {
+		return 0, false, nil
+	}
+	versionText := strings.TrimSpace(string(rawVersion))
+	// Reject empty, string, float, signed, or boolean schemaVersion tokens so 2.0/"2" cannot bypass v2 enforcement.
+	if versionText == "" {
+		return 0, false, errors.New("schemaVersion must be an integer")
+	}
+	for i := 0; i < len(versionText); i++ {
+		// Only ASCII decimal digits represent a canonical non-negative integer literal.
+		if versionText[i] < '0' || versionText[i] > '9' {
+			return 0, false, errors.New("schemaVersion must be an integer")
+		}
+	}
+	version, err := strconv.Atoi(versionText)
+	// Reject integer literals overflowing Go int rather than wrapping silently.
+	if err != nil {
+		return 0, false, errors.New("schemaVersion integer out of range")
+	}
+	return version, true, nil
+}
+
+// verifyPersistedUnifiedAppBundleApproval enforces strict non-null digest-bound VerifyUnifiedAppApprovalRecord
+// on every Manifest v2 (schemaVersion == 2) bundle while keeping legacy v1 test fixtures backward-compatible.
+func verifyPersistedUnifiedAppBundleApproval(bundle UnifiedAppBundle) error {
+	// Reject malformed JSON, duplicate keys, or oversized manifests before reading schemaVersion.
+	if _, err := canonicaljson.Canonicalize(bundle.Manifest); err != nil {
+		return fmt.Errorf("manifest canonicalization failed: %w", err)
+	}
+	version, hasVersion, err := ParseManifestSchemaVersion(bundle.Manifest)
+	// Fail closed on non-object manifests or non-integer schemaVersion spellings.
+	if err != nil {
+		return err
+	}
+	// Legacy v1 test fixtures (schemaVersion != 2) retain paired approval digest verification.
+	if !hasVersion || version != UnifiedAppApprovalSchemaVersion {
+		return validateUnifiedAppApprovalPair(bundle.ApprovalRecord, bundle.ApprovalDigest)
+	}
+	manifestHex, err := canonicaljson.HexSHA256(bundle.Manifest)
+	// Manifest canonical hashing must succeed before comparing against the sealed approval record.
+	if err != nil {
+		return fmt.Errorf("manifest digest computation failed: %w", err)
+	}
+	expectedManifestDigest := "sha256:" + manifestHex
+	expectedBundleDigest := UnifiedAppBundleDigest([]byte(bundle.BundleJS))
+	_, err = VerifyUnifiedAppApprovalRecord(bundle.ApprovalRecord, bundle.ApprovalDigest, expectedBundleDigest, expectedManifestDigest)
+	return err
 }
 
 // VerifyUnifiedAppApprovalDigest enforces canonical digest syntax, canonical JSON integrity,

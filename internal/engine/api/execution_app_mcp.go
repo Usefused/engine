@@ -154,8 +154,34 @@ func (s *EngineGRPCServer) ExecuteUnifiedAppMCPOperation(
 		Selector:   selector,
 		Pagination: restPagination,
 	}
-	result, requestErr := s.dispatchUnifiedAppEntry(ctx, identity, identity.AppVersion, bundle, resolvedEntry, decoded, nil, "", models.EngineExecutionTransportMCP, 0, false)
-	// Map dispatcher failures onto typed MCP sentinels without exposing internal details.
+	rawKey, keyHash, keyErr := validateOptionalAppRequestIdempotencyKey(sandbox.MCPIdempotencyKeyFromContext(ctx))
+	// Reject malformed MCP idempotency keys before reserving fences or dispatching provider work.
+	if keyErr != nil {
+		span.SetStatus(codes.Error, "mcp_unified_app_idempotency_key_invalid")
+		return nil, mcpSentinelFromRESTError(keyErr)
+	}
+	var runtimeScope *store.AppRuntime
+	// Load AppRuntime when available so default runtime bucket attribution enters AuthScopeJSON.
+	if rt, rtErr := s.store.GetAppRuntime(ctx, identity.AppID); rtErr == nil && rt != nil {
+		runtimeScope = rt
+	}
+	handled, result, requestErr := s.executeUnifiedAppWithRequestFence(nil, nil, appRequestAdmissionContext{
+		ctx:           ctx,
+		transport:     models.EngineExecutionTransportMCP,
+		scope:         runtimeScope,
+		identity:      identity,
+		bundle:        bundle,
+		resolvedEntry: resolvedEntry,
+		decoded:       decoded,
+		rawKey:        rawKey,
+		keyHash:       keyHash,
+	})
+	// Fall through to unfenced dispatch only when entry idempotency is "off" or keyless "on";
+	// omit rawKey so idempotency: "off" native exports never deduplicate in SDK idempotency storage.
+	if !handled {
+		result, requestErr = s.dispatchUnifiedAppEntry(ctx, identity, identity.AppVersion, bundle, resolvedEntry, decoded, nil, "", models.EngineExecutionTransportMCP, 0, false)
+	}
+	// Map dispatcher or fence failures onto typed MCP errors without exposing internal details.
 	if requestErr != nil {
 		span.SetStatus(codes.Error, "mcp_unified_app_failed")
 		return nil, mcpSentinelFromRESTError(requestErr)
@@ -164,16 +190,64 @@ func (s *EngineGRPCServer) ExecuteUnifiedAppMCPOperation(
 	return json.Marshal(result)
 }
 
-// mcpSentinelFromRESTError maps shared dispatcher REST errors onto the typed
-// sentinel errors expected by /mcp/call without leaking internal details.
+// mcpSentinelFromRESTError maps shared dispatcher and request-fence REST errors onto the typed
+// sentinel and structured errors expected by /mcp/call without leaking internal details.
 func mcpSentinelFromRESTError(err *restExecutionError) error {
 	// Treat nil REST errors defensively as unavailable rather than panicking.
 	if err == nil {
 		return sandbox.ErrMCPCapabilityUnavailable
 	}
-	// Map REST status codes onto the closed set of MCP bridge sentinel errors.
+	// Preserve deterministic Phase 4 idempotency fence error codes and non-replayable recovery fields.
+	switch err.code {
+	case "idempotency_key_required":
+		return &sandbox.MCPUnifiedAppCallError{
+			Status:            http.StatusBadRequest,
+			Code:              err.code,
+			Message:           err.message,
+			RecoveryAction:    "correct_execute_arguments",
+			ExecuteRequest:    "correct_arguments",
+			ProviderExecution: "not_started",
+		}
+	case "idempotency_conflict":
+		return &sandbox.MCPUnifiedAppCallError{
+			Status:            http.StatusConflict,
+			Code:              err.code,
+			Message:           err.message,
+			RecoveryAction:    "correct_execute_arguments",
+			ExecuteRequest:    "correct_arguments",
+			ProviderExecution: "not_started",
+		}
+	case "idempotency_unresolved", "idempotency_in_progress":
+		return &sandbox.MCPUnifiedAppCallError{
+			Status:            http.StatusConflict,
+			Code:              err.code,
+			Message:           err.message,
+			RecoveryAction:    "do_not_replay",
+			ExecuteRequest:    "do_not_replay",
+			ProviderExecution: "not_started",
+		}
+	}
+	// Map REST status codes onto the closed set of MCP bridge sentinel and conflict errors.
 	switch err.status {
+	case http.StatusConflict:
+		return &sandbox.MCPUnifiedAppCallError{
+			Status:            http.StatusConflict,
+			Code:              err.code,
+			Message:           err.message,
+			RecoveryAction:    "do_not_replay",
+			ExecuteRequest:    "do_not_replay",
+			ProviderExecution: "not_started",
+		}
 	case http.StatusForbidden:
+		// Preserve specific auth-scope mismatch codes (access_denied, bucket_selection_denied, service_disabled)
+		// while wrapping ErrMCPCapabilityForbidden via MCPUnifiedAppCallError.Unwrap.
+		if err.code != "" && err.code != "operation_not_allowed" {
+			return &sandbox.MCPUnifiedAppCallError{
+				Status:  http.StatusForbidden,
+				Code:    err.code,
+				Message: err.message,
+			}
+		}
 		return sandbox.ErrMCPCapabilityForbidden
 	case http.StatusNotFound:
 		return sandbox.ErrMCPCapabilityNotFound

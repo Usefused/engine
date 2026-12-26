@@ -1,6 +1,13 @@
 import { createHash } from "node:crypto";
 import ts from "typescript";
-import { applyEntryRecoveryFields, compareUtf8, computePublicContractDigest, operationAliases, operationIdentifier } from "./aliases";
+import {
+  applyEntryRecoveryFields,
+  compareUtf8,
+  computePublicContractDigest,
+  operationAliases,
+  operationIdentifier,
+  resolveServiceRefWith,
+} from "./aliases";
 export { computePublicContractDigest };
 import { parseGraphQLDocument, type GraphQLDocumentSummary } from "./graphql_ast";
 import {
@@ -17,6 +24,7 @@ import {
 import { discoverProject, type DiscoverResult, type DiscoveredFunction, type DiscoveredNativeExport, type DiscoveredPolicy, type DiscoveredServiceRef } from "./project";
 import {
   DEFAULT_COMPILER_REVISION,
+  collectTopLevelFunctions,
   createVirtualProgram,
   diagAt,
   evalStaticValue,
@@ -96,6 +104,7 @@ export interface EntryAnalysisTrace {
   directOperationIds: string[];
   transitiveOperationIds: string[];
   calledAppExports: string[];
+  approvedEntryCalls?: string[];
   operationTraces: OperationTrace[];
   appExportTraces: OperationTrace[];
   graphqlDocuments: Array<GraphQLDocumentSummary & { operationId: string; span: SourceSpan }>;
@@ -127,21 +136,28 @@ interface RawEffects {
   dynamicOps: Array<{ span: SourceSpan; reason: string }>;
   appCalls: Array<{ localId: string; exportPath: string; span: SourceSpan; reason: string }>;
   helperCalls: Array<{ helperId: string; span: SourceSpan }>;
+  entryCalls: Array<{ entryId: string; span: SourceSpan }>;
 }
 
 interface AliasScope {
-  // Maps local identifier -> runtime root kind ("fused" | "services" | "userClient" | "app:<localId>" | "svc:<alias>" | "op:<svc>\0<op>" | "helper:<id>")
+  // Maps local identifier -> runtime root kind ("fused" | "services" | "app:<localId>" | "svc:<key>" | "svcFactory:<key>" | "op:<svc>\0<op>" | "entry:<id>" | "helper:<id>")
   vars: Map<string, string>;
 }
 
 interface ProjectIndex {
   files: Record<string, string>;
   program: ts.Program;
+  discovery: DiscoverResult;
+  resolvedServices: readonly ResolvedServiceContract[];
   helpers: Map<string, HelperDef>;
   exportedHelpers: Map<string, Map<string, string>>; // file -> exportName -> helperId
+  serviceFactories: Map<string, string>; // helperId -> serviceKey
   importsByFile: Map<string, Map<string, { target: string; imported: string }>>; // file -> localName -> target
   fusedImportsByFile: Map<string, { fusedNames: Set<string>; servicesNames: Set<string>; nsNames: Set<string> }>;
+  useServiceImportsByFile: Map<string, { names: Set<string>; nsNames: Set<string> }>;
   appVarsByFile: Map<string, Map<string, string>>; // file -> localName -> app localId
+  serviceVarsByFile: Map<string, Map<string, string>>; // file -> localName -> serviceKey
+  entryVarsByFile: Map<string, Map<string, string>>; // file -> localName -> entryId
   svcAliasToKey: Map<string, string>;
   opAliasToKey: Map<string, Map<string, string>>; // serviceKey -> opAlias -> operationName
   opByPair: Map<string, { op: ResolvedOperationContract; svc: ResolvedServiceContract }>;
@@ -191,15 +207,7 @@ function buildContractIndex(
   return { svcAliasToKey, opAliasToKey, opByPair, opById, appByLocalId };
 }
 
-// Check if a variable declaration initializes a function expression or arrow function.
-function functionLikeInitializer(stmt: ts.VariableDeclaration): ts.FunctionLikeDeclaration | null {
-  if (!stmt.initializer) return null;
-  const unwrapped = unwrapExpression(stmt.initializer);
-  if (ts.isArrowFunction(unwrapped) || ts.isFunctionExpression(unwrapped)) return unwrapped;
-  return null;
-}
-
-// Index module-level helper functions, imports, and Fused bindings across all project files.
+// Index module-level helper functions, imports, service factories, and Fused bindings across all project files.
 function indexProjectFiles(
   program: ts.Program,
   files: Record<string, string>,
@@ -217,9 +225,11 @@ function indexProjectFiles(
     indexFileHelpers(sf, rel, index);
     indexFileAppVars(rel, discovery, appNameToLocal, index);
   }
+  indexDiscoveredServiceAndEntryVars(discovery, index);
+  indexServiceFactoryHelpers(index);
 }
 
-// Record local relative imports and @fused/operations aliases for one source file.
+// Record local relative imports, @fused/operations aliases, and @fused/services useService bindings for one file.
 function indexFileImports(
   sf: ts.SourceFile,
   rel: string,
@@ -228,11 +238,16 @@ function indexFileImports(
 ): void {
   const localImports = new Map<string, { target: string; imported: string }>();
   const fusedInfo = { fusedNames: new Set<string>(), servicesNames: new Set<string>(), nsNames: new Set<string>() };
+  const svcPkgInfo = { names: new Set<string>(), nsNames: new Set<string>() };
   for (const stmt of sf.statements) {
     if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier) || !stmt.importClause?.namedBindings) continue;
     const spec = stmt.moduleSpecifier.text;
     if (spec === "@fused/operations") {
       recordOpsImport(stmt.importClause.namedBindings, fusedInfo);
+      continue;
+    }
+    if (spec === "@fused/services") {
+      recordUseServiceImport(stmt.importClause.namedBindings, svcPkgInfo);
       continue;
     }
     if (spec.startsWith("./") || spec.startsWith("../")) {
@@ -242,6 +257,85 @@ function indexFileImports(
   }
   index.importsByFile.set(rel, localImports);
   index.fusedImportsByFile.set(rel, fusedInfo);
+  index.useServiceImportsByFile.set(rel, svcPkgInfo);
+}
+
+// Track named or namespace imports of useService from @fused/services for AST service-factory detection.
+function recordUseServiceImport(
+  bindings: ts.NamedImportBindings,
+  info: { names: Set<string>; nsNames: Set<string> },
+): void {
+  // Namespace imports (`import * as svc from "@fused/services"`) expose `svc.useService(...)`.
+  if (ts.isNamespaceImport(bindings)) {
+    info.nsNames.add(bindings.name.text);
+    return;
+  }
+  for (const el of bindings.elements) {
+    const orig = (el.propertyName ?? el.name).text;
+    // Record local aliases importing `useService` so factory scanners recognize renamed imports.
+    if (orig === "useService") info.names.add(el.name.text);
+  }
+}
+
+// Populate per-file service variable bindings and useFunction entry bindings from Pass 1 discovery.
+function indexDiscoveredServiceAndEntryVars(discovery: DiscoverResult, index: ProjectIndex): void {
+  for (const svcRef of discovery.services) {
+    // Skip anonymous useService() calls that were never assigned to a local variable.
+    if (!svcRef.localName) continue;
+    // Fall back to the raw ref string when a service contract has not yet been resolved.
+    const svcKey = resolveNativeServiceKey(svcRef.ref, index.resolvedServices, index) ?? svcRef.ref;
+    // Scope the variable strictly to the file where it was bound so private helper vars never leak into entryFile.
+    const targetFile = svcRef.boundFile ?? svcRef.span.file;
+    if (!index.serviceVarsByFile.has(targetFile)) index.serviceVarsByFile.set(targetFile, new Map());
+    index.serviceVarsByFile.get(targetFile)!.set(svcRef.localName, svcKey);
+  }
+  for (const fn of discovery.functions) {
+    // Skip inline export useFunction() declarations that have no local identifier binding.
+    if (!fn.localName) continue;
+    if (!index.entryVarsByFile.has(fn.span.file)) index.entryVarsByFile.set(fn.span.file, new Map());
+    index.entryVarsByFile.get(fn.span.file)!.set(fn.localName, fn.id);
+  }
+}
+
+// Return whether a call expression's callee matches a named or namespace import of `useService`.
+function isDirectUseServiceCallee(callee: ts.Expression, info: { names: Set<string>; nsNames: Set<string> }): boolean {
+  // Direct identifier calls match named `import { useService } from "@fused/services"` bindings.
+  if (ts.isIdentifier(callee)) return info.names.has(callee.text);
+  // Member calls match namespace `import * as svc from "@fused/services"` bindings.
+  return ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression) && info.nsNames.has(callee.expression.text) && callee.name.text === "useService";
+}
+
+// Check whether a CallExpression in file `rel` directly invokes `useService(literalRef, ...)` and return its resolved serviceKey.
+function extractDirectUseServiceKey(call: ts.CallExpression, rel: string, index: ProjectIndex): string | null {
+  const info = index.useServiceImportsByFile.get(rel);
+  // Files without @fused/services imports cannot directly invoke useService().
+  if (!info || !isDirectUseServiceCallee(unwrapExpression(call.expression), info)) return null;
+  const arg = call.arguments[0] ? evalStaticValue(call.arguments[0]) : { ok: false as const };
+  // Non-literal service refs cannot resolve statically to a service contract key.
+  if (!arg.ok || typeof arg.value !== "string") return null;
+  // Strip any inline "@version" suffix before matching resolved service keys.
+  const cleanRef = resolveServiceRefWith(arg.value, undefined, () => undefined)?.ref ?? arg.value;
+  return resolveNativeServiceKey(cleanRef, index.resolvedServices, index) ?? cleanRef;
+}
+
+// Identify top-level helper functions that construct and return a `useService(...)` handle (e.g. `export function useJira()`).
+function indexServiceFactoryHelpers(index: ProjectIndex): void {
+  for (const [helperId, helper] of index.helpers.entries()) {
+    let matchedKey: string | null = null;
+    // Scan the helper body for direct `useService(...)` calls establishing its returned service handle.
+    function visit(node: ts.Node): void {
+      // Stop traversing once the helper's primary useService() target is identified.
+      if (matchedKey) return;
+      if (ts.isCallExpression(node)) {
+        matchedKey = extractDirectUseServiceKey(node, helper.file, index);
+        if (matchedKey) return;
+      }
+      ts.forEachChild(node, visit);
+    }
+    if (helper.node.body) visit(helper.node.body);
+    // Register helpers containing a static useService() call as service factories in Pass 2.
+    if (matchedKey) index.serviceFactories.set(helperId, matchedKey);
+  }
 }
 
 // Track renamed named/namespace imports from @fused/operations.
@@ -276,30 +370,14 @@ function recordRelativeImport(
   }
 }
 
-// Index a single module statement if it defines a named or exported helper function.
-function indexStatementHelper(stmt: ts.Statement, rel: string, index: ProjectIndex, exportsMap: Map<string, string>): void {
-  if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
-    const id = `${rel}#${stmt.name.text}`;
-    index.helpers.set(id, { id, file: rel, node: stmt });
-    if (stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) exportsMap.set(stmt.name.text, id);
-    return;
-  }
-  if (!ts.isVariableStatement(stmt)) return;
-  const isExported = !!stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
-  for (const decl of stmt.declarationList.declarations) {
-    if (!ts.isIdentifier(decl.name)) continue;
-    const fn = functionLikeInitializer(decl);
-    if (!fn) continue;
-    const id = `${rel}#${decl.name.text}`;
-    index.helpers.set(id, { id, file: rel, node: fn });
-    if (isExported) exportsMap.set(decl.name.text, id);
-  }
-}
-
 // Index top-level and exported helper function declarations inside one project file.
 function indexFileHelpers(sf: ts.SourceFile, rel: string, index: ProjectIndex): void {
   const exportsMap = new Map<string, string>();
-  for (const stmt of sf.statements) indexStatementHelper(stmt, rel, index, exportsMap);
+  for (const fn of collectTopLevelFunctions(sf, rel)) {
+    index.helpers.set(fn.id, { id: fn.id, file: rel, node: fn.node });
+    // Expose exported top-level helpers so cross-file relative imports resolve helper call graphs.
+    if (fn.isExported) exportsMap.set(fn.name, fn.id);
+  }
   index.exportedHelpers.set(rel, exportsMap);
 }
 
@@ -320,7 +398,65 @@ function indexFileAppVars(
   index.appVarsByFile.set(rel, map);
 }
 
-// Create the initial variable alias scope for a given file containing imports and app handles.
+// Seed outer `setup()` variable aliases and destructuring (such as `const { getIssue } = jira`) into the file's base scope.
+function seedSetupBlockBindings(rel: string, scope: AliasScope, index: ProjectIndex): void {
+  const rootSpan = index.discovery.identity?.span;
+  // Only the file hosting the root app()/service() declaration has an outer setup() lexical block.
+  if (!rootSpan || rootSpan.file !== rel) return;
+  const sf = index.program.getSourceFile(toVirtualPath(rel));
+  if (!sf) return;
+  let setupBlock: ts.Block | null = null;
+  // Locate the root declaration call by its Pass 1 span and extract its setup callback block.
+  function findSetup(node: ts.Node): void {
+    if (setupBlock) return;
+    if (ts.isCallExpression(node) && matchesSpan(sf!, node, rootSpan!)) {
+      const fn = node.arguments[2] ? unwrapExpression(node.arguments[2]) : undefined;
+      if (fn && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && ts.isBlock(fn.body)) {
+        setupBlock = fn.body;
+      }
+      return;
+    }
+    ts.forEachChild(node, findSetup);
+  }
+  findSetup(sf);
+  if (!setupBlock) return;
+  for (const stmt of (setupBlock as ts.Block).statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      // Preserve pre-seeded service, app, and function entry bindings so setup initializers never clobber them.
+      if (ts.isIdentifier(decl.name) && scope.vars.has(decl.name.text)) continue;
+      recordVariableBindings(decl, scope, index);
+    }
+  }
+}
+
+// Seed imported and same-file helper/service-factory bindings into a file's initial alias scope.
+function seedFileHelperBindings(rel: string, vars: Map<string, string>, index: ProjectIndex): void {
+  const imports = index.importsByFile.get(rel);
+  if (imports) {
+    for (const [localName, info] of imports) {
+      const helperId = index.exportedHelpers.get(info.target)?.get(info.imported);
+      // Skip non-function relative imports such as type aliases or plain constants.
+      if (!helperId) continue;
+      const factorySvc = index.serviceFactories.get(helperId);
+      // Tag imported service factories distinctly so `const jira = useJira()` binds `svc:<key>` rather than tracing `.use()` setup.
+      vars.set(localName, factorySvc ? `svcFactory:${factorySvc}` : `helper:${helperId}`);
+    }
+  }
+  for (const [helperId, svcKey] of index.serviceFactories.entries()) {
+    // Bind local service factory declarations (e.g. `function useJira()`) inside their defining file.
+    if (helperId.startsWith(`${rel}#`)) vars.set(helperId.slice(rel.length + 1), `svcFactory:${svcKey}`);
+  }
+}
+
+// Copy a single prefix-tagged identifier map into the active scope map.
+function seedPrefixedVars(source: Map<string, string> | undefined, prefix: string, vars: Map<string, string>): void {
+  // Files with zero declarations of this category leave the scope map untouched.
+  if (!source) return;
+  for (const [varName, target] of source) vars.set(varName, `${prefix}${target}`);
+}
+
+// Create the initial variable alias scope for a given file containing imports, services, apps, entries, and setup aliases.
 function initialScopeForFile(rel: string, index: ProjectIndex): AliasScope {
   const vars = new Map<string, string>();
   const fused = index.fusedImportsByFile.get(rel);
@@ -329,19 +465,13 @@ function initialScopeForFile(rel: string, index: ProjectIndex): AliasScope {
     for (const n of fused.servicesNames) vars.set(n, "services");
     for (const n of fused.nsNames) vars.set(n, "opsNs");
   }
-  const appVars = index.appVarsByFile.get(rel);
-  if (appVars) {
-    for (const [varName, localId] of appVars) vars.set(varName, `app:${localId}`);
-  }
-  const imports = index.importsByFile.get(rel);
-  if (imports) {
-    for (const [localName, info] of imports) {
-      const targetExports = index.exportedHelpers.get(info.target);
-      const helperId = targetExports?.get(info.imported);
-      if (helperId) vars.set(localName, `helper:${helperId}`);
-    }
-  }
-  return { vars };
+  seedPrefixedVars(index.appVarsByFile.get(rel), "app:", vars);
+  seedPrefixedVars(index.serviceVarsByFile.get(rel), "svc:", vars);
+  seedPrefixedVars(index.entryVarsByFile.get(rel), "entry:", vars);
+  seedFileHelperBindings(rel, vars, index);
+  const scope: AliasScope = { vars };
+  seedSetupBlockBindings(rel, scope, index);
+  return scope;
 }
 
 // Clone an alias scope so block-local bindings never bleed into sibling branches.
@@ -368,7 +498,25 @@ function extendElementChain(
   return { root: base.root, segments: base.segments, dynamic: true };
 }
 
-// Resolve a property/element chain (e.g. f.stripe.getCustomers) against the active alias scope.
+// Resolve a call expression in a property/element chain (connected-user wrapper, service factory, or direct useService).
+function resolveCallChainRoot(
+  call: ts.CallExpression,
+  scope: AliasScope,
+  index: ProjectIndex,
+): { root: string; segments: string[]; dynamic: boolean } | null {
+  const calleeChain = resolveChain(call.expression, scope, index);
+  // Connected-user wrappers return a fused-equivalent facade.
+  if (isUserBoundFactory(calleeChain)) return { root: "fused", segments: [], dynamic: false };
+  // Service factory helpers (e.g. `useJira()`) evaluate to their underlying service handle.
+  if (calleeChain && calleeChain.segments.length === 0 && calleeChain.root.startsWith("svcFactory:")) {
+    return { root: `svc:${calleeChain.root.slice(11)}`, segments: [], dynamic: false };
+  }
+  const directSvc = extractDirectUseServiceKey(call, toLogicalPath(call.getSourceFile().fileName), index);
+  // Inline `useService("jira").getIssue(...)` chains root directly at the resolved service key.
+  return directSvc ? { root: `svc:${directSvc}`, segments: [], dynamic: false } : null;
+}
+
+// Resolve a property/element chain (e.g. jira.getIssue or f.stripe.getCustomers) against the active alias scope.
 function resolveChain(expr: ts.Expression, scope: AliasScope, index: ProjectIndex): { root: string; segments: string[]; dynamic: boolean } | null {
   const unwrapped = unwrapExpression(expr);
   if (ts.isIdentifier(unwrapped)) {
@@ -383,9 +531,7 @@ function resolveChain(expr: ts.Expression, scope: AliasScope, index: ProjectInde
     const base = resolveChain(unwrapped.expression, scope, index);
     return base ? extendElementChain(base, unwrapped.argumentExpression) : null;
   }
-  if (ts.isCallExpression(unwrapped) && isUserBoundFactory(resolveChain(unwrapped.expression, scope, index))) {
-    return { root: "fused", segments: [], dynamic: false };
-  }
+  if (ts.isCallExpression(unwrapped)) return resolveCallChainRoot(unwrapped, scope, index);
   return null;
 }
 
@@ -423,11 +569,23 @@ function matchProviderChain(chain: { root: string; segments: string[]; dynamic: 
   return null;
 }
 
-// Match a chain rooted at a pre-bound service alias variable.
+// Resolve a service operation segment to its exact provider operation name (exact match, alias match, or raw fallback).
+function resolveServiceOperationName(svcKey: string, segment: string, index: ProjectIndex): string {
+  // Exact provider operation names take priority over normalized camelCase aliases.
+  if (index.opByPair.has(`${svcKey}\u0000${segment}`)) return segment;
+  // Fall back to the camelCase operation alias map or preserve the raw segment for unknown_operation diagnostics.
+  return index.opAliasToKey.get(svcKey)?.get(segment) ?? segment;
+}
+
+// Match a chain rooted at a pre-bound useService or fused service alias variable.
 function matchServiceRoot(svcKey: string, chain: { segments: string[]; dynamic: boolean }, index: ProjectIndex): MatchedChain {
+  // Dynamic bracket indexing on a service handle requires explicit `uses: [...]` upper bounds.
   if (chain.dynamic) return { kind: "dynamic" };
-  const opName = index.opAliasToKey.get(svcKey)?.get(chain.segments[0] ?? "");
-  return opName ? { kind: "op", service: svcKey, operation: opName } : null;
+  // Ignore `.use(...policies)` setup chaining on service operations; only direct `svc.op(...)` invokes the provider.
+  if (chain.segments.length !== 1) return null;
+  const seg = chain.segments[0];
+  // Empty segment names cannot address a provider operation.
+  return seg ? { kind: "op", service: svcKey, operation: resolveServiceOperationName(svcKey, seg, index) } : null;
 }
 
 // Unwrap namespace imports (ops.fused.* or ops.services.*) and delegate matching.
@@ -447,12 +605,45 @@ function fusedRootToken(segments: string[], index: ProjectIndex): string | null 
   return segments[0] === "fetch" ? "fusedFetch" : null;
 }
 
+// Parse an `app:<localId>` or `app:<localId>:<prefix>` alias token into its attachment localId and prior path segments.
+function parseAppAliasToken(rootToken: string): { localId: string; prior: string[] } {
+  const rest = rootToken.slice(4);
+  const colon = rest.indexOf(":");
+  // Tokens without a trailing colon carry only the root app localId with zero accumulated export segments.
+  const localId = colon < 0 ? rest : rest.slice(0, colon);
+  const prior = colon < 0 ? [] : rest.slice(colon + 1).split(".");
+  return { localId, prior };
+}
+
+// Combine an `app:<localId>` or `app:<localId>:<prefix>` root token with trailing member segments.
+function buildAppAliasToken(rootToken: string, segments: readonly string[]): string {
+  // Preserve the existing token unchanged when zero additional member segments are appended.
+  if (segments.length === 0) return rootToken;
+  const { localId, prior } = parseAppAliasToken(rootToken);
+  return `app:${localId}:${[...prior, ...segments].join(".")}`;
+}
+
+// Unpack an `app:<localId>` or `app:<localId>:<prefix>` token and call segments into `(localId, exportPath)`.
+function unpackAppCallTarget(rootToken: string, segments: readonly string[]): { localId: string; exportPath: string } | null {
+  const { localId, prior } = parseAppAliasToken(rootToken);
+  const all = [...prior, ...segments];
+  // Bare root app identifiers with zero export segments cannot target a public export callable.
+  return all.length > 0 ? { localId, exportPath: all.join(".") } : null;
+}
+
 // Resolve a chain directly to a binding token for variable alias tracking.
 function tokenFromChain(chain: { root: string; segments: string[]; dynamic: boolean }, index: ProjectIndex): string | null {
+  // Delegate `fused` root member chains to the facade token mapper.
   if (chain.root === "fused") return fusedRootToken(chain.segments, index);
+  // Accumulate static nested namespace segments on `useApp` variables (e.g. `const users = dir.users`).
+  if (chain.root.startsWith("app:") && !chain.dynamic) return buildAppAliasToken(chain.root, chain.segments);
+  // Preserve direct variable aliases (`const j = jira`, `const fn = escalate`) verbatim.
+  if (chain.segments.length === 0 && (chain.root.startsWith("svc:") || chain.root.startsWith("entry:") || chain.root.startsWith("helper:") || chain.root.startsWith("svcFactory:"))) {
+    return chain.root;
+  }
   const matched = matchProviderChain(chain, index);
+  // Bind single-operation aliases (`const getIssue = jira.getIssue`) to their resolved provider pair.
   if (matched?.kind === "op") return `op:${matched.service}\u0000${matched.operation}`;
-  if (chain.segments.length === 0 && (chain.root.startsWith("app:") || chain.root.startsWith("helper:"))) return chain.root;
   return null;
 }
 
@@ -594,19 +785,24 @@ function bindDestructuredElement(
   scope.vars.set(el.name.text, token ?? "local");
 }
 
-// Compute the alias token produced by destructuring one property from a fused or service object.
+// Compute the alias token produced by destructuring one property from a fused, service, or useApp object.
 function destructuredToken(
   baseChain: { root: string; segments: string[]; dynamic: boolean } | null,
   propName: string,
   index: ProjectIndex,
 ): string | null {
-  if (!baseChain) return null;
+  // Dynamic or unresolved chains cannot yield static operation or export tokens.
+  if (!baseChain || baseChain.dynamic) return null;
+  // Destructuring a service alias from `fused` (`const { jira } = fused`) yields a service root token.
   if (baseChain.root === "fused" && index.svcAliasToKey.has(propName)) return `svc:${index.svcAliasToKey.get(propName)}`;
+  // Destructuring `fetch` from `fused` (`const { fetch } = fused`) preserves static fetch analysis.
   if (baseChain.root === "fused" && propName === "fetch") return "fusedFetch";
-  if (baseChain.root.startsWith("svc:")) {
+  // Destructuring from a `useApp` handle or sub-namespace extends its dotted export path token.
+  if (baseChain.root.startsWith("app:")) return buildAppAliasToken(baseChain.root, [...baseChain.segments, propName]);
+  // Destructuring from a `useService` handle (`const { getIssue } = jira`) binds a callable operation token.
+  if (baseChain.root.startsWith("svc:") && baseChain.segments.length === 0) {
     const svcKey = baseChain.root.slice(4);
-    const opName = index.opAliasToKey.get(svcKey)?.get(propName);
-    return opName ? `op:${svcKey}\u0000${opName}` : null;
+    return `op:${svcKey}\u0000${resolveServiceOperationName(svcKey, propName, index)}`;
   }
   return null;
 }
@@ -635,7 +831,7 @@ function collectEffects(
   initialScope: AliasScope,
   index: ProjectIndex,
 ): RawEffects {
-  const effects: RawEffects = { operations: [], dynamicOps: [], appCalls: [], helperCalls: [] };
+  const effects: RawEffects = { operations: [], dynamicOps: [], appCalls: [], helperCalls: [], entryCalls: [] };
   const rel = toLogicalPath(sf.fileName);
   // Traverse statements and expressions while isolating nested block and callback scopes.
   function visit(node: ts.Node, scope: AliasScope): void {
@@ -677,7 +873,7 @@ function visitNestedFunction(
   if (node.body) visit(node.body, fnScope);
 }
 
-// Resolve a bare identifier call against bound fusedFetch or known helper functions.
+// Resolve a bare identifier call against bound fusedFetch, sibling useFunction entries, or helper functions.
 function inspectIdentifierCall(
   sf: ts.SourceFile,
   call: ts.CallExpression,
@@ -688,15 +884,27 @@ function inspectIdentifierCall(
   index: ProjectIndex,
 ): boolean {
   const bound = scope.vars.get(ident);
+  // Route aliased `fused.fetch` calls through static `{ service, operation }` inspection.
   if (bound === "fusedFetch") {
     inspectFusedFetch(sf, call, effects, index);
     return true;
   }
+  // Record direct intra-app calls to sibling `useFunction(...)` handles (`await escalate(...)`).
+  if (bound?.startsWith("entry:")) {
+    effects.entryCalls.push({ entryId: bound.slice(6), span: spanOf(sf, call) });
+    return true;
+  }
+  // Service factory invocations (`useJira()`) return handles without executing provider operations on their own.
+  if (bound?.startsWith("svcFactory:")) return true;
+  // Queue imported or local helper functions for transitive call-graph expansion.
   if (bound?.startsWith("helper:")) {
     effects.helperCalls.push({ helperId: bound.slice(7), span: spanOf(sf, call) });
     return true;
   }
   const localId = `${rel}#${ident}`;
+  // Skip same-file service factory definitions so their `.use(...)` setup body is not treated as runtime effects.
+  if (index.serviceFactories.has(localId)) return true;
+  // Fall back to same-file top-level helper declarations not explicitly pre-bound in `scope.vars`.
   if (index.helpers.has(localId)) {
     effects.helperCalls.push({ helperId: localId, span: spanOf(sf, call) });
     return true;
@@ -731,7 +939,15 @@ function recordMatchedCall(
   effects.operations.push({ service: matched.service, operation: matched.operation, span: spanOf(sf, call), reason: "binding", gql });
 }
 
-// Inspect one call expression for provider operations, dynamic targets, cross-app calls, or helper invocations.
+// Return whether a resolved member chain invokes a sibling useFunction entry or its `.execute(...)` method.
+function isEntryInvocationChain(chain: { root: string; segments: string[] }): boolean {
+  // Reject chains not rooted at a discovered useFunction entry variable.
+  if (!chain.root.startsWith("entry:")) return false;
+  // Match both direct callable invocation `escalate(input)` and explicit `escalate.execute(ctx)`.
+  return chain.segments.length === 0 || (chain.segments.length === 1 && chain.segments[0] === "execute");
+}
+
+// Inspect one call expression for provider operations, dynamic targets, cross-app calls, sibling entries, or helpers.
 function inspectCall(
   sf: ts.SourceFile,
   call: ts.CallExpression,
@@ -741,11 +957,20 @@ function inspectCall(
   index: ProjectIndex,
 ): void {
   const expr = unwrapExpression(call.expression);
+  // Handle bare identifier calls (`escalate(...)`, `helper(...)`, `fetch(...)`) before member chain resolution.
   if (ts.isIdentifier(expr) && inspectIdentifierCall(sf, call, expr.text, rel, scope, effects, index)) return;
   const chain = resolveChain(expr, scope, index);
+  // Ignore calls on ordinary local variables unrelated to Fused handles.
   if (!chain) return;
-  if (chain.root.startsWith("app:") && chain.segments.length > 0) {
-    effects.appCalls.push({ localId: chain.root.slice(4), exportPath: chain.segments.join("."), span: spanOf(sf, call), reason: "useApp" });
+  // Record intra-app sibling useFunction calls (including `<fn>.execute(...)`).
+  if (isEntryInvocationChain(chain)) {
+    effects.entryCalls.push({ entryId: chain.root.slice(6), span: spanOf(sf, call) });
+    return;
+  }
+  // Record direct and nested `useApp` export invocations (`directory.users.lookup(...)`).
+  if (chain.root.startsWith("app:")) {
+    const appTarget = unpackAppCallTarget(chain.root, chain.segments);
+    if (appTarget) effects.appCalls.push({ ...appTarget, span: spanOf(sf, call), reason: "useApp" });
     return;
   }
   const matched = matchProviderChain(chain, index);
@@ -826,6 +1051,7 @@ interface ExpansionState {
   directOps: Set<string>;
   transitiveOps: Set<string>;
   calledAppExports: Set<string>;
+  entryCalls: Set<string>;
   opTraces: OperationTrace[];
   appTraces: OperationTrace[];
   gqlDocs: EntryAnalysisTrace["graphqlDocuments"];
@@ -901,6 +1127,9 @@ function expandRawEffects(
     acc.calledAppExports.add(expKey);
     acc.appTraces.push({ target: expKey, reason: appCall.reason, chain: [...chain, appCall.span] });
   }
+  for (const ec of raw.entryCalls) {
+    acc.entryCalls.add(ec.entryId);
+  }
   expandHelperCalls(raw.helperCalls, chain, explicitUses, acc, index);
 }
 
@@ -935,6 +1164,7 @@ function expandEntryEffects(
     directOps: new Set(),
     transitiveOps: new Set(),
     calledAppExports: new Set(),
+    entryCalls: new Set(),
     opTraces: [],
     appTraces: [],
     gqlDocs: [],
@@ -953,6 +1183,7 @@ function expandEntryEffects(
     directOperationIds: [...acc.directOps].sort(compareUtf8),
     transitiveOperationIds: [...new Set([...inferred, ...explicitSet])].sort(compareUtf8),
     calledAppExports: [...acc.calledAppExports].sort(compareUtf8),
+    approvedEntryCalls: [...acc.entryCalls].sort(compareUtf8),
     operationTraces: acc.opTraces,
     appExportTraces: acc.appTraces,
     graphqlDocuments: acc.gqlDocs,
@@ -1118,6 +1349,22 @@ function analyzeFunctionEntries(
   return entries;
 }
 
+// Apply recovery and snapshot fields to a Manifest v2 function entry, downgrading implicit stepRecovery for useApp callers.
+function applyFunctionEntryRecovery(fn: DiscoveredFunction, trace: EntryAnalysisTrace, entry: ManifestV2EntryDefinition): void {
+  // Nested app calls are ineligible for implicit automatic step recovery, so downgrade defaulted entries
+  // while preserving explicit author stepRecovery: true / snapshot: true for plan-time rejection.
+  if (!fn.stepRecoveryExplicit && trace.calledAppExports.length > 0 && fn.stepRecovery === true) {
+    applyEntryRecoveryFields(entry, {
+      stepRecovery: false,
+      snapshot: false,
+      recovery: fn.recoveryExplicit ? fn.recovery : undefined,
+    });
+    return;
+  }
+  // Share recovery/snapshot emission rules with the runtime bundle fallback entry builder.
+  applyEntryRecoveryFields(entry, fn);
+}
+
 // Convert one analyzed function and its optional pre-extracted schemas into a Manifest v2 entry.
 function toManifestFunctionEntry(
   fn: DiscoveredFunction,
@@ -1136,25 +1383,12 @@ function toManifestFunctionEntry(
     directOperationIds: trace.directOperationIds,
     transitiveOperationIds: trace.transitiveOperationIds,
     calledAppExports: trace.calledAppExports,
-    approvedEntryCalls: [],
+    approvedEntryCalls: [...(trace.approvedEntryCalls ?? [])],
     sourceSpan: fn.span,
   };
   if (fn.description !== undefined) entry.description = fn.description;
   if (fn.searchable.length > 0) entry.searchable = fn.searchable;
-  // Nested app calls are ineligible for implicit automatic step recovery, so downgrade defaulted entries
-  // while preserving explicit author stepRecovery: true / snapshot: true for plan-time rejection.
-  if (!fn.stepRecoveryExplicit && trace.calledAppExports.length > 0 && fn.stepRecovery === true) {
-    // Retain an authored recovery policy if supplied, omitting only the auto-synthesized default policy.
-    const downgraded = {
-      stepRecovery: false,
-      snapshot: false,
-      recovery: fn.recoveryExplicit ? fn.recovery : undefined,
-    };
-    applyEntryRecoveryFields(entry, downgraded);
-    return entry;
-  }
-  // Share recovery/snapshot emission rules with the runtime bundle fallback entry builder.
-  applyEntryRecoveryFields(entry, fn);
+  applyFunctionEntryRecovery(fn, trace, entry);
   return entry;
 }
 
@@ -1224,15 +1458,131 @@ function toManifestHookEntry(
     directOperationIds: trace.directOperationIds,
     transitiveOperationIds: trace.transitiveOperationIds,
     calledAppExports: trace.calledAppExports,
-    approvedEntryCalls: [],
+    approvedEntryCalls: [...(trace.approvedEntryCalls ?? [])],
     sourceSpan: span,
   };
+}
+
+// Perform 3-color DFS over approvedEntryCalls, reporting cyclic edges with source-span diagnostics.
+function findEntryCallCycles(
+  entriesById: Map<string, ManifestV2EntryDefinition>,
+  index: ProjectIndex,
+): boolean {
+  const color = new Map<string, number>();
+  let foundCycle = false;
+  // Visit one entry subgraph and detect back-edges onto active ancestors (color === 1).
+  function dfs(entryId: string): void {
+    color.set(entryId, 1);
+    const entry = entriesById.get(entryId);
+    for (const calleeId of entry?.approvedEntryCalls ?? []) {
+      const state = color.get(calleeId) ?? 0;
+      // Back-edges to a gray (in-stack) node indicate an illegal intra-app entry recursion cycle.
+      if (state === 1) {
+        foundCycle = true;
+        index.diagnostics.push({
+          code: "entry_call_cycle",
+          severity: "error",
+          message: `Cyclic intra-app entry call detected from "${entryId}" to "${calleeId}"`,
+          span: entry?.sourceSpan ?? { file: index.discovery.entryFile, line: 1, column: 1 },
+        });
+      } else if (state === 0 && entriesById.has(calleeId)) {
+        // Recurse only into unvisited entries that exist in the manifest table.
+        dfs(calleeId);
+      }
+    }
+    color.set(entryId, 2);
+  }
+  for (const id of entriesById.keys()) {
+    // Launch DFS from each unvisited root entry so disconnected components are checked too.
+    if ((color.get(id) ?? 0) === 0) dfs(id);
+  }
+  return foundCycle;
+}
+
+// Re-apply implicit stepRecovery downgrade and explicit uses bounds after propagating callee operations/app exports.
+function finalizePropagatedFunctionEntry(
+  entry: ManifestV2EntryDefinition,
+  trace: EntryAnalysisTrace,
+  fnById: Map<string, DiscoveredFunction>,
+  index: ProjectIndex,
+): void {
+  const fn = fnById.get(entry.id);
+  // Trigger and lifecycle entries have no DiscoveredFunction metadata or stepRecovery defaults to adjust.
+  if (!fn) return;
+  // Enforce explicit uses: [...] upper bounds over operations inherited from sibling useFunction() callees.
+  if (trace.explicitUses.length > 0) {
+    const sf = index.program.getSourceFile(toVirtualPath(fn.span.file));
+    if (sf) verifyUsesUpperBound(trace.inferredOperationIds, fn.uses ?? [], new Set(trace.explicitUses), trace.operationTraces, sf, index);
+  }
+  // Downgrade implicit stepRecovery when a called sibling entry transitively invokes a cross-app useApp export.
+  if (!fn.stepRecoveryExplicit && entry.calledAppExports.length > 0 && entry.stepRecovery === true) {
+    delete entry.recovery;
+    applyEntryRecoveryFields(entry, {
+      stepRecovery: false,
+      snapshot: false,
+      // Retain explicit author recovery blocks while clearing auto-defaulted stepRecovery policy.
+      recovery: fn.recoveryExplicit ? fn.recovery : undefined,
+    });
+  }
+}
+
+// Propagate transitive operations and cross-app exports across acyclic approvedEntryCalls edges.
+function propagateApprovedEntryCalls(
+  entries: ManifestV2EntryDefinition[],
+  triggers: ManifestV2TriggerBinding[],
+  lifecycle: ManifestV2LifecycleBinding[],
+  entryTraces: Record<string, EntryAnalysisTrace>,
+  discovery: DiscoverResult,
+  index: ProjectIndex,
+  usedOpIds: Set<string>,
+  usedAppExports: Map<string, Set<string>>,
+): void {
+  const entriesById = new Map(entries.map((e) => [e.id, e]));
+  // Stop transitive expansion if approvedEntryCalls contains a cycle so recursion never diverges.
+  if (findEntryCallCycles(entriesById, index)) return;
+  const fnById = new Map(discovery.functions.map((f) => [f.id, f]));
+  const done = new Set<string>();
+  // Expand each callee first (post-order) before unioning its transitive sets into the caller.
+  function expand(entryId: string): void {
+    // Memoize completed nodes so shared DAG callees are expanded only once.
+    if (done.has(entryId)) return;
+    done.add(entryId);
+    const entry = entriesById.get(entryId);
+    const trace = entryTraces[entryId];
+    // Ignore dangling entry IDs lacking a manifest record or trace.
+    if (!entry || !trace) return;
+    const inferredSet = new Set(trace.inferredOperationIds);
+    const transSet = new Set(trace.transitiveOperationIds);
+    const appSet = new Set(trace.calledAppExports);
+    for (const calleeId of entry.approvedEntryCalls) {
+      expand(calleeId);
+      const calleeTrace = entryTraces[calleeId];
+      // Skip unresolved callees that produced no analysis trace.
+      if (!calleeTrace) continue;
+      for (const opId of calleeTrace.transitiveOperationIds) { inferredSet.add(opId); transSet.add(opId); }
+      for (const appExp of calleeTrace.calledAppExports) appSet.add(appExp);
+    }
+    trace.inferredOperationIds = [...inferredSet].sort(compareUtf8);
+    trace.transitiveOperationIds = [...transSet].sort(compareUtf8);
+    trace.unusedDeclaredUses = trace.explicitUses.filter((id) => !inferredSet.has(id));
+    trace.calledAppExports = [...appSet].sort(compareUtf8);
+    entry.transitiveOperationIds = trace.transitiveOperationIds;
+    entry.calledAppExports = trace.calledAppExports;
+    for (const opId of trace.transitiveOperationIds) usedOpIds.add(opId);
+    recordAppExports(trace.calledAppExports, usedAppExports);
+    finalizePropagatedFunctionEntry(entry, trace, fnById, index);
+  }
+  for (const entry of entries) expand(entry.id);
+  // Synchronize trigger and lifecycle binding operationIds with their expanded handler traces.
+  for (const trg of triggers) trg.operationIds = entryTraces[trg.handlerEntryId]?.transitiveOperationIds ?? trg.operationIds;
+  for (const lc of lifecycle) lc.operationIds = entryTraces[lc.handlerEntryId]?.transitiveOperationIds ?? lc.operationIds;
 }
 
 // Build Manifest v2 operation pins and admitted binding list from the analyzed operation ID union.
 function buildOperationPins(
   usedOpIds: Set<string>,
   entryTraces: Record<string, EntryAnalysisTrace>,
+  discovery: DiscoverResult,
   index: ProjectIndex,
 ): { operations: ManifestV2OperationPin[]; admittedOperations: SelectedOperation[] } {
   const gqlByOp = collectGraphQLSummaries(entryTraces);
@@ -1241,7 +1591,7 @@ function buildOperationPins(
   for (const opId of [...usedOpIds].sort(compareUtf8)) {
     const found = index.opById.get(opId);
     if (!found) continue;
-    operations.push(toOperationPin(found.op, found.svc, gqlByOp.get(opId)));
+    operations.push(toOperationPin(found.op, found.svc, gqlByOp.get(opId), discovery, index));
     admittedOperations.push({
       service: found.svc.serviceKey,
       operation: found.op.operation,
@@ -1267,11 +1617,91 @@ function collectGraphQLSummaries(entryTraces: Record<string, EntryAnalysisTrace>
   return gqlByOp;
 }
 
-// Build a single Manifest v2 operation pin preserving optional protocol metadata and selectors.
+// Normalize a clearedBy operation reference against a service's camelCase alias map when available.
+function normalizeClearedByNames(rawDeps: readonly string[], svc: ResolvedServiceContract, index: ProjectIndex): string[] {
+  const aliasMap = index.opAliasToKey.get(svc.serviceKey);
+  return rawDeps.map((dep) => {
+    // Preserve exact provider operation names when already matching an endpoint on this service.
+    if (index.opByPair.has(`${svc.serviceKey}\u0000${dep}`)) return dep;
+    // Translate camelCase handle aliases (e.g. editIssue -> EditIssue) when mapped on this service.
+    return aliasMap?.get(dep) ?? dep;
+  });
+}
+
+// Look up per-operation `.use(...)` policies declared on either the exact operation name or its camelCase alias.
+function findOperationOverridePolicies(
+  inlineSvc: DiscoveredServiceRef | undefined,
+  op: ResolvedOperationContract,
+  svc: ResolvedServiceContract,
+): DiscoveredPolicy[] | undefined {
+  const opMap = inlineSvc?.operationPolicies;
+  // Services without any `.use(...)` calls carry no per-operation policy overrides.
+  if (!opMap) return undefined;
+  // Prefer exact provider operation key match first.
+  if (Object.prototype.hasOwnProperty.call(opMap, op.operation)) return opMap[op.operation];
+  const alias = operationAliases(svc.operations.map((o) => o.operation), false).get(op.operation);
+  // Fall back to the camelCase operation handle property name (e.g. jira.getIssue.use(...) for GetIssue).
+  return alias && Object.prototype.hasOwnProperty.call(opMap, alias) ? opMap[alias] : undefined;
+}
+
+// Apply one DiscoveredPolicy entry onto a mutable compiled operation policy map.
+function applySingleOperationPolicy(
+  out: Record<string, unknown>,
+  pol: DiscoveredPolicy,
+  svc: ResolvedServiceContract,
+  index: ProjectIndex,
+): void {
+  // Serialize each policy category into its Manifest v2 operation.policy shape, overwriting lower-precedence defaults.
+  if (pol.category === "cache" && pol.ttlMs !== undefined) {
+    out.cache = {
+      ...serializeCompiledCachePolicy(pol),
+      clearedBy: normalizeClearedByNames(pol.invalidationDeps ?? [], svc, index),
+    };
+  } else if (pol.category === "timeout" && pol.durationMs !== undefined) {
+    out.timeoutMs = pol.durationMs;
+  } else if (pol.category === "retry" && pol.attempts !== undefined) {
+    out.retry = { attempts: pol.attempts };
+  }
+}
+
+// Apply ordered policy layers (app defaults -> service inline -> operation .use()) onto a compiled operation policy object.
+function applyOperationPolicyLayers(
+  base: Record<string, unknown>,
+  layers: ReadonlyArray<readonly DiscoveredPolicy[] | undefined>,
+  svc: ResolvedServiceContract,
+  index: ProjectIndex,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const layer of layers) {
+    // Skip omitted policy layers while preserving precedence from general to specific.
+    if (!layer) continue;
+    for (const pol of layer) applySingleOperationPolicy(out, pol, svc, index);
+  }
+  return out;
+}
+
+// Compute the effective per-operation compiled policy when `.use(...)` overrides or explicit op.policy exist.
+function resolveOperationPinPolicy(
+  op: ResolvedOperationContract,
+  svc: ResolvedServiceContract,
+  discovery: DiscoverResult,
+  index: ProjectIndex,
+): Record<string, unknown> | undefined {
+  const inlineSvc = findDiscoveredService(discovery, svc);
+  const opOverrides = findOperationOverridePolicies(inlineSvc, op, svc);
+  // Omit per-operation policy objects when neither op.policy nor `.use(...)` overrides were declared.
+  if (!opOverrides || opOverrides.length === 0) return op.policy;
+  const seed: Record<string, unknown> = { ...(svc.compiledPolicy ?? {}), ...(op.policy ?? {}) };
+  return applyOperationPolicyLayers(seed, [discovery.policies, inlineSvc?.policies, opOverrides], svc, index);
+}
+
+// Build a single Manifest v2 operation pin preserving optional protocol metadata, selectors, and merged per-op policy.
 function toOperationPin(
   op: ResolvedOperationContract,
   svc: ResolvedServiceContract,
   docs: GraphQLDocumentSummary[] | undefined,
+  discovery: DiscoverResult,
+  index: ProjectIndex,
 ): ManifestV2OperationPin {
   const pin: ManifestV2OperationPin = {
     id: op.id,
@@ -1285,9 +1715,13 @@ function toOperationPin(
     protocol: op.protocol,
     contractDigest: op.contractDigest,
   };
+  // Attach protocolMeta or static GraphQL document summaries only when present.
   if (op.protocolMeta || docs) pin.protocolMeta = { ...(op.protocolMeta ?? {}), ...(docs ? { graphqlDocuments: docs } : {}) };
+  // Preserve optional runtime selector metadata only when specified on the resolved contract.
   if (op.selectors) pin.selectors = op.selectors;
-  if (op.policy) pin.policy = op.policy;
+  const mergedPolicy = resolveOperationPinPolicy(op, svc, discovery, index);
+  // Emit per-operation policy only when `.use(...)` overrides or contract policies exist.
+  if (mergedPolicy) pin.policy = mergedPolicy;
   return pin;
 }
 
@@ -1402,7 +1836,23 @@ export function analyzeProject(request: AnalyzeRequest): AnalyzeResult {
   const discovery = discoverProject({ files: request.files, entryFile: request.entryFile, disabledFeatures: request.disabledFeatures });
   const { program, normalizedFiles } = createVirtualProgram(request.files);
   const contracts = buildContractIndex(request.resolvedServices, request.resolvedApps ?? []);
-  const index: ProjectIndex = { files: normalizedFiles, program, helpers: new Map(), exportedHelpers: new Map(), importsByFile: new Map(), fusedImportsByFile: new Map(), appVarsByFile: new Map(), ...contracts, diagnostics: [...discovery.diagnostics] };
+  const index: ProjectIndex = {
+    files: normalizedFiles,
+    program,
+    discovery,
+    resolvedServices: request.resolvedServices,
+    helpers: new Map(),
+    exportedHelpers: new Map(),
+    serviceFactories: new Map(),
+    importsByFile: new Map(),
+    fusedImportsByFile: new Map(),
+    useServiceImportsByFile: new Map(),
+    appVarsByFile: new Map(),
+    serviceVarsByFile: new Map(),
+    entryVarsByFile: new Map(),
+    ...contracts,
+    diagnostics: [...discovery.diagnostics],
+  };
   indexProjectFiles(program, normalizedFiles, discovery, index);
   const entryTraces: Record<string, EntryAnalysisTrace> = {};
   const usedOpIds = new Set<string>();
@@ -1411,7 +1861,8 @@ export function analyzeProject(request: AnalyzeRequest): AnalyzeResult {
   analyzeNativeEntries(discovery, request, index, entries, entryTraces, usedOpIds);
   const triggers = analyzeTriggerEntries(discovery, index, entries, entryTraces, usedOpIds);
   const lifecycle = analyzeLifecycleEntries(discovery, request, index, entries, entryTraces, usedOpIds);
-  const { operations, admittedOperations } = buildOperationPins(usedOpIds, entryTraces, index);
+  propagateApprovedEntryCalls(entries, triggers, lifecycle, entryTraces, discovery, index, usedOpIds, usedAppExports);
+  const { operations, admittedOperations } = buildOperationPins(usedOpIds, entryTraces, discovery, index);
   const { apps, admittedAppExports } = buildAppDependencies(request.resolvedApps ?? [], usedAppExports);
   const manifest: ManifestV2 = {
     schemaVersion: 2,
@@ -1448,6 +1899,7 @@ function emptyTrace(entryId: string): EntryAnalysisTrace {
     directOperationIds: [],
     transitiveOperationIds: [],
     calledAppExports: [],
+    approvedEntryCalls: [],
     operationTraces: [],
     appExportTraces: [],
     graphqlDocuments: [],

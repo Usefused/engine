@@ -392,12 +392,7 @@ func newConnectHookFixture(t *testing.T, providerURL string, bundleJS string, mu
 			Kind:        store.AppKindUnifiedApp,
 		},
 	}
-	hookStore.bundles[appID] = &store.UnifiedAppBundle{
-		AppID:      appID,
-		SourceHash: "sha256:source-1",
-		BundleJS:   opts.bundleJS,
-		Manifest:   manifest,
-	}
+	hookStore.bundles[appID] = sealTestManifestV2Bundle(t, hookStore.apps[appID], "sha256:source-1", manifest, opts.bundleJS)
 
 	server := NewEngineGRPCServer(hookStore, nil, rt.masterKey, nil, nil, nil, nil, "https://engine.example.com/workspace/connect/callback")
 	t.Cleanup(func() { server.capabilityWorkerManager().Close() })
@@ -762,8 +757,8 @@ func TestConnectLifecycleHookBlocksUnapprovedOperation(t *testing.T) {
 	}
 	// Directly verify connectHookHost blocks unapproved operations plus bridge/unifiedApp/snapshot channels.
 	host := &connectHookHost{
-		session: &store.ConnectSession{AuthName: fixture.runtime.store.applicationAuthName},
-		metadata: fixture.runtime.verifier.serviceMetadata,
+		session:    &store.ConnectSession{AuthName: fixture.runtime.store.applicationAuthName},
+		metadata:   fixture.runtime.verifier.serviceMetadata,
 		allowedOps: map[string]connectHookOperation{},
 	}
 	for _, payload := range []string{

@@ -49,7 +49,31 @@ AND NOT EXISTS(SELECT 1 FROM fused_unified_app_recovery c WHERE c.execution_id=f
 	if err != nil {
 		return 0, err
 	}
-	return tag.RowsAffected(), nil
+	recovered := tag.RowsAffected()
+	remaining := limit - int(recovered)
+	// Stop early once the per-batch recovery budget is saturated by function execution rows.
+	if remaining <= 0 {
+		return recovered, nil
+	}
+	// Recover stale native request fences (execution_id IS NULL) into unresolved with expires_at=NULL
+	// so crashed native writes preserve the write-fence invariant instead of hanging in_progress forever.
+	nativeTag, err := s.db.Exec(ctx, `WITH abandoned_native AS (
+		SELECT id FROM fused_app_requests
+		WHERE execution_id IS NULL AND status IN ('queued','running') AND updated_at<$1
+		ORDER BY updated_at, id LIMIT $2 FOR UPDATE SKIP LOCKED
+	)
+	UPDATE fused_app_requests req SET
+		status='unresolved',
+		error_code='execution_interrupted',
+		error_message='capability execution did not complete successfully',
+		updated_at=NOW(),
+		expires_at=NULL
+	FROM abandoned_native
+	WHERE req.id=abandoned_native.id`, before, remaining)
+	if err != nil {
+		return recovered, err
+	}
+	return recovered + nativeTag.RowsAffected(), nil
 }
 
 // RecoverStaleExecutionResults delegates recovery only to stores with durable execution rows.

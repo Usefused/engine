@@ -1346,7 +1346,8 @@ func engineSchemaQueries() []string {
 		ON fused_workspace_execution_policies(service_version_id) WHERE service_version_id IS NOT NULL;`,
 
 		// Published cross-repo service extensions store immutable versioned defaults
-		// (headers, retry policy, timeout) shared across repos via service(...) authoring.
+		// (headers, auth, retry, timeout, cache, per-operation policies, and lifecycle hooks)
+		// shared across repos via service(...) authoring.
 		`CREATE TABLE IF NOT EXISTS fused_published_services (
 			service_ref               text NOT NULL,
 			version                   text NOT NULL,
@@ -1355,13 +1356,24 @@ func engineSchemaQueries() []string {
 			parent_service_id         uuid NOT NULL,
 			parent_service_version_id uuid NOT NULL,
 			default_headers           jsonb,
+			dynamic_headers           jsonb,
+			auth_policy               jsonb,
 			retry_config              jsonb,
 			timeout_ms                int CHECK (timeout_ms IS NULL OR timeout_ms BETWEEN 1 AND 86400000),
+			cache_policy              jsonb,
+			operation_policies        jsonb,
+			hook_bundle               jsonb,
 			source_hash               text NOT NULL,
 			created_at                timestamptz NOT NULL DEFAULT NOW(),
 			PRIMARY KEY (service_ref, version),
 			CONSTRAINT chk_fused_published_services_principal CHECK ((owner_team_id IS NOT NULL) <> (owner_subject_id IS NOT NULL))
 		);`,
+		// Idempotently add Phase 2 C2 policy and hook columns on databases initialized before full service(...) extension fields.
+		`ALTER TABLE fused_published_services ADD COLUMN IF NOT EXISTS dynamic_headers jsonb;`,
+		`ALTER TABLE fused_published_services ADD COLUMN IF NOT EXISTS auth_policy jsonb;`,
+		`ALTER TABLE fused_published_services ADD COLUMN IF NOT EXISTS cache_policy jsonb;`,
+		`ALTER TABLE fused_published_services ADD COLUMN IF NOT EXISTS operation_policies jsonb;`,
+		`ALTER TABLE fused_published_services ADD COLUMN IF NOT EXISTS hook_bundle jsonb;`,
 		// Lookup index accelerates resolving the latest compatible major version for a service_ref.
 		`CREATE INDEX IF NOT EXISTS idx_fused_published_services_ref_created
 		ON fused_published_services(service_ref, created_at DESC);`,

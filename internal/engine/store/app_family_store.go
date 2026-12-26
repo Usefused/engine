@@ -797,11 +797,29 @@ func (s *postgresStore) UndeprecateApp(ctx context.Context, appID uuid.UUID) err
 	return nil
 }
 
+// appVersionProtectedWorkSQL matches every durable run, cross-app request, pending/unresolved step,
+// or unstopped non-blocked useWebhook subscription that still depends on an immutable app version's bundle.
+const appVersionProtectedWorkSQL = `
+	SELECT 1 FROM fused_unified_app_results
+	WHERE app_id = $1 AND status IN ('queued', 'running')
+	UNION ALL
+	SELECT 1 FROM fused_app_requests
+	WHERE original_app_id = $1 AND status IN ('queued', 'running', 'unresolved')
+	UNION ALL
+	SELECT 1 FROM fused_unified_app_steps
+	WHERE app_id = $1 AND status IN ('pending', 'unresolved')
+	UNION ALL
+	SELECT 1 FROM fused_webhook_lifecycle_subscriptions
+	WHERE registering_app_id = $1
+	  AND status <> 'stopped'
+	  AND COALESCE(cleanup_blocked_reason, '') = ''`
+
 // DeactivateAppVersion atomically tombstones and hard-deletes an active or
 // deprecated immutable version while protecting any version still referenced by
-// queued/running runs, queued/running/unresolved app requests, or pending/unresolved
-// step checkpoints. Locking fused_apps FOR UPDATE inside one transaction before
-// checking protected work and guarding the tombstone/delete CTE eliminates TOCTOU races.
+// queued/running runs, queued/running/unresolved app requests, pending/unresolved
+// step checkpoints, or unstopped non-blocked useWebhook lifecycle subscriptions.
+// Locking fused_apps FOR UPDATE inside one transaction before checking protected work
+// and guarding the tombstone/delete CTE eliminates TOCTOU races.
 func (s *postgresStore) DeactivateAppVersion(ctx context.Context, appID, deactivatedBy uuid.UUID) error {
 	ctx, span := otel.Tracer("engine").Start(ctx, "engine.store.app.deactivate")
 	defer span.End()
@@ -829,20 +847,10 @@ func (s *postgresStore) DeactivateAppVersion(ctx context.Context, appID, deactiv
 		return fmt.Errorf("deactivate app: lock app: %w", err)
 	}
 
-	// Block deactivation while active runs, unresolved app requests, or pending/unresolved
-	// step checkpoints still depend on this immutable version's code and fences.
+	// Block deactivation while active runs, unresolved app requests, pending/unresolved step
+	// checkpoints, or unstopped non-blocked useWebhook subscriptions still depend on this immutable version's bundle.
 	var hasProtectedWork bool
-	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM fused_unified_app_results
-			WHERE app_id = $1 AND status IN ('queued', 'running')
-			UNION ALL
-			SELECT 1 FROM fused_app_requests
-			WHERE original_app_id = $1 AND status IN ('queued', 'running', 'unresolved')
-			UNION ALL
-			SELECT 1 FROM fused_unified_app_steps
-			WHERE app_id = $1 AND status IN ('pending', 'unresolved')
-		)`, appID).Scan(&hasProtectedWork); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (`+appVersionProtectedWorkSQL+`)`, appID).Scan(&hasProtectedWork); err != nil {
 		return fmt.Errorf("deactivate app: check protected work: %w", err)
 	}
 	// Reject deactivation without committing a tombstone when durable work still references this version.
@@ -859,16 +867,7 @@ func (s *postgresStore) DeactivateAppVersion(ctx context.Context, appID, deactiv
 			SELECT app_id, app_family_id, account_id, version, source_hash, config_key
 			FROM fused_apps
 			WHERE app_id = $1 AND status IN ('active', 'deprecated')
-			  AND NOT EXISTS (
-				SELECT 1 FROM fused_unified_app_results
-				WHERE app_id = $1 AND status IN ('queued', 'running')
-				UNION ALL
-				SELECT 1 FROM fused_app_requests
-				WHERE original_app_id = $1 AND status IN ('queued', 'running', 'unresolved')
-				UNION ALL
-				SELECT 1 FROM fused_unified_app_steps
-				WHERE app_id = $1 AND status IN ('pending', 'unresolved')
-			  )
+			  AND NOT EXISTS (`+appVersionProtectedWorkSQL+`)
 			FOR UPDATE
 		), tombstoned AS (
 			INSERT INTO fused_app_tombstones
