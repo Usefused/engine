@@ -8,7 +8,7 @@ import test from "node:test";
 import { z } from "zod";
 import { analyzeProject, computePublicContractDigest, type ResolvedServiceContract } from "../src/analyze";
 import { lowerAuthPolicy, lowerServiceSourceAuth, lowerUseServiceAuth, splitAndValidateHeaders } from "../src/auth_headers";
-import { buildVirtualExecutionBundle } from "../src/bundle";
+import { buildVirtualExecutionBundle, inspectExecutionBundle } from "../src/bundle";
 import { validateVirtualExecutionSource } from "../src/typecheck";
 import { parseGraphQLDocument } from "../src/graphql_ast";
 import { app, runUnifiedApp, useApp, useEvent, useFunction, useSdk } from "../src/index";
@@ -57,7 +57,25 @@ function sampleService(): ResolvedServiceContract {
 test("@fused/services context rejects outside-setup, duplicate policies, conflicts, and unbounded limits", () => {
   assert.throws(() => retry(2), /inside app\(\) or service\(\)/);
   assert.throws(() => timeout("5s"), /inside app\(\) or service\(\)/);
-  assert.throws(() => defineServiceSource("x", { from: { kind: "openapi", location: "./a.yaml" } }), /inside app\(\) or service\(\)/);
+  // Top-level defineServiceSource() returns a frozen validated handle while still rejecting invalid specs outside setup.
+  const topLevelSrc = defineServiceSource("x", {
+    from: { kind: "openapi", location: "./a.yaml" },
+    auth: { bearer: { scheme: "bearer" } },
+    headers: { "X-Api-Version": "2026-01" },
+  });
+  assert.equal(Object.isFrozen(topLevelSrc), true);
+  assert.deepEqual(topLevelSrc.from, { kind: "openapi", location: "./a.yaml" });
+  assert.deepEqual(topLevelSrc.defaultHeaders, { "X-Api-Version": "2026-01" });
+  assert.throws(() => defineServiceSource("", { from: { openapi: "./a.yaml" } }), /non-empty string/);
+  assert.throws(() => defineServiceSource("x", { from: { kind: "unknown" as any, location: "./a.yaml" } }), /Unsupported/);
+  assert.throws(
+    () => defineServiceSource("x", { from: { openapi: "./a.yaml" }, auth: { type: "oauth2", name: "o" } as any }),
+    /oauth2 auth requires at least one flow definition/,
+  );
+  assert.throws(
+    () => defineServiceSource("x", { from: { openapi: "./a.yaml" }, headers: { "X-T": "${bucket.values.t}" } }),
+    /dynamic templates are only supported on useService/,
+  );
 
   const ctx = beginBuildContext("service");
   try {
@@ -2716,4 +2734,115 @@ test("Pass 1 rejects invalid useService auth selectors and keeps defineServiceSo
     },
   });
   assert.ok(refOnSourceDisc.diagnostics.some((d) => d.code === "invalid_auth"));
+});
+
+// Verify a multi-file app importing a service module with top-level defineServiceSource() passes Pass 1/2/3, VM evaluation, and inspection.
+test("multi-file app importing top-level defineServiceSource service module bundles, inspects, and executes cleanly in VM", async () => {
+  const files = {
+    "fused/services/acme-billing.ts": `
+      import { cache, defineServiceSource, retry, service, useService } from "@fused/services";
+      export const acmeBillingSource = defineServiceSource("@acme/billing", {
+        from: { openapi: "./specs/billing.yaml" },
+        auth: { bearer: { scheme: "bearer" } },
+        headers: { "X-Api-Version": "2026-01" },
+      });
+      export function useAcmeBilling() {
+        const billing = useService("@acme/billing@1.0.0", {
+          auth: { type: "oauth2", name: "acme_oauth" },
+          headers: { "X-Billing-Env": "prod" },
+        });
+        billing.getInvoice.use(cache("2m"), retry(3));
+        return billing;
+      }
+      export default service("@acme/billing", { team: "platform", version: "1.0.0" }, () => useAcmeBilling());
+    `,
+    "fused/apps/billing-ops.ts": `
+      import * as z from "zod/mini";
+      import { app, useBucket, useFunction, useMcp, useSdk } from "@fused/unified-app";
+      import { useAcmeBilling } from "../services/acme-billing";
+      export default app("billing-ops", { team: "finance", version: "1.0.0" }, () => {
+        const billing = useAcmeBilling();
+        useBucket("billing-prod");
+        useMcp("Manage billing invoices.");
+        useSdk("typescript", "python");
+        const issueInvoice = useFunction({
+          input: z.object({ customerId: z.string() }),
+          output: z.object({ invoiceId: z.string() }),
+          async execute({ customerId }) {
+            const created = await billing.createInvoice({ customerId });
+            return { invoiceId: String(created.id) };
+          },
+        });
+        return {
+          billing: { getInvoice: billing.getInvoice },
+          issueInvoice,
+        };
+      });
+    `,
+  };
+
+  // Pass 1 must discover the imported service factory and its auth/header policy with zero diagnostics.
+  const disc = discoverProject({ files, entryFile: "fused/apps/billing-ops.ts" });
+  assert.deepEqual(disc.diagnostics, []);
+  assert.equal(disc.identity?.name, "billing-ops");
+  assert.equal(disc.services.length, 1);
+  assert.deepEqual(disc.services[0].authPolicy, { type: "oauth2", name: "acme_oauth" });
+  assert.deepEqual(disc.services[0].defaultHeaders, { "X-Billing-Env": "prod" });
+  assert.equal(disc.buckets[0]?.name, "billing-prod");
+  assert.equal(disc.delivery.mcp?.enabled, true);
+  assert.deepEqual(disc.delivery.sdk?.languages, ["typescript", "python"]);
+
+  // Pass 2 must resolve both native read and authored function entries with the lowered authPolicy intact.
+  const billingContract: ResolvedServiceContract = {
+    localId: "svc_1",
+    serviceKey: "@acme/billing",
+    serviceId: SVC_ID,
+    serviceVersionId: VER_ID,
+    contractDigest: "sha256:" + "a".repeat(64),
+    authPolicy: disc.services[0].authPolicy as unknown as Record<string, unknown>,
+    defaultHeaders: disc.services[0].defaultHeaders,
+    operations: [
+      { id: "op_1", operation: "getInvoice", stableKey: "rest:GET:/invoices/{id}", endpointId: EP_LIST, protocol: "rest", contractDigest: "sha256:" + "b".repeat(64) },
+      { id: "op_2", operation: "createInvoice", stableKey: "rest:POST:/invoices", endpointId: EP_CREATE, protocol: "rest", contractDigest: "sha256:" + "c".repeat(64) },
+    ],
+  };
+  const analyzed = analyzeProject({
+    files,
+    entryFile: "fused/apps/billing-ops.ts",
+    resolvedServices: [billingContract],
+  });
+  assert.deepEqual(analyzed.diagnostics, []);
+  assert.deepEqual(analyzed.manifest.services[0].authPolicy, { type: "oauth2", name: "acme_oauth" });
+  assert.equal(analyzed.manifest.exports["billing.getInvoice"], "entry_billing_getInvoice");
+  assert.equal(analyzed.manifest.exports["issueInvoice"], "entry_issueInvoice");
+
+  // Pass 3 strict virtual typecheck, bundling, VM module evaluation, and manifest inspection must all succeed.
+  assert.doesNotThrow(() => validateVirtualExecutionSource({ files, selectedOperations: [] }));
+  const bundled = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "fused/apps/billing-ops.ts",
+    selectedOperations: analyzed.admittedOperations,
+    manifest: analyzed.manifest,
+  });
+
+  // Evaluate and inspect the compiled bundle in a fresh VM realm mirroring QuickJS inspection.
+  const inspected = await inspectExecutionBundle(bundled.code, async (code) => {
+    const vmApp = executeBundleInVm(code, createMockHost(() => ({})));
+    return JSON.parse(JSON.stringify(vmApp.manifest));
+  });
+  assert.equal(inspected.app.name, "billing-ops");
+  assert.deepEqual(inspected.services[0].authPolicy, { type: "oauth2", name: "acme_oauth" });
+
+  // Execute the authored function entry in VM to prove runtime module evaluation + host dispatch work end to end.
+  const seenOps: string[] = [];
+  const vmApp = executeBundleInVm(
+    bundled.code,
+    createMockHost((req) => {
+      seenOps.push(String(req.operation));
+      return { id: `inv_${req.input.customerId}` };
+    }),
+  );
+  const result = await vmApp.execute({ customerId: "cust_42" }, { entry: "issueInvoice" });
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { invoiceId: "inv_cust_42" });
+  assert.deepEqual(seenOps, ["createInvoice"]);
 });

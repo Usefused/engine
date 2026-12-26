@@ -799,26 +799,38 @@ function validateServiceSourceHeaders(rawHeaders: Readonly<Record<string, string
   return Object.keys(split.defaultHeaders).length > 0 ? Object.freeze({ ...split.defaultHeaders }) : undefined;
 }
 
-// Register an external service source definition inside the active service setup context.
-export function defineServiceSource(name: string, spec: ServiceSourceSpec): ServiceSourceHandle {
-  const ctx = requireBuildContext("defineServiceSource");
-  assertNonEmptyString(name, "defineServiceSource name");
-  // Every source requires a concrete machine-readable origin object.
-  if (!isPlainObject(spec) || !isPlainObject(spec.from)) {
-    throw new Error("defineServiceSource requires a plain spec with from");
-  }
-  const { kind, location } = normalizeServiceSourceFrom(spec.from);
-  assertFeatureEnabled(kind, 2, ctx);
-  // Lower optional auth + security tuples into canonical Registry auth configs when provided.
-  const authPolicy = spec.auth !== undefined ? lowerServiceSourceAuth(spec.auth, spec.security) : undefined;
-  const defaultHeaders = validateServiceSourceHeaders(spec.headers);
-  const fingerprint = `${kind}:${location}`;
+// Record a service source handle into the active build context while rejecting conflicting definitions for the same name.
+function recordContextServiceSource(
+  ctx: BuildContextState,
+  name: string,
+  fingerprint: string,
+  handle: ServiceSourceHandle,
+): void {
   const prior = ctx.sources.get(name);
   // Conflicting shared source definitions under the same name cannot be merged silently.
   if (prior !== undefined && prior !== fingerprint) {
     throw new Error(`Conflicting defineServiceSource definition for ${name}`);
   }
   ctx.sources.set(name, fingerprint);
+  ctx.sourceHandles.set(name, handle);
+}
+
+// Register an external service source definition at module top level or inside an active app/service setup context.
+export function defineServiceSource(name: string, spec: ServiceSourceSpec): ServiceSourceHandle {
+  const ctx = peekBuildContext();
+  assertNonEmptyString(name, "defineServiceSource name");
+  // Every source requires a concrete machine-readable origin object regardless of call site.
+  if (!isPlainObject(spec) || !isPlainObject(spec.from)) {
+    throw new Error("defineServiceSource requires a plain spec with from");
+  }
+  const { kind, location } = normalizeServiceSourceFrom(spec.from);
+  // Enforce environment feature gates only when bound to an active build context carrying disabledFeatures.
+  if (ctx) {
+    assertFeatureEnabled(kind, 2, ctx);
+  }
+  // Lower optional auth + security tuples into canonical Registry auth configs when provided.
+  const authPolicy = spec.auth !== undefined ? lowerServiceSourceAuth(spec.auth, spec.security) : undefined;
+  const defaultHeaders = validateServiceSourceHeaders(spec.headers);
   const handle: ServiceSourceHandle = Object.freeze({
     kind: "service_source",
     name,
@@ -827,7 +839,10 @@ export function defineServiceSource(name: string, spec: ServiceSourceSpec): Serv
     ...(authPolicy ? { authPolicy } : {}),
     ...(defaultHeaders ? { defaultHeaders } : {}),
   });
-  ctx.sourceHandles.set(name, handle);
+  // Record and deduplicate the source only when declared inside an active app() or service() setup context.
+  if (ctx) {
+    recordContextServiceSource(ctx, name, `${kind}:${location}`, handle);
+  }
   return handle;
 }
 
