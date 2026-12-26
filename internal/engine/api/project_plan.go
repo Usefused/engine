@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -134,6 +135,13 @@ type compilerAppRef struct {
 	Span    ManifestV2SourceSpan `json:"span"`
 }
 
+// compilerBucketRef mirrors Pass 1 useBucket(...) declarations emitted by runtime/execution/src/project.ts.
+type compilerBucketRef struct {
+	LocalName string                `json:"localName,omitempty"`
+	Name      string                `json:"name"`
+	Span      *ManifestV2SourceSpan `json:"span,omitempty"`
+}
+
 type compilerDiscoverResult struct {
 	EntryFile       string                    `json:"entryFile"`
 	Kind            string                    `json:"kind"`
@@ -142,6 +150,7 @@ type compilerDiscoverResult struct {
 	Imports         map[string][]string       `json:"imports"`
 	Services        []compilerServiceRef      `json:"services"`
 	Apps            []compilerAppRef          `json:"apps"`
+	Buckets         []compilerBucketRef       `json:"buckets,omitempty"`
 	Lifecycle       []compilerLifecycleDecl   `json:"lifecycle,omitempty"`
 	Policies        []compilerPolicyDecl      `json:"policies"`
 	Diagnostics     []compilerDiagnostic      `json:"diagnostics"`
@@ -582,6 +591,12 @@ func planUnifiedAppProject(
 	if err := validateDiscoverHints(req, discovery); err != nil {
 		return nil, err
 	}
+	effectiveBucket, err := resolveProjectPlanBucketName(req.Bucket, discovery.Buckets)
+	// Reject ambiguous or conflicting useBucket(...) declarations before ownership, RBAC, or plan persistence runs.
+	if err != nil {
+		return nil, err
+	}
+	req.Bucket = effectiveBucket
 
 	configKey := resolveProjectConfigKey(req, discovery)
 	teamSlug := strings.TrimSpace(req.OwnerTeamSlug)
@@ -963,6 +978,58 @@ func resolveProjectConfigKey(req UnifiedAppPlanRequest, discovery *compilerDisco
 		return key
 	}
 	return "unified_app:" + discovery.Identity.Name + ":" + discovery.Identity.Version
+}
+
+// resolveProjectPlanBucketName reconciles an optional HTTP/CLI bucket hint with Pass 1 useBucket(...)
+// declarations so a single authored bucket drives bucket.use RBAC and persistence while conflicts fail closed.
+func resolveProjectPlanBucketName(requestBucket string, discovered []compilerBucketRef) (string, error) {
+	reqBucket := strings.TrimSpace(requestBucket)
+	seen := make(map[string]struct{}, len(discovered))
+	distinct := make([]string, 0, len(discovered))
+	for _, ref := range discovered {
+		name := strings.TrimSpace(ref.Name)
+		// Skip empty or duplicate useBucket(...) entries so repeated references to one bucket stay unambiguous.
+		if name == "" {
+			continue
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		distinct = append(distinct, name)
+	}
+	sort.Strings(distinct)
+
+	// Reject multiple distinct useBucket(...) references when no explicit default bucket disambiguates routing.
+	if len(distinct) > 1 && reqBucket == "" {
+		return "", workspaceConfigHTTPError{
+			status:  http.StatusBadRequest,
+			message: "multiple useBucket(...) declarations require an explicit default bucket",
+		}
+	}
+	// Fail closed whenever an explicit CLI/request bucket does not match any authored useBucket(...) declaration.
+	if reqBucket != "" && len(distinct) > 0 && !slices.Contains(distinct, reqBucket) {
+		// Emit a targeted single-bucket message when only one useBucket(...) was authored.
+		if len(distinct) == 1 {
+			return "", workspaceConfigHTTPError{
+				status:  http.StatusBadRequest,
+				message: fmt.Sprintf("bucket %q disagrees with authored useBucket(%q)", reqBucket, distinct[0]),
+			}
+		}
+		return "", workspaceConfigHTTPError{
+			status:  http.StatusBadRequest,
+			message: fmt.Sprintf("bucket %q disagrees with authored useBucket(...) declarations (%s)", reqBucket, strings.Join(distinct, ", ")),
+		}
+	}
+	// Honor an explicit request bucket when supplied (including disambiguating multiple named buckets).
+	if reqBucket != "" {
+		return reqBucket, nil
+	}
+	// Promote a sole authored useBucket(...) declaration as the default bucket for RBAC and persistence.
+	if len(distinct) == 1 {
+		return distinct[0], nil
+	}
+	return "", nil
 }
 
 // loadOptionalConfigState loads an existing config state; GetConfigState returns (nil, nil) on miss,

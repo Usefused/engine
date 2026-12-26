@@ -1301,6 +1301,18 @@ type richProjectPlanTestStore struct {
 	serviceKey     string
 	endpoints      []fusedobject.Endpoint
 	bucket         store.Bucket
+	lastPreflight  store.AppOwnershipPreflight
+	preflightFn    func(store.AppOwnershipPreflight) (store.AppOwnershipDecision, error)
+}
+
+// PreflightAppOwnership records the evaluated ownership requirements and optionally simulates RBAC denials.
+func (s *richProjectPlanTestStore) PreflightAppOwnership(_ context.Context, input store.AppOwnershipPreflight) (store.AppOwnershipDecision, error) {
+	s.lastPreflight = input
+	// Delegate to a test-provided RBAC decision hook when configured; otherwise mirror the authorized default.
+	if s.preflightFn != nil {
+		return s.preflightFn(input)
+	}
+	return store.AppOwnershipDecision{Allowed: true, MembershipAllowed: true}, nil
 }
 
 // ListAppFamilies returns seeded Unified App families for baseline diff testing.
@@ -1658,5 +1670,291 @@ export default app("h2-jira-proxy", { version: "1.0.0", team: "platform" }, () =
 	// Confirm the projected raw JSON Schema payloads retain the pinned provider property names.
 	if !strings.Contains(string(sdkOps[0].InputSchema), `"issueKey"`) || !strings.Contains(string(sdkOps[0].OutputSchema), `"summary"`) {
 		t.Fatalf("projected SDK artifact schemas missing provider properties: in=%s out=%s", sdkOps[0].InputSchema, sdkOps[0].OutputSchema)
+	}
+}
+
+// TestProjectPlanResolveBucketName verifies bucket reconciliation across HTTP/CLI hints and Pass 1 useBucket(...) refs.
+func TestProjectPlanResolveBucketName(t *testing.T) {
+	cases := []struct {
+		name       string
+		reqBucket  string
+		discovered []compilerBucketRef
+		want       string
+		wantErr    string
+	}{
+		{
+			name:       "single_discovered_without_request_hint",
+			discovered: []compilerBucketRef{{Name: "billing-prod"}},
+			want:       "billing-prod",
+		},
+		{
+			name:       "duplicate_identical_discovered_buckets_deduplicated",
+			discovered: []compilerBucketRef{{Name: "billing-prod"}, {Name: " billing-prod "}, {Name: ""}},
+			want:       "billing-prod",
+		},
+		{
+			name:       "matching_request_and_discovered_bucket",
+			reqBucket:  " billing-prod ",
+			discovered: []compilerBucketRef{{Name: "billing-prod"}},
+			want:       "billing-prod",
+		},
+		{
+			name:       "conflicting_request_and_single_discovered_bucket",
+			reqBucket:  "other-bucket",
+			discovered: []compilerBucketRef{{Name: "billing-prod"}},
+			wantErr:    `bucket "other-bucket" disagrees with authored useBucket("billing-prod")`,
+		},
+		{
+			name:       "multiple_discovered_buckets_without_default",
+			discovered: []compilerBucketRef{{Name: "zeta"}, {Name: "alpha"}},
+			wantErr:    "multiple useBucket(...) declarations require an explicit default bucket",
+		},
+		{
+			name:       "multiple_discovered_buckets_with_explicit_default",
+			reqBucket:  "alpha",
+			discovered: []compilerBucketRef{{Name: "zeta"}, {Name: "alpha"}},
+			want:       "alpha",
+		},
+		{
+			name:       "multiple_discovered_buckets_with_unmatched_request_bucket",
+			reqBucket:  "other",
+			discovered: []compilerBucketRef{{Name: "zeta"}, {Name: "alpha"}},
+			wantErr:    `bucket "other" disagrees with authored useBucket(...) declarations (alpha, zeta)`,
+		},
+		{
+			name:      "request_bucket_without_discovered_refs",
+			reqBucket: "prod-default",
+			want:      "prod-default",
+		},
+		{
+			name: "neither_request_nor_discovered_bucket",
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveProjectPlanBucketName(tc.reqBucket, tc.discovered)
+			// Expect a 400 workspaceConfigHTTPError with the matching message for invalid combinations.
+			if tc.wantErr != "" {
+				var httpErr workspaceConfigHTTPError
+				// Verify both HTTP 400 status and exact diagnostic rationale so invalid bucket hints fail closed loudly.
+				if !errors.As(err, &httpErr) || httpErr.status != http.StatusBadRequest || !strings.Contains(httpErr.message, tc.wantErr) {
+					t.Fatalf("resolveProjectPlanBucketName(%q, %+v) err = %v, want 400 containing %q", tc.reqBucket, tc.discovered, err, tc.wantErr)
+				}
+				return
+			}
+			// Valid combinations must resolve without error to the exact canonical bucket name.
+			if err != nil || got != tc.want {
+				t.Fatalf("resolveProjectPlanBucketName(%q, %+v) = (%q, %v), want (%q, nil)", tc.reqBucket, tc.discovered, got, err, tc.want)
+			}
+		})
+	}
+}
+
+// TestProjectPlanUseBucketDiscoveryAndRBAC proves POST /unified-app-config/plan discovers useBucket(...)
+// from TypeScript source when req.Bucket is omitted, enforces bucket.use RBAC, persists BucketID,
+// rejects conflicting/ambiguous buckets with 400, and still requires a bucket for service-backed apps.
+func TestProjectPlanUseBucketDiscoveryAndRBAC(t *testing.T) {
+	requireCompileIsolation(t)
+	t.Setenv("FUSED_EXECUTION_COMPILER", "../../../runtime/execution/dist/src/cli.js")
+
+	accountID, teamID, svcID, verID, epID, bucketID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	ws := &richProjectPlanTestStore{
+		projectPlanTestStore: &projectPlanTestStore{
+			workspaceTestStore: &workspaceTestStore{accountID: accountID, workspaceID: uuid.New()},
+			team:               store.Team{ID: teamID, Slug: "finance", Status: store.TeamStatusActive},
+			allowGrants:        true,
+		},
+		appsByVer:    map[string]*store.App{},
+		serviceID:    svcID,
+		serviceVerID: verID,
+		serviceKey:   "@acme/billing",
+		bucket:       store.Bucket{ID: bucketID, Name: "billing-prod"},
+		endpoints: []fusedobject.Endpoint{{
+			ID:        epID,
+			StableKey: "rest:GET:/invoices/{id}",
+			Name:      "getInvoice",
+			Method:    "GET",
+			Path:      "/invoices/{id}",
+		}},
+	}
+
+	// postPlan invokes POST /unified-app-config/plan with the given TypeScript source and optional top-level bucket.
+	postPlan := func(tsSource, reqBucket string) (*httptest.ResponseRecorder, *mockConfigStore) {
+		t.Helper()
+		files := []ProjectSourceFile{{Path: "fused/apps/billing-ops.ts", Content: tsSource}}
+		hash := ComputeCanonicalProjectSourceHash(files)
+		configs := &mockConfigStore{}
+		router := newControlTestRouter(accountID)
+		router.Post("/unified-app-config/plan", UnifiedAppConfigPlanHandler(configs, ws, nil))
+
+		bodyMap := map[string]any{
+			"source_hash": hash,
+			"owner_team":  "finance",
+			"project": &ProjectSourceEnvelope{
+				Version:    ProjectEnvelopeVersion,
+				EntryPath:  "fused/apps/billing-ops.ts",
+				Files:      files,
+				SourceHash: hash,
+			},
+		}
+		// Include top-level bucket only when testing explicit request hints or conflict rejection.
+		if reqBucket != "" {
+			bodyMap["bucket"] = reqBucket
+		}
+		rawBody, _ := json.Marshal(bodyMap)
+		req := httptest.NewRequest(http.MethodPost, "/unified-app-config/plan", bytes.NewReader(rawBody))
+		req.Header.Set("X-API-Key", "fsk_test")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec, configs
+	}
+
+	// hasBucketUseRequirement checks whether preflight received a bucket.use requirement for targetBucketID.
+	hasBucketUseRequirement := func(reqs []accesscontrol.Requirement, targetBucketID uuid.UUID) bool {
+		for _, r := range reqs {
+			// Match exact bucket.use permission bound to the discovered bucket resource UUID.
+			if r.Permission == accesscontrol.PermissionBucketUse && r.Resource.Type == accesscontrol.ResourceBucket && r.Resource.ID == targetBucketID {
+				return true
+			}
+		}
+		return false
+	}
+
+	useBucketSource := `import * as z from "zod/mini";
+import { app, useBucket, useFunction } from "@fused/unified-app";
+import { useService } from "@fused/services";
+
+export default app("billing-ops", { team: "finance", version: "1.0.0" }, () => {
+  const billing = useService("@acme/billing");
+  useBucket("billing-prod");
+  const fetchInvoice = useFunction({
+    input: z.object({ id: z.string() }),
+    output: z.object({ ok: z.boolean() }),
+    async execute({ id }) {
+      await billing.getInvoice({ id });
+      return { ok: true };
+    },
+  });
+  return { fetchInvoice };
+});`
+
+	// 1. Omitted req.Bucket with useBucket("billing-prod") resolves billing-prod, enforces bucket.use, and persists BucketID.
+	ws.lastPreflight = store.AppOwnershipPreflight{}
+	ws.preflightFn = nil
+	rec, configs := postPlan(useBucketSource, "")
+	// Expect a successful plan when useBucket("billing-prod") resolves an authorized workspace bucket.
+	if rec.Code != http.StatusOK {
+		t.Fatalf("useBucket plan status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Verify preflightConfigOwnership evaluated bucket.use against the discovered billing-prod bucket ID.
+	if !hasBucketUseRequirement(ws.lastPreflight.Requirements, bucketID) {
+		t.Fatalf("preflight requirements missing bucket.use for %s: %+v", bucketID, ws.lastPreflight.Requirements)
+	}
+	// Require a persisted plan with BucketID and desired.bucket matching the discovered useBucket("billing-prod").
+	if configs.createdPlan == nil {
+		t.Fatal("expected ConfigPlan to be persisted")
+	}
+	var payload appResolvedPayload
+	// Decode the persisted plan payload to verify apply-time bucket identity binding.
+	if err := json.Unmarshal(configs.createdPlan.ResolvedPayload, &payload); err != nil {
+		t.Fatalf("decode persisted resolved payload: %v", err)
+	}
+	// Persist the resolved bucket UUID on payload.BucketID so apply binds credentials to billing-prod.
+	if payload.BucketID != bucketID {
+		t.Fatalf("persisted payload.BucketID = %s, want %s", payload.BucketID, bucketID)
+	}
+	var desired map[string]any
+	// Decode desired state to confirm the authored bucket name survives for apply-time identity verification.
+	if err := json.Unmarshal(configs.createdPlan.DesiredState, &desired); err != nil {
+		t.Fatalf("decode persisted desired state: %v", err)
+	}
+	// Desired state must record billing-prod so decodeAppApplyPlan matches payload.BucketID.
+	if desired["bucket"] != "billing-prod" {
+		t.Fatalf("persisted desired.bucket = %v, want %q", desired["bucket"], "billing-prod")
+	}
+	persistedReqs, err := accesscontrol.UnmarshalRequiredPermissions(configs.createdPlan.RequiredPermissions)
+	// Confirm persisted required_permissions decodes cleanly and retains bucket.use on billing-prod for apply-time RBAC.
+	if err != nil || !hasBucketUseRequirement(persistedReqs, bucketID) {
+		t.Fatalf("persisted RequiredPermissions missing bucket.use for %s: err=%v raw=%s", bucketID, err, string(configs.createdPlan.RequiredPermissions))
+	}
+
+	// 2. Denied bucket.use on the discovered useBucket("billing-prod") fails closed with 403 and persists zero plan.
+	ws.lastPreflight = store.AppOwnershipPreflight{}
+	ws.preflightFn = func(input store.AppOwnershipPreflight) (store.AppOwnershipDecision, error) {
+		// Deny only when bucket.use for billing-prod is actually requested, proving RBAC runs on the discovered bucket.
+		if !hasBucketUseRequirement(input.Requirements, bucketID) {
+			return store.AppOwnershipDecision{Allowed: true, MembershipAllowed: true}, nil
+		}
+		return store.AppOwnershipDecision{
+			Allowed:           false,
+			MembershipAllowed: true,
+			TeamMissing: []accesscontrol.Requirement{{
+				Permission: accesscontrol.PermissionBucketUse,
+				Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID},
+			}},
+		}, nil
+	}
+	recDenied, deniedConfigs := postPlan(useBucketSource, "")
+	// Confirm missing bucket.use returns 403 Forbidden with no durable plan saved.
+	if recDenied.Code != http.StatusForbidden || deniedConfigs.createdPlan != nil {
+		t.Fatalf("denied bucket.use status=%d body=%s createdPlan=%v, want 403 and nil plan", recDenied.Code, recDenied.Body.String(), deniedConfigs.createdPlan)
+	}
+	ws.preflightFn = nil
+
+	// 3. Conflicting req.Bucket vs useBucket("billing-prod") fails closed with HTTP 400 and zero plan persisted.
+	recConflict, conflictConfigs := postPlan(useBucketSource, "other-bucket")
+	// Reject CLI/request bucket hints that disagree with authored useBucket(...) before persisting any plan.
+	if recConflict.Code != http.StatusBadRequest || !strings.Contains(recConflict.Body.String(), "disagrees with authored useBucket") || conflictConfigs.createdPlan != nil {
+		t.Fatalf("conflicting bucket status=%d body=%s createdPlan=%v, want 400 conflict", recConflict.Code, recConflict.Body.String(), conflictConfigs.createdPlan)
+	}
+
+	// 4. Multiple distinct useBucket(...) declarations without an explicit default bucket fail closed with HTTP 400.
+	multiBucketSource := `import * as z from "zod/mini";
+import { app, useBucket, useFunction } from "@fused/unified-app";
+import { useService } from "@fused/services";
+
+export default app("billing-ops", { team: "finance", version: "1.0.0" }, () => {
+  const billing = useService("@acme/billing");
+  useBucket("billing-prod");
+  useBucket("audit-prod");
+  const fetchInvoice = useFunction({
+    input: z.object({ id: z.string() }),
+    output: z.object({ ok: z.boolean() }),
+    async execute({ id }) {
+      await billing.getInvoice({ id });
+      return { ok: true };
+    },
+  });
+  return { fetchInvoice };
+});`
+	recMulti, multiConfigs := postPlan(multiBucketSource, "")
+	// Reject ambiguous multi-bucket source declarations when no explicit default bucket disambiguates routing.
+	if recMulti.Code != http.StatusBadRequest || !strings.Contains(recMulti.Body.String(), "multiple useBucket(...) declarations require an explicit default bucket") || multiConfigs.createdPlan != nil {
+		t.Fatalf("multiple useBucket status=%d body=%s createdPlan=%v, want 400", recMulti.Code, recMulti.Body.String(), multiConfigs.createdPlan)
+	}
+
+	// 5. Missing both req.Bucket and useBucket(...) on a service-backed app still fails with HTTP 400.
+	noBucketSource := `import * as z from "zod/mini";
+import { app, useFunction } from "@fused/unified-app";
+import { useService } from "@fused/services";
+
+export default app("billing-ops", { team: "finance", version: "1.0.0" }, () => {
+  const billing = useService("@acme/billing");
+  const fetchInvoice = useFunction({
+    input: z.object({ id: z.string() }),
+    output: z.object({ ok: z.boolean() }),
+    async execute({ id }) {
+      await billing.getInvoice({ id });
+      return { ok: true };
+    },
+  });
+  return { fetchInvoice };
+});`
+	recMissing, missingConfigs := postPlan(noBucketSource, "")
+	// Service-backed apps lacking both req.Bucket and useBucket(...) must still fail closed with no plan saved.
+	if recMissing.Code != http.StatusBadRequest || !strings.Contains(recMissing.Body.String(), "bucket is required when the app calls services") || missingConfigs.createdPlan != nil {
+		t.Fatalf("missing bucket status=%d body=%s createdPlan=%v, want 400 bucket required", recMissing.Code, recMissing.Body.String(), missingConfigs.createdPlan)
 	}
 }
