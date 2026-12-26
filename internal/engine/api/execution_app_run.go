@@ -52,7 +52,11 @@ func (s *EngineGRPCServer) executeCapabilityRun(ctx context.Context, spec capabi
 	}
 	// A repeated rerun key returns the existing execution without another provider effect.
 	if !admitted.created {
-		return loadCapabilityRunEnvelope(ctx, admitted.results, spec.identity, admitted.id, "")
+		envelope, err := loadCapabilityRunEnvelope(ctx, admitted.results, spec.identity, admitted.id, "")
+		if err == nil && len(envelope.CalledServices) == 0 {
+			envelope.CalledServices = s.lookupRecordedCalledServices(ctx, spec.identity.AccountID, spec.identity.AppID, admitted.id)
+		}
+		return envelope, err
 	}
 	return s.runAdmittedCapability(ctx, spec, admitted)
 }
@@ -116,7 +120,11 @@ func (s *EngineGRPCServer) runAdmittedCapability(ctx context.Context, spec capab
 	}
 	s.saveExecutionDiagnostics(finishCtx, spec, admitted.id, recorder, runErr)
 	s.saveUnifiedAppReplayEvidence(finishCtx, spec, admitted.id, history, historyErr)
-	return loadCapabilityRunEnvelope(finishCtx, admitted.results, spec.identity, admitted.id, admitted.readHandle)
+	envelope, loadErr := loadCapabilityRunEnvelope(finishCtx, admitted.results, spec.identity, admitted.id, admitted.readHandle)
+	if loadErr == nil {
+		envelope.CalledServices = host.calledServiceNames()
+	}
+	return envelope, loadErr
 }
 
 // saveUnifiedAppReplayEvidence seals complete history only after the matching result commits.
@@ -295,4 +303,28 @@ func capabilityAttemptContext(ctx context.Context, manifest *unifiedAppManifest)
 		return context.WithCancel(ctx)
 	}
 	return context.WithTimeout(ctx, 45*time.Second)
+}
+
+// lookupRecordedCalledServices reconstructs manifest-admitted called services from retained replay evidence when available.
+func (s *EngineGRPCServer) lookupRecordedCalledServices(ctx context.Context, accountID, appID, executionID uuid.UUID) []string {
+	if s == nil || s.store == nil {
+		return nil
+	}
+	evidence, ok := s.store.(store.ExecutionReplayEvidenceStore)
+	if !ok {
+		return nil
+	}
+	raw, err := evidence.GetReplayEvidence(ctx, accountID, appID, executionID, s.masterKey)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var history capabilityReplayHistory
+	if json.Unmarshal(raw, &history) != nil || len(history.Calls) == 0 {
+		return nil
+	}
+	var bindings map[string]sandbox.ExactOperationBinding
+	if _, manifest, found, reqErr := s.findUnifiedAppBundle(ctx, appID); reqErr == nil && found && manifest != nil {
+		bindings, _ = unifiedAppBindings(manifest)
+	}
+	return extractReplayCalledServices(history.Calls, bindings)
 }

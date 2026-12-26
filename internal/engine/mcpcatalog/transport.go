@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -17,11 +18,31 @@ var ErrDiscovery = errors.New("MCP discovery failed; check the endpoint and supp
 
 var ErrAuthenticatedDiscoveryUnsupported = errors.New("This server requires authentication to discover its capabilities. Authenticated discovery isn't supported yet.")
 
-// ValidateEndpoint keeps credentials out of stored URLs and restricts discovery to remote HTTPS servers.
+// allowDevLoopback reports whether explicit development mode permits loopback HTTP MCP endpoints.
+func allowDevLoopback() bool {
+	// Only explicit development mode relaxes the HTTPS/public-IP boundary for loopback testing.
+	return os.Getenv("FUSED_ENV") == "development"
+}
+
+// isLoopbackHost reports whether a URL hostname targets the local loopback interface.
+func isLoopbackHost(host string) bool {
+	// Accept localhost explicitly because DNS lookup has not happened during URL validation.
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	parsedIP := net.ParseIP(host)
+	return parsedIP != nil && parsedIP.IsLoopback()
+}
+
+// ValidateEndpoint keeps credentials out of stored URLs and restricts discovery to remote HTTPS servers (or loopback HTTP in development).
 func ValidateEndpoint(value string) error {
 	parsed, err := url.Parse(value)
-	// Query strings are excluded because they commonly carry provider credentials.
-	if err != nil || len(value) > 4096 || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.Opaque != "" {
+	// Query strings, userinfo, and fragments are excluded because they commonly carry provider credentials.
+	if err != nil || len(value) > 4096 || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.Opaque != "" {
+		return ErrEndpoint
+	}
+	// Accept plain HTTP only for loopback targets when FUSED_ENV=development.
+	if parsed.Scheme != "https" && !(allowDevLoopback() && parsed.Scheme == "http" && isLoopbackHost(parsed.Hostname())) {
 		return ErrEndpoint
 	}
 	return nil
@@ -55,7 +76,12 @@ func publicDial(ctx context.Context, network, address string) (net.Conn, error) 
 	if err != nil || len(addresses) == 0 {
 		return nil, ErrEndpoint
 	}
+	devLoopback := allowDevLoopback()
 	for _, ip := range addresses {
+		// In explicit development mode, allow pure loopback answers while keeping private and metadata ranges blocked.
+		if devLoopback && ip.Unmap().IsLoopback() {
+			continue
+		}
 		// Reject mixed public/private answers instead of choosing a potentially unsafe fallback.
 		if !publicAddress(ip) {
 			return nil, ErrEndpoint

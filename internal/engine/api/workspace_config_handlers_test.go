@@ -2881,9 +2881,8 @@ func TestWorkspaceNotificationsGraphQL_BatchesDriftAcrossMultipleServices(t *tes
 	}
 }
 
-// A persisted false value from the former Dev-plan gate is normalized to true,
-// so drift remains available after upgrading an existing Engine.
-func TestWorkspaceNotificationsGraphQL_LegacyDriftFalseStillCallsRegistry(t *testing.T) {
+// TestWorkspaceNotificationsGraphQL_PausedDriftSkipsRegistry ensures a pause suppresses remote monitoring without losing local notifications.
+func TestWorkspaceNotificationsGraphQL_PausedDriftSkipsRegistry(t *testing.T) {
 	entitlement.LiveEntitlement.Store(models.RuntimeEntitlement{DriftMonitoringEnabled: false})
 	defer entitlement.LiveEntitlement.Reset()
 
@@ -2905,11 +2904,13 @@ func TestWorkspaceNotificationsGraphQL_LegacyDriftFalseStillCallsRegistry(t *tes
 	h := mountWorkspaceNotificationsGraphQLTestHandler(t, &mockConfigStore{}, s, registryClient)
 	resp := workspaceNotificationsGraphQLData(t, h)
 	items := resp["items"].([]any)
-	if len(items) != 1 {
-		t.Fatalf("expected drift item after legacy value normalization, got %#v", items)
+	// A paused watcher must not contribute historical alerts.
+	if len(items) != 0 {
+		t.Fatalf("unexpected paused drift items: %#v", items)
 	}
-	if len(registryClient.driftServiceIDBatches) != 1 {
-		t.Fatalf("expected registry drift call after legacy value normalization, got %#v", registryClient.driftServiceIDBatches)
+	// Verify the remote request was skipped entirely.
+	if len(registryClient.driftServiceIDBatches) != 0 {
+		t.Fatal("requested drift while paused")
 	}
 }
 

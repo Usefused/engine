@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 
 	backend "github.com/Usefused/engine"
+	"github.com/Usefused/engine/internal/engine"
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/api"
 	"github.com/Usefused/engine/internal/engine/apptokeninvalidation"
@@ -179,6 +180,8 @@ func runEngine(cmd *cobra.Command) {
 	defer func() { _ = rateLimits.Close() }()
 	cloudRegistryEndpoint := cfg.Engine.EffectiveCloudRegistryEndpoint()
 	registryClient := sandbox.NewHTTPRegistryClient(cloudRegistryEndpoint, envLicense)
+	// Custom chat credentials stay in Engine. Cloud must skip optional AI instead of spending credits behind that configuration.
+	registryClient.SkipOptionalAI = strings.TrimSpace(cfg.Engine.AI.Gateway.BaseURL) != ""
 	if err := configureRegistryEngineIdentity(ctx, engineStore, registryClient); err != nil {
 		slog.ErrorContext(ctx, "FATAL: Failed to configure Engine installation identity", slog.Any("error", err))
 		os.Exit(1)
@@ -209,7 +212,7 @@ func runEngine(cmd *cobra.Command) {
 	}
 	configureHybridLocalRegistryClient(ctx, localRegistryEndpoint, envLicense, entitlement, engineStore, registryClient)
 	backgroundStore := newSerializedBackgroundStore(engineStore)
-	engineWorkers := startEngineWorkers(ctx, engineStore, natsClient, cfg.Engine, runtimeTokenInvalidator)
+	engineWorkers := startEngineWorkers(ctx, engineStore, natsClient, cfg.Engine, runtimeTokenInvalidator, masterKey)
 	engineWorkers.providerRateLimits = startProviderRateLimitProjection(ctx, postgresStore, natsClient)
 	engineWorkers.packageLeases = startSDKPackageLeaseRenewal(ctx, backgroundStore, registryClient)
 	sdkGenerationStore, err := backgroundStore.sdkGenerationCapability()
@@ -254,6 +257,8 @@ func runEngine(cmd *cobra.Command) {
 
 	// Billing returns use the configured Engine origin, never the browser Host or Referer.
 	cloudRegistryProxy := api.NewRegistryProxy(cloudRegistryEndpoint, envLicense, cfg.Engine.PublicURL)
+	// Forward the same opt-out for proxied searches and imports, leaving Local Registry independent.
+	cloudRegistryProxy.SkipOptionalAI = registryClient.SkipOptionalAI
 	// Billing sync uses the ordinary persisted heartbeat path so paid upgrades can unlock work immediately.
 	cloudRegistryProxy.BillingSync = func(ctx context.Context) bool { return sendEngineHeartbeat(ctx, registryClient, entitlementStore) }
 	registryProxy := buildEngineRegistryProxy(localRegistryEndpoint, envLicense, cfg.Engine.PublicURL, cloudRegistryProxy, engineStore)
@@ -330,6 +335,21 @@ func runEngine(cmd *cobra.Command) {
 		managedAuthClient:        managedAuthClientDependencies.service,
 		managedAuthConnectClient: managedAuthClientDependencies.connect,
 	})
+
+	// Managed webhook lifecycle and hydration workers start after InitSandbox wires NATS
+	// and before HTTP listeners accept webhook applies, OAuth callbacks, or provider pings.
+	webhookLifecycleWorker, webhookHydrateWorker, err := startWebhookLifecycleWorkers(
+		ctx, engineStore, masterKey, rateLimits, authRefreshCoordinator,
+	)
+	// Invalid worker configuration must fail startup rather than leaving managed subscriptions silently idle.
+	if err != nil {
+		slog.ErrorContext(ctx, "FATAL: Failed to start webhook lifecycle workers",
+			slog.String("error_code", "webhook_lifecycle_workers_start_failed"),
+			slog.Any("error", err))
+		os.Exit(1)
+	}
+	engineWorkers.webhookLifecycle = webhookLifecycleWorker
+	engineWorkers.webhookHydrate = webhookHydrateWorker
 
 	webhookSrv := startWebhookServer(ctx, r)
 	srv := startEngineHTTPServer(ctx, r)
@@ -543,6 +563,8 @@ type engineWorkers struct {
 	sdkGenerations        *worker.SDKGenerationFinalizer
 	providerRateLimits    *worker.ProviderRateLimitProjectionWorker
 	connectedAuthRefresh  *worker.ConnectedAuthRefreshWorker
+	webhookLifecycle      *worker.WebhookLifecycleWorker
+	webhookHydrate        *worker.WebhookHydrateWorker
 	authEventWebhooks     *worker.AuthEventWebhookWorker
 }
 
@@ -574,6 +596,14 @@ func (w engineWorkers) stopRuntimeWorkers(ctx context.Context) {
 	// Provider quota state projection drains before execution reporting consumers stop.
 	if w.providerRateLimits != nil {
 		w.providerRateLimits.Stop(ctx)
+	}
+	// Post-ping webhook hydration finishes in-flight delta fetches while NATS and auth refresh remain active.
+	if w.webhookHydrate != nil {
+		w.webhookHydrate.Stop(ctx)
+	}
+	// Managed webhook lifecycle workers drain pending registrations, renewals, and teardowns before auth refresh stops.
+	if w.webhookLifecycle != nil {
+		w.webhookLifecycle.Stop(ctx)
 	}
 	// Connected-auth refresh stops producing transitions before their webhook projector is drained.
 	if w.connectedAuthRefresh != nil {
@@ -635,7 +665,7 @@ type runtimeEntitlementStore interface {
 }
 
 // startEngineWorkers wires stream publishers before starting consumers that can produce lifecycle transitions.
-func startEngineWorkers(ctx context.Context, engineStore store.Store, natsClient *messaging.NATSClient, cfg config.EngineConfig, tokenInvalidator apptokeninvalidation.Invalidator) engineWorkers {
+func startEngineWorkers(ctx context.Context, engineStore store.Store, natsClient *messaging.NATSClient, cfg config.EngineConfig, tokenInvalidator apptokeninvalidation.Invalidator, masterKey []byte) engineWorkers {
 	appTokenInvalidations, err := apptokeninvalidation.StartWorker(natsClient.JS, tokenInvalidator)
 	// Cross-replica token revocation must be available before accepting Engine work.
 	if err != nil {
@@ -677,6 +707,7 @@ func startEngineWorkers(ctx context.Context, engineStore store.Store, natsClient
 	// delivery keeps working even when Registry is only used as the control
 	// plane for catalogue data.
 	sandbox.SetWebhookConfigStore(engineStore)
+	wireWebhookLifecycleIngress(ctx, engineStore, masterKey)
 	worker.StartMCPSessionWorker(ctx, engineStore, natsClient)
 	retentionWorker := worker.StartDynamicExecutionRetentionWorker(ctx, engineStore, func() int {
 		return engineExecutionRetentionDays(entitlementpkg.LiveEntitlement.Load(), cfg.ExecutionRetentionDays)
@@ -749,6 +780,73 @@ func startConnectedAuthRefreshWorker(ctx context.Context, refreshStore worker.Co
 	}
 	refreshWorker.Start(ctx)
 	return refreshWorker, nil
+}
+
+// wireWebhookLifecycleIngress attaches subscription storage and master-key decryption to
+// inbound webhook ingress right alongside SetWebhookConfigStore without panicking on minimal stores.
+func wireWebhookLifecycleIngress(ctx context.Context, engineStore store.Store, masterKey []byte) {
+	subStore, ok := engineStore.(store.WebhookSubscriptionStore)
+	// Skip managed ingress wiring cleanly when an alternate store does not support subscriptions.
+	if !ok {
+		slog.WarnContext(ctx, "Webhook subscription store unavailable; managed webhook lifecycle ingress disabled")
+		return
+	}
+	sandbox.SetWebhookSubscriptionStore(subStore)
+	// Require a valid 32-byte AES-256 master key before enabling per-subscription secret decryption.
+	if len(masterKey) != 32 {
+		slog.WarnContext(ctx, "Webhook lifecycle master key unavailable; managed webhook ingress secret decryption disabled")
+		return
+	}
+	sandbox.SetWebhookLifecycleMasterKey(masterKey)
+}
+
+// startWebhookLifecycleWorkers builds the pinned-dispatch lifecycle coordinator, binds wake callbacks
+// before HTTP servers accept traffic, and launches the lifecycle and async hydration worker pools.
+func startWebhookLifecycleWorkers(
+	ctx context.Context,
+	engineStore store.Store,
+	masterKey []byte,
+	rateLimits store.ProviderRateLimitStore,
+	authRefreshCoordinator *sandbox.AuthRefreshCoordinator,
+) (*worker.WebhookLifecycleWorker, *worker.WebhookHydrateWorker, error) {
+	subStore, ok := engineStore.(store.WebhookSubscriptionStore)
+	// Non-Postgres or minimal stores log a clear warning instead of panicking at boot.
+	if !ok {
+		slog.WarnContext(ctx, "Webhook subscription store unavailable; managed webhook lifecycle workers disabled")
+		return nil, nil, nil
+	}
+	// Managed subscriptions encrypt channel tokens and signing secrets at rest; disable workers without a valid key.
+	if len(masterKey) != 32 {
+		slog.WarnContext(ctx, "Webhook lifecycle master key unavailable; managed webhook lifecycle workers disabled")
+		return nil, nil, nil
+	}
+	dispatcher := engine.NewDispatcher()
+	// Share the JetStream provider rate-limit coordinator so lifecycle hooks honor workspace quotas.
+	if rateLimits != nil {
+		dispatcher = engine.NewDispatcherWithProviderRateLimits(rateLimits)
+	}
+	coordinator := sandbox.NewWebhookLifecycleCoordinator(
+		engineStore,
+		masterKey,
+		sandbox.WithWebhookLifecycleAuthRefresh(authRefreshCoordinator),
+		sandbox.WithWebhookLifecycleDispatcher(dispatcher),
+	)
+	lifecycleWorker, err := worker.NewWebhookLifecycleWorker(subStore, coordinator, worker.WebhookLifecycleOptions{})
+	// Surface invalid lifecycle worker options immediately instead of running partially wired.
+	if err != nil {
+		return nil, nil, err
+	}
+	hydrateWorker, err := worker.NewWebhookHydrateWorker(subStore, coordinator, worker.WebhookHydrateOptions{})
+	// Surface invalid hydration worker options immediately instead of accepting pings without a consumer.
+	if err != nil {
+		return nil, nil, err
+	}
+	// Bind both wake callbacks before HTTP listeners start so applies, OAuth connects, and pings wake workers immediately.
+	api.SetWebhookLifecycleWake(lifecycleWorker.Wake)
+	sandbox.SetWebhookHydrateWake(hydrateWorker.Wake)
+	lifecycleWorker.Start(ctx)
+	hydrateWorker.Start(ctx)
+	return lifecycleWorker, hydrateWorker, nil
 }
 
 func bootstrapRegistryIdentity(ctx context.Context, engineStore store.Store, registryClient *sandbox.HTTPRegistryClient, envLicense string) (models.RuntimeEntitlement, int64, string) {

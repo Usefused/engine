@@ -103,3 +103,32 @@ func newMockServiceRegistryServer(t *testing.T, targetID uuid.UUID, name, slug s
 		})
 	}))
 }
+
+// TestOptionalAIHybridRouting keeps custom gateway secrets local and preserves local generation.
+func TestOptionalAIHybridRouting(t *testing.T) {
+	t.Setenv("FUSED_ENV", "development")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Opt-Out", r.Header.Get("X-Fused-Skip-Optional-AI"))
+	}))
+	defer server.Close()
+	cloud := NewHTTPRegistryClient(server.URL, "fixture")
+	cloud.SkipOptionalAI = true
+	local := NewLocalHTTPRegistryClient(server.URL, "fixture")
+	for client, want := range map[*HTTPRegistryClient]string{cloud: "true", cloud.cloudClone(): "true", local: ""} {
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/sdks/generate", nil)
+		// Only the loopback fixture should be addressed.
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.do(req)
+		// Exercise the real Engine identity and outbound header policy.
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		// Local Registry must keep using its own independently configured provider.
+		if got := resp.Header.Get("Opt-Out"); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+}

@@ -26,6 +26,7 @@ type executionResultView struct {
 	Version              string                  `json:"version"`
 	Status               string                  `json:"status"`
 	Output               json.RawMessage         `json:"output,omitempty"`
+	CalledServices       []string                `json:"calledServices,omitempty"`
 	Error                *restExecutionErrorBody `json:"error,omitempty"`
 	Mode                 string                  `json:"mode"`
 	SourceExecutionID    *uuid.UUID              `json:"sourceExecutionId,omitempty"`
@@ -107,7 +108,9 @@ func (s *EngineGRPCServer) handleExecutionResultGet(writer http.ResponseWriter, 
 		writeRESTExecutionError(writer, requestErr)
 		return
 	}
-	writeRESTExecutionJSON(writer, http.StatusOK, publicExecutionResult(record))
+	view := publicExecutionResult(record)
+	view.CalledServices = s.lookupRecordedCalledServices(ctx, record.AccountID, record.AppID, record.ID)
+	writeRESTExecutionJSON(writer, http.StatusOK, view)
 }
 
 // authorizedExecutionResult combines an exact-app lookup with the caller-held read credential.

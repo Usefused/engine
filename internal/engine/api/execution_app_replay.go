@@ -78,7 +78,11 @@ func (s *EngineGRPCServer) executeCapabilityReplay(ctx context.Context, identity
 	if err := admitted.results.CompleteExecutionResult(finishCtx, identity.AccountID, identity.AppID, admitted.id, status, output, host.Data(), code, capabilityPublicError(code, runErr)); err != nil {
 		return capabilityExecutionEnvelope{}, newRESTExecutionError(http.StatusServiceUnavailable, "result_unavailable", "execution result is unavailable")
 	}
-	return loadCapabilityRunEnvelope(finishCtx, admitted.results, identity, admitted.id, admitted.readHandle)
+	envelope, loadErr := loadCapabilityRunEnvelope(finishCtx, admitted.results, identity, admitted.id, admitted.readHandle)
+	if loadErr == nil {
+		envelope.CalledServices = host.calledServiceNames(admitted.bindings)
+	}
+	return envelope, loadErr
 }
 
 // replayCompletion requires matching calls, output, data, and status before reporting a reproducible result.

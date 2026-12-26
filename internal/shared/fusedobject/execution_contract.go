@@ -36,6 +36,8 @@ const (
 	ExecutionCapabilityWebhookSignatureRecipesV1     = "webhook.signature.recipes.v1"
 	ExecutionCapabilityWebhookSignatureRecipesV2     = "webhook.signature.recipes.v2"
 	ExecutionCapabilityWebhookSignatureRecipesV3     = "webhook.signature.recipes.v3"
+	ExecutionCapabilityWebhookLifecycleHooksV1       = "webhook.lifecycle.hooks.v1"
+	ExecutionCapabilityWebhookHydrationHooksV1       = "webhook.hydration.hooks.v1"
 	ExecutionCapabilityHTTPUploadWorkflowV1          = "http.upload.workflow.v1"
 	ExecutionCapabilityConnectionResourceDiscoveryV1 = "connection.resource_discovery.v1"
 )
@@ -67,6 +69,8 @@ var supportedExecutionCapabilityOrder = []string{
 	ExecutionCapabilityPaginationOptionalItemsV1,
 	ExecutionCapabilityQuotaMultidimensionalV3,
 	ExecutionCapabilityRetryPolicyV3,
+	ExecutionCapabilityWebhookHydrationHooksV1,
+	ExecutionCapabilityWebhookLifecycleHooksV1,
 	ExecutionCapabilityWebhookSignatureRecipesV1,
 	ExecutionCapabilityWebhookSignatureRecipesV2,
 	ExecutionCapabilityWebhookSignatureRecipesV3,

@@ -595,7 +595,7 @@ func resolveMCPPlanContracts(ctx context.Context, s store.Store, registryClient 
 		return nil, nil, nil, nil, err
 	}
 	// Imported definitions are resolved under the planning actor and copied into immutable scope.
-	selections, err = resolveImportedMCPSelections(ctx, s, call, selections, resolved, buckets)
+	selections, err = resolveImportedMCPSelections(ctx, s, call, selections, resolved, buckets, registryClient)
 	// Catalog changes require a fresh reviewed plan, never an implicit runtime refresh.
 	if err != nil {
 		return nil, nil, nil, nil, err

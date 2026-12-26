@@ -287,6 +287,77 @@ func (host *replayCapabilityHost) Determinism() sandbox.CapabilityDeterminism {
 	return host.determinism
 }
 
+// calledServiceNames extracts the admitted services invoked across consumed replay calls.
+func (host *replayCapabilityHost) calledServiceNames(bindings map[string]sandbox.ExactOperationBinding) []string {
+	if host == nil {
+		return nil
+	}
+	host.mu.Lock()
+	consumed := make([]capabilityReplayCall, 0, len(host.consumed))
+	for index, call := range host.calls {
+		if _, ok := host.consumed[index]; ok {
+			consumed = append(consumed, call)
+		}
+	}
+	host.mu.Unlock()
+	return extractReplayCalledServices(consumed, bindings)
+}
+
+// extractReplayCalledServices reconstructs distinct manifest-admitted services from a recorded call list.
+func extractReplayCalledServices(calls []capabilityReplayCall, bindings map[string]sandbox.ExactOperationBinding) []string {
+	if len(calls) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(service string) {
+		service = strings.TrimSpace(service)
+		if service == "" {
+			return
+		}
+		if _, dup := seen[service]; dup {
+			return
+		}
+		seen[service] = struct{}{}
+		out = append(out, service)
+	}
+	for _, call := range calls {
+		var envelope struct {
+			Snapshot   string `json:"snapshot"`
+			UnifiedApp string `json:"unifiedApp"`
+			Bridge     string `json:"bridge"`
+			Service    string `json:"service"`
+			Operation  string `json:"operation"`
+		}
+		if len(call.Request) == 0 || json.Unmarshal(call.Request, &envelope) != nil {
+			continue
+		}
+		if strings.TrimSpace(envelope.Snapshot) != "" || strings.TrimSpace(envelope.Bridge) != "" {
+			continue
+		}
+		if strings.TrimSpace(envelope.UnifiedApp) != "" {
+			var child struct {
+				CalledServices []string `json:"calledServices"`
+			}
+			if len(call.Response) > 0 && json.Unmarshal(call.Response, &child) == nil {
+				for _, svc := range child.CalledServices {
+					add(svc)
+				}
+			}
+			continue
+		}
+		if envelope.Service != "" && envelope.Operation != "" {
+			if len(bindings) > 0 {
+				if _, allowed := bindings[executionOperationKey(envelope.Service, envelope.Operation)]; !allowed {
+					continue
+				}
+			}
+			add(envelope.Service)
+		}
+	}
+	return out
+}
+
 // validateReplayCalls requires a complete permutation of completion ordinals and canonical call JSON.
 func validateReplayCalls(calls []capabilityReplayCall) error {
 	seen := make(map[int]struct{}, len(calls))

@@ -9,15 +9,18 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/entitlement"
 	"github.com/Usefused/engine/internal/engine/store"
+	"github.com/Usefused/engine/internal/engine/webhookrelay"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
+	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
 )
 
 // ─── workspaceTestStore additions for kind: webhook ────────────────────────
@@ -790,5 +793,471 @@ func TestWebhookConfigApplyResponse_ListsEveryRegistration(t *testing.T) {
 		if _, exists := resp[unexpected]; exists {
 			t.Fatalf("webhook apply response must not carry %q", unexpected)
 		}
+	}
+}
+
+// ─── Managed webhook lifecycle plan, apply, and reconciliation tests ───────
+
+// webhookSubscriptionTestStore wraps workspaceTestStore with a recording WebhookSubscriptionStore double.
+type webhookSubscriptionTestStore struct {
+	*workspaceTestStore
+	upserted   []store.WebhookSubscription
+	backfilled []uuid.UUID
+	drained    []uuid.UUID
+}
+
+// UpsertPendingWebhookSubscription records workspace-scoped pending subscription upserts.
+func (s *webhookSubscriptionTestStore) UpsertPendingWebhookSubscription(_ context.Context, sub store.WebhookSubscription) (*store.WebhookSubscription, error) {
+	s.upserted = append(s.upserted, sub)
+	return &sub, nil
+}
+
+// BackfillConnectionWebhookSubscriptions records connection-scoped backfill calls.
+func (s *webhookSubscriptionTestStore) BackfillConnectionWebhookSubscriptions(_ context.Context, webhookID, _, _, _ uuid.UUID) (int64, error) {
+	s.backfilled = append(s.backfilled, webhookID)
+	return 2, nil
+}
+
+// ListManagedConnectionWebhooks satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) ListManagedConnectionWebhooks(context.Context, uuid.UUID, uuid.UUID) ([]store.WorkspaceWebhook, error) {
+	return nil, nil
+}
+
+// DrainWebhookSubscriptionsByWebhookID records drained webhook IDs and returns 1 to trigger wake.
+func (s *webhookSubscriptionTestStore) DrainWebhookSubscriptionsByWebhookID(_ context.Context, webhookID uuid.UUID, _ time.Time) (int64, error) {
+	s.drained = append(s.drained, webhookID)
+	return 1, nil
+}
+
+// DrainWebhookSubscriptionsByConnectionID satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) DrainWebhookSubscriptionsByConnectionID(context.Context, uuid.UUID, time.Time) (int64, error) {
+	return 0, nil
+}
+
+// MarkConnectionWebhookSubscriptionsReconnectRequired satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) MarkConnectionWebhookSubscriptionsReconnectRequired(context.Context, uuid.UUID, string, time.Time) (int64, error) {
+	return 0, nil
+}
+
+// ReopenConnectionWebhookSubscriptions satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) ReopenConnectionWebhookSubscriptions(context.Context, uuid.UUID, time.Time) (int64, error) {
+	return 0, nil
+}
+
+// GetWebhookSubscriptionByChannel satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) GetWebhookSubscriptionByChannel(context.Context, uuid.UUID, string, time.Time) (*store.WebhookSubscription, error) {
+	return nil, store.ErrWebhookSubscriptionNotFound
+}
+
+// GetPrimaryWebhookSubscription satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) GetPrimaryWebhookSubscription(context.Context, uuid.UUID, *uuid.UUID) (*store.WebhookSubscription, error) {
+	return nil, store.ErrWebhookSubscriptionNotFound
+}
+
+// ClaimDueWebhookSubscriptions satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) ClaimDueWebhookSubscriptions(context.Context, string, time.Time, time.Time, int) ([]store.WebhookSubscriptionClaim, error) {
+	return nil, nil
+}
+
+// CompleteWebhookSubscriptionRegistration satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) CompleteWebhookSubscriptionRegistration(context.Context, uuid.UUID, string, string, string, []byte, json.RawMessage, *time.Time, time.Time, time.Time) (bool, error) {
+	return false, nil
+}
+
+// CompleteWebhookSubscriptionRenewal satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) CompleteWebhookSubscriptionRenewal(context.Context, uuid.UUID, string, *time.Time, time.Time, time.Time) (bool, error) {
+	return false, nil
+}
+
+// RotateWebhookSubscription satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) RotateWebhookSubscription(context.Context, uuid.UUID, string, store.WebhookSubscription, time.Time, time.Time) (*store.WebhookSubscription, bool, error) {
+	return nil, false, nil
+}
+
+// MarkWebhookSubscriptionStopped satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) MarkWebhookSubscriptionStopped(context.Context, uuid.UUID, string, time.Time) (bool, error) {
+	return false, nil
+}
+
+// RecordWebhookSubscriptionFailure satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) RecordWebhookSubscriptionFailure(context.Context, uuid.UUID, string, store.WebhookSubscriptionStatus, string, time.Time, time.Time) (bool, error) {
+	return false, nil
+}
+
+// FlagWebhookSubscriptionHydratePending satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) FlagWebhookSubscriptionHydratePending(context.Context, uuid.UUID, string, time.Time) (bool, error) {
+	return false, nil
+}
+
+// ClaimPendingWebhookHydrations satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) ClaimPendingWebhookHydrations(context.Context, string, time.Time, time.Time, int) ([]store.WebhookHydrationClaim, error) {
+	return nil, nil
+}
+
+// CompleteWebhookHydrationCursor satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) CompleteWebhookHydrationCursor(context.Context, uuid.UUID, string, json.RawMessage, bool, time.Time) (bool, error) {
+	return false, nil
+}
+
+// ListWebhookSubscriptionSummaries satisfies WebhookSubscriptionStore for test compilation.
+func (s *webhookSubscriptionTestStore) ListWebhookSubscriptionSummaries(context.Context, []uuid.UUID) (map[uuid.UUID]store.WebhookSubscriptionSummary, error) {
+	return map[uuid.UUID]store.WebhookSubscriptionSummary{}, nil
+}
+
+// sampleManagedChannelTokenLifecycle builds a valid connection-scoped channel_token lifecycle contract for tests.
+func sampleManagedChannelTokenLifecycle() *webhooklifecycle.Config {
+	return &webhooklifecycle.Config{
+		Version: webhooklifecycle.Version,
+		Scope:   webhooklifecycle.ScopeConnection,
+		Inputs: []webhooklifecycle.InputField{
+			{Name: "supportsAllDrives", Type: webhooklifecycle.InputFieldTypeBoolean, Default: true},
+			{Name: "driveMode", Type: webhooklifecycle.InputFieldTypeString, Required: true, Enum: []string{"user", "shared"}},
+		},
+		Verify: &webhooklifecycle.VerifyConfig{
+			Mode:         webhooklifecycle.VerifyChannelToken,
+			ChannelID:    &signaturepolicy.ValueSource{Location: signaturepolicy.LocationHeader, Name: "X-Goog-Channel-ID"},
+			ChannelToken: &signaturepolicy.ValueSource{Location: signaturepolicy.LocationHeader, Name: "X-Goog-Channel-Token"},
+			IgnoreEvents: []string{"sync"},
+		},
+		Register: webhooklifecycle.OperationStep{
+			OperationID: "drive.changes.watch",
+			Bindings: []webhooklifecycle.ParameterBinding{
+				{Location: webhooklifecycle.BindingLocationBody, Name: "id", Value: "${webhook.channel_id}"},
+				{Location: webhooklifecycle.BindingLocationBody, Name: "token", Value: "${webhook.channel_token}"},
+				{Location: webhooklifecycle.BindingLocationBody, Name: "address", Value: "${webhook.callback_url}"},
+			},
+			Extract: &webhooklifecycle.ResponseExtract{RemoteIDPath: "id", ResourceIDPath: "resourceId"},
+		},
+	}
+}
+
+// sampleManagedSigningSecretLifecycle builds a workspace-scoped lifecycle contract returning a signing secret.
+func sampleManagedSigningSecretLifecycle() *webhooklifecycle.Config {
+	return &webhooklifecycle.Config{
+		Version: webhooklifecycle.Version,
+		Scope:   webhooklifecycle.ScopeWorkspace,
+		Verify:  &webhooklifecycle.VerifyConfig{Mode: webhooklifecycle.VerifyInherited},
+		Register: webhooklifecycle.OperationStep{
+			OperationID: "PostWebhookEndpoints",
+			Bindings: []webhooklifecycle.ParameterBinding{
+				{Location: webhooklifecycle.BindingLocationBody, Name: "url", Value: "${webhook.callback_url}"},
+				{Location: webhooklifecycle.BindingLocationBody, Name: "enabled_events", Value: "${webhook.events}"},
+			},
+			Extract: &webhooklifecycle.ResponseExtract{RemoteIDPath: "id", SigningSecretPath: "secret"},
+		},
+	}
+}
+
+// TestValidateWebhookConfigDocumentManagedRules verifies structural guards on services.<slug>.managed.
+func TestValidateWebhookConfigDocumentManagedRules(t *testing.T) {
+	// Managed and relay are mutually exclusive.
+	err := validateWebhookConfigDocument(webhookConfigDocument{
+		APIVersion: "fused/v1", Kind: "webhook", Name: "conflict",
+		Services: map[string]webhookConfigServiceDoc{
+			"drive": {
+				Managed: &webhookConfigManagedDoc{Bucket: "default"},
+				Relay:   &webhookrelay.Config{Source: &webhookrelay.Source{Bucket: "default", ConnectionID: uuid.New(), RegistrationID: uuid.New()}},
+			},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "both managed and relay") {
+		t.Fatalf("expected managed+relay conflict, got %v", err)
+	}
+
+	// Missing managed.bucket must be rejected.
+	err = validateWebhookConfigDocument(webhookConfigDocument{
+		APIVersion: "fused/v1", Kind: "webhook", Name: "missing-bucket",
+		Services: map[string]webhookConfigServiceDoc{"drive": {Managed: &webhookConfigManagedDoc{}}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "managed.bucket is required") {
+		t.Fatalf("expected missing managed.bucket error, got %v", err)
+	}
+
+	// Empty managed.auth.type must be rejected when auth is provided.
+	err = validateWebhookConfigDocument(webhookConfigDocument{
+		APIVersion: "fused/v1", Kind: "webhook", Name: "bad-auth",
+		Services: map[string]webhookConfigServiceDoc{"drive": {Managed: &webhookConfigManagedDoc{Bucket: "default", Auth: &webhookConfigManagedAuth{}}}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "managed.auth.type is required") {
+		t.Fatalf("expected missing managed.auth.type error, got %v", err)
+	}
+}
+
+// TestIncomingWebhookConfigVerifiesSignatureAcceptsManagedModes proves default-label signedness
+// recognizes both channel_token and signing_secret_path managed lifecycle contracts.
+func TestIncomingWebhookConfigVerifiesSignatureAcceptsManagedModes(t *testing.T) {
+	if !incomingWebhookConfigVerifiesSignature(fusedobject.IncomingWebhookConfig{AuthType: "none", Lifecycle: sampleManagedChannelTokenLifecycle()}) {
+		t.Fatal("channel_token lifecycle must satisfy signedness")
+	}
+	if !incomingWebhookConfigVerifiesSignature(fusedobject.IncomingWebhookConfig{AuthType: "none", Lifecycle: sampleManagedSigningSecretLifecycle()}) {
+		t.Fatal("signing_secret_path lifecycle must satisfy signedness")
+	}
+}
+
+// TestWebhookConfigPlanHandlerManagedValidationAndPermissions covers plan-time lifecycle validation,
+// param defaulting, default-label signedness, and managed bucket permission inclusion.
+func TestWebhookConfigPlanHandlerManagedValidationAndPermissions(t *testing.T) {
+	entitlement.LiveEntitlement.Store(models.RuntimeEntitlement{WebhookIngestionEnabled: true})
+	defer entitlement.LiveEntitlement.Reset()
+
+	serviceID, versionID, bucketID := uuid.New(), uuid.New(), uuid.New()
+	baseStore := func() *workspaceTestStore {
+		return &workspaceTestStore{
+			accountID:   uuid.New(),
+			workspaceID: uuid.New(),
+			workspaceServices: []store.WorkspaceService{{
+				ServiceID: serviceID, ServiceName: "drive", ServiceSlug: "drive", Version: "v3",
+			}},
+			workspaceServiceVersions: map[uuid.UUID][]store.WorkspaceServiceVersion{
+				serviceID: {{ServiceID: serviceID, ServiceVersionID: versionID, Version: "v3"}},
+			},
+			webhookOwnersByLabel: map[uuid.UUID]string{},
+			bucketsByName:        map[string]*store.Bucket{"default": {ID: bucketID, Name: "default"}},
+		}
+	}
+
+	// 1. Service without lifecycle contract must fail at plan time with 400.
+	{
+		s := baseStore()
+		r := newControlTestRouter(s.accountID)
+		r.Post("/webhook-config/plan", WebhookConfigPlanHandler(&mockConfigStore{}, s, &mockVerifier{serviceMetadata: &fusedobject.ServiceMetadata{}}, nil))
+		body := []byte(`{"source_hash":"h1","config_key":"webhook:drive-hooks","config":{"apiVersion":"fused/v1","kind":"webhook","name":"drive-hooks","callback_base_url":"https://engine.example.com","services":{"drive":{"managed":{"bucket":"default"}}}}}`)
+		req := httptest.NewRequest(http.MethodPost, "/webhook-config/plan", bytes.NewReader(body))
+		req.Header.Set("X-API-Key", "fsk_test")
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "does not support managed webhook lifecycle") {
+			t.Fatalf("missing lifecycle status=%d body=%s", rr.Code, rr.Body.String())
+		}
+	}
+
+	// 2. Manual secret combined with channel_token lifecycle must be rejected with 400.
+	{
+		s := baseStore()
+		verifier := &mockVerifier{serviceMetadata: &fusedobject.ServiceMetadata{
+			IncomingWebhookConfig: &fusedobject.IncomingWebhookConfig{AuthType: "none", Lifecycle: sampleManagedChannelTokenLifecycle()},
+		}}
+		r := newControlTestRouter(s.accountID)
+		r.Post("/webhook-config/plan", WebhookConfigPlanHandler(&mockConfigStore{}, s, verifier, nil))
+		body := []byte(`{"source_hash":"h2","config_key":"webhook:drive-hooks","config":{"apiVersion":"fused/v1","kind":"webhook","name":"drive-hooks","callback_base_url":"https://engine.example.com","services":{"drive":{"secret":"${bucket.default.secret.tok}","managed":{"bucket":"default","params":{"driveMode":"user"}}}}}}`)
+		req := httptest.NewRequest(http.MethodPost, "/webhook-config/plan", bytes.NewReader(body))
+		req.Header.Set("X-API-Key", "fsk_test")
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "cannot set secret when lifecycle manages verification credentials") {
+			t.Fatalf("secret+channel_token status=%d body=%s", rr.Code, rr.Body.String())
+		}
+	}
+
+	// 3. Missing callback URL (no public_url and no callback_base_url) must fail with 400.
+	{
+		s := baseStore()
+		verifier := &mockVerifier{serviceMetadata: &fusedobject.ServiceMetadata{
+			IncomingWebhookConfig: &fusedobject.IncomingWebhookConfig{AuthType: "none", Lifecycle: sampleManagedChannelTokenLifecycle()},
+		}}
+		r := newControlTestRouter(s.accountID)
+		r.Post("/webhook-config/plan", WebhookConfigPlanHandler(&mockConfigStore{}, s, verifier, nil))
+		body := []byte(`{"source_hash":"h3","config_key":"webhook:drive-hooks","config":{"apiVersion":"fused/v1","kind":"webhook","name":"drive-hooks","services":{"drive":{"managed":{"bucket":"default","params":{"driveMode":"user"}}}}}}`)
+		req := httptest.NewRequest(http.MethodPost, "/webhook-config/plan", bytes.NewReader(body))
+		req.Header.Set("X-API-Key", "fsk_test")
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "FUSED_ENGINE_PUBLIC_URL") {
+			t.Fatalf("missing callback url status=%d body=%s", rr.Code, rr.Body.String())
+		}
+	}
+
+	// 4. Missing required lifecycle input must fail with 400.
+	{
+		s := baseStore()
+		verifier := &mockVerifier{serviceMetadata: &fusedobject.ServiceMetadata{
+			IncomingWebhookConfig: &fusedobject.IncomingWebhookConfig{AuthType: "none", Lifecycle: sampleManagedChannelTokenLifecycle()},
+		}}
+		r := newControlTestRouter(s.accountID)
+		r.Post("/webhook-config/plan", WebhookConfigPlanHandler(&mockConfigStore{}, s, verifier, nil))
+		body := []byte(`{"source_hash":"h4","config_key":"webhook:drive-hooks","config":{"apiVersion":"fused/v1","kind":"webhook","name":"drive-hooks","callback_base_url":"https://engine.example.com","services":{"drive":{"managed":{"bucket":"default"}}}}}`)
+		req := httptest.NewRequest(http.MethodPost, "/webhook-config/plan", bytes.NewReader(body))
+		req.Header.Set("X-API-Key", "fsk_test")
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "managed.params.driveMode is required") {
+			t.Fatalf("missing required input status=%d body=%s", rr.Code, rr.Body.String())
+		}
+	}
+
+	// 5. Valid managed default-label config succeeds and includes managed.bucket in required_permissions.
+	{
+		s := baseStore()
+		verifier := &mockVerifier{serviceMetadata: &fusedobject.ServiceMetadata{
+			AuthConfigs:           fusedobject.AuthConfigs{{Type: "oauth2", Name: "oauth2"}},
+			IncomingWebhookConfig: &fusedobject.IncomingWebhookConfig{AuthType: "none", Lifecycle: sampleManagedChannelTokenLifecycle()},
+		}}
+		configStore := &mockConfigStore{}
+		r := newControlTestRouter(s.accountID)
+		r.Post("/webhook-config/plan", WebhookConfigPlanHandler(configStore, s, verifier, nil))
+		body := []byte(`{"source_hash":"h5","config_key":"webhook:default","config":{"apiVersion":"fused/v1","kind":"webhook","name":"default","callback_base_url":"https://engine.example.com","services":{"drive":{"managed":{"bucket":"default","auth":{"type":"oauth","name":"oauth2"},"events":["change"],"params":{"driveMode":"shared"}}}}}}`)
+		req := httptest.NewRequest(http.MethodPost, "/webhook-config/plan", bytes.NewReader(body))
+		req.Header.Set("X-API-Key", "fsk_test")
+		rr := httptest.NewRecorder()
+		r.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("valid managed default plan status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		var response struct {
+			RequiredPermissions []requiredPermissionResponse `json:"required_permissions"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &response); err != nil {
+			t.Fatalf("decode plan response: %v", err)
+		}
+		if !hasRequiredPermission(response.RequiredPermissions, "bucket.use", "bucket", bucketID) {
+			t.Fatalf("expected managed bucket.use permission in %#v", response.RequiredPermissions)
+		}
+	}
+}
+
+// TestExecuteWebhookConfigApplyManagedReconcilesSubscriptionsAndWakesWorker proves apply persists
+// lifecycle metadata, applies input defaults, schedules workspace/connection subscriptions,
+// drains pruned webhooks, and invokes the wake hook.
+func TestExecuteWebhookConfigApplyManagedReconcilesSubscriptionsAndWakesWorker(t *testing.T) {
+	t.Cleanup(func() { SetWebhookLifecycleWake(nil) })
+
+	for _, tc := range []struct {
+		name      string
+		lifecycle *webhooklifecycle.Config
+		params    map[string]any
+		expectWS  bool
+	}{
+		{
+			name:      "workspace scope with signing_secret_path",
+			lifecycle: sampleManagedSigningSecretLifecycle(),
+			expectWS:  true,
+		},
+		{
+			name:      "connection scope with channel_token and input defaults",
+			lifecycle: sampleManagedChannelTokenLifecycle(),
+			params:    map[string]any{"driveMode": "user"},
+			expectWS:  false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			serviceID, versionID, bucketID, prunedID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+			doc := webhookConfigDocument{
+				APIVersion: "fused/v1", Kind: "webhook", Name: "managed-test",
+				CallbackBaseURL: "https://engine.example.com",
+				Services: map[string]webhookConfigServiceDoc{
+					"provider": {
+						Managed: &webhookConfigManagedDoc{
+							Bucket: "default",
+							Auth:   &webhookConfigManagedAuth{Type: "oauth", Name: "oauth2"},
+							Events: []string{"change"},
+							Params: tc.params,
+						},
+					},
+				},
+			}
+			desiredState, _ := json.Marshal(doc)
+			required, _ := accesscontrol.MarshalRequiredPermissions([]accesscontrol.Requirement{
+				{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}},
+				{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
+			})
+			subStore := &webhookSubscriptionTestStore{
+				workspaceTestStore: &workspaceTestStore{
+					accountID: uuid.New(), workspaceID: uuid.New(),
+					workspaceServices: []store.WorkspaceService{{ServiceID: serviceID, ServiceName: "provider", Version: "v1"}},
+					workspaceServiceVersions: map[uuid.UUID][]store.WorkspaceServiceVersion{
+						serviceID: {{ServiceID: serviceID, ServiceVersionID: versionID, Version: "v1"}},
+					},
+					webhookOwnersByLabel: map[uuid.UUID]string{},
+					bucketsByName:        map[string]*store.Bucket{"default": {ID: bucketID, Name: "default"}},
+				},
+			}
+			savedWebhookID := uuid.New()
+			configStore := &mockConfigStore{
+				plan: &store.ConfigPlan{
+					ID: uuid.New(), ConfigKey: "webhook:managed-test", ConfigType: store.ConfigTypeWebhook,
+					Status: store.ConfigPlanStatusPending, SourceHash: "hash-managed",
+					DesiredState: desiredState, RequiredPermissions: required, Revision: 1,
+				},
+				webhookResult: &store.ApplyWebhookConfigPlanResult{
+					PrunedWebhookIDs: []uuid.UUID{prunedID},
+				},
+			}
+			// Provide a signature_policy referencing ${webhook.signing_secret} for workspace scope
+			// to verify signing_secret_path satisfies it without a manual secret_ref.
+			var sigPolicy *signaturepolicy.Config
+			if tc.expectWS {
+				sigPolicy = &signaturepolicy.Config{
+					Version: 1,
+					Rules: []signaturepolicy.Rule{{
+						Name: "hmac",
+						Verification: signaturepolicy.Verification{
+							Kind: signaturepolicy.VerificationSignature,
+							Signature: &signaturepolicy.SignatureVerification{
+								Algorithm:  signaturepolicy.AlgorithmHMACSHA256,
+								Encoding:   signaturepolicy.EncodingHex,
+								Comparison: signaturepolicy.ComparisonConstantTime,
+								SecretRef:  signaturepolicy.WebhookSecretPlaceholder,
+								Signature:  signaturepolicy.ValueSource{Location: signaturepolicy.LocationHeader, Name: "X-Sig"},
+								Components: []signaturepolicy.InputComponent{{
+									Kind: signaturepolicy.ComponentRawBody,
+								}},
+							},
+						},
+					}},
+				}
+			}
+			verifier := &mockVerifier{serviceMetadata: &fusedobject.ServiceMetadata{
+				AuthConfigs: fusedobject.AuthConfigs{{Type: "oauth2", Name: "oauth2"}},
+				IncomingWebhookConfig: &fusedobject.IncomingWebhookConfig{
+					AuthType:        "none",
+					SignaturePolicy: sigPolicy,
+					Lifecycle:       tc.lifecycle,
+				},
+			}}
+
+			// Capture saved registration from ApplyWebhookConfigPlan by populating webhookResult dynamically.
+			configStore.webhookResult = nil
+			woke := 0
+			SetWebhookLifecycleWake(func() { woke++ })
+
+			result, err := executeWebhookConfigApply(context.Background(), configStore, subStore, verifier, nil, sdkApplyCall{
+				apiKey: "fsk_test", accountID: subStore.accountID, planID: configStore.plan.ID, planRevision: 1, sourceHash: "hash-managed",
+			})
+			if err != nil {
+				t.Fatalf("executeWebhookConfigApply: %v", err)
+			}
+			if len(result.Applied) != 1 || configStore.webhookApply == nil || len(configStore.webhookApply.Registrations) != 1 {
+				t.Fatalf("unexpected apply result=%#v apply=%#v", result, configStore.webhookApply)
+			}
+			persisted := configStore.webhookApply.Registrations[0]
+			if persisted.LifecyclePolicy == nil || persisted.ManagedConfig == nil || persisted.ManagedBucketID == nil || *persisted.ManagedBucketID != bucketID {
+				t.Fatalf("persisted registration missing managed fields: %#v", persisted)
+			}
+			if !tc.expectWS {
+				// Default value supportsAllDrives=true must be materialized on ManagedConfig.Params.
+				if persisted.ManagedConfig.Params["supportsAllDrives"] != true || persisted.ManagedConfig.Params["driveMode"] != "user" {
+					t.Fatalf("expected defaulted params, got %#v", persisted.ManagedConfig.Params)
+				}
+				if len(subStore.backfilled) != 1 {
+					t.Fatalf("expected 1 connection backfill call, got %d", len(subStore.backfilled))
+				}
+			} else {
+				if len(subStore.upserted) != 1 || subStore.upserted[0].Scope != webhooklifecycle.ScopeWorkspace {
+					t.Fatalf("expected 1 workspace subscription upsert, got %#v", subStore.upserted)
+				}
+			}
+			if woke != 1 {
+				t.Fatalf("expected wake callback to fire once, got %d", woke)
+			}
+
+			// Directly verify reconcileAppliedWebhookSubscriptions drains pruned IDs and un-managed rows.
+			reconcileAppliedWebhookSubscriptions(context.Background(), subStore, []store.WorkspaceWebhook{{ID: savedWebhookID}}, []uuid.UUID{prunedID})
+			if len(subStore.drained) != 2 || subStore.drained[0] != savedWebhookID || subStore.drained[1] != prunedID {
+				t.Fatalf("expected drain for un-managed + pruned webhooks, got %#v", subStore.drained)
+			}
+			if woke != 2 {
+				t.Fatalf("expected wake callback to fire again on drain, got %d", woke)
+			}
+		})
 	}
 }

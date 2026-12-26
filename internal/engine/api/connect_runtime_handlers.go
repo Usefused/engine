@@ -28,6 +28,7 @@ import (
 	"github.com/Usefused/engine/internal/shared/authselector"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/models"
+	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -238,9 +239,97 @@ func ConnectCallbackHandler(s store.Store, verifier ServiceVerifier, masterKey [
 			return
 		}
 		span.SetAttributes(attribute.String("outcome", "success"), attribute.String("resource_persistence_status", "committed"), attribute.Int("resource_count", boundedCallbackResourceCount(resourceCount)))
+		completedAt := time.Now().UTC()
 		// Notification delivery is best-effort after commit so a NATS outage cannot invalidate a saved provider grant.
-		_ = authevent.Publish(ctx, authevent.NewConnectionCompleted(*session, *saved, resourceCount, time.Now().UTC()))
+		_ = authevent.Publish(ctx, authevent.NewConnectionCompleted(*session, *saved, resourceCount, completedAt))
+		// Reopen paused subscriptions and enqueue pending rows for managed connection-scoped webhooks (best-effort).
+		reconcileConnectionWebhookSubscriptionsOnConnect(ctx, s, saved, completedAt)
 		writeConnectCallbackSuccess(ctx, s, w, r, session, saved.ID)
+	}
+}
+
+// reconcileConnectionWebhookSubscriptionsOnConnect resumes reconnect_required subscriptions and
+// enqueues pending subscriptions for every managed connection-scoped webhook matching (bucket_id, service_id).
+// All failures are logged and ignored so OAuth callback completion never fails due to webhook lifecycle errors.
+func reconcileConnectionWebhookSubscriptionsOnConnect(ctx context.Context, s store.Store, conn *store.AuthConnection, now time.Time) {
+	subStore, ok := s.(store.WebhookSubscriptionStore)
+	// Skip cleanly when the store implementation does not support managed webhook subscriptions.
+	if !ok || conn == nil || conn.ID == uuid.Nil {
+		return
+	}
+	reopened, err := subStore.ReopenConnectionWebhookSubscriptions(ctx, conn.ID, now)
+	// Log a sanitized warning on reopen failure without interrupting the user's OAuth redirect.
+	if err != nil {
+		slog.WarnContext(ctx, "failed to reopen connection webhook subscriptions after OAuth connect",
+			slog.String("connection_id", conn.ID.String()))
+	}
+	webhooks, err := subStore.ListManagedConnectionWebhooks(ctx, conn.BucketID, conn.ServiceID)
+	// Log a sanitized warning if managed webhook discovery fails; periodic reconciliation can still backfill.
+	if err != nil {
+		slog.WarnContext(ctx, "failed to list managed connection webhooks after OAuth connect",
+			slog.String("bucket_id", conn.BucketID.String()),
+			slog.String("service_id", conn.ServiceID.String()))
+		if reopened > 0 {
+			notifyWebhookLifecycleWake()
+		}
+		return
+	}
+	var enqueued int
+	for _, webhook := range webhooks {
+		connID := conn.ID
+		_, upsertErr := subStore.UpsertPendingWebhookSubscription(ctx, store.WebhookSubscription{
+			WebhookID:        webhook.ID,
+			ServiceID:        webhook.ServiceID,
+			ServiceVersionID: webhook.ServiceVersionID,
+			BucketID:         conn.BucketID,
+			AuthConnectionID: &connID,
+			UserRef:          conn.EndUserRef,
+			Scope:            webhooklifecycle.ScopeConnection,
+			Status:           store.WebhookSubscriptionStatusPending,
+			ChannelID:        uuid.NewString(),
+			NextActionAt:     now,
+		})
+		// Keep each webhook enrollment independent so one failure does not block sibling webhooks.
+		if upsertErr != nil {
+			slog.WarnContext(ctx, "failed to enqueue managed webhook subscription after OAuth connect",
+				slog.String("webhook_id", webhook.ID.String()),
+				slog.String("connection_id", conn.ID.String()))
+			continue
+		}
+		enqueued++
+	}
+	// Wake background lifecycle workers immediately whenever subscriptions were reopened or newly enqueued.
+	if reopened > 0 || enqueued > 0 {
+		notifyWebhookLifecycleWake()
+	}
+}
+
+// drainConnectionWebhookSubscriptionsOnDisconnect transitions managed webhook subscriptions owned
+// by one bucket-authorized OAuth connection to immediate draining BEFORE DeleteAuthConnection runs
+// (because fused_webhook_lifecycle_subscriptions.auth_connection_id uses ON DELETE SET NULL).
+// If the connection row is already deleted before the worker executes unregister, WebhookLifecycleCoordinator
+// gracefully marks the draining subscription stopped rather than retrying indefinitely.
+func drainConnectionWebhookSubscriptionsOnDisconnect(ctx context.Context, s store.Store, bucketID, connectionID uuid.UUID, now time.Time) {
+	subStore, ok := s.(store.WebhookSubscriptionStore)
+	// Skip cleanly when the store implementation does not support managed webhook subscriptions.
+	if !ok || bucketID == uuid.Nil || connectionID == uuid.Nil {
+		return
+	}
+	// Verify bucket ownership before draining so cross-bucket callers cannot drain another bucket's subscriptions.
+	conn, err := s.GetAuthConnectionByIDForBuckets(ctx, connectionID, []uuid.UUID{bucketID})
+	if err != nil || conn == nil {
+		return
+	}
+	drained, err := subStore.DrainWebhookSubscriptionsByConnectionID(ctx, connectionID, now)
+	// Keep drain best-effort so disconnecting the OAuth grant still succeeds even if lifecycle drain fails.
+	if err != nil {
+		slog.WarnContext(ctx, "failed to drain connection webhook subscriptions on disconnect",
+			slog.String("connection_id", connectionID.String()))
+		return
+	}
+	// Wake lifecycle workers immediately so remote unregister hooks run promptly.
+	if drained > 0 {
+		notifyWebhookLifecycleWake()
 	}
 }
 

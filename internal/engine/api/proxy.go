@@ -19,6 +19,7 @@ import (
 // handling) lives, so GraphQL and REST proxy handlers don't each reimplement
 // it -- that's the DRY boundary this file exists to enforce.
 type RegistryProxy struct {
+	SkipOptionalAI      bool
 	target              *url.URL
 	licenseKey          string
 	billingEngineOrigin string
@@ -140,6 +141,12 @@ func (p *RegistryProxy) newReverseProxy(stripPrefix string) *httputil.ReversePro
 		// both accepted inbound forms prevents them becoming Registry identity.
 		req.Header.Set("Authorization", "Bearer "+p.licenseKey)
 		req.Header.Set("X-API-Key", p.licenseKey)
+		// Only Engine configuration selects the optional hosted enrichment policy.
+		req.Header.Del("X-Fused-Skip-Optional-AI")
+		// A customer gateway cannot be inferred from browser-supplied headers.
+		if p.SkipOptionalAI {
+			req.Header.Set("X-Fused-Skip-Optional-AI", "true")
+		}
 		// Remove forged browser values before adding the server-owned billing origin.
 		req.Header.Del("X-Fused-Billing-Engine-Origin")
 		// Other Registry endpoints must never inherit billing redirect authority from a caller.

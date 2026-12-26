@@ -251,9 +251,8 @@ func (p *HybridRegistryProxy) forwardHybridSDKGenerate(w http.ResponseWriter, r 
 		if !requireCloudPermission(w, r.Context(), accesscontrol.PermissionCatalogueCloudRead) {
 			return
 		}
-		sanitized := stripCallerInlineContracts(body)
 		w.Header().Set(RegistrySourceHeader, sandbox.RegistrySourceCloud)
-		p.cloud.Forward(w, cloneRequestWithBody(stripTargetHeader(r), sanitized), stripPrefix)
+		p.cloud.Forward(w, cloneRequestWithBody(stripTargetHeader(r), body), stripPrefix)
 		return
 	}
 	enriched, enrichErr := p.enrichSDKGenerateBodyWithCloudSnapshots(r.Context(), body, cloudRefs)
@@ -454,26 +453,7 @@ func graphqlResponseIsMiss(body []byte) bool {
 	return checked > 0
 }
 
-// stripCallerInlineContracts removes any client-supplied inline_contracts field before forwarding an SDK build request.
-func stripCallerInlineContracts(body []byte) []byte {
-	var raw map[string]json.RawMessage
-	// Leave malformed JSON untouched so Registry's strict decoder rejects it cleanly.
-	if json.Unmarshal(body, &raw) != nil {
-		return body
-	}
-	// Skip re-encoding when the caller did not send an inline_contracts field.
-	if _, exists := raw["inline_contracts"]; !exists {
-		return body
-	}
-	delete(raw, "inline_contracts")
-	cleaned, err := json.Marshal(raw)
-	if err != nil {
-		return body
-	}
-	return cleaned
-}
-
-// jsonValueIsEmpty recognizes null, empty string, empty array, and empty pagination objects (items:[] or data:[]).
+// jsonValueIsEmpty recognizes null, empty string, empty array, and empty pagination objects (items:[]).
 func jsonValueIsEmpty(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`)) || bytes.Equal(trimmed, []byte("[]")) {
@@ -481,13 +461,10 @@ func jsonValueIsEmpty(raw json.RawMessage) bool {
 	}
 	var page struct {
 		Items *[]json.RawMessage `json:"items"`
-		Data  *[]json.RawMessage `json:"data"`
 	}
-	// Paged GraphQL responses use {"items":[]} or {"data":[],"total":0} when no records match.
-	if trimmed[0] == '{' && json.Unmarshal(trimmed, &page) == nil {
-		if (page.Items != nil && len(*page.Items) == 0) || (page.Data != nil && len(*page.Data) == 0) {
-			return true
-		}
+	// Paged GraphQL responses use {"items":[],"total":0} when no records match.
+	if trimmed[0] == '{' && json.Unmarshal(trimmed, &page) == nil && page.Items != nil && len(*page.Items) == 0 {
+		return true
 	}
 	return false
 }
@@ -521,7 +498,7 @@ func extractIntegrationServiceID(path string) uuid.UUID {
 	return id
 }
 
-// normalizedRegistryTarget canonicalizes X-Fused-Registry-Target header values to 'local', 'cloud', or ''.
+// normalizedRegistryTarget canonicalizes X-Fused-Registry-Target header values to 'local', 'cloud', or ”.
 func normalizedRegistryTarget(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case sandbox.RegistrySourceLocal:

@@ -38,6 +38,7 @@ type capabilityExecutionEnvelope struct {
 	SourceWebhookEventID string                  `json:"sourceWebhookEventId,omitempty"`
 	ReadHandle           string                  `json:"readHandle,omitempty"`
 	Output               json.RawMessage         `json:"output,omitempty"`
+	CalledServices       []string                `json:"calledServices,omitempty"`
 	Error                *restExecutionErrorBody `json:"error,omitempty"`
 	CreatedAt            time.Time               `json:"createdAt"`
 	CompletedAt          *time.Time              `json:"completedAt,omitempty"`

@@ -187,6 +187,7 @@ func (c *HTTPRegistryClient) HasLocalRegistry() bool {
 // cloudClone returns a shallow copy targeting only Fused Cloud Registry so delegated calls do not recurse into Hybrid hooks.
 func (c *HTTPRegistryClient) cloudClone() *HTTPRegistryClient {
 	return &HTTPRegistryClient{
+		SkipOptionalAI:    c.SkipOptionalAI,
 		endpoint:          c.endpoint,
 		licenseKey:        c.licenseKey,
 		installationID:    c.installationID,

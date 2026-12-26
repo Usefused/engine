@@ -70,6 +70,7 @@ type executionCapabilityHost struct {
 	mu                sync.Mutex
 	callCount         int
 	called            bool
+	calledServices    []string
 }
 
 // parseUnifiedAppManifest admits one bounded app-level execute descriptor shared by deployment and execution.
@@ -198,6 +199,7 @@ func (host *executionCapabilityHost) fetchWorkspaceOperation(ctx context.Context
 	}
 	host.mu.Lock()
 	host.called = true
+	host.appendCalledServiceLocked(request.Service)
 	host.mu.Unlock()
 	// Unified App calls wait for shared provider capacity instead of failing
 	// when another invocation currently occupies the account's physical slots.
@@ -258,6 +260,73 @@ func (host *executionCapabilityHost) providerCallsStarted() bool {
 	host.mu.Lock()
 	defer host.mu.Unlock()
 	return host.called
+}
+
+// recordCalledServices records manifest-admitted or delegated child services in invocation order without duplicates.
+func (host *executionCapabilityHost) recordCalledServices(services ...string) {
+	if host == nil || len(services) == 0 {
+		return
+	}
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	for _, svc := range services {
+		host.appendCalledServiceLocked(svc)
+	}
+}
+
+func (host *executionCapabilityHost) appendCalledServiceLocked(service string) {
+	if service == "" {
+		return
+	}
+	for _, existing := range host.calledServices {
+		if existing == service {
+			return
+		}
+	}
+	host.calledServices = append(host.calledServices, service)
+}
+
+// calledServiceNames returns a copy of the distinct services invoked during this execution.
+func (host *executionCapabilityHost) calledServiceNames() []string {
+	if host == nil {
+		return nil
+	}
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	if len(host.calledServices) == 0 {
+		return nil
+	}
+	return append([]string(nil), host.calledServices...)
+}
+
+// manifestSelectedServices returns the sorted distinct service keys selected by a Unified App manifest.
+func manifestSelectedServices(manifest *unifiedAppManifest) []string {
+	if manifest == nil || len(manifest.SelectedOperations) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(manifest.SelectedOperations))
+	out := make([]string, 0, len(manifest.SelectedOperations))
+	for _, selected := range manifest.SelectedOperations {
+		if selected.Service == "" {
+			continue
+		}
+		if _, dup := seen[selected.Service]; dup {
+			continue
+		}
+		seen[selected.Service] = struct{}{}
+		out = append(out, selected.Service)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j] < out[i] {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
 }
 
 // capabilityProviderPagination translates the caller's page ceiling without changing Engine-owned pagination policy.

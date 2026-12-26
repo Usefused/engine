@@ -16,6 +16,7 @@ import (
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/Usefused/engine/internal/shared/secretref"
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
+	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -308,9 +309,12 @@ type ApplyWebhookConfigPlanParams struct {
 	KeepServiceIDs []uuid.UUID
 }
 
+// ApplyWebhookConfigPlanResult reports the committed config state, upserted registrations,
+// and any webhook registration IDs pruned by this reconciliation pass.
 type ApplyWebhookConfigPlanResult struct {
-	State         *ConfigState
-	Registrations []WorkspaceWebhook
+	State            *ConfigState
+	Registrations    []WorkspaceWebhook
+	PrunedWebhookIDs []uuid.UUID
 }
 
 type ConfigRepository interface {
@@ -522,11 +526,13 @@ func applyWebhookConfigPlanTx(ctx context.Context, tx pgx.Tx, params ApplyWebhoo
 	params.Plan.State.OwnerSubjectID = ownerSubjectID
 	params.Plan.State.OwnerTeamID = ownerTeamID
 
-	saved, err := reconcileWebhookRegistrations(ctx, tx, params)
+	saved, prunedIDs, err := reconcileWebhookRegistrations(ctx, tx, params)
+	// Abort the apply transaction if batch upsert or pruning fails.
 	if err != nil {
 		return nil, rollbackConfigMutation(ctx, tx, err)
 	}
 	state, err := upsertConfigState(ctx, tx, params.Plan.State)
+	// Abort if desired-state generation cannot be updated atomically with the registrations.
 	if err != nil {
 		return nil, rollbackConfigMutation(ctx, tx, err)
 	}
@@ -536,7 +542,7 @@ func applyWebhookConfigPlanTx(ctx context.Context, tx pgx.Tx, params ApplyWebhoo
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("ApplyWebhookConfigPlan: commit: %w", err)
 	}
-	return &ApplyWebhookConfigPlanResult{State: state, Registrations: saved}, nil
+	return &ApplyWebhookConfigPlanResult{State: state, Registrations: saved, PrunedWebhookIDs: prunedIDs}, nil
 }
 
 func validateWebhookApplyParams(params *ApplyWebhookConfigPlanParams) error {
@@ -567,13 +573,17 @@ func validateWebhookApplyParams(params *ApplyWebhookConfigPlanParams) error {
 	return nil
 }
 
+// validateWebhookRegistration checks ownership, identity, secret binding, and policy validity before persistence.
 func validateWebhookRegistration(registration WorkspaceWebhook, configKey string) error {
+	// Registrations must belong exclusively to the config being applied.
 	if registration.OwningConfigKey != configKey {
 		return ErrConfigStateIdentityMismatch
 	}
+	// Every registration requires immutable service and version identities.
 	if registration.ServiceID == uuid.Nil || registration.ServiceVersionID == uuid.Nil {
 		return ErrWorkspaceWebhookNotFound
 	}
+	// Label and slug form the unique routing identity of the registration.
 	if strings.TrimSpace(registration.Label) == "" || strings.TrimSpace(registration.Slug) == "" {
 		return ErrWorkspaceWebhookNotFound
 	}
@@ -581,6 +591,29 @@ func validateWebhookRegistration(registration WorkspaceWebhook, configKey string
 		return err
 	}
 	if err := signaturepolicy.Validate(registration.SignaturePolicy); err != nil {
+		return ErrWorkspaceWebhookNotFound
+	}
+	// Managed lifecycle registrations must carry a valid contract and immutable bucket identity together.
+	if err := validateWebhookManagedBinding(registration); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateWebhookManagedBinding guarantees managed lifecycle policy, config, and bucket ID are consistent.
+func validateWebhookManagedBinding(registration WorkspaceWebhook) error {
+	// Validate any persisted lifecycle contract through the closed shared validator.
+	if err := webhooklifecycle.Validate(registration.LifecyclePolicy); err != nil {
+		return ErrWorkspaceWebhookNotFound
+	}
+	hasManagedConfig := registration.ManagedConfig != nil
+	hasManagedBucket := registration.ManagedBucketID != nil && *registration.ManagedBucketID != uuid.Nil
+	// Managed config and immutable bucket ID must always be present or absent together.
+	if hasManagedConfig != hasManagedBucket {
+		return ErrWorkspaceWebhookNotFound
+	}
+	// Managed config requires a lifecycle contract to execute against.
+	if hasManagedConfig && registration.LifecyclePolicy == nil {
 		return ErrWorkspaceWebhookNotFound
 	}
 	return nil
@@ -638,18 +671,56 @@ func lockActiveWebhookOwner(ctx context.Context, tx pgx.Tx, params ApplyConfigPl
 	return nil
 }
 
-func reconcileWebhookRegistrations(ctx context.Context, tx pgx.Tx, params ApplyWebhookConfigPlanParams) ([]WorkspaceWebhook, error) {
+// reconcileWebhookRegistrations atomically upserts declared webhooks and returns IDs of pruned rows.
+func reconcileWebhookRegistrations(ctx context.Context, tx pgx.Tx, params ApplyWebhookConfigPlanParams) ([]WorkspaceWebhook, []uuid.UUID, error) {
 	saved, err := upsertWorkspaceWebhooks(ctx, tx, params.Registrations)
+	// Do not prune removed registrations if the upsert batch failed.
 	if err != nil {
-		return nil, fmt.Errorf("ApplyWebhookConfigPlan: upsert registration: %w", err)
+		return nil, nil, fmt.Errorf("ApplyWebhookConfigPlan: upsert registration: %w", err)
 	}
+	// Snapshot lifecycle config and transition non-stopped subscriptions to draining before pruning their
+	// parent webhook rows so ON DELETE SET NULL preserves them for asynchronous remote unregistration.
 	if _, err := tx.Exec(ctx, `
+		UPDATE fused_webhook_lifecycle_subscriptions sub
+		SET teardown_lifecycle_policy = COALESCE(sub.teardown_lifecycle_policy, w.lifecycle_policy),
+			teardown_managed_config = COALESCE(sub.teardown_managed_config, w.managed_config),
+			status = 'draining',
+			drain_until = NOW(),
+			next_action_at = NOW(),
+			hydrate_pending = false,
+			updated_at = NOW()
+		FROM fused_workspace_webhooks w
+		WHERE sub.webhook_id = w.id
+		  AND w.owning_config_key = $1
+		  AND NOT (w.service_id = ANY($2::uuid[]))
+		  AND sub.status <> 'stopped'
+	`, params.Plan.State.ConfigKey, params.KeepServiceIDs); err != nil {
+		return nil, nil, fmt.Errorf("ApplyWebhookConfigPlan: drain pruned subscriptions: %w", err)
+	}
+	rows, err := tx.Query(ctx, `
 		DELETE FROM fused_workspace_webhooks
 		WHERE owning_config_key = $1 AND NOT (service_id = ANY($2::uuid[]))
-	`, params.Plan.State.ConfigKey, params.KeepServiceIDs); err != nil {
-		return nil, fmt.Errorf("ApplyWebhookConfigPlan: prune registrations: %w", err)
+		RETURNING id
+	`, params.Plan.State.ConfigKey, params.KeepServiceIDs)
+	// Pruning failures abort the transaction so stale rows are not left half-removed.
+	if err != nil {
+		return nil, nil, fmt.Errorf("ApplyWebhookConfigPlan: prune registrations: %w", err)
 	}
-	return saved, nil
+	defer rows.Close()
+	var prunedIDs []uuid.UUID
+	// Collect deleted registration IDs so callers can reconcile dependent lifecycle state.
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, nil, fmt.Errorf("ApplyWebhookConfigPlan: scan pruned registration: %w", err)
+		}
+		prunedIDs = append(prunedIDs, id)
+	}
+	// Check deferred row iteration errors before treating pruning as complete.
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("ApplyWebhookConfigPlan: pruned rows: %w", err)
+	}
+	return saved, prunedIDs, nil
 }
 
 // ApplyAppConfigPlan commits the runtime and its desired-state pointer in

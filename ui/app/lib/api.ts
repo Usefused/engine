@@ -216,6 +216,8 @@ export interface Service {
   description: string;
   icon_url?: string | null;
   base_url: string;
+  mcp_catalog?: RegistryMcpCatalog | null;
+  agent_card?: ServiceAgentCard | null;
   servers?: {
     url: string;
     description?: string;
@@ -306,9 +308,49 @@ export interface ServiceVersion {
     verification_headers?: string[];
   };
   default_headers?: Record<string, string>;
+  mcp_catalog?: RegistryMcpCatalog | null;
+  agent_card?: ServiceAgentCard | null;
   servers?: { url: string; description?: string }[];
   created_at: string;
   updated_at: string;
+}
+
+export interface ServiceAgentCardInterface {
+  url: string;
+  protocolBinding: string;
+  protocolVersion: string;
+  tenant?: string;
+}
+
+export interface ServiceAgentCardSkill {
+  id: string;
+  name: string;
+  description: string;
+  tags: string[];
+}
+
+export interface ServiceAgentCard {
+  source_url?: string;
+  source_hash: string;
+  name: string;
+  description: string;
+  version: string;
+  supportedInterfaces: ServiceAgentCardInterface[];
+  defaultInputModes: string[];
+  defaultOutputModes: string[];
+  skills: ServiceAgentCardSkill[];
+  raw_card?: Record<string, unknown>;
+}
+
+export interface RegistryMcpCatalog {
+  url: string;
+  protocol_version: string;
+  server: { name: string; version: string; title?: string };
+  supported: Record<"tools" | "prompts" | "resources" | "resource_templates", boolean>;
+  tools: Array<Record<string, unknown>>;
+  prompts: Array<Record<string, unknown>>;
+  resources: Array<Record<string, unknown>>;
+  resource_templates: Array<Record<string, unknown>>;
 }
 
 export interface ServiceImportWarning {
@@ -654,6 +696,26 @@ export interface SpecificationImportDiagnostic {
 
 export type ImportRepairMode = "safe" | "report_only";
 
+export interface SpecificationImportPreviewItem {
+  kind: string;
+  name: string;
+  detail?: string;
+  description?: string;
+  tags?: string[];
+}
+
+export interface SpecificationImportPreview {
+  title?: string;
+  description?: string;
+  endpoint_url?: string;
+  protocol?: string;
+  input_modes?: string[];
+  output_modes?: string[];
+  counts?: Record<string, number>;
+  items?: SpecificationImportPreviewItem[];
+  total_items: number;
+}
+
 export interface SpecificationImportPlan {
   repair_mode?: ImportRepairMode;
   plan_id: string;
@@ -671,6 +733,7 @@ export interface SpecificationImportPlan {
   expected_target?: SpecificationImportTarget;
   usage?: { workspaces: unknown[] };
   diagnostics?: SpecificationImportDiagnostic[];
+  preview?: SpecificationImportPreview;
   diff: {
     added: number;
     changed: number;
@@ -1595,7 +1658,7 @@ export const api = {
       registry_target?: "local" | "cloud";
       source_url?: string;
       source_content?: string;
-      target_type?: "endpoints" | "webhooks";
+      target_type?: "endpoints" | "webhooks" | "mcp" | "agent";
       destination_version?: string;
       expected_target?: SpecificationImportTarget;
       include_webhook_draft?: boolean;

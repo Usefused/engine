@@ -146,6 +146,28 @@ func TestEndpointAndNetworkPolicy(t *testing.T) {
 	}
 }
 
+// TestDevLoopbackEndpointPolicy ensures loopback HTTP is permitted only in development while private ranges stay rejected.
+func TestDevLoopbackEndpointPolicy(t *testing.T) {
+	t.Setenv("FUSED_ENV", "production")
+	// Production must reject loopback HTTP endpoints.
+	if ValidateEndpoint("http://127.0.0.1:8092/mcp") == nil {
+		t.Fatal("expected production mode to reject loopback HTTP MCP endpoint")
+	}
+	t.Setenv("FUSED_ENV", "development")
+	for _, allowed := range []string{"http://127.0.0.1:8092/mcp", "http://localhost:8092/mcp"} {
+		// Development mode must admit explicit loopback endpoints for local testing.
+		if err := ValidateEndpoint(allowed); err != nil {
+			t.Fatalf("expected development mode to accept %s: %v", allowed, err)
+		}
+	}
+	for _, blocked := range []string{"http://169.254.169.254/mcp", "http://10.0.0.1/mcp"} {
+		// Metadata and RFC1918 private addresses must remain blocked even in development.
+		if ValidateEndpoint(blocked) == nil {
+			t.Fatalf("expected development mode to reject %s", blocked)
+		}
+	}
+}
+
 // TestDiscoveryFailureDoesNotReturnProviderSecrets verifies protocol failures are safe for UI and telemetry.
 func TestDiscoveryFailureDoesNotReturnProviderSecrets(t *testing.T) {
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

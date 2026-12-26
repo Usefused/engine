@@ -112,17 +112,22 @@ func buildAppOpenAPIDocumentWithBundle(ctx context.Context, contracts appOpenAPI
 
 // buildAppOpenAPIWithAgents exports admitted agent communication alongside existing provider and authored contracts.
 func buildAppOpenAPIWithAgents(ctx context.Context, contracts appOpenAPIContractStore, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily, operationFilter string, bridges []models.BridgeBinding, agents []models.AgentBinding) ([]byte, error) {
+	return buildAppOpenAPIWithAttachments(ctx, nil, contracts, bundles, app, family, operationFilter, bridges, agents, nil)
+}
+
+// buildAppOpenAPIWithAttachments exports provider, Bridge, Agent, and attached Unified App contracts in one OpenAPI 3.1 document.
+func buildAppOpenAPIWithAttachments(ctx context.Context, engineStore store.Store, contracts appOpenAPIContractStore, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily, operationFilter string, bridges []models.BridgeBinding, agents []models.AgentBinding, unifiedApps []models.UnifiedAppBinding) ([]byte, error) {
 	filter, err := validateAppOpenAPIOperationFilter(operationFilter)
 	// Invalid selectors cannot widen an export to unrelated operations.
 	if err != nil {
 		return nil, err
 	}
-	export, err := loadAppOpenAPIOperations(ctx, contracts, app, filter, bridges, agents...)
+	export, err := loadAppOpenAPIOperationsWithUnifiedApps(ctx, engineStore, contracts, bundles, app, filter, bridges, agents, unifiedApps)
 	// Every selected capability must have a usable immutable descriptor.
 	if err != nil {
 		return nil, err
 	}
-	authored, err := unifiedAppOpenAPIOperationForFamily(ctx, bundles, app, family)
+	authored, err := unifiedAppOpenAPIOperationForFamilyWithStore(ctx, engineStore, bundles, app, family)
 	if err != nil {
 		return nil, err
 	}
@@ -149,11 +154,15 @@ func buildAppOpenAPIWithAgents(ctx context.Context, contracts appOpenAPIContract
 
 // unifiedAppOpenAPIOperationForFamily keeps SDK export limited to its existing raw operation contract.
 func unifiedAppOpenAPIOperationForFamily(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily) (*appOpenAPIOperation, error) {
+	return unifiedAppOpenAPIOperationForFamilyWithStore(ctx, nil, bundles, app, family)
+}
+
+func unifiedAppOpenAPIOperationForFamilyWithStore(ctx context.Context, engineStore store.Store, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily) (*appOpenAPIOperation, error) {
 	// Only the distinct Unified App kind can publish a typed authored execute branch.
 	if family.Kind != store.AppKindUnifiedApp {
 		return nil, nil
 	}
-	return hostedUnifiedAppOpenAPIOperation(ctx, bundles, app)
+	return hostedUnifiedAppOpenAPIOperationWithStore(ctx, engineStore, bundles, app)
 }
 
 // appendAuthoredOpenAPIOperation applies the same exact filter and collision rule as raw operations.
@@ -169,6 +178,10 @@ func appendAuthoredOpenAPIOperation(export *appOpenAPIExport, authored *appOpenA
 
 // hostedUnifiedAppOpenAPIOperation projects the persisted descriptor only when its bytes match the planned app version.
 func hostedUnifiedAppOpenAPIOperation(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App) (*appOpenAPIOperation, error) {
+	return hostedUnifiedAppOpenAPIOperationWithStore(ctx, nil, bundles, app)
+}
+
+func hostedUnifiedAppOpenAPIOperationWithStore(ctx context.Context, engineStore store.Store, bundles store.UnifiedAppBundleStore, app *store.App) (*appOpenAPIOperation, error) {
 	// An app without approved hosted code retains its ordinary raw operation catalogue.
 	if app == nil || app.BundleDigest == "" {
 		return nil, nil
@@ -186,11 +199,16 @@ func hostedUnifiedAppOpenAPIOperation(ctx context.Context, bundles store.Unified
 	if err != nil {
 		return nil, err
 	}
+	requestSchema := map[string]any{
+		"type": "object", "additionalProperties": false, "required": []string{"operation", "input"},
+		"properties": properties,
+	}
+	if services := resolveUnifiedAppOpenAPIServices(ctx, engineStore, bundles, app.AccountID, app.AppID, manifest, 0); len(services) > 0 {
+		requestSchema["x-fused-services"] = services
+	}
 	return &appOpenAPIOperation{
-		name: "execute", requestSchema: map[string]any{
-			"type": "object", "additionalProperties": false, "required": []string{"operation", "input"},
-			"properties": properties,
-		},
+		name:           "execute",
+		requestSchema:  requestSchema,
 		responseSchema: unifiedAppOpenAPIResponseSchema(output),
 	}, nil
 }
@@ -217,13 +235,16 @@ func unifiedAppOpenAPIResponseSchema(output map[string]any) map[string]any {
 	return map[string]any{
 		"type": "object", "required": []string{"executionId", "appId", "version", "status", "mode", "createdAt"},
 		"properties": map[string]any{
-			"bucketId":    map[string]any{"type": "string", "format": "uuid", "description": "Explicit runtime bucket selected for this execution, when present."},
-			"executionId": map[string]any{"type": "string", "format": "uuid"},
-			"runId":       map[string]any{"type": "string", "format": "uuid", "description": "Logical run shared by recovery attempts."},
-			"attempt":     map[string]any{"type": "integer", "minimum": 1, "maximum": 10},
-			"appId":       map[string]any{"type": "string", "format": "uuid"},
-			"version":     map[string]any{"type": "string"}, "status": map[string]any{"type": "string"},
-			"mode": map[string]any{"type": "string"}, "output": output,
+			"bucketId":          map[string]any{"type": "string", "format": "uuid", "description": "Explicit runtime bucket selected for this execution, when present."},
+			"executionId":       map[string]any{"type": "string", "format": "uuid"},
+			"runId":             map[string]any{"type": "string", "format": "uuid", "description": "Logical run shared by recovery attempts."},
+			"attempt":           map[string]any{"type": "integer", "minimum": 1, "maximum": 10},
+			"appId":             map[string]any{"type": "string", "format": "uuid"},
+			"version":           map[string]any{"type": "string"},
+			"status":            map[string]any{"type": "string"},
+			"mode":              map[string]any{"type": "string"},
+			"output":            output,
+			"calledServices":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Configured workspace services invoked during this execution."},
 			"readHandle":        map[string]any{"type": "string"},
 			"sourceExecutionId": map[string]any{"type": "string", "format": "uuid"},
 			"createdAt":         map[string]any{"type": "string", "format": "date-time"},
@@ -234,6 +255,10 @@ func unifiedAppOpenAPIResponseSchema(output map[string]any) map[string]any {
 
 // loadAppOpenAPIOperations exports only immutable provider and local capabilities selected by this app.
 func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractStore, app *store.App, operationFilter string, bridges []models.BridgeBinding, agents ...models.AgentBinding) (*appOpenAPIExport, error) {
+	return loadAppOpenAPIOperationsWithUnifiedApps(ctx, nil, contracts, nil, app, operationFilter, bridges, agents, nil)
+}
+
+func loadAppOpenAPIOperationsWithUnifiedApps(ctx context.Context, engineStore store.Store, contracts appOpenAPIContractStore, bundles store.UnifiedAppBundleStore, app *store.App, operationFilter string, bridges []models.BridgeBinding, agents []models.AgentBinding, unifiedApps []models.UnifiedAppBinding) (*appOpenAPIExport, error) {
 	// Unknown scope versions cannot safely establish operation membership.
 	if app == nil || app.ScopeSchemaVersion != models.AppScopeSchemaVersion {
 		return nil, workspaceConfigHTTPError{status: http.StatusConflict, message: "app scope is incompatible"}
@@ -243,8 +268,8 @@ func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractS
 	if err != nil {
 		return nil, err
 	}
-	// Local attachments are real execution scope; entirely empty apps remain invalid.
-	if len(selections)+len(bridges)+len(agents) == 0 {
+	// Local and hosted attachments are real execution scope; entirely empty apps remain invalid.
+	if len(selections)+len(bridges)+len(agents)+len(unifiedApps) == 0 {
 		return nil, workspaceConfigHTTPError{status: http.StatusConflict, message: "app selections are unavailable"}
 	}
 	export := &appOpenAPIExport{components: make(map[string]any)}
@@ -262,8 +287,11 @@ func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractS
 	if err := appendBridgeOpenAPIOperations(export, bridges, operationFilter); err != nil {
 		return nil, err
 	}
+	if err := appendAttachedUnifiedAppOpenAPIOperations(ctx, engineStore, bundles, export, app.AccountID, unifiedApps, operationFilter); err != nil {
+		return nil, err
+	}
 	appendAgentOpenAPIOperations(export, agents, operationFilter)
-	// Provider, local, and agent aliases share the same REST operation namespace.
+	// Provider, local, hosted, and agent aliases share the same REST operation namespace.
 	export.operations, err = rejectAmbiguousAppOpenAPIOperations(export.operations)
 	if err != nil {
 		return nil, err

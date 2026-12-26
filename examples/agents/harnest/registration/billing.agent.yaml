@@ -1,9 +1,0 @@
-kind: agent
-name: billing
-environment: development
-owner: demo
-card_url: http://127.0.0.1:8911/.well-known/agent-card.json
-upstream:
-  bucket_id: REPLACE_WITH_BUCKET_UUID
-  secret_ref: ${bucket.secrets.BILLING_ORIGIN_TOKEN}
-requires_agents: []

@@ -1,7 +1,7 @@
 import { RequiredIndicator } from "~/components/forms/FieldLabel";
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { Check, ChevronDown, Copy, X } from "lucide-react";
+import { Check, Copy, X } from "lucide-react";
 import { SchemaViewer } from "~/components/SchemaViewer";
 import { handleDrawerKeyboard } from "~/lib/focus-trap";
 import { mcpItemKey, type McpCatalogItem, type McpCatalogKind } from "~/lib/mcp-catalog";
@@ -124,33 +124,25 @@ function McpPromptArguments({ argumentsList }: { argumentsList?: McpCatalogItem[
   return <section><h3 className="mb-3 text-sm font-semibold text-slate-900">Arguments</h3><div className="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200">{argumentsList.map(/** Preserve each provider-declared argument requirement in the shared marker. */ (argument) => <div key={argument.name} className="p-4"><div className="flex justify-between gap-3"><code className="break-all text-sm text-slate-800">{argument.name}</code>{/* Requirement labels come only from the provider's declaration. */}<span className="text-xs text-slate-500">{argument.required ? <RequiredIndicator accessible /> : "Optional"}</span></div>{/* Arguments may omit descriptive copy. */}{argument.description && <p className="mt-2 whitespace-pre-wrap text-sm text-slate-500">{argument.description}</p>}</div>)}</div></section>;
 }
 
-/** Shows declared fields at a glance, retaining the recursive schema for constraints and nested types. */
+/** Renders the provider JSON Schema once via the shared SchemaViewer without duplicating fields. */
 function McpSchema({ title, schema }: { title: string; schema?: Record<string, unknown> }) {
   // Missing schemas are not evidence of an empty input or output contract.
   if (!schema) return null;
   const properties = schema.properties;
-  // Only object property maps can become readable field rows; other schema shapes retain the full viewer.
-  const fields = properties && typeof properties === "object" && !Array.isArray(properties) ? Object.entries(properties) : [];
-  // Required is provider-controlled metadata, never inferred from a field's name or description.
-  const required = Array.isArray(schema.required) ? schema.required : [];
-  return <section aria-label={`${title} schema`}>
-    <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">{title}{/* Counts describe declared fields, not the number of possible values. */}{fields.length > 0 && <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-500">{fields.length}</span>}</h3>
-    {/* Complex root schemas use the existing recursive viewer instead of a misleading flat summary. */}
-    {fields.length > 0 ? <div className="mb-3 divide-y divide-slate-100 overflow-hidden rounded-xl border border-slate-200">{fields.map(([name, field]) => <McpSchemaField key={name} name={name} field={field} required={required.includes(name)} />)}</div> : <div className="mb-3 overflow-x-auto rounded-xl bg-[#161c27] p-4"><SchemaViewer schema={schema} serviceId="" componentScope="mcp-catalog" allowRemoteRefs={false} /></div>}
-    {/* Field summaries omit constraints, so complete schemas remain one explicit click away. */}
-    {fields.length > 0 && <details className="group overflow-hidden rounded-lg border border-slate-200"><summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-xs font-medium text-slate-500 hover:bg-slate-50 [&::-webkit-details-marker]:hidden">View {title.toLowerCase()} schema<ChevronDown className="h-3.5 w-3.5 transition-transform group-open:rotate-180" /></summary><div className="overflow-x-auto bg-[#161c27] p-4"><SchemaViewer schema={schema} serviceId="" componentScope="mcp-catalog" allowRemoteRefs={false} /></div></details>}
-  </section>;
-}
-
-/** Presents each declared field as readable metadata without assuming it is a simple JSON Schema. */
-function McpSchemaField({ name, field, required }: { name: string; field: unknown; required: boolean }) {
-  // Boolean and malformed definitions stay available in the complete schema without unsafe property access.
-  const node = field && typeof field === "object" ? field as Record<string, unknown> : {};
-  // Union types remain intact; undeclared types are left unlabelled rather than guessed.
-  const type = Array.isArray(node.type) ? node.type.join(" | ") : typeof node.type === "string" ? node.type : "";
-  return <div className="p-4">
-    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-2"><code className="break-all text-sm font-medium text-slate-900">{name}</code>{/* Types appear only when the schema explicitly supplies one. */}{type && <span className="font-mono text-xs text-slate-500">{type}</span>}{/* Schema metadata has no native control to announce requiredness. */}<span className="ml-auto text-xs text-slate-500">{required ? <RequiredIndicator accessible /> : "Optional"}</span></div>
-    {/* Descriptions render as plain text so remote metadata cannot introduce markup or scripts. */}
-    {typeof node.description === "string" && <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-slate-600">{node.description}</p>}
-  </div>;
+  // Count declared top-level properties when the root schema is an object map.
+  const fieldCount = properties && typeof properties === "object" && !Array.isArray(properties)
+    ? Object.keys(properties).length
+    : 0;
+  return (
+    <section aria-label={`${title} schema`}>
+      <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
+        {title}
+        {/* Counts describe declared fields without repeating their definitions outside SchemaViewer. */}
+        {fieldCount > 0 && <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-xs font-medium text-slate-500">{fieldCount}</span>}
+      </h3>
+      <div className="overflow-x-auto rounded-xl bg-[#161c27] p-4">
+        <SchemaViewer schema={schema} serviceId="" componentScope="mcp-catalog" allowRemoteRefs={false} />
+      </div>
+    </section>
+  );
 }

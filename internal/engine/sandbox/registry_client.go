@@ -1032,6 +1032,7 @@ func uniqueNonEmptyStrings(items []string) []string {
 }
 
 type HTTPRegistryClient struct {
+	SkipOptionalAI    bool
 	endpoint          string
 	licenseKey        string
 	installationID    uuid.UUID
@@ -1083,6 +1084,12 @@ func (c *HTTPRegistryClient) doWithClient(request *http.Request, client *http.Cl
 	// control credentials are local to Engine and must never cross this boundary.
 	outbound.Header.Set("Authorization", "Bearer "+c.licenseKey)
 	outbound.Header.Set("X-API-Key", c.licenseKey)
+	// The outbound signal can suppress provider work only. Never forward custom credentials.
+	outbound.Header.Del("X-Fused-Skip-Optional-AI")
+	// Local clients have their own gateway configuration.
+	if c.SkipOptionalAI {
+		outbound.Header.Set("X-Fused-Skip-Optional-AI", "true")
+	}
 	// Installation identity is optional only before the Engine handshake completes.
 	if c.installationID != uuid.Nil {
 		outbound.Header.Set("X-Fused-Installation-ID", c.installationID.String())
@@ -1495,7 +1502,7 @@ func (c *HTTPRegistryClient) buildServiceMetadataBatchRequest(ctx context.Contex
 	payload, err := json.Marshal(graphqlQuery{Query: `query WebhookMetadata($refs: [ServiceVersionRefInput!]!) {
 		serviceWebhookMetadata(refs: $refs) {
 			service_id version service_version_id name event_extraction_path
-			incoming_webhook_config { auth_type auth_location auth_key_name signature_header verification_headers signature_policy {` + registrySignaturePolicyGraphQLFields + `} }
+			incoming_webhook_config { auth_type auth_location auth_key_name signature_header verification_headers signature_policy {` + registrySignaturePolicyGraphQLFields + `} lifecycle }
 		}
 	}`, Variables: map[string]interface{}{"refs": versionRefs}})
 	if err != nil {
@@ -2377,6 +2384,7 @@ func (c *HTTPRegistryClient) buildServiceMetadataRequest(ctx context.Context, se
 					signature_header
 					verification_headers
 					signature_policy {` + registrySignaturePolicyGraphQLFields + `}
+					lifecycle
 				}
 				documentation
 			}

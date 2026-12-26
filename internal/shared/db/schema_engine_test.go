@@ -277,3 +277,35 @@ func TestEngineSchemaCreatesMCPAfterIdentityTargets(t *testing.T) {
 		"app_token_id uuid REFERENCES fused_app_token_history(id) ON DELETE SET NULL",
 	})
 }
+
+// TestEngineSchemaDefinesWebhookLifecycleSubscriptions verifies managed webhook columns,
+// the lifecycle subscription table, and all four CAS/ingress/hydration indexes.
+func TestEngineSchemaDefinesWebhookLifecycleSubscriptions(t *testing.T) {
+	schema := strings.Join(engineSchemaQueries(), "\n")
+	assertSchemaContainsAll(t, schema, "managed webhook schema missing %q", []string{
+		"ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS lifecycle_policy jsonb;",
+		"ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS managed_config jsonb;",
+		"ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS managed_bucket_id uuid REFERENCES fused_buckets(id) ON DELETE RESTRICT;",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_webhook_subs_primary",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_webhook_subs_channel",
+		"CREATE INDEX IF NOT EXISTS idx_fused_webhook_subs_due",
+		"CREATE INDEX IF NOT EXISTS idx_fused_webhook_subs_hydrate",
+	})
+	table := engineSchemaTable(t, "fused_webhook_lifecycle_subscriptions")
+	assertSchemaContainsAll(t, table, "webhook lifecycle subscriptions schema missing %q", []string{
+		"webhook_id               uuid REFERENCES fused_workspace_webhooks(id) ON DELETE SET NULL",
+		"teardown_lifecycle_policy jsonb",
+		"teardown_managed_config   jsonb",
+		"bucket_id                uuid NOT NULL REFERENCES fused_buckets(id) ON DELETE RESTRICT",
+		"auth_connection_id       uuid REFERENCES fused_auth_connections(id) ON DELETE SET NULL",
+		"scope                    text NOT NULL CHECK (scope IN ('workspace', 'connection'))",
+		"'pending', 'active', 'rotating', 'renew_failed', 'reconnect_required', 'draining', 'stopped'",
+		"secret_ciphertext        bytea",
+		"state                    jsonb NOT NULL DEFAULT '{}'::jsonb",
+		"hydrate_pending          boolean NOT NULL DEFAULT false",
+		"hydrate_lease_owner      text NOT NULL DEFAULT ''",
+		"hydrate_lease_expires_at timestamptz",
+		"superseded_by            uuid REFERENCES fused_webhook_lifecycle_subscriptions(id) ON DELETE SET NULL",
+		"drain_until              timestamptz",
+	})
+}

@@ -2,10 +2,15 @@ package models
 
 import "testing"
 
-func TestRuntimeEntitlementNormalizedEnablesDriftForLegacyRows(t *testing.T) {
-	entitlement := (RuntimeEntitlement{DriftMonitoringEnabled: false}).Normalized()
-	if !entitlement.DriftMonitoringEnabled {
-		t.Fatal("legacy drift false value should normalize to enabled")
+// TestRuntimeEntitlementDriftGate prevents a paused Registry from being treated as an active watcher.
+func TestRuntimeEntitlementDriftGate(t *testing.T) {
+	// Neither a missing nor a disabled entitlement should cause drift polling.
+	if DefaultRuntimeEntitlement().DriftMonitoringEnabled || (RuntimeEntitlement{}).Normalized().DriftMonitoringEnabled {
+		t.Fatal("drift must stay disabled without an explicit capability")
+	}
+	// Preserve compatibility with a later release that resumes monitoring.
+	if !(RuntimeEntitlement{DriftMonitoringEnabled: true}).Normalized().DriftMonitoringEnabled {
+		t.Fatal("explicit drift capability was lost")
 	}
 }
 

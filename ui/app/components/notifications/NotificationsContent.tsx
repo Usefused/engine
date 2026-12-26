@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, Loader2, Search } from "lucide-react";
 import { usePaginatedWorkspaceNotifications } from "~/components/notifications/usePaginatedWorkspaceNotifications";
+import { useActiveDiscoverySessions } from "~/components/notifications/useActiveDiscoverySessions";
+import { ActiveDiscoveryNotifications } from "~/components/notifications/ActiveDiscoveryNotifications";
 import { NotificationList } from "~/components/notifications/NotificationList";
 
 type SeverityFilter = "all" | "breaking" | "non-breaking";
@@ -151,6 +153,7 @@ export function NotificationsContent() {
     dismiss,
     canUpdate,
   } = usePaginatedWorkspaceNotifications();
+  const { sessions: activeImports, cancelSession, canManageImports } = useActiveDiscoverySessions();
   const [filter, setFilter] = useState<SeverityFilter>("all");
   const [search, setSearch] = useState("");
 
@@ -234,6 +237,11 @@ export function NotificationsContent() {
       </div>
 
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white">
+        <ActiveDiscoveryNotifications
+          sessions={activeImports}
+          canManage={canManageImports}
+          onCancel={cancelSession}
+        />
         <NotificationsBody
           loading={loading}
           error={error}

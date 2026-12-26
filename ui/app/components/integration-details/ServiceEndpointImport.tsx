@@ -1,4 +1,5 @@
 import { ImportDiagnostics, ImportRepairMode, importErrorDiagnostics } from "~/components/ImportDiagnostics";
+import { ImportPlanPreviewCard } from "~/components/ImportPlanPreviewCard";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useBeforeUnload, useBlocker } from "@remix-run/react";
 import { api, type Service, type SpecificationImportPlan, type SpecificationImportDiagnostic, type SpecificationImportStatus } from "~/lib/api";
@@ -144,7 +145,7 @@ export function ServiceEndpointImport(props: ImportProps) {
 function EndpointImportSource({ editor, service }: { editor: Editor; service: Service }) {
   const { plan, busy, uncertain } = editor;
   // A reviewed plan locks source editing until the owner explicitly returns to authoring.
-  if (plan) return <div className="space-y-5"><ImportDiagnostics diagnostics={plan.diagnostics} /><p className="text-sm">{plan.diff.added} added · {plan.diff.changed} changed · {plan.diff.removed} removed</p><div className="flex gap-3"><button className={buttonClass} disabled={busy || uncertain} onClick={editor.apply}>Import endpoints</button><button type="button" disabled={busy || uncertain} onClick={() => editor.setPlan(null)} className="text-sm text-slate-600">Change source</button></div></div>;
+  if (plan) return <div className="space-y-5"><ImportDiagnostics diagnostics={plan.diagnostics} /><ImportPlanPreviewCard plan={plan} /><div className="flex gap-3"><button className={buttonClass} disabled={busy || uncertain} onClick={editor.apply}>Import endpoints</button><button type="button" disabled={busy || uncertain} onClick={() => editor.setPlan(null)} className="text-sm text-slate-600 cursor-pointer">Change source</button></div></div>;
   return <form onSubmit={editor.review} className="space-y-4"><fieldset disabled={busy || uncertain} className="space-y-4">
     <ImportRepairMode value={editor.repairMode} onChange={editor.setRepairMode} />
     <label className="block space-y-1 text-sm"><span>Specification URL</span><input type="url" className={fieldClass} value={editor.url} disabled={!!editor.source} onChange={(event) => editor.setURL(event.target.value)} placeholder="https://api.example.com/openapi.json" /></label>

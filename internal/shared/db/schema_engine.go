@@ -2265,6 +2265,94 @@ func managedAuthBrokerSchemaQueries() []string {
 
 		// Relay state stores only provider proof hashes and receiver authorization; event payloads remain in WEBHOOKS.
 		`ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS relay_config jsonb;`,
+		// Managed webhook lifecycle policy, non-secret resolved config, and immutable bucket binding
+		// are denormalized onto fused_workspace_webhooks so ingress and workers never resolve by mutable bucket name.
+		`ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS lifecycle_policy jsonb;`,
+		`ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS managed_config jsonb;`,
+		`ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS managed_bucket_id uuid REFERENCES fused_buckets(id) ON DELETE RESTRICT;`,
+		// Managed remote webhook subscriptions track per-workspace or per-connection provider registrations,
+		// encrypted verification tokens or signing secrets, CAS leases, rotation grace windows, and hydration cursors.
+		`CREATE TABLE IF NOT EXISTS fused_webhook_lifecycle_subscriptions (
+			id                       uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+			webhook_id               uuid REFERENCES fused_workspace_webhooks(id) ON DELETE SET NULL,
+			service_id               uuid NOT NULL,
+			service_version_id       uuid NOT NULL,
+			bucket_id                uuid NOT NULL REFERENCES fused_buckets(id) ON DELETE RESTRICT,
+			auth_connection_id       uuid REFERENCES fused_auth_connections(id) ON DELETE SET NULL,
+			user_ref                 text NOT NULL DEFAULT '',
+			scope                    text NOT NULL CHECK (scope IN ('workspace', 'connection')),
+			status                   text NOT NULL CHECK (status IN (
+				'pending', 'active', 'rotating', 'renew_failed', 'reconnect_required', 'draining', 'stopped'
+			)),
+			channel_id               text NOT NULL,
+			remote_id                text NOT NULL DEFAULT '',
+			resource_id              text NOT NULL DEFAULT '',
+			-- Encrypted with Engine master key using AES-GCM; holds per-channel verification token
+			-- OR provider-returned signing secret. Never returned in API reads.
+			secret_ciphertext        bytea,
+			-- Non-secret provider state (for example {"page_token": "12345"}).
+			state                    jsonb NOT NULL DEFAULT '{}'::jsonb,
+			expires_at               timestamptz,
+			next_action_at           timestamptz NOT NULL DEFAULT NOW(),
+			lease_owner              text NOT NULL DEFAULT '',
+			lease_expires_at         timestamptz,
+			attempt_count            integer NOT NULL DEFAULT 0,
+			last_error_code          text NOT NULL DEFAULT '',
+			last_error_at            timestamptz,
+			-- Snapshot of lifecycle and managed config preserved when parent webhook rows are pruned before unregister finishes.
+			teardown_lifecycle_policy jsonb,
+			teardown_managed_config   jsonb,
+			-- Serializes async post-ping hydration (cursor advancement) per subscription across replicas,
+			-- isolated from the lifecycle lease owner so renewal and hydration never clobber each other.
+			hydrate_pending          boolean NOT NULL DEFAULT false,
+			hydrate_lease_owner      text NOT NULL DEFAULT '',
+			hydrate_lease_expires_at timestamptz,
+			-- Zero-downtime recreate rotation tracking.
+			superseded_by            uuid REFERENCES fused_webhook_lifecycle_subscriptions(id) ON DELETE SET NULL,
+			drain_until              timestamptz,
+			created_at               timestamptz NOT NULL DEFAULT NOW(),
+			updated_at               timestamptz NOT NULL DEFAULT NOW()
+		);`,
+		// Existing databases created before hydrate_lease_owner was added gain the isolated hydration lease column.
+		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS hydrate_lease_owner text NOT NULL DEFAULT '';`,
+		// Existing databases gain teardown snapshot columns and switch webhook_id to nullable ON DELETE SET NULL
+		// so pruning a parent workspace webhook never cascade-deletes active remote subscriptions before unregister.
+		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS teardown_lifecycle_policy jsonb;`,
+		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS teardown_managed_config jsonb;`,
+		`ALTER TABLE fused_webhook_lifecycle_subscriptions ALTER COLUMN webhook_id DROP NOT NULL;`,
+		`DO $$
+		BEGIN
+			IF EXISTS (
+				SELECT 1
+				FROM pg_constraint c
+				WHERE c.conname = 'fused_webhook_lifecycle_subscriptions_webhook_id_fkey'
+				  AND c.conrelid = 'fused_webhook_lifecycle_subscriptions'::regclass
+				  AND pg_get_constraintdef(c.oid) NOT LIKE '%ON DELETE SET NULL%'
+			) THEN
+				ALTER TABLE fused_webhook_lifecycle_subscriptions DROP CONSTRAINT fused_webhook_lifecycle_subscriptions_webhook_id_fkey;
+				ALTER TABLE fused_webhook_lifecycle_subscriptions
+					ADD CONSTRAINT fused_webhook_lifecycle_subscriptions_webhook_id_fkey
+					FOREIGN KEY (webhook_id) REFERENCES fused_workspace_webhooks(id) ON DELETE SET NULL;
+			END IF;
+		END $$;`,
+		// At most one primary (non-draining, non-stopped) subscription per (webhook_id, auth_connection_id).
+		`DROP INDEX IF EXISTS idx_fused_webhook_subs_primary;`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_webhook_subs_primary
+		ON fused_webhook_lifecycle_subscriptions (webhook_id, COALESCE(auth_connection_id, '00000000-0000-0000-0000-000000000000'::uuid))
+		WHERE webhook_id IS NOT NULL AND status IN ('pending', 'active', 'rotating', 'renew_failed', 'reconnect_required');`,
+		// O(1) ingress lookup for channel_token verification across active and grace-window draining channels.
+		`DROP INDEX IF EXISTS idx_fused_webhook_subs_channel;`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_webhook_subs_channel
+		ON fused_webhook_lifecycle_subscriptions (webhook_id, channel_id)
+		WHERE webhook_id IS NOT NULL;`,
+		// Efficient worker claim index for due registrations, renewals, and drains.
+		`CREATE INDEX IF NOT EXISTS idx_fused_webhook_subs_due
+		ON fused_webhook_lifecycle_subscriptions (next_action_at)
+		WHERE status IN ('pending', 'active', 'renew_failed', 'draining');`,
+		// Efficient worker claim index for pending post-ping hydration passes.
+		`CREATE INDEX IF NOT EXISTS idx_fused_webhook_subs_hydrate
+		ON fused_webhook_lifecycle_subscriptions (updated_at)
+		WHERE hydrate_pending = true AND status IN ('active', 'rotating', 'draining');`,
 		`CREATE TABLE IF NOT EXISTS fused_webhook_grants (
           id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
           installation_id uuid NOT NULL REFERENCES fused_managed_auth_installations(id) ON DELETE CASCADE,

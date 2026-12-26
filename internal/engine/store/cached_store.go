@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -28,6 +29,7 @@ type cachedStore struct {
 
 var _ AuthConnectionRefreshStore = (*cachedStore)(nil)
 var _ SDKGenerationBuildStore = (*cachedStore)(nil)
+var _ WebhookSubscriptionStore = (*cachedStore)(nil)
 
 // AppRuntimeInvalidator terminates volatile consumers holding one exact immutable app authorization.
 type AppRuntimeInvalidator interface {
@@ -829,4 +831,186 @@ func (s *cachedStore) ListWorkspaceConnectProfiles(ctx context.Context) ([]Works
 		return nil, err
 	}
 	return delegate.ListWorkspaceConnectProfiles(ctx)
+}
+
+// webhookSubscriptionDelegate resolves the optional lifecycle subscription store from the wrapped backend
+// without ever caching mutable lease, secret ciphertext, or hydration cursor rows in memory.
+func (s *cachedStore) webhookSubscriptionDelegate() (WebhookSubscriptionStore, error) {
+	delegate, ok := s.Store.(WebhookSubscriptionStore)
+	// Fail closed when a minimal test store does not implement managed webhook subscriptions.
+	if !ok {
+		return nil, errors.New("webhook subscription store is unavailable")
+	}
+	return delegate, nil
+}
+
+// UpsertPendingWebhookSubscription forwards idempotent primary subscription creation directly to Postgres.
+func (s *cachedStore) UpsertPendingWebhookSubscription(ctx context.Context, sub WebhookSubscription) (*WebhookSubscription, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return nil, err
+	}
+	return delegate.UpsertPendingWebhookSubscription(ctx, sub)
+}
+
+// BackfillConnectionWebhookSubscriptions forwards connection backfill directly to Postgres.
+func (s *cachedStore) BackfillConnectionWebhookSubscriptions(ctx context.Context, webhookID, serviceID, serviceVersionID, bucketID uuid.UUID) (int64, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return 0, err
+	}
+	return delegate.BackfillConnectionWebhookSubscriptions(ctx, webhookID, serviceID, serviceVersionID, bucketID)
+}
+
+// ListManagedConnectionWebhooks forwards managed connection-scoped webhook lookup directly to Postgres.
+func (s *cachedStore) ListManagedConnectionWebhooks(ctx context.Context, bucketID, serviceID uuid.UUID) ([]WorkspaceWebhook, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ListManagedConnectionWebhooks(ctx, bucketID, serviceID)
+}
+
+// DrainWebhookSubscriptionsByWebhookID forwards webhook teardown draining directly to Postgres.
+func (s *cachedStore) DrainWebhookSubscriptionsByWebhookID(ctx context.Context, webhookID uuid.UUID, now time.Time) (int64, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return 0, err
+	}
+	return delegate.DrainWebhookSubscriptionsByWebhookID(ctx, webhookID, now)
+}
+
+// DrainWebhookSubscriptionsByConnectionID forwards connection disconnect draining directly to Postgres.
+func (s *cachedStore) DrainWebhookSubscriptionsByConnectionID(ctx context.Context, connectionID uuid.UUID, now time.Time) (int64, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return 0, err
+	}
+	return delegate.DrainWebhookSubscriptionsByConnectionID(ctx, connectionID, now)
+}
+
+// MarkConnectionWebhookSubscriptionsReconnectRequired forwards OAuth failure pausing directly to Postgres.
+func (s *cachedStore) MarkConnectionWebhookSubscriptionsReconnectRequired(ctx context.Context, connectionID uuid.UUID, errorCode string, now time.Time) (int64, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return 0, err
+	}
+	return delegate.MarkConnectionWebhookSubscriptionsReconnectRequired(ctx, connectionID, errorCode, now)
+}
+
+// ReopenConnectionWebhookSubscriptions forwards OAuth reconnection recovery directly to Postgres.
+func (s *cachedStore) ReopenConnectionWebhookSubscriptions(ctx context.Context, connectionID uuid.UUID, now time.Time) (int64, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return 0, err
+	}
+	return delegate.ReopenConnectionWebhookSubscriptions(ctx, connectionID, now)
+}
+
+// GetWebhookSubscriptionByChannel forwards per-channel ingress verification lookup directly to Postgres.
+func (s *cachedStore) GetWebhookSubscriptionByChannel(ctx context.Context, webhookID uuid.UUID, channelID string, now time.Time) (*WebhookSubscription, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return nil, err
+	}
+	return delegate.GetWebhookSubscriptionByChannel(ctx, webhookID, channelID, now)
+}
+
+// GetPrimaryWebhookSubscription forwards primary subscription lookup directly to Postgres.
+func (s *cachedStore) GetPrimaryWebhookSubscription(ctx context.Context, webhookID uuid.UUID, authConnectionID *uuid.UUID) (*WebhookSubscription, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return nil, err
+	}
+	return delegate.GetPrimaryWebhookSubscription(ctx, webhookID, authConnectionID)
+}
+
+// ClaimDueWebhookSubscriptions forwards SKIP LOCKED lifecycle batch leasing directly to Postgres.
+func (s *cachedStore) ClaimDueWebhookSubscriptions(ctx context.Context, leaseOwner string, now, leaseExpiresAt time.Time, limit int) ([]WebhookSubscriptionClaim, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ClaimDueWebhookSubscriptions(ctx, leaseOwner, now, leaseExpiresAt, limit)
+}
+
+// CompleteWebhookSubscriptionRegistration forwards registration completion CAS directly to Postgres.
+func (s *cachedStore) CompleteWebhookSubscriptionRegistration(ctx context.Context, id uuid.UUID, leaseOwner, remoteID, resourceID string, secretCiphertext []byte, state json.RawMessage, expiresAt *time.Time, nextActionAt, now time.Time) (bool, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return false, err
+	}
+	return delegate.CompleteWebhookSubscriptionRegistration(ctx, id, leaseOwner, remoteID, resourceID, secretCiphertext, state, expiresAt, nextActionAt, now)
+}
+
+// CompleteWebhookSubscriptionRenewal forwards patch renewal completion CAS directly to Postgres.
+func (s *cachedStore) CompleteWebhookSubscriptionRenewal(ctx context.Context, id uuid.UUID, leaseOwner string, expiresAt *time.Time, nextActionAt, now time.Time) (bool, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return false, err
+	}
+	return delegate.CompleteWebhookSubscriptionRenewal(ctx, id, leaseOwner, expiresAt, nextActionAt, now)
+}
+
+// RotateWebhookSubscription forwards atomic recreate channel rotation directly to Postgres.
+func (s *cachedStore) RotateWebhookSubscription(ctx context.Context, oldID uuid.UUID, leaseOwner string, replacement WebhookSubscription, drainUntil, now time.Time) (*WebhookSubscription, bool, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return nil, false, err
+	}
+	return delegate.RotateWebhookSubscription(ctx, oldID, leaseOwner, replacement, drainUntil, now)
+}
+
+// MarkWebhookSubscriptionStopped forwards teardown completion CAS directly to Postgres.
+func (s *cachedStore) MarkWebhookSubscriptionStopped(ctx context.Context, id uuid.UUID, leaseOwner string, now time.Time) (bool, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return false, err
+	}
+	return delegate.MarkWebhookSubscriptionStopped(ctx, id, leaseOwner, now)
+}
+
+// RecordWebhookSubscriptionFailure forwards classified failure backoff CAS directly to Postgres.
+func (s *cachedStore) RecordWebhookSubscriptionFailure(ctx context.Context, id uuid.UUID, leaseOwner string, nextStatus WebhookSubscriptionStatus, errorCode string, nextActionAt, now time.Time) (bool, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return false, err
+	}
+	return delegate.RecordWebhookSubscriptionFailure(ctx, id, leaseOwner, nextStatus, errorCode, nextActionAt, now)
+}
+
+// FlagWebhookSubscriptionHydratePending forwards post-ping hydration enqueue directly to Postgres.
+func (s *cachedStore) FlagWebhookSubscriptionHydratePending(ctx context.Context, webhookID uuid.UUID, channelID string, now time.Time) (bool, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return false, err
+	}
+	return delegate.FlagWebhookSubscriptionHydratePending(ctx, webhookID, channelID, now)
+}
+
+// ClaimPendingWebhookHydrations forwards SKIP LOCKED hydration leasing directly to Postgres.
+func (s *cachedStore) ClaimPendingWebhookHydrations(ctx context.Context, leaseOwner string, now, leaseExpiresAt time.Time, limit int) ([]WebhookHydrationClaim, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ClaimPendingWebhookHydrations(ctx, leaseOwner, now, leaseExpiresAt, limit)
+}
+
+// CompleteWebhookHydrationCursor forwards cursor commit CAS directly to Postgres.
+func (s *cachedStore) CompleteWebhookHydrationCursor(ctx context.Context, id uuid.UUID, leaseOwner string, state json.RawMessage, morePages bool, now time.Time) (bool, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return false, err
+	}
+	return delegate.CompleteWebhookHydrationCursor(ctx, id, leaseOwner, state, morePages, now)
+}
+
+// ListWebhookSubscriptionSummaries forwards batched read-surface summaries directly to Postgres.
+func (s *cachedStore) ListWebhookSubscriptionSummaries(ctx context.Context, webhookIDs []uuid.UUID) (map[uuid.UUID]WebhookSubscriptionSummary, error) {
+	delegate, err := s.webhookSubscriptionDelegate()
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ListWebhookSubscriptionSummaries(ctx, webhookIDs)
 }

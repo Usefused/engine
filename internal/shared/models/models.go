@@ -18,6 +18,7 @@ import (
 	"github.com/Usefused/engine/internal/shared/schemaref"
 	"github.com/Usefused/engine/internal/shared/serverrouting"
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
+	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
 	"github.com/Usefused/engine/internal/shared/workflowcontract"
 	"github.com/google/uuid"
 	"github.com/pgvector/pgvector-go"
@@ -114,18 +115,16 @@ func DefaultRuntimeEntitlement() RuntimeEntitlement {
 		MaxUnifiedAppConcurrency: IntPtr(4),
 		MaxServices:              IntPtr(-1),
 		MaxSandboxConcurrency:    IntPtr(-1),
-		DriftMonitoringEnabled:   true,
+		DriftMonitoringEnabled:   false,
 		WebhookIngestionEnabled:  false,
 		SSOEnabled:               false,
 		ExecutionRetentionDays:   IntPtr(30),
 	}
 }
 
+// Normalized preserves Registry's explicit drift capability, including a temporary pause.
 func (e RuntimeEntitlement) Normalized() RuntimeEntitlement {
 	defaults := DefaultRuntimeEntitlement()
-	// Drift monitoring is part of every plan. Normalizing it to true also
-	// unlocks Engines that persisted the former Dev-plan false value.
-	e.DriftMonitoringEnabled = true
 	e = e.withRuntimeDefaults(defaults)
 	return e.withMissingLimitDefaults(defaults)
 }
@@ -904,12 +903,13 @@ const (
 )
 
 type IncomingWebhookConfig struct {
-	AuthType            string                  `json:"auth_type"`               // "none", "static_token", "hmac_signature", "signature_header"
-	AuthLocation        string                  `json:"auth_location,omitempty"` // "header", "query"
-	AuthKeyName         string                  `json:"auth_key_name,omitempty"`
-	SignatureHeader     string                  `json:"signature_header,omitempty"`
-	VerificationHeaders []string                `json:"verification_headers,omitempty"` // For signature_header: all required headers for PKI verification
-	SignaturePolicy     *signaturepolicy.Config `json:"signature_policy,omitempty"`
+	AuthType            string                   `json:"auth_type"`               // "none", "static_token", "hmac_signature", "signature_header"
+	AuthLocation        string                   `json:"auth_location,omitempty"` // "header", "query"
+	AuthKeyName         string                   `json:"auth_key_name,omitempty"`
+	SignatureHeader     string                   `json:"signature_header,omitempty"`
+	VerificationHeaders []string                 `json:"verification_headers,omitempty"` // For signature_header: all required headers for PKI verification
+	SignaturePolicy     *signaturepolicy.Config  `json:"signature_policy,omitempty"`
+	Lifecycle           *webhooklifecycle.Config `json:"lifecycle,omitempty" yaml:"lifecycle,omitempty"`
 }
 
 type RateLimitConfig = ratelimitpolicy.Config
