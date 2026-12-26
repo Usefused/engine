@@ -1,9 +1,0 @@
-apiVersion: fused/v1
-kind: mcp
-name: support-mcp-only
-version: 1.0.0
-description: Ask Support about invoices and get answers from its Billing agent.
-agents:
-  support:
-    agent: support
-    environment: development

@@ -420,9 +420,7 @@ var mcpAnalyticsDashboardType = graphql.NewObject(graphql.ObjectConfig{
 	},
 })
 
-// newMCPGraphQLSchema keeps session history and execution Activity behind the shared Engine authorization surface.
-// newMCPGraphQLSchema assembles Engine-owned reads and mutations, including the authorized prompt discovery bridge.
-// newMCPGraphQLSchema wires authorized Engine reads and mutations to their shared dependencies.
+// newMCPGraphQLSchema wires authorized Engine reads and mutations—including session history, execution activity, and prompt discovery—behind the shared Engine authorization surface.
 func newMCPGraphQLSchema(configStore store.ConfigRepository, s store.Store, verifier ServiceVerifier, registryClient sandbox.RegistryClient, masterKey []byte, oauthProvider OAuthProviderService, managedConnect *managedauthclient.ConnectClient, redirectURIs ...string) (graphql.Schema, error) {
 	publicInsightReader := newPublicInsightReader(registryClient)
 	packageDownloads, _ := registryClient.(sandbox.SDKPackageDownloadCountClient)

@@ -1466,6 +1466,7 @@ func engineSchemaQueries() []string {
 		// Existing databases need the same family-kind admission as fresh installs before a Unified App can apply.
 		`DO $$
 		BEGIN
+			ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS delivery_mode text;
 			ALTER TABLE fused_app_families DROP CONSTRAINT IF EXISTS fused_app_families_kind_check;
 			ALTER TABLE fused_app_families ADD CONSTRAINT fused_app_families_kind_check CHECK (kind IN ('sdk', 'mcp', 'unified_app'));
 			ALTER TABLE fused_app_families DROP CONSTRAINT IF EXISTS chk_fused_app_families_language;
@@ -1571,17 +1572,6 @@ func engineSchemaQueries() []string {
 				ELSE NULL
 			END
 			WHERE family.kind = 'sdk' AND family.delivery_mode IS NULL;
-			IF NOT EXISTS (
-				SELECT 1 FROM pg_constraint
-				WHERE conname = 'chk_fused_app_families_delivery_mode'
-				  AND conrelid = 'fused_app_families'::regclass
-			) THEN
-				ALTER TABLE fused_app_families
-				ADD CONSTRAINT chk_fused_app_families_delivery_mode CHECK (
-					(kind = 'sdk' AND (delivery_mode IS NULL OR delivery_mode IN ('sdk', 'api')))
-					OR (kind = 'mcp' AND delivery_mode IS NULL)
-				);
-			END IF;
 		END $$;`,
 		`DO $$
 		BEGIN
@@ -2272,11 +2262,11 @@ func engineSchemaQueries() []string {
 }
 
 // oauthProviderSchemaQueries declares Engine's own OAuth2 authorization-server
-// tables: admin-managed or anonymous temporary clients obtain a delegated,
-// scope-limited token only after a Fused user authorizes them with consent and
-// Authorization Code + PKCE. This is the inverse of the existing hosted-connect flow, where Fused
-// brokers a workspace's OAuth connection TO a third-party provider.
-// oauthProviderSchemaQueries persists management and audience-bound MCP grants in the shared OAuth lifecycle.
+// tables for management and audience-bound MCP grants: admin-managed or
+// anonymous temporary clients obtain a delegated, scope-limited token only
+// after a Fused user authorizes them with consent and Authorization Code + PKCE.
+// This is the inverse of the hosted-connect flow, where Fused brokers a
+// workspace's OAuth connection to a third-party provider.
 func oauthProviderSchemaQueries() []string {
 	return []string{
 		// The public client_id is opaque and unique; client_secret_hash stays NULL

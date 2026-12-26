@@ -4,22 +4,34 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
+
+	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/features"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
-	"sort"
 )
 
+// registryMCPCatalogFetcher is optionally implemented by Registry clients that serve persisted mcp_catalog snapshots.
+type registryMCPCatalogFetcher interface {
+	FetchServiceMCPCatalog(context.Context, uuid.UUID, uuid.UUID, string) (*store.MCPCatalogSnapshot, error)
+}
+
 // resolveImportedMCPSelections pins actor-visible approved catalogs into the ordinary immutable app scope.
-func resolveImportedMCPSelections(ctx context.Context, s store.Store, call sdkPlanCall, selections []models.SDKSelection, services []sdkResolvedService, buckets appBucketSet) ([]models.SDKSelection, error) {
+func resolveImportedMCPSelections(ctx context.Context, s store.Store, call sdkPlanCall, selections []models.SDKSelection, services []sdkResolvedService, buckets appBucketSet, registryClients ...sandbox.RegistryClient) ([]models.SDKSelection, error) {
+	var registryClient sandbox.RegistryClient
+	// Optional parameter preserves compatibility with existing internal callers and tests.
+	if len(registryClients) > 0 {
+		registryClient = registryClients[0]
+	}
 	for i := range selections {
 		request := importedMCPRequest(call.document, services, selections[i].ServiceID)
 		// Physical-only services need no catalog authority.
 		if request == nil {
 			continue
 		}
-		binding, err := resolveImportedMCPBinding(ctx, s, call.actor.SubjectID, selections[i], request, buckets.forService(selections[i].ServiceID))
+		binding, err := resolveImportedMCPBinding(ctx, s, call.actor.SubjectID, selections[i], request, buckets.forService(selections[i].ServiceID), registryClient, call.apiKey)
 		// One invalid imported selection invalidates the complete plan.
 		if err != nil {
 			return nil, err
@@ -41,19 +53,32 @@ func importedMCPRequest(doc sdkConfigDocument, services []sdkResolvedService, id
 }
 
 // resolveImportedMCPBinding copies metadata only after exact revision and credential-bucket admission.
-func resolveImportedMCPBinding(ctx context.Context, s store.Store, subject uuid.UUID, selection models.SDKSelection, request *models.ImportedMCPSelection, bucket store.Bucket) (*models.ImportedMCPBinding, error) {
+func resolveImportedMCPBinding(ctx context.Context, s store.Store, subject uuid.UUID, selection models.SDKSelection, request *models.ImportedMCPSelection, bucket store.Bucket, registryClient sandbox.RegistryClient, apiKey string) (*models.ImportedMCPBinding, error) {
 	// Internal planning callers share the same gate as browser and CLI admission.
 	if !features.ImportedMCPEnabled() {
 		return nil, features.ErrImportedMCPDisabled
 	}
-	repository, ok := s.(store.MCPCatalogStore)
-	// A missing repository cannot turn the authored request into unchecked metadata.
-	if !ok {
-		return nil, store.ErrMCPCatalogUnavailable
+	var snapshot *store.MCPCatalogSnapshot
+	var err error
+	// Check Engine's local actor-scoped catalog first to preserve existing overrides.
+	if repository, ok := s.(store.MCPCatalogStore); ok {
+		snapshot, err = repository.GetMCPCatalog(ctx, store.MCPCatalogScope{ServiceID: selection.ServiceID, VersionID: selection.ServiceVersionID, SubjectID: subject})
+		// Surface storage failures rather than silently falling back across stores.
+		if err != nil {
+			return nil, err
+		}
 	}
-	snapshot, err := repository.GetMCPCatalog(ctx, store.MCPCatalogScope{ServiceID: selection.ServiceID, VersionID: selection.ServiceVersionID, SubjectID: subject})
-	// The browser selects a revision, never supplies its definitions or upstream URL.
-	if err != nil || snapshot == nil || snapshot.ID != request.RevisionID {
+	// Fall back to the Registry-persisted MCP catalog attached to this exact service version.
+	if snapshot == nil {
+		if fetcher, ok := registryClient.(registryMCPCatalogFetcher); ok {
+			snapshot, err = fetcher.FetchServiceMCPCatalog(ctx, selection.ServiceID, selection.ServiceVersionID, apiKey)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	// The caller selects a reviewed revision, never supplies its definitions or upstream URL.
+	if snapshot == nil || snapshot.ID != request.RevisionID {
 		return nil, errors.New("imported MCP catalog changed or is unavailable; select its capabilities again")
 	}
 	// Credential-derived catalogs cannot silently delegate a different bucket's identity.

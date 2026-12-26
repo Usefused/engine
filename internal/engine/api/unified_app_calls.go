@@ -100,5 +100,16 @@ func (host *executionCapabilityHost) callUnifiedApp(ctx context.Context, raw jso
 	// A delegated child may perform provider effects even if the parent later fails or is cancelled.
 	host.called = true
 	host.mu.Unlock()
-	return host.apps.ExecuteAttachedUnifiedApp(sandbox.WithNestedCapabilityCall(ctx), host.identity, request.Alias, input)
+	response, callErr := host.apps.ExecuteAttachedUnifiedApp(sandbox.WithNestedCapabilityCall(ctx), host.identity, request.Alias, input)
+	// Propagate invoked workspace services from delegated child apps (both legacy callApp and Manifest v2 useApp).
+	if len(response) > 0 {
+		var child struct {
+			CalledServices []string `json:"calledServices"`
+		}
+		// Ignore non-JSON or empty child calledServices payloads so transport errors remain primary.
+		if json.Unmarshal(response, &child) == nil && len(child.CalledServices) > 0 {
+			host.recordCalledServices(child.CalledServices...)
+		}
+	}
+	return response, callErr
 }

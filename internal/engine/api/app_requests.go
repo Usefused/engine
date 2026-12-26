@@ -747,7 +747,7 @@ func (s *EngineGRPCServer) runWinningAppRequest(
 // resolveOriginalEntrySchemas loads the original version's entry input/output schemas
 // when a retry arrives after traffic promotion (OriginalAppID != current AppID).
 func (s *EngineGRPCServer) resolveOriginalEntrySchemas(ctx context.Context, existing *store.AppRequest) (map[string]any, map[string]any, bool) {
-	bundle, _, found, reqErr := s.loadVerifiedUnifiedAppBundle(ctx, existing.OriginalAppID)
+	bundle, _, found, reqErr := s.findUnifiedAppBundle(ctx, existing.OriginalAppID)
 	// Return unavailable if the historical bundle cannot be loaded or verified.
 	if reqErr != nil || !found || bundle == nil {
 		return nil, nil, false

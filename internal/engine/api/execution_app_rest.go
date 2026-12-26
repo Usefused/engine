@@ -40,6 +40,7 @@ type capabilityExecutionEnvelope struct {
 	SourceWebhookEventID string                  `json:"sourceWebhookEventId,omitempty"`
 	ReadHandle           string                  `json:"readHandle,omitempty"`
 	Output               json.RawMessage         `json:"output,omitempty"`
+	CalledServices       []string                `json:"calledServices,omitempty"`
 	Error                *restExecutionErrorBody `json:"error,omitempty"`
 	CreatedAt            time.Time               `json:"createdAt"`
 	CompletedAt          *time.Time              `json:"completedAt,omitempty"`
@@ -210,18 +211,37 @@ func (s *EngineGRPCServer) executeNativeUnifiedAppEntry(
 	}
 	completedAt := time.Now().UTC()
 	return capabilityExecutionEnvelope{
-		Operation:   resolvedEntry.PublicPath,
-		BucketID:    decoded.BucketID,
-		ExecutionID: executionID,
-		AppID:       identity.AppID,
-		AppFamilyID: identity.AppFamilyID,
-		Version:     version,
-		Status:      "succeeded",
-		Mode:        "live",
-		Output:      json.RawMessage(result.Body),
-		CreatedAt:   createdAt,
-		CompletedAt: &completedAt,
+		Operation:      resolvedEntry.PublicPath,
+		BucketID:       decoded.BucketID,
+		ExecutionID:    executionID,
+		AppID:          identity.AppID,
+		AppFamilyID:    identity.AppFamilyID,
+		Version:        version,
+		Status:         "succeeded",
+		Mode:           "live",
+		Output:         json.RawMessage(result.Body),
+		CalledServices: nativeEntryCalledServices(resolvedEntry),
+		CreatedAt:      createdAt,
+		CompletedAt:    &completedAt,
 	}, nil
+}
+
+// nativeEntryCalledServices extracts the single pinned service key from a native Manifest v2 entry
+// so native exports and cross-app useApp native calls consistently report calledServices.
+func nativeEntryCalledServices(resolved *resolvedUnifiedAppEntry) []string {
+	// Native entries pin exactly one operation keyed as "<service>\x00<operation>".
+	if resolved == nil || len(resolved.AllowedOperationPins) != 1 {
+		return nil
+	}
+	for key := range resolved.AllowedOperationPins {
+		service, _, ok := strings.Cut(key, "\x00")
+		// Omit empty service prefixes defensively.
+		if !ok || strings.TrimSpace(service) == "" {
+			return nil
+		}
+		return []string{service}
+	}
+	return nil
 }
 
 // admitUnifiedAppTraffic rejects old exact versions after their family promotes a ready replacement.
@@ -260,12 +280,13 @@ func validateUnifiedAppRESTControls(request restExecutionRequest, entryKind stri
 // findUnifiedAppBundleForOperation loads and verifies a Manifest v2 app bundle and resolves
 // the requested public operation strictly through manifest.Exports with token enforcement.
 func (s *EngineGRPCServer) findUnifiedAppBundleForOperation(ctx context.Context, identity auth.RuntimeIdentity, version string, publicPath string) (*store.UnifiedAppBundle, *resolvedUnifiedAppEntry, bool, *restExecutionError) {
-	bundle, manifestVersion, found, requestErr := s.loadVerifiedUnifiedAppBundle(ctx, identity.AppID)
+	bundle, manifest, found, requestErr := s.findUnifiedAppBundle(ctx, identity.AppID)
+	// Propagate verification failures or unbundled raw-execute fallbacks before resolving exports.
 	if requestErr != nil || !found {
 		return nil, nil, found, requestErr
 	}
 	// Reject legacy Manifest v1 bundles; only Manifest v2 is servable.
-	if manifestVersion != UnifiedAppManifestV2SchemaVersion {
+	if manifest == nil || manifest.SchemaVersion != UnifiedAppManifestV2SchemaVersion {
 		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle must use Manifest v2")
 	}
 	resolved, err := resolveUnifiedAppEntry(bundle.Manifest, publicPath)
@@ -285,22 +306,6 @@ func (s *EngineGRPCServer) findUnifiedAppBundleForOperation(ctx context.Context,
 	resolved.AppFamilyID = identity.AppFamilyID
 	resolved.Version = version
 	return bundle, resolved, true, nil
-}
-
-// loadVerifiedUnifiedAppBundle fetches one Manifest v2 bundle via the shared store verifier,
-// falling back to missingUnifiedAppBundle so legacy raw execute remains available for non-bundled SDKs.
-func (s *EngineGRPCServer) loadVerifiedUnifiedAppBundle(ctx context.Context, appID uuid.UUID) (*store.UnifiedAppBundle, int, bool, *restExecutionError) {
-	bundle, manifest, found, reqErr := findVerifiedUnifiedAppBundleFromStore(ctx, s.store, appID)
-	// Preserve digest, version-header, and strict Manifest v2 validation errors without falling through.
-	if reqErr != nil {
-		return nil, 0, true, reqErr
-	}
-	// Delegate absent storage or bundle rows to missingUnifiedAppBundle so raw execute stays allowed when unbundled.
-	if !found {
-		_, _, missingFound, missingErr := s.missingUnifiedAppBundle(ctx, appID)
-		return nil, 0, missingFound, missingErr
-	}
-	return bundle, manifest.SchemaVersion, true, nil
 }
 
 // findVerifiedUnifiedAppBundleFromStore loads, digest-verifies, and strictly decodes a Manifest v2 bundle
@@ -348,24 +353,24 @@ func (s *EngineGRPCServer) findUnifiedAppBundle(ctx context.Context, appID uuid.
 	}
 	// Confirm whether an absent bundle permits legacy raw execute or indicates a planned-but-unattached version.
 	if !found {
-		_, _, missingFound, missingErr := s.missingUnifiedAppBundle(ctx, appID)
+		missingFound, missingErr := s.missingUnifiedAppBundle(ctx, appID)
 		return nil, nil, missingFound, missingErr
 	}
 	return bundle, manifest, true, nil
 }
 
 // missingUnifiedAppBundle permits raw execute only when the immutable app version never planned hosted code.
-func (s *EngineGRPCServer) missingUnifiedAppBundle(ctx context.Context, appID uuid.UUID) (*store.UnifiedAppBundle, *unifiedAppManifest, bool, *restExecutionError) {
+func (s *EngineGRPCServer) missingUnifiedAppBundle(ctx context.Context, appID uuid.UUID) (bool, *restExecutionError) {
 	app, err := s.store.GetApp(ctx, appID)
 	// A failed identity read cannot prove that raw execute is the intended version contract.
 	if err != nil || app == nil {
-		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable")
+		return true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable")
 	}
 	// Hosted code approved at apply must be attached before this app can run execute.
 	if app.BundleDigest != "" {
-		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable")
+		return true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable")
 	}
-	return nil, nil, false, nil
+	return false, nil
 }
 
 // newExecutionReadHandle creates an unguessable handle while storing only its digest.

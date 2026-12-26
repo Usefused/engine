@@ -2503,9 +2503,8 @@ func TestArtifactApplyHandlersRejectMissingAuthorizedPlanRevision(t *testing.T) 
 	}
 }
 
-// A persisted false value from the former Dev-plan gate is normalized to true,
-// so upgrading an Engine makes drift available without manual intervention.
-func TestCollectSDKPlanNotifications_LegacyDriftFalseStillCallsRegistry(t *testing.T) {
+// TestCollectSDKPlanNotifications_PausedDriftSkipsRegistry ensures a pause suppresses remote monitoring without losing local notifications.
+func TestCollectSDKPlanNotifications_PausedDriftSkipsRegistry(t *testing.T) {
 	entitlement.LiveEntitlement.Store(models.RuntimeEntitlement{DriftMonitoringEnabled: false})
 	defer entitlement.LiveEntitlement.Reset()
 
@@ -2527,11 +2526,13 @@ func TestCollectSDKPlanNotifications_LegacyDriftFalseStillCallsRegistry(t *testi
 		request: SDKConfigPlanRequest{ConfigKey: "sdk:test:1.0.0"},
 	}, []sdkResolvedService{{ServiceID: serviceID, Version: "v1"}})
 
-	if len(registryClient.driftServiceIDs) != 1 || registryClient.driftServiceIDs[0] != serviceID {
-		t.Fatalf("expected registry drift call after legacy value normalization, got %#v", registryClient.driftServiceIDs)
+	// Paused monitoring must not poll the Registry during SDK planning.
+	if len(registryClient.driftServiceIDs) != 0 {
+		t.Fatal("requested drift while paused")
 	}
-	if len(inbox.Items) != 2 {
-		t.Fatalf("expected engine and registry items, got %#v", inbox.Items)
+	// Version notifications remain available independently.
+	if len(inbox.Items) != 1 {
+		t.Fatalf("expected only the local notification, got %#v", inbox.Items)
 	}
 }
 

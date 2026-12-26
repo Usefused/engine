@@ -16,7 +16,7 @@ const (
 	// polishDescriptionLimit bounds the authored description sent as evidence.
 	polishDescriptionLimit = 2000
 	// PolishDisclosure is shown in MCP plan summaries when the Engine operator enabled skill prose polishing.
-	PolishDisclosure = "Skill prose is written by the Fused Registry LLM (engine.mcp_skill_polish). The server name, description, service names and operation IDs are sent; no credentials, schemas or tokens. If the model is unavailable, the template is used."
+	PolishDisclosure = "Skill polishing (engine.mcp_skill_polish) can spend Fused AI credits. Registry receives the server name, description, service names and operation IDs. Credentials, schemas and tokens stay local. If the model is unavailable, the template is used."
 )
 
 // PolishService is one service and its operation IDs, sent to the Registry as evidence only.

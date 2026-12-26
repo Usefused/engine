@@ -71,6 +71,7 @@ type executionCapabilityHost struct {
 	mu                sync.Mutex
 	callCount         int
 	called            bool
+	calledServices    []string
 }
 
 // parseRawSchemaVersion extracts a literal non-negative integer schemaVersion from raw JSON bytes
@@ -302,6 +303,7 @@ func (host *executionCapabilityHost) fetchWorkspaceOperation(ctx context.Context
 	}
 	host.mu.Lock()
 	host.called = true
+	host.appendCalledServiceLocked(request.Service)
 	host.mu.Unlock()
 	// Unified App calls wait for shared provider capacity instead of failing
 	// when another invocation currently occupies the account's physical slots.
@@ -506,6 +508,173 @@ func (host *executionCapabilityHost) providerCallsStarted() bool {
 	host.mu.Lock()
 	defer host.mu.Unlock()
 	return host.called
+}
+
+// recordCalledServices records manifest-admitted or delegated child services in invocation order without duplicates.
+func (host *executionCapabilityHost) recordCalledServices(services ...string) {
+	// Ignore empty batches or nil hosts so callers can propagate child results unconditionally.
+	if host == nil || len(services) == 0 {
+		return
+	}
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	for _, svc := range services {
+		host.appendCalledServiceLocked(svc)
+	}
+}
+
+// appendCalledServiceLocked appends a non-empty service key while preserving first-invocation ordering without duplicates.
+func (host *executionCapabilityHost) appendCalledServiceLocked(service string) {
+	// Ignore blank service names so malformed or synthetic calls never pollute receipts.
+	if service == "" {
+		return
+	}
+	for _, existing := range host.calledServices {
+		// Preserve first-call ordering rather than duplicating already-recorded services.
+		if existing == service {
+			return
+		}
+	}
+	host.calledServices = append(host.calledServices, service)
+}
+
+// calledServiceNames returns a copy of the distinct services invoked during this execution.
+func (host *executionCapabilityHost) calledServiceNames() []string {
+	// Nil hosts have no recorded runtime invocations.
+	if host == nil {
+		return nil
+	}
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	// Return nil rather than an empty slice so omitempty suppresses empty JSON arrays.
+	if len(host.calledServices) == 0 {
+		return nil
+	}
+	return append([]string(nil), host.calledServices...)
+}
+
+// sortedDistinctStrings trims, deduplicates, and sorts string values, returning nil
+// when empty so optional metadata fields stay omitted.
+func sortedDistinctStrings(values []string) []string {
+	out := sortedUniqueStrings(values)
+	// Return nil rather than an empty slice so callers omit empty metadata fields cleanly.
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// manifestV2SelectedServices returns sorted distinct service keys declared on a Manifest v2 document.
+func manifestV2SelectedServices(manifest *UnifiedAppManifestV2) []string {
+	// Absent manifests bind zero workspace services.
+	if manifest == nil {
+		return nil
+	}
+	services := make([]string, 0, len(manifest.Services)+len(manifest.Operations))
+	// Prefer explicit service bindings first, then union any operation-level service keys defensively.
+	for _, svc := range manifest.Services {
+		services = append(services, svc.ServiceKey)
+	}
+	for _, op := range manifest.Operations {
+		services = append(services, op.Service)
+	}
+	return sortedDistinctStrings(services)
+}
+
+// manifestSelectedServices returns the sorted distinct service keys selected by a Manifest v2 or legacy v1 raw manifest.
+func manifestSelectedServices(raw json.RawMessage) []string {
+	// Skip empty manifests before inspecting the version header.
+	if len(raw) == 0 {
+		return nil
+	}
+	version, err := parseUnifiedAppManifestVersionHeader(raw)
+	// Fail closed on malformed JSON or unsupported schema headers.
+	if err != nil {
+		return nil
+	}
+	// Dispatch manifest decoding by schema version so legacy attachments stay readable while v2 stays strict.
+	switch version {
+	case UnifiedAppManifestV2SchemaVersion:
+		v2, parseErr := parseUnifiedAppManifestV2AfterHeader(raw)
+		// Only project service lists from valid Manifest v2 contracts.
+		if parseErr != nil {
+			return nil
+		}
+		return manifestV2SelectedServices(v2)
+	case 1:
+		var legacy struct {
+			SelectedOperations []struct {
+				Service string `json:"service"`
+			} `json:"selectedOperations"`
+		}
+		// Decode legacy v1 selectedOperations only for historical attachment reads.
+		if json.Unmarshal(raw, &legacy) != nil || len(legacy.SelectedOperations) == 0 {
+			return nil
+		}
+		services := make([]string, 0, len(legacy.SelectedOperations))
+		for _, selected := range legacy.SelectedOperations {
+			services = append(services, selected.Service)
+		}
+		return sortedDistinctStrings(services)
+	default:
+		return nil
+	}
+}
+
+// manifestV2OperationBindings extracts all verified exact operation bindings from a Manifest v2 document.
+func manifestV2OperationBindings(manifest *UnifiedAppManifestV2) map[string]sandbox.ExactOperationBinding {
+	// Return nil when no verified manifest operations exist.
+	if manifest == nil || len(manifest.Operations) == 0 {
+		return nil
+	}
+	bindings := make(map[string]sandbox.ExactOperationBinding, len(manifest.Operations))
+	for _, op := range manifest.Operations {
+		binding, err := parseManifestV2OperationPin(op)
+		// Skip malformed pins defensively so corrupt rows cannot poison replay service filtering.
+		if err != nil {
+			continue
+		}
+		bindings[executionOperationKey(op.Service, op.Operation)] = binding
+	}
+	return bindings
+}
+
+// legacyV1OperationBindings extracts exact operation bindings from a historical schemaVersion 1 manifest for read-only replay reconstruction.
+func legacyV1OperationBindings(raw json.RawMessage) map[string]sandbox.ExactOperationBinding {
+	// Only decode v1 manifests explicitly matching schemaVersion 1.
+	if version, err := parseUnifiedAppManifestVersionHeader(raw); err != nil || version != 1 {
+		return nil
+	}
+	var legacy struct {
+		SelectedOperations []struct {
+			Service          string `json:"service"`
+			Operation        string `json:"operation"`
+			ServiceID        string `json:"serviceId"`
+			ServiceVersionID string `json:"serviceVersionId"`
+			EndpointID       string `json:"endpointId"`
+		} `json:"selectedOperations"`
+	}
+	// Reject malformed or empty legacy operation lists.
+	if json.Unmarshal(raw, &legacy) != nil || len(legacy.SelectedOperations) == 0 {
+		return nil
+	}
+	bindings := make(map[string]sandbox.ExactOperationBinding, len(legacy.SelectedOperations))
+	for _, selected := range legacy.SelectedOperations {
+		serviceID, err1 := uuid.Parse(selected.ServiceID)
+		versionID, err2 := uuid.Parse(selected.ServiceVersionID)
+		endpointID, err3 := uuid.Parse(selected.EndpointID)
+		// Skip incomplete or malformed legacy pins rather than widening the binding map.
+		if err1 != nil || err2 != nil || err3 != nil || selected.Service == "" || selected.Operation == "" {
+			continue
+		}
+		bindings[executionOperationKey(selected.Service, selected.Operation)] = sandbox.ExactOperationBinding{
+			ServiceID:        serviceID,
+			ServiceVersionID: versionID,
+			EndpointID:       endpointID,
+			EndpointName:     selected.Operation,
+		}
+	}
+	return bindings
 }
 
 // capabilityProviderPagination translates the caller's page ceiling without changing Engine-owned pagination policy.

@@ -59,7 +59,12 @@ func (s *EngineGRPCServer) executeCapabilityRun(ctx context.Context, spec capabi
 	}
 	// A repeated rerun key returns the existing execution without another provider effect.
 	if !admitted.created {
-		return loadCapabilityRunEnvelope(ctx, admitted.results, spec.identity, admitted.id, "")
+		envelope, err := loadCapabilityRunEnvelope(ctx, admitted.results, spec.identity, admitted.id, "")
+		// Reconstruct calledServices from retained replay evidence for deduplicated responses when absent.
+		if err == nil && len(envelope.CalledServices) == 0 {
+			envelope.CalledServices = s.lookupRecordedCalledServices(ctx, spec.identity.AccountID, spec.identity.AppID, admitted.id, admitted.entryID)
+		}
+		return envelope, err
 	}
 	return s.runAdmittedCapability(ctx, spec, admitted)
 }
@@ -153,7 +158,12 @@ func (s *EngineGRPCServer) runAdmittedCapability(ctx context.Context, spec capab
 	}
 	s.saveExecutionDiagnostics(finishCtx, spec, admitted.id, recorder, runErr)
 	s.saveUnifiedAppReplayEvidence(finishCtx, spec, admitted.id, history, historyErr)
-	return loadCapabilityRunEnvelope(finishCtx, admitted.results, spec.identity, admitted.id, admitted.readHandle)
+	envelope, loadErr := loadCapabilityRunEnvelope(finishCtx, admitted.results, spec.identity, admitted.id, admitted.readHandle)
+	// Attach live-recorded calledServices only when the persisted execution envelope loaded cleanly.
+	if loadErr == nil {
+		envelope.CalledServices = host.calledServiceNames()
+	}
+	return envelope, loadErr
 }
 
 // saveUnifiedAppReplayEvidence seals complete history only after the matching result commits.
@@ -368,4 +378,54 @@ func capabilityAttemptContext(ctx context.Context, manifest *unifiedAppManifest)
 		return context.WithCancel(ctx)
 	}
 	return context.WithTimeout(ctx, 45*time.Second)
+}
+
+// lookupRecordedCalledServices reconstructs manifest-admitted called services from retained replay evidence
+// across both verified Manifest v2 bundles (narrowed to entryID when provided) and historical v1 bundles.
+func (s *EngineGRPCServer) lookupRecordedCalledServices(ctx context.Context, accountID, appID, executionID uuid.UUID, entryID ...string) []string {
+	// Skip evidence queries when server or store wiring is absent.
+	if s == nil || s.store == nil {
+		return nil
+	}
+	evidence, ok := s.store.(store.ExecutionReplayEvidenceStore)
+	// Return cleanly when the backing store does not retain encrypted replay evidence.
+	if !ok {
+		return nil
+	}
+	raw, err := evidence.GetReplayEvidence(ctx, accountID, appID, executionID, s.masterKey)
+	// Absent or unreadable replay evidence cannot fabricate calledServices.
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var history capabilityReplayHistory
+	// Ignore empty or malformed replay histories without failing result retrieval.
+	if json.Unmarshal(raw, &history) != nil || len(history.Calls) == 0 {
+		return nil
+	}
+	bindings := s.lookupReplayManifestBindings(ctx, appID, entryID...)
+	return extractReplayCalledServices(history.Calls, bindings)
+}
+
+// lookupReplayManifestBindings resolves the admitted operation bindings for appID, preferring a verified
+// Manifest v2 bundle (scoped to entryID when known) and falling back to legacy v1 manifests for historical reads.
+func (s *EngineGRPCServer) lookupReplayManifestBindings(ctx context.Context, appID uuid.UUID, entryID ...string) map[string]sandbox.ExactOperationBinding {
+	// Prefer verified Manifest v2 bundles so calledServices filtering reflects sealed per-entry pins.
+	if _, manifest, found, reqErr := s.findUnifiedAppBundle(ctx, appID); reqErr == nil && found && manifest != nil {
+		// Narrow binding validation to the exact executed entry when the execution record identifies one.
+		if len(entryID) > 0 && entryID[0] != "" {
+			// Prefer entry-scoped pins over app-wide pins so cross-entry operations stay excluded.
+			if entryPins, err := entryBindingsForID(manifest, entryID[0]); err == nil && len(entryPins) > 0 {
+				return entryPins
+			}
+		}
+		return manifestV2OperationBindings(manifest)
+	}
+	// Historical v1 executions stored before Manifest v2 can still reconstruct bindings read-only for GET /executions/{id}.
+	if bundleStore, ok := s.store.(store.UnifiedAppBundleStore); ok {
+		// Decode legacy v1 operation pins only when the historical bundle row is still present.
+		if bundle, err := bundleStore.GetUnifiedAppBundle(ctx, appID); err == nil && bundle != nil {
+			return legacyV1OperationBindings(bundle.Manifest)
+		}
+	}
+	return nil
 }

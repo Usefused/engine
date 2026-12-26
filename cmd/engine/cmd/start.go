@@ -192,6 +192,8 @@ func runEngine(cmd *cobra.Command) {
 	}()
 	cloudRegistryEndpoint := cfg.Engine.EffectiveCloudRegistryEndpoint()
 	registryClient := sandbox.NewHTTPRegistryClient(cloudRegistryEndpoint, envLicense)
+	// Custom chat credentials stay in Engine. Cloud must skip optional AI instead of spending credits behind that configuration.
+	registryClient.SkipOptionalAI = strings.TrimSpace(cfg.Engine.AI.Gateway.BaseURL) != ""
 	if err := configureRegistryEngineIdentity(ctx, engineStore, registryClient); err != nil {
 		slog.ErrorContext(ctx, "FATAL: Failed to configure Engine installation identity", slog.Any("error", err))
 		os.Exit(1)
@@ -277,6 +279,8 @@ func runEngine(cmd *cobra.Command) {
 
 	// Billing returns use the configured Engine origin, never the browser Host or Referer.
 	cloudRegistryProxy := api.NewRegistryProxy(cloudRegistryEndpoint, envLicense, cfg.Engine.PublicURL)
+	// Forward the same opt-out for proxied searches and imports, leaving Local Registry independent.
+	cloudRegistryProxy.SkipOptionalAI = registryClient.SkipOptionalAI
 	// Billing sync uses the ordinary persisted heartbeat path so paid upgrades can unlock work immediately.
 	cloudRegistryProxy.BillingSync = func(ctx context.Context) bool { return sendEngineHeartbeat(ctx, registryClient, entitlementStore) }
 	registryProxy := buildEngineRegistryProxy(localRegistryEndpoint, envLicense, cfg.Engine.PublicURL, cloudRegistryProxy, engineStore)
@@ -1397,8 +1401,7 @@ func executionWorkerBlocksReadiness(ready bool) bool {
 	return !ready && os.Getenv("FUSED_UNIFIED_APP_WORKER_REQUIRED") == "true"
 }
 
-// buildEngineRouter mounts Engine runtime and control adapters on one process-owned origin.
-// buildEngineRouter binds the resolved deployment policy before starting shared hosted app transports.
+// buildEngineRouter binds the resolved deployment policy and mounts Engine runtime and control adapters on one process-owned origin.
 func buildEngineRouter(deps engineRouterDeps) chi.Router {
 	// Router
 	r := chi.NewRouter()

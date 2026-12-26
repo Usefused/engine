@@ -112,6 +112,11 @@ func buildAppOpenAPIDocumentWithBundle(ctx context.Context, contracts appOpenAPI
 
 // buildAppOpenAPIWithAgents exports admitted agent communication alongside existing provider and authored contracts.
 func buildAppOpenAPIWithAgents(ctx context.Context, contracts appOpenAPIContractStore, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily, operationFilter string, bridges []models.BridgeBinding, agents []models.AgentBinding) ([]byte, error) {
+	return buildAppOpenAPIWithAttachments(ctx, nil, contracts, bundles, app, family, operationFilter, bridges, agents, nil)
+}
+
+// buildAppOpenAPIWithAttachments exports provider, Bridge, Agent, and attached Unified App contracts in one OpenAPI 3.1 document.
+func buildAppOpenAPIWithAttachments(ctx context.Context, engineStore store.Store, contracts appOpenAPIContractStore, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily, operationFilter string, bridges []models.BridgeBinding, agents []models.AgentBinding, unifiedApps []models.UnifiedAppBinding) ([]byte, error) {
 	filter, err := validateAppOpenAPIOperationFilter(operationFilter)
 	// Invalid selectors cannot widen an export to unrelated operations.
 	if err != nil {
@@ -121,7 +126,7 @@ func buildAppOpenAPIWithAgents(ctx context.Context, contracts appOpenAPIContract
 	if family.Kind == store.AppKindUnifiedApp {
 		return buildUnifiedAppOpenAPIDocument(ctx, contracts, bundles, app, family, filter)
 	}
-	export, err := loadAppOpenAPIOperations(ctx, contracts, app, filter, bridges, agents...)
+	export, err := loadAppOpenAPIOperationsWithUnifiedApps(ctx, engineStore, contracts, bundles, app, filter, bridges, agents, unifiedApps)
 	// Every selected capability must have a usable immutable descriptor.
 	if err != nil {
 		return nil, err
@@ -209,6 +214,7 @@ func hostedUnifiedAppOpenAPIOperations(
 		return nil, unavailableAppOpenAPISchemaError()
 	}
 	manifest, err := verifiedUnifiedAppOpenAPIManifest(ctx, bundles, app)
+	// Fail closed when the sealed Manifest v2 bundle cannot be verified.
 	if err != nil {
 		return nil, err
 	}
@@ -218,12 +224,14 @@ func hostedUnifiedAppOpenAPIOperations(
 	// Pre-filter export paths so filtered OpenAPI exports only resolve the requested public op.
 	selectedPaths := make([]string, 0, len(exportPaths))
 	for _, exportPath := range exportPaths {
+		// Skip non-matching public paths when exporting a single filtered operation.
 		if filter != "" && filter != exportPath {
 			continue
 		}
 		selectedPaths = append(selectedPaths, exportPath)
 	}
 	nativeMatches, nativeSelections, nativeMeta, err := loadNativeExportContracts(ctx, contracts, selectedPaths, manifest, entriesByID, opsByID)
+	// Abort OpenAPI export if any pinned native endpoint contract is unavailable.
 	if err != nil {
 		return nil, err
 	}
@@ -236,16 +244,20 @@ func hostedUnifiedAppOpenAPIOperations(
 			return nil, unavailableAppOpenAPISchemaError()
 		}
 		var op appOpenAPIOperation
+		// Native exports project pinned endpoint schemas while authored functions emit closed manifest schemas.
 		if entry.Kind == "native" {
 			sel, hasSel := nativeSelections[idx]
 			match, hasMatch := nativeMatches[idx]
+			// Every exported native entry must have a verified exact-endpoint match before schema emission.
 			if !hasSel || !hasMatch {
 				return nil, unavailableAppOpenAPISchemaError()
 			}
 			ref := store.ServiceContractMetadataRef{ServiceID: sel.ServiceID, ServiceVersionID: sel.ServiceVersionID}
 			scope := scopes[ref]
+			// Reuse one schema scope per service version so shared component refs deduplicate deterministically.
 			if scope == nil {
 				scope = &appOpenAPISchemaScope{export: export, namespace: "Version_" + strings.ReplaceAll(ref.ServiceVersionID.String(), "-", "") + "_"}
+				// Attach the version's definition index when available so local $ref pointers resolve.
 				if owner := nativeMeta[ref]; owner != nil {
 					scope.index = owner.DefinitionIndex
 				}
@@ -255,6 +267,7 @@ func hostedUnifiedAppOpenAPIOperations(
 		} else {
 			op, err = buildFunctionExportOpenAPIOperation(ctx, bundles, app, exportPath, entry)
 		}
+		// Stop building the document immediately if any exported operation fails schema projection.
 		if err != nil {
 			return nil, err
 		}
@@ -279,6 +292,7 @@ func loadNativeExportContracts(
 	expectedEndpoints := make(map[int]uuid.UUID)
 	for pathIdx, exportPath := range selectedPaths {
 		entry, ok := entriesByID[manifest.Exports[exportPath]]
+		// Authored function exports carry inline schemas and need no physical endpoint lookup.
 		if !ok || entry.Kind != "native" {
 			continue
 		}
@@ -311,13 +325,16 @@ func loadNativeExportContracts(
 		denseToPathIdx = append(denseToPathIdx, pathIdx)
 		expectedEndpoints[denseIdx] = binding.EndpointID
 	}
+	// Skip contract store queries altogether when the filtered export set contains only functions.
 	if len(requests) == 0 {
 		return nil, nil, nil, nil
 	}
+	// Native exports require immutable contract storage and cannot fall back to untyped objects.
 	if contracts == nil {
 		return nil, nil, nil, unavailableAppOpenAPISchemaError()
 	}
 	matches, err := contracts.ListServiceContractEndpointsForSelections(ctx, requests, nil)
+	// Surface store errors as schema-unavailable so partial native contracts are never published.
 	if err != nil {
 		return nil, nil, nil, unavailableAppOpenAPISchemaError()
 	}
@@ -334,10 +351,12 @@ func loadNativeExportContracts(
 		matchedByIdx[pathIdx] = match
 		selectionsByIdx[pathIdx] = selList[match.SelectionIndex]
 	}
+	// Require every requested native export to match its pinned endpoint before publishing.
 	if len(matchedByIdx) != len(expectedEndpoints) {
 		return nil, nil, nil, unavailableAppOpenAPISchemaError()
 	}
 	meta, err := loadAppOpenAPIMetadata(ctx, contracts, selList, matches)
+	// Shared metadata lookup failures prevent resolving endpoint component references safely.
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -348,14 +367,17 @@ func loadNativeExportContracts(
 // an authored function export without exposing selector or pagination controls.
 func buildFunctionExportOpenAPIOperation(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App, exportPath string, entry ManifestV2EntryDefinition) (appOpenAPIOperation, error) {
 	input := entry.InputSchema
+	// Default omitted function input schemas to an object so the envelope stays valid OpenAPI.
 	if input == nil {
 		input = map[string]any{"type": "object"}
 	}
 	output := entry.OutputSchema
+	// Default omitted function output schemas to an object so consumers receive a typed envelope.
 	if output == nil {
 		output = map[string]any{"type": "object"}
 	}
 	properties, err := unifiedAppRequestProperties(ctx, bundles, app, exportPath, input)
+	// Propagate bundle/property resolution errors instead of emitting a malformed request schema.
 	if err != nil {
 		return appOpenAPIOperation{}, err
 	}
@@ -382,10 +404,12 @@ func buildNativeExportOpenAPIOperation(
 	scope *appOpenAPISchemaScope,
 ) (appOpenAPIOperation, error) {
 	input, err := physicalOpenAPIInputSchema(endpoint, scope)
+	// Abort native export emission when the pinned endpoint's physical input schema cannot be projected.
 	if err != nil {
 		return appOpenAPIOperation{}, err
 	}
 	properties, err := unifiedAppRequestProperties(ctx, bundles, app, exportPath, input)
+	// Propagate envelope property construction failures before attaching selector or pagination fields.
 	if err != nil {
 		return appOpenAPIOperation{}, err
 	}
@@ -420,10 +444,12 @@ func verifiedUnifiedAppOpenAPIManifest(ctx context.Context, bundles store.Unifie
 		return nil, unavailableAppOpenAPISchemaError()
 	}
 	bundle, err := bundles.GetUnifiedAppBundle(ctx, app.AppID)
+	// Fail closed unless the stored bundle matches both the immutable source hash and compiled digest.
 	if err != nil || bundle == nil || bundle.SourceHash != app.SourceHash || store.UnifiedAppBundleDigest([]byte(bundle.BundleJS)) != app.BundleDigest {
 		return nil, unavailableAppOpenAPISchemaError()
 	}
 	manifest, err := ParseUnifiedAppManifestV2(bundle.Manifest)
+	// Reject non-v2 or corrupt manifests rather than guessing public export contracts.
 	if err != nil {
 		return nil, unavailableAppOpenAPISchemaError()
 	}
@@ -436,14 +462,17 @@ func unifiedAppOpenAPIResponseSchema(exportPath string, output map[string]any) m
 	return map[string]any{
 		"type": "object", "required": []string{"operation", "executionId", "appFamilyId", "version", "status", "mode", "createdAt"},
 		"properties": map[string]any{
-			"operation":   map[string]any{"type": "string", "const": exportPath},
-			"bucketId":    map[string]any{"type": "string", "format": "uuid", "description": "Explicit runtime bucket selected for this execution, when present."},
-			"executionId": map[string]any{"type": "string", "format": "uuid"},
-			"runId":       map[string]any{"type": "string", "format": "uuid", "description": "Logical run shared by recovery attempts."},
-			"attempt":     map[string]any{"type": "integer", "minimum": 1, "maximum": 10},
-			"appFamilyId": map[string]any{"type": "string", "format": "uuid"},
-			"version":     map[string]any{"type": "string"}, "status": map[string]any{"type": "string"},
-			"mode": map[string]any{"type": "string"}, "output": output,
+			"operation":         map[string]any{"type": "string", "const": exportPath},
+			"bucketId":          map[string]any{"type": "string", "format": "uuid", "description": "Explicit runtime bucket selected for this execution, when present."},
+			"executionId":       map[string]any{"type": "string", "format": "uuid"},
+			"runId":             map[string]any{"type": "string", "format": "uuid", "description": "Logical run shared by recovery attempts."},
+			"attempt":           map[string]any{"type": "integer", "minimum": 1, "maximum": 10},
+			"appFamilyId":       map[string]any{"type": "string", "format": "uuid"},
+			"version":           map[string]any{"type": "string"},
+			"status":            map[string]any{"type": "string"},
+			"mode":              map[string]any{"type": "string"},
+			"output":            output,
+			"calledServices":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Configured workspace services invoked during this execution."},
 			"readHandle":        map[string]any{"type": "string"},
 			"sourceExecutionId": map[string]any{"type": "string", "format": "uuid"},
 			"createdAt":         map[string]any{"type": "string", "format": "date-time"},
@@ -454,6 +483,11 @@ func unifiedAppOpenAPIResponseSchema(exportPath string, output map[string]any) m
 
 // loadAppOpenAPIOperations exports only immutable provider and local capabilities selected by this app.
 func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractStore, app *store.App, operationFilter string, bridges []models.BridgeBinding, agents ...models.AgentBinding) (*appOpenAPIExport, error) {
+	return loadAppOpenAPIOperationsWithUnifiedApps(ctx, nil, contracts, nil, app, operationFilter, bridges, agents, nil)
+}
+
+// loadAppOpenAPIOperationsWithUnifiedApps exports immutable provider, Bridge, attached Unified App, and agent operations selected by this app.
+func loadAppOpenAPIOperationsWithUnifiedApps(ctx context.Context, engineStore store.Store, contracts appOpenAPIContractStore, bundles store.UnifiedAppBundleStore, app *store.App, operationFilter string, bridges []models.BridgeBinding, agents []models.AgentBinding, unifiedApps []models.UnifiedAppBinding) (*appOpenAPIExport, error) {
 	// Unknown scope versions cannot safely establish operation membership.
 	if app == nil || app.ScopeSchemaVersion != models.AppScopeSchemaVersion {
 		return nil, workspaceConfigHTTPError{status: http.StatusConflict, message: "app scope is incompatible"}
@@ -463,8 +497,8 @@ func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractS
 	if err != nil {
 		return nil, err
 	}
-	// Local attachments are real execution scope; entirely empty apps remain invalid.
-	if len(selections)+len(bridges)+len(agents) == 0 {
+	// Local and hosted attachments are real execution scope; entirely empty apps remain invalid.
+	if len(selections)+len(bridges)+len(agents)+len(unifiedApps) == 0 {
 		return nil, workspaceConfigHTTPError{status: http.StatusConflict, message: "app selections are unavailable"}
 	}
 	export := &appOpenAPIExport{components: make(map[string]any)}
@@ -473,18 +507,26 @@ func loadAppOpenAPIOperations(ctx context.Context, contracts appOpenAPIContractS
 	if err != nil {
 		return nil, err
 	}
+	// Include webhook declarations only on full-app exports, never when projecting a single operation.
 	if operationFilter == "" {
 		export.webhooks, err = loadPhysicalAppOpenAPIWebhooks(ctx, contracts, export, selections)
+		// Fail closed if immutable webhook schemas cannot be loaded for an unfiltered export.
 		if err != nil {
 			return nil, err
 		}
 	}
+	// Abort export if any attached Bridge capability has an invalid alias or unrewritable schema.
 	if err := appendBridgeOpenAPIOperations(export, bridges, operationFilter); err != nil {
 		return nil, err
 	}
+	// Abort export if any attached Unified App capability fails validation or schema projection.
+	if err := appendAttachedUnifiedAppOpenAPIOperations(ctx, engineStore, bundles, export, app.AccountID, unifiedApps, operationFilter); err != nil {
+		return nil, err
+	}
 	appendAgentOpenAPIOperations(export, agents, operationFilter)
-	// Provider, local, and agent aliases share the same REST operation namespace.
+	// Provider, local, hosted, and agent aliases share the same REST operation namespace.
 	export.operations, err = rejectAmbiguousAppOpenAPIOperations(export.operations)
+	// Reject colliding operation names across provider and attached capabilities so dispatch stays unambiguous.
 	if err != nil {
 		return nil, err
 	}

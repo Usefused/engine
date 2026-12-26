@@ -890,22 +890,20 @@ func (c *HTTPRegistryClient) PublishConnectionProfile(ctx context.Context, servi
 }
 
 // ResolveServiceIDsBySlugs resolves a workspace/SDK config's service map
-// keys to service IDs in one Registry round trip, via the batched
-// serviceIdsBySlugs GraphQL query (engine_workspace_registration_plan.md,
-// Task 5). Each key may be a bare slug ("stripe", resolved within the
-// caller's own account) or a "@provider/slug" composite ("@acme-inc/
-// custom-crm", resolved within that provider's account) -- see
-// parseSlugProviderKey. The returned map is keyed by the exact original
-// input string, so callers (unresolvedWorkspaceServiceSlugs and its SDK
-// config sibling) can look results up by the same key without needing to
-// know about provider-parsing at all.
+// keys to service IDs via the batched serviceIdsBySlugs GraphQL query,
+// querying Local Registry first and Cloud only for misses when permitted.
+// Each key may be a bare slug ("stripe", resolved within the caller's own
+// account) or a "@provider/slug" composite ("@acme-inc/custom-crm", resolved
+// within that provider's account) -- see parseSlugProviderKey. The returned
+// map is keyed by the exact original input string, so callers
+// (unresolvedWorkspaceServiceSlugs and its SDK config sibling) can look
+// results up by the same key without needing to know about provider-parsing.
 //
 // Replaces the old per-slug GraphQL-alias trick: that was already one HTTP
 // request for N slugs, but the Registry still ran N independent pairs of
 // repository queries server-side to answer it, and had no way to carry a
 // provider per slug at all. serviceIdsBySlugs answers the whole batch in at
 // most two repository queries total (see resolveAccountScopedServices).
-// ResolveServiceIDsBySlugs resolves slugs against Local Registry first and queries Cloud only for misses when permitted.
 func (c *HTTPRegistryClient) ResolveServiceIDsBySlugs(ctx context.Context, slugs []string, apiKey string) (map[string]uuid.UUID, error) {
 	if c.HasLocalRegistry() {
 		return c.resolveHybridServiceIDsBySlugs(ctx, slugs, apiKey)
@@ -1032,6 +1030,7 @@ func uniqueNonEmptyStrings(items []string) []string {
 }
 
 type HTTPRegistryClient struct {
+	SkipOptionalAI    bool
 	endpoint          string
 	licenseKey        string
 	installationID    uuid.UUID
@@ -1083,6 +1082,12 @@ func (c *HTTPRegistryClient) doWithClient(request *http.Request, client *http.Cl
 	// control credentials are local to Engine and must never cross this boundary.
 	outbound.Header.Set("Authorization", "Bearer "+c.licenseKey)
 	outbound.Header.Set("X-API-Key", c.licenseKey)
+	// The outbound signal can suppress provider work only. Never forward custom credentials.
+	outbound.Header.Del("X-Fused-Skip-Optional-AI")
+	// Local clients have their own gateway configuration.
+	if c.SkipOptionalAI {
+		outbound.Header.Set("X-Fused-Skip-Optional-AI", "true")
+	}
 	// Installation identity is optional only before the Engine handshake completes.
 	if c.installationID != uuid.Nil {
 		outbound.Header.Set("X-Fused-Installation-ID", c.installationID.String())

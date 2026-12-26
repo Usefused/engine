@@ -258,3 +258,18 @@ func TestBillingSyncRefreshesAccessBeforeSuccess(t *testing.T) {
 		}
 	}
 }
+
+// TestOptionalAIProxy makes the Engine configuration authoritative for API and GraphQL traffic.
+func TestOptionalAIProxy(t *testing.T) {
+	proxy := NewRegistryProxy("https://registry.example", testRegistryLicense)
+	for _, custom := range []bool{false, true} {
+		proxy.SkipOptionalAI = custom
+		req := httptest.NewRequest(http.MethodPost, "/integrations/import/apply", nil)
+		req.Header.Set("X-Fused-Skip-Optional-AI", "spoofed")
+		proxy.newReverseProxy("").Director(req)
+		// A forged incoming choice must never override the operator's gateway setting.
+		if got := req.Header.Get("X-Fused-Skip-Optional-AI"); (custom && got != "true") || (!custom && got != "") {
+			t.Fatalf("custom=%v got=%q", custom, got)
+		}
+	}
+}

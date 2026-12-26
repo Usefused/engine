@@ -322,7 +322,6 @@ type oauthConsentPage struct {
 	PickerScript        template.JS
 	Branding            hostedConnectBranding
 	ClientName          string
-	CallbackOrigin      string
 	ScopeLabels         []string
 	ScopeGroups         []oauthScopeGroup
 	FormAction          string
@@ -347,12 +346,11 @@ var oauthConsentTemplate = parseHostedConnectTemplate("oauth-consent", `<!doctyp
   <header class="connect-brand">{{if .Branding.LogoURL}}<img class="connect-logo" src="{{.Branding.LogoURL}}" width="48" height="48" alt="" referrerpolicy="no-referrer">{{end}}<span>{{.Branding.DisplayName}}</span></header>
   {{/* Runtime consent names the server; management consent retains its permission summary. */}}
   {{if .MCP}}<p class="connect-eyebrow">Connect MCP server</p><h1>Allow {{.ClientName}} to use {{.MCP.Name}}?</h1>
-  {{if .CallbackOrigin}}<p class="oauth-release">Redirecting to <code>{{.CallbackOrigin}}</code></p>{{end}}
   <p class="connect-copy">Choose the actions this connection can perform. New actions added later will need your approval.</p>
   {{else if .Runtime}}
   <p class="connect-eyebrow">Application permissions</p>
   <h1>Connect {{.Runtime.Name}}?</h1>
-  <p class="oauth-release">Version {{.Runtime.Version}} <span aria-hidden="true">·</span> Requested by {{.ClientName}}{{if .CallbackOrigin}} <span aria-hidden="true">·</span> <code>{{.CallbackOrigin}}</code>{{end}}</p>
+  <p class="oauth-release">Version {{.Runtime.Version}} <span aria-hidden="true">·</span> Requested by {{.ClientName}}</p>
   <section class="oauth-access" aria-labelledby="runtime-access-title">
     <h2 id="runtime-access-title">Integration access</h2>
     <p class="oauth-section-copy">This app can use only the operations listed below.</p>
@@ -364,7 +362,6 @@ var oauthConsentTemplate = parseHostedConnectTemplate("oauth-consent", `<!doctyp
   {{if .Runtime.Management}}<section class="oauth-deployment" aria-labelledby="runtime-deployment-title"><span class="oauth-permission-icon" aria-hidden="true">↗</span><div><h2 id="runtime-deployment-title">Manage this app’s releases</h2><p>The controller can publish versions and issue execution credentials for this application only.</p><p class="oauth-boundary">New integrations, provider versions, operations or buckets require your approval.</p></div></section>{{end}}
   {{else}}<p class="connect-eyebrow">Authorize application</p>
   <h1>{{.ClientName}} wants to access your account</h1>
-  {{if .CallbackOrigin}}<p class="oauth-release">Redirecting to <code>{{.CallbackOrigin}}</code></p>{{end}}
   <section class="oauth-access" aria-labelledby="account-access-title">
     <div class="oauth-access-header">
       <h2 id="account-access-title">Requested permissions</h2>
@@ -472,7 +469,6 @@ func renderOAuthConsentPage(w http.ResponseWriter, r *http.Request, s store.Stor
 	}
 	page := oauthConsentPage{
 		MCP: mcp, Branding: pageBranding, ClientName: result.Client.Name,
-		CallbackOrigin: oauthCallbackOrigin(req.RedirectURI),
 		ScopeLabels: labels, ScopeGroups: groupOAuthScopes(result.Scope),
 		FormAction: "/oauth/authorize/consent", ClientID: req.ClientID, RedirectURI: req.RedirectURI,
 		Scope: strings.Join(result.Scope, " "), State: req.State,
@@ -758,17 +754,9 @@ func writeOAuthTokenError(w http.ResponseWriter, status int, code string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": code})
 }
 
-func oauthCallbackOrigin(raw string) string {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return ""
-	}
-	return strings.ToLower(parsed.Scheme) + "://" + parsed.Host
-}
-
 // oauthRegisterRequest is the JSON body of POST /oauth/register. The redirect
-// URI must be HTTPS or HTTP loopback, and scopes are the permission names the
-// ephemeral client may later request at consent.
+// URI must be loopback and the scopes are the permission names the ephemeral
+// client may later request at consent.
 type oauthRegisterRequest struct {
 	Name        string   `json:"name"`
 	RedirectURI string   `json:"redirect_uri"`
@@ -779,7 +767,7 @@ type oauthRegisterRequest struct {
 
 // oauthRegisterHandler issues temporary credentials before user login and consent.
 func oauthRegisterHandler(service OAuthProviderService) http.HandlerFunc {
-	// Dynamic registration accepts HTTPS and loopback callbacks behind a strict request schema.
+	// CLI registration keeps its loopback-only schema and response contract.
 	return oauthRegistrationHandler(maxOAuthFormBytes, func(r *http.Request) (any, error) {
 		// Unconfigured Engines cannot mint a client identity.
 		if service == nil {

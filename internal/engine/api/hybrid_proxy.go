@@ -274,9 +274,11 @@ func (p *HybridRegistryProxy) forwardHybridSDKGenerate(w http.ResponseWriter, r 
 	allCloud, cloudRefs := p.classifySDKGenerateSelections(r.Context(), body)
 	// Purely Cloud-pinned SDKs compile on Fused Cloud Registry when the caller has Cloud read permission.
 	if allCloud {
+		// Enforce Cloud Registry read permission before forwarding an unpinned Cloud build.
 		if !requireCloudPermission(w, r.Context(), accesscontrol.PermissionCatalogueCloudRead) {
 			return
 		}
+		// Never forward caller-supplied inline_contracts to Fused Cloud Registry.
 		sanitized := stripCallerInlineContracts(body)
 		w.Header().Set(RegistrySourceHeader, sandbox.RegistrySourceCloud)
 		p.cloud.Forward(w, cloneRequestWithBody(stripTargetHeader(r), sanitized), stripPrefix)
@@ -499,6 +501,7 @@ func stripCallerInlineContracts(body []byte) []byte {
 	}
 	delete(raw, "inline_contracts")
 	cleaned, err := json.Marshal(raw)
+	// Preserve original bytes on unexpected marshal failure so upstream validation handles it.
 	if err != nil {
 		return body
 	}
@@ -508,6 +511,7 @@ func stripCallerInlineContracts(body []byte) []byte {
 // jsonValueIsEmpty recognizes null, empty string, empty array, and empty pagination objects (items:[] or data:[]).
 func jsonValueIsEmpty(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
+	// Treat null, blank string, and empty JSON arrays as cache/lookup misses eligible for Cloud fallback.
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`)) || bytes.Equal(trimmed, []byte("[]")) {
 		return true
 	}
@@ -517,6 +521,7 @@ func jsonValueIsEmpty(raw json.RawMessage) bool {
 	}
 	// Paged GraphQL responses use {"items":[]} or {"data":[],"total":0} when no records match.
 	if trimmed[0] == '{' && json.Unmarshal(trimmed, &page) == nil {
+		// Recognize either pagination envelope shape as an empty page result.
 		if (page.Items != nil && len(*page.Items) == 0) || (page.Data != nil && len(*page.Data) == 0) {
 			return true
 		}

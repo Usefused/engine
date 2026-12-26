@@ -1,38 +1,129 @@
 import { FieldLabel } from "~/components/forms/FieldLabel";
+import { ImportPlanPreviewCard } from "~/components/ImportPlanPreviewCard";
 import { importedMcpEnabled } from "~/lib/features";
 import { McpCatalogDetails, catalogTypeBadges } from "./McpCatalogDetails";
 import { ServiceCatalogHeader, ServiceCatalogOptions } from "~/components/integration-details/ServiceCatalogHeader";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { ChevronDown, Loader2, Search } from "lucide-react";
 import { Select } from "~/components/forms/Select";
-import { api } from "~/lib/api";
+import { api, type RegistryMcpCatalog, type SpecificationImportPlan } from "~/lib/api";
+import { handleDrawerKeyboard } from "~/lib/focus-trap";
 import { filterMcpItems, mcpCatalogSections, mcpItemKey, type McpCatalog, type McpCatalogItem, type McpCatalogKind, type McpCatalogPreview, type McpCatalogSnapshot, type McpDiscoveryInput } from "~/lib/mcp-catalog";
 
 const inputClass = "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100";
 const buttonClass = "inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50";
 
-/** Mounts only an authorized exact version, so navigation cannot retain another version's draft. */
-export default function McpCatalogTab({ serviceID, versionID, canRead, canManage }: { serviceID: string; versionID?: string; canRead: boolean; canManage: boolean }) {
-  // A disabled surface must not mount catalog effects even through a direct component entry.
-  if (!importedMcpEnabled()) return null;
-  // A private catalog must never initiate discovery or reads from a public service page.
-  if (!canRead) return <p className="rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-500">Sign in with service access to view your imported MCP catalog.</p>;
-  // Catalogs attach to an exact active workspace version, never a floating service label.
-  if (!versionID) return <p className="rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-500">Select a service version enabled in this workspace to import an MCP server.</p>;
-  return <CatalogWorkspace key={`${serviceID}:${versionID}`} serviceID={serviceID} versionID={versionID} canManage={canManage} />;
+/** Converts a Registry-persisted mcp_catalog document into the shared display snapshot shape. */
+function snapshotFromRegistryCatalog(catalog: RegistryMcpCatalog, versionID: string): McpCatalogSnapshot {
+  return {
+    id: versionID,
+    url: catalog.url,
+    created_at: new Date().toISOString(),
+    catalog: {
+      protocol_version: catalog.protocol_version,
+      server: catalog.server,
+      supported: catalog.supported,
+      tools: (catalog.tools ?? []) as unknown as McpCatalogItem[],
+      prompts: (catalog.prompts ?? []) as unknown as McpCatalogItem[],
+      resources: (catalog.resources ?? []) as unknown as McpCatalogItem[],
+      resource_templates: (catalog.resource_templates ?? []) as unknown as McpCatalogItem[],
+    },
+  };
 }
 
-/** Owns abortable discovery and reviewed imports while keeping the last saved catalog visible on failures. */
-function CatalogWorkspace({ serviceID, versionID, canManage }: { serviceID: string; versionID: string; canManage: boolean }) {
-  const [saved, setSaved] = useState<McpCatalogSnapshot | null>(null);
+export interface McpCatalogTabProps {
+  serviceID: string;
+  versionID?: string;
+  canRead: boolean;
+  canManage: boolean;
+  registryCatalog?: RegistryMcpCatalog | null;
+  serviceName?: string;
+  serviceSlug?: string;
+  versionName?: string;
+  onSaved?: () => void | Promise<void>;
+}
+
+/** Mounts Registry-backed or legacy Engine-local MCP catalogs under the exact selected service version. */
+export default function McpCatalogTab({
+  serviceID,
+  versionID,
+  canRead,
+  canManage,
+  registryCatalog,
+  serviceName,
+  serviceSlug,
+  versionName,
+  onSaved,
+}: McpCatalogTabProps) {
+  const usesRegistry = Boolean(serviceSlug && versionName);
+  // Keep legacy Engine-local-only callers behind the operator feature flag.
+  if (!usesRegistry && !registryCatalog && !importedMcpEnabled()) return null;
+  // A private catalog must never initiate discovery or reads from a public service page.
+  if (!canRead && !registryCatalog) return <p className="rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-500">Sign in with service access to view your imported MCP catalog.</p>;
+  // Catalogs attach to an exact active workspace version, never a floating service label.
+  if (!versionID && !usesRegistry) return <p className="rounded-xl border border-slate-200 bg-white p-8 text-sm text-slate-500">Select a service version enabled in this workspace to import an MCP server.</p>;
+  return (
+    <CatalogWorkspace
+      key={`${serviceID}:${versionID ?? versionName ?? ""}`}
+      serviceID={serviceID}
+      versionID={versionID ?? versionName ?? ""}
+      canManage={canManage}
+      registryCatalog={registryCatalog}
+      serviceName={serviceName}
+      serviceSlug={serviceSlug}
+      versionName={versionName}
+      onSaved={onSaved}
+    />
+  );
+}
+
+/** Owns discovery and reviewed imports via unified /integrations/import/* (with legacy Engine-local fallback). */
+function CatalogWorkspace({
+  serviceID,
+  versionID,
+  canManage,
+  registryCatalog,
+  serviceName,
+  serviceSlug,
+  versionName,
+  onSaved,
+}: {
+  serviceID: string;
+  versionID: string;
+  canManage: boolean;
+  registryCatalog?: RegistryMcpCatalog | null;
+  serviceName?: string;
+  serviceSlug?: string;
+  versionName?: string;
+  onSaved?: () => void | Promise<void>;
+}) {
+  const usesUnifiedImport = Boolean(serviceSlug && versionName);
+  const initialSnapshot = registryCatalog ? snapshotFromRegistryCatalog(registryCatalog, versionID) : null;
+  const [saved, setSaved] = useState<McpCatalogSnapshot | null>(initialSnapshot);
   const [preview, setPreview] = useState<McpCatalogPreview | null>(null);
-  const [editing, setEditing] = useState(false);
-  const [busy, setBusy] = useState("Loading catalog");
+  const [unifiedPreview, setUnifiedPreview] = useState<SpecificationImportPlan | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [busy, setBusy] = useState(initialSnapshot || !importedMcpEnabled() ? "" : "Loading catalog");
   const [error, setError] = useState("");
+  const [drawerError, setDrawerError] = useState("");
   const [reload, setReload] = useState(0);
   const controller = useRef<AbortController | null>(null);
-  // Cleanup cancels requests when the selected service or version leaves the page.
+
+  // Sync Registry-backed catalog props when the parent service version reloads.
   useEffect(() => {
+    if (registryCatalog) {
+      setSaved(snapshotFromRegistryCatalog(registryCatalog, versionID));
+      setBusy("");
+    } else if (usesUnifiedImport && !importedMcpEnabled()) {
+      setSaved(null);
+      setBusy("");
+    }
+  }, [registryCatalog, versionID, usesUnifiedImport]);
+
+  // Load legacy Engine-local snapshot only when no Registry-backed catalog is present and feature flag is enabled.
+  useEffect(() => {
+    if (registryCatalog || !importedMcpEnabled()) return;
     const current = new AbortController();
     controller.current = current;
     api.mcpCatalog.get(serviceID, versionID, current.signal).then((result) => {
@@ -46,67 +137,157 @@ function CatalogWorkspace({ serviceID, versionID, canManage }: { serviceID: stri
       if (!current.signal.aborted) setBusy("");
     });
     return () => controller.current?.abort();
-  }, [serviceID, versionID, reload]);
+  }, [serviceID, versionID, reload, registryCatalog]);
 
-  /** Creates a fresh reviewable draft and preserves the saved snapshot until apply succeeds. */
+  /** Creates a fresh reviewable draft using the unified import endpoint when available. */
   async function discover(input: McpDiscoveryInput) {
     controller.current?.abort();
-    const current = new AbortController();
-    controller.current = current;
-    setBusy("Discovering server"); setError(""); setPreview(null);
+    setDrawerOpen(true);
+    setBusy("Discovering server");
+    setDrawerError("");
+    setPreview(null);
+    setUnifiedPreview(null);
     try {
+      // Route owner MCP imports/refreshes through the unified Registry plan/apply endpoints.
+      if (usesUnifiedImport) {
+        const plan = await api.integrations.planImport({
+          name: serviceName || serviceSlug!,
+          slug: serviceSlug!,
+          target_type: "mcp",
+          destination_version: versionName!,
+          source_url: input.url.trim(),
+        });
+        setUnifiedPreview(plan);
+        return;
+      }
+      const current = new AbortController();
+      controller.current = current;
       const result = await api.mcpCatalog.discover(serviceID, versionID, input, current.signal);
       // Only the current, mounted request may expose a draft for approval.
-      if (!current.signal.aborted) { setPreview(result); setEditing(false); }
+      if (!current.signal.aborted) setPreview(result);
     } catch (cause) {
       // Cancelled discovery never discards or replaces a previously imported catalog.
-      if (!current.signal.aborted) setError(String((cause as Error).message));
+      setDrawerError(String((cause as Error).message));
     } finally {
-      // A cancelled request may already have been replaced by a newer action.
-      if (!current.signal.aborted) setBusy("");
+      setBusy("");
     }
   }
 
   /** Applies the exact server-held draft once the user has reviewed its catalog and diff. */
   async function apply() {
-    // Only a completed preview is eligible for import.
-    if (!preview) return;
-    const current = new AbortController(); controller.current = current;
-    setBusy("Importing catalog"); setError("");
+    setBusy("Importing catalog");
+    setDrawerError("");
     try {
+      if (unifiedPreview) {
+        await api.integrations.applyImport(unifiedPreview.plan_id, unifiedPreview.review_hash);
+        setUnifiedPreview(null);
+        setDrawerOpen(false);
+        await onSaved?.();
+        return;
+      }
+      // Only a completed preview is eligible for legacy apply.
+      if (!preview) return;
+      const current = new AbortController();
+      controller.current = current;
       const result = await api.mcpCatalog.apply(serviceID, versionID, preview.id, current.signal);
       // Navigation must not surface an old service's success in the new tab.
-      if (!current.signal.aborted) { setSaved(result); setPreview(null); }
+      if (!current.signal.aborted) {
+        setSaved(result);
+        setPreview(null);
+        setDrawerOpen(false);
+      }
     } catch (cause) {
       // Preserve the preview so failed imports remain reviewable and recoverable.
-      if (!current.signal.aborted) setError(String((cause as Error).message));
+      setDrawerError(String((cause as Error).message));
     } finally {
-      // The action owns the pending state only while it is still mounted.
-      if (!current.signal.aborted) setBusy("");
+      setBusy("");
     }
   }
 
-  /** Retires stale drafts before editing the service's one server connection. */
-  function editConnection() {
-    setPreview(null); setError(""); setEditing(true);
+  /** Opens the MCP import slide-over drawer and clears any stale draft. */
+  function openImportDrawer() {
+    setPreview(null);
+    setUnifiedPreview(null);
+    setDrawerError("");
+    setDrawerOpen(true);
   }
 
-  // A draft is displayed for review but never replaces the saved connection before apply.
-  const visible = preview ?? saved;
-  return <section className="space-y-5" aria-label="MCP catalog">
-    <CatalogSections catalog={visible?.catalog} actions={<CatalogActions saved={saved} canManage={canManage} busy={!!busy || editing || !!preview} onEdit={editConnection} onRefresh={discover} />}>
-    {/* The connection belongs to this service; upstream handshake names are not a second service identity. */}
-    {visible && <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/50 px-4 py-2.5 text-xs sm:px-5"><p className="min-w-0 break-all text-slate-600"><span className="mr-2 text-slate-400">Server URL</span>{visible.url}</p><span className="text-slate-400">Updated {new Date(visible.created_at).toLocaleString()}</span></div>}
-    {/* Failed requests remain explicit rather than presenting an empty successful catalog. */}
-    {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">{error}<button className="ml-3 underline" disabled={!!busy} onClick={() => { setPreview(null); setEditing(false); setError(""); setBusy("Loading catalog"); setReload((value) => value + 1); }}>Reload saved catalog</button></div>}
-    {busy && <p role="status" className="flex items-center gap-2 text-sm text-slate-500"><Loader2 size={16} className="animate-spin" />{busy}…</p>}
-    {/* Editing is explicit so opening a service page never contacts a third party. */}
-    {/* Losing ownership must immediately hide the connection editor. */}
-    {editing && canManage && <ImportForm initial={saved} busy={!!busy} onDiscover={discover} onCancel={() => setEditing(false)} />}
-    <CatalogReview preview={preview} saved={saved} busy={!!busy} canManage={canManage} onDiscard={() => setPreview(null)} onApply={apply} />
-    <CatalogEmpty visible={!!visible} busy={!!busy} editing={editing} error={error} />
-    </CatalogSections>
-  </section>;
+  /** Dismisses the MCP import drawer when no network write is running. */
+  function closeImportDrawer() {
+    if (busy) return;
+    setPreview(null);
+    setUnifiedPreview(null);
+    setDrawerError("");
+    setDrawerOpen(false);
+  }
+
+  // A draft is displayed inside the drawer and never replaces the saved connection before apply.
+  const visible = saved;
+  return (
+    <section className="space-y-5" aria-label="MCP catalog">
+      <CatalogSections
+        catalog={visible?.catalog}
+        actions={
+          <CatalogActions
+            saved={saved}
+            canManage={canManage}
+            busy={!!busy || drawerOpen}
+            onEdit={openImportDrawer}
+            onRefresh={discover}
+          />
+        }
+      >
+        {/* The connection belongs to this service; upstream handshake names are not a second service identity. */}
+        {visible && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/50 px-4 py-2.5 text-xs sm:px-5">
+            <p className="min-w-0 break-all text-slate-600"><span className="mr-2 text-slate-400">Server URL</span>{visible.url}</p>
+            {!registryCatalog && <span className="text-slate-400">Updated {new Date(visible.created_at).toLocaleString()}</span>}
+          </div>
+        )}
+        {/* Failed catalog loads remain explicit rather than presenting an empty successful catalog. */}
+        {error && (
+          <div role="alert" className="m-4 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+            {error}
+            {!usesUnifiedImport && (
+              <button className="ml-3 underline" disabled={!!busy} onClick={() => { setPreview(null); setDrawerOpen(false); setError(""); setBusy("Loading catalog"); setReload((value) => value + 1); }}>
+                Reload saved catalog
+              </button>
+            )}
+          </div>
+        )}
+        {!drawerOpen && busy && (
+          <p role="status" className="flex items-center gap-2 px-5 py-3 text-sm text-slate-500">
+            <Loader2 size={16} className="animate-spin" />{busy}…
+          </p>
+        )}
+        <CatalogEmpty
+          visible={!!visible}
+          busy={!!busy}
+          editing={drawerOpen}
+          error={error}
+          canManage={canManage}
+          onImport={openImportDrawer}
+        />
+      </CatalogSections>
+
+      {/* Owner MCP imports use the same right-hand slide-over drawer as endpoint and webhook imports. */}
+      {drawerOpen && canManage && (
+        <McpImportDrawer
+          serviceName={serviceName || serviceSlug || "Service"}
+          versionName={versionName || versionID}
+          saved={saved}
+          unifiedPreview={unifiedPreview}
+          legacyPreview={preview}
+          busy={busy}
+          error={drawerError}
+          onDiscover={discover}
+          onApply={apply}
+          onChangeSource={() => { setUnifiedPreview(null); setPreview(null); setDrawerError(""); }}
+          onClose={closeImportDrawer}
+        />
+      )}
+    </section>
+  );
 }
 
 /** Names the action after whether this service already has an attached server. */
@@ -115,21 +296,21 @@ function connectionActionLabel(saved: McpCatalogSnapshot | null) {
   return saved ? "Change server URL" : "Import MCP server";
 }
 
-/** Explains the single import entry point only after a successful empty read. */
-function CatalogEmpty({ visible, busy, editing, error }: { visible: boolean; busy: boolean; editing: boolean; error: string }) {
-  // Pending, failed, and editing states must never masquerade as an empty saved catalog.
+/** Explains the single import entry point and exposes a direct owner CTA after a successful empty read. */
+function CatalogEmpty({ visible, busy, editing, error, canManage, onImport }: { visible: boolean; busy: boolean; editing: boolean; error: string; canManage: boolean; onImport: () => void }) {
+  // Pending, failed, and drawer states must never masquerade as an empty saved catalog.
   if (visible || busy || editing || error) return null;
-  return <p className="px-5 py-12 text-center text-sm text-slate-500">No MCP server connected. The service owner can import one from Options.</p>;
-}
-
-/** Makes URL replacement and refresh reviewable before either can change the saved attachment. */
-function CatalogReview({ preview, saved, busy, canManage, onDiscard, onApply }: { preview: McpCatalogPreview | null; saved: McpCatalogSnapshot | null; busy: boolean; canManage: boolean; onDiscard: () => void; onApply: () => Promise<void> }) {
-  // No action can promote a catalog before discovery has produced a server-held draft.
-  if (!preview) return null;
-  return <div className="flex flex-wrap items-center justify-between gap-4 border-b border-blue-200 bg-blue-50 p-4">
-    <div><p className="font-medium text-blue-950">Review discovered catalog</p><p className="mt-1 text-sm text-blue-800">{preview.changes.added} added · {preview.changes.changed} changed · {preview.changes.removed} removed. Preview expires {new Date(preview.expires_at).toLocaleTimeString()}.</p></div>
-    <div className="flex gap-3"><button disabled={busy} onClick={onDiscard} className="text-sm text-slate-600">Discard</button>{/* Ownership must still hold when a reviewed draft is applied. */}<button disabled={busy || !canManage} onClick={onApply} className={buttonClass}>{/* An existing attachment is updated, never imported a second time. */}{saved ? "Save changes" : "Import catalog"}</button></div>
-  </div>;
+  return (
+    <div className="flex flex-col items-center justify-center gap-3 px-5 py-12 text-center">
+      <p className="text-sm text-slate-500">No MCP server connected to this service version yet.</p>
+      {/* Give confirmed owners a direct button to attach an MCP server without hunting inside Options. */}
+      {canManage && (
+        <button type="button" onClick={onImport} className={buttonClass + " cursor-pointer"}>
+          Import MCP server
+        </button>
+      )}
+    </div>
+  );
 }
 
 /** Keeps connection editing and refresh scoped to the service owner and selected catalog. */
@@ -142,27 +323,156 @@ function CatalogActions({ saved, canManage, busy, onEdit, onRefresh }: { saved: 
   return <ServiceCatalogOptions actions={actions} disabled={busy} />;
 }
 
-/** Collects only the endpoint because authentication is separate from catalog import. */
-function ImportForm({ initial, busy, onDiscover, onCancel }: { initial: McpCatalogSnapshot | null; busy: boolean; onDiscover: (input: McpDiscoveryInput) => Promise<void>; onCancel?: () => void }) {
-  const [url, setURL] = useState(initial?.url ?? "");
-  return <form className="space-y-4 border-b border-slate-200 bg-slate-50/50 p-5" onSubmit={(event) => {
-    // Browser validation checks the URL; Engine enforces anonymous discovery.
+/** Right-hand slide-over drawer for discovering, reviewing, and importing an MCP catalog. */
+function McpImportDrawer({
+  serviceName,
+  versionName,
+  saved,
+  unifiedPreview,
+  legacyPreview,
+  busy,
+  error,
+  onDiscover,
+  onApply,
+  onChangeSource,
+  onClose,
+}: {
+  serviceName: string;
+  versionName: string;
+  saved: McpCatalogSnapshot | null;
+  unifiedPreview: SpecificationImportPlan | null;
+  legacyPreview: McpCatalogPreview | null;
+  busy: string;
+  error: string;
+  onDiscover: (input: McpDiscoveryInput) => Promise<void>;
+  onApply: () => Promise<void>;
+  onChangeSource: () => void;
+  onClose: () => void;
+}) {
+  const [url, setURL] = useState(saved?.url ?? "");
+  const panel = useRef<HTMLElement>(null);
+
+  // Move focus into the drawer on open and return it to the trigger on close.
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    panel.current?.focus();
+    return () => previous?.focus();
+  }, []);
+
+  /** Submits the server URL to anonymous Streamable HTTP discovery. */
+  function submit(event: FormEvent) {
     event.preventDefault();
-    void onDiscover({ url });
-  }}>
-    {/* The form changes the current service attachment; it never asks for another server identity. */}
-    <h3 className="text-sm font-semibold text-slate-900">{connectionActionLabel(initial)}</h3>
-    <label className="block space-y-1 text-sm font-medium text-slate-700"><FieldLabel required>Server URL</FieldLabel><input className={inputClass} required type="url" pattern="https://.*" placeholder="https://example.com/mcp" value={url} disabled={busy} onChange={(event) => setURL(event.target.value)} /></label>
-    <p className="text-xs text-slate-500">Remote Streamable HTTP servers over HTTPS are supported.</p>
-    <p className="text-xs text-slate-500">Discovery must be available without signing in. Authenticated discovery isn't supported yet.</p>
-    <div className="flex items-center gap-4"><button className={buttonClass} disabled={busy} type="submit">Discover server</button><button type="button" disabled={busy} className="text-sm text-slate-500" onClick={onCancel}>Cancel</button></div>
-  </form>;
+    if (!url.trim()) return;
+    void onDiscover({ url: url.trim() });
+  }
+
+  /** Traps keyboard focus and dismisses cleanly on Escape. */
+  function handleKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
+    handleDrawerKeyboard(event, panel.current, onClose, {
+      selector: 'button:not(:disabled), input:not(:disabled), [tabindex="0"]',
+      includePanelOnShiftTab: true,
+    });
+  }
+
+  return createPortal(
+    <div className="contents">
+      <div className="fixed inset-0 z-40 bg-slate-900/30" aria-hidden="true" onClick={onClose} />
+      <section
+        ref={panel}
+        tabIndex={-1}
+        onKeyDown={handleKeyDown}
+        data-fused-detail-sidebar
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="mcp-import-title"
+        className="fixed inset-y-0 right-0 z-50 flex w-full max-w-2xl flex-col overflow-y-auto bg-white p-6 shadow-xl outline-none"
+      >
+        <header className="mb-6 flex items-start justify-between gap-4">
+          <div>
+            <h2 id="mcp-import-title" className="text-lg font-semibold text-slate-900">{connectionActionLabel(saved)}</h2>
+            <p className="mt-1 text-sm text-slate-500">{serviceName} · {versionName}</p>
+          </div>
+          <button type="button" aria-label="Close MCP import" disabled={!!busy} onClick={onClose} className="rounded-full p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer disabled:opacity-50">
+            ✕
+          </button>
+        </header>
+
+        <p className="mb-5 text-sm text-slate-600">
+          Discover tools, prompts, and resources from a Streamable HTTP MCP server and attach them to this service version.
+        </p>
+
+        {error && (
+          <p role="alert" className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700">{error}</p>
+        )}
+
+        {busy && (
+          <p role="status" className="mb-4 flex items-center gap-2 text-sm text-slate-500">
+            <Loader2 size={16} className="animate-spin" />{busy}…
+          </p>
+        )}
+
+        {unifiedPreview ? (
+          <div className="space-y-5">
+            <ImportPlanPreviewCard plan={unifiedPreview} />
+            <div className="flex items-center gap-3">
+              <button type="button" disabled={!!busy} onClick={() => { void onApply(); }} className={buttonClass + " cursor-pointer"}>
+                {saved ? "Save changes" : "Import catalog"}
+              </button>
+              <button type="button" disabled={!!busy} onClick={onChangeSource} className="text-sm text-slate-600 hover:text-slate-900 cursor-pointer">
+                Change server URL
+              </button>
+            </div>
+          </div>
+        ) : legacyPreview ? (
+          <div className="space-y-5">
+            <div className="rounded-lg border border-slate-200 bg-slate-50/50 p-4 text-sm text-slate-700">
+              <p className="font-medium text-slate-900">Review discovered catalog</p>
+              <p className="mt-1 text-xs text-slate-600">
+                {legacyPreview.changes.added} added · {legacyPreview.changes.changed} changed · {legacyPreview.changes.removed} removed. Preview expires {new Date(legacyPreview.expires_at).toLocaleTimeString()}.
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <button type="button" disabled={!!busy} onClick={() => { void onApply(); }} className={buttonClass + " cursor-pointer"}>
+                {saved ? "Save changes" : "Import catalog"}
+              </button>
+              <button type="button" disabled={!!busy} onClick={onChangeSource} className="text-sm text-slate-600 hover:text-slate-900 cursor-pointer">
+                Change server URL
+              </button>
+            </div>
+          </div>
+        ) : (
+          <form className="space-y-4" onSubmit={submit}>
+            <label className="block space-y-1 text-xs font-medium text-slate-700">
+              <FieldLabel required>Server URL</FieldLabel>
+              <input
+                className={inputClass}
+                required
+                type="url"
+                pattern="https?://.*"
+                placeholder="https://example.com/mcp"
+                value={url}
+                disabled={!!busy}
+                onChange={(event) => setURL(event.target.value)}
+              />
+            </label>
+            <p className="text-xs text-slate-500">Remote Streamable HTTP servers over HTTPS are supported.</p>
+            <p className="text-xs text-slate-500">Discovery must be available without signing in. Authenticated discovery isn't supported yet.</p>
+            <div className="flex items-center gap-3 pt-2">
+              <button className={buttonClass + " cursor-pointer"} disabled={!!busy} type="submit">Discover server</button>
+              <button type="button" disabled={!!busy} className="text-sm text-slate-500 cursor-pointer" onClick={onClose}>Cancel</button>
+            </div>
+          </form>
+        )}
+      </section>
+    </div>,
+    document.body
+  );
 }
 
 /** Opens MCP metadata using the same row-to-inspector flow as operation endpoints. */
 function CatalogResourceRow({ kind, item, onSelect }: { kind: McpCatalogKind; item: McpCatalogItem; onSelect: () => void }) {
   const badge = catalogTypeBadges[kind];
-  return <button type="button" onClick={onSelect} className="block w-full px-4 py-4 text-left transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-slate-950 sm:px-5">
+  return <button type="button" onClick={onSelect} className="block w-full px-4 py-4 text-left transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-slate-950 sm:px-5 cursor-pointer">
     <span className="mb-1 flex items-start justify-between gap-3 sm:items-center"><span className="flex min-w-0 items-start gap-3 sm:items-center"><span className={`shrink-0 rounded px-1.5 py-0.5 text-xs font-bold ${badge.color}`}>{badge.label}</span><code className="min-w-0 break-all text-sm text-slate-700">{mcpItemKey(kind, item)}</code></span><ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 -rotate-90 text-slate-400" /></span>
     {/* Long provider copy is bounded in the list and available in full inside the inspector. */}
     {item.description && <span className="mt-1 block line-clamp-3 whitespace-pre-wrap text-xs text-slate-500">{item.description}</span>}
@@ -225,7 +535,7 @@ export function CatalogSections({ catalog, actions, children }: { catalog?: McpC
     <div className="divide-y divide-slate-100">
       <CatalogGroups catalog={catalog} query={query} kind={kind} />
       {/* A missing capability needs different guidance from an empty catalog or a search miss. */}
-      {catalog && rows.length === 0 && <p className="p-8 text-center text-sm text-slate-500">{unsupported ? "This resource type is not supported by this server." : query.trim() ? "No matching items." : "This server returned no items."}</p>}
+      {catalog && rows.length === 0 && <p className="p-8 text-center text-sm text-slate-500">{unsupported ? "This server does not advertise this capability." : query.trim() ? "No matching MCP capabilities." : "This server reported no capabilities."}</p>}
     </div>
   </div>;
 }

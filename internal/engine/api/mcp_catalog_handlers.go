@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/Usefused/engine/internal/shared/features"
 	"io"
 	"net/http"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/mcpcatalog"
 	"github.com/Usefused/engine/internal/engine/store"
+	"github.com/Usefused/engine/internal/shared/features"
 	"github.com/google/uuid"
 )
 
@@ -144,6 +144,12 @@ func readAuthorizedMCPCatalog(ctx context.Context, call mcpCatalogRequest) (*sto
 
 // GetMCPCatalogHandler returns a saved private snapshot without contacting any provider.
 func GetMCPCatalogHandler(s store.Store) http.HandlerFunc {
+	return GetMCPCatalogHandlerWithRegistry(s, nil)
+}
+
+// GetMCPCatalogHandlerWithRegistry returns a saved private snapshot, falling back to the
+// Registry-persisted MCP catalog for the exact active service version when no local snapshot exists.
+func GetMCPCatalogHandlerWithRegistry(s store.Store, fetcher registryMCPCatalogFetcher) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		call, ok := admitMCPCatalog(w, r, s, accesscontrol.PermissionServiceRead)
 		// Authorization failures have already written the shared safe error envelope.
@@ -155,6 +161,15 @@ func GetMCPCatalogHandler(s store.Store) http.HandlerFunc {
 		if err != nil {
 			writeMCPCatalogError(w, r, err)
 			return
+		}
+		// Fall back to the Registry-backed mcp_catalog snapshot when no local override is stored.
+		if snapshot == nil && fetcher != nil {
+			snapshot, err = fetcher.FetchServiceMCPCatalog(r.Context(), call.scope.ServiceID, call.scope.VersionID, r.Header.Get("X-API-Key"))
+			// Surface Registry lookup failures rather than pretending the version has no MCP catalog.
+			if err != nil {
+				writeMCPCatalogError(w, r, err)
+				return
+			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, map[string]any{"catalog": snapshot})

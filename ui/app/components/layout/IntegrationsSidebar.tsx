@@ -30,8 +30,8 @@ const PUBLIC_NAV_ITEMS: SidebarItem[] = [
     to: "/integrations",
     label: "Integrations",
     Icon: Layers,
-    // Services, Bridge installations, and registered agents share the integration source destination.
-    isActive: (pathname, search) => (pathname === "/integrations" && search.get("tab") !== "analytics") || pathname === "/integrations/agents" || pathname === "/integrations/bridges" || pathname.startsWith("/integrations/bridges/"),
+    // Services and Bridge installations share the integration source destination; agents live inside Services and Settings -> Advanced.
+    isActive: (pathname, search) => (pathname === "/integrations" && search.get("tab") !== "analytics") || pathname === "/integrations/bridges" || pathname.startsWith("/integrations/bridges/"),
   },
 ];
 

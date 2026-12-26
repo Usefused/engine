@@ -173,7 +173,17 @@ export default function EndpointsTab({
           } else {
             const resources = res.service.resources || [];
             if (resources.length === 0) {
-              return <div className="p-8 text-center text-slate-500 text-sm">No resources found.</div>;
+              return (
+                <div className="flex flex-col items-center justify-center gap-3 px-5 py-12 text-center">
+                  <p className="text-sm text-slate-500">No endpoints defined for this service yet.</p>
+                  {/* Surface the owner import action directly so MCP- or Agent-first services can add endpoints in one click. */}
+                  {onImport && (
+                    <button type="button" onClick={onImport} className="inline-flex items-center justify-center rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 cursor-pointer">
+                      Import endpoints
+                    </button>
+                  )}
+                </div>
+              );
             }
             // Version changes stay local to each resource so other groups remain undisturbed.
             return resources.map(resource => {

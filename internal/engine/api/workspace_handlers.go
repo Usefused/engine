@@ -71,7 +71,8 @@ func WorkspaceHandlerWithOptions(s store.Store, verifier ServiceVerifier, master
 	r.Get("/services/{service_id}/webhooks/{registration_id}/receipts/{event_id}/diagnostics", WebhookDiagnosticsHandler(s, masterKey))
 	// Imported catalogs remain private; mutations additionally require authoritative service ownership.
 	ownership, _ := verifier.(ServiceVisibilityResolver)
-	r.Get("/services/{id}/versions/{version_id}/mcp-catalog", GetMCPCatalogHandler(s))
+	catalogFetcher, _ := verifier.(registryMCPCatalogFetcher)
+	r.Get("/services/{id}/versions/{version_id}/mcp-catalog", GetMCPCatalogHandlerWithRegistry(s, catalogFetcher))
 	r.Post("/services/{id}/versions/{version_id}/mcp-catalog/discover", DiscoverMCPCatalogHandler(s, masterKey, ownership))
 	r.Post("/services/{id}/versions/{version_id}/mcp-catalog/apply", ApplyMCPCatalogHandler(s, ownership))
 	r.Post("/services/{id}/versions/{version_id}/refresh", RefreshServiceContractHandler(s, runtimeContractFetcher(verifier)))

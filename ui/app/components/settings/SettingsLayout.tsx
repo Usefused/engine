@@ -35,8 +35,8 @@ export function SettingsLayout({ activeSection, children }: { activeSection: str
         isActive: () => activeSection === id });
     }
   }
-  // Registration administration keeps its existing permission boundary and stable deep link.
-  if (hasWorkspacePermission(access, "access.read")) {
+  // Registration and agent administration keep their existing permission boundaries under Advanced.
+  if (hasWorkspacePermission(access, "access.read") || hasWorkspacePermission(access, "agent.read")) {
     tabs.push({ label: "Advanced", to: "/integrations/settings/advanced",
       // Nested registration pages remain within the Advanced section.
       isActive: () => activeSection === "advanced" });

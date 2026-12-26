@@ -13,11 +13,11 @@ export const meta: MetaFunction = ({ matches }) => {
     { title: "Services - Fused" },
   ];
 };
-import { api, type Service, type SpecificationImportPlan, type ActivatedService, type DiscoverySnapshot } from "~/lib/api";
+import { api, type Service, type SpecificationImportPlan, type ActivatedService } from "~/lib/api";
 import ExtractionWizard from "~/components/ExtractionWizard";
 import IntegrationsListTab, { fromService, fromActivatedService } from "~/components/IntegrationsListTab";
-import IntegrationsPendingTab from "~/components/IntegrationsPendingTab";
-import { DefineServiceDrawer } from "~/components/DefineServiceDrawer";
+import { notifyDiscoverySessionsChanged } from "~/components/notifications/useActiveDiscoverySessions";
+import { DefineServiceDrawer, type ServiceImportMethod } from "~/components/DefineServiceDrawer";
 import { useToast } from "~/components/Toast";
 import { isImportVersionRequired } from "~/lib/authorization-error";
 import { hasWorkspacePermission, loadCurrentActorAccess } from "~/lib/current-actor-access";
@@ -33,10 +33,10 @@ type ImportIdentity = {
   name: string;
   slug?: string;
   version?: string;
+  target_type?: "endpoints" | "webhooks" | "mcp" | "agent";
   is_public?: boolean;
   registry_target?: "local" | "cloud";
 };
-type ServicesView = "workspace" | "pending";
 type CatalogPage = {
   data: Service[];
   total: number;
@@ -143,16 +143,24 @@ function catalogErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Failed to load services";
 }
 
-function importSource(method: "openapi" | "docs", sourceType: "url" | "text", url: string, content: string): ImportSource {
-  if (method === "openapi" && sourceType === "text") {
+// importSource maps the drawer's active method and input mode into the single Registry source field.
+function importSource(method: ServiceImportMethod, sourceType: "url" | "text", url: string, content: string): ImportSource {
+  // File/paste content applies only to spec and Agent Card uploads; MCP and docs always use URLs.
+  if ((method === "openapi" || method === "agent") && sourceType === "text") {
     return { content: content.trim() };
   }
   return { url: url.trim() };
 }
 
-function canStartImport(method: "openapi" | "docs", sourceType: "url" | "text", name: string, version: string, source: ImportSource, requireVersion: boolean): boolean {
+// canStartImport verifies that the minimum required identity and source fields are populated before planning.
+function canStartImport(method: ServiceImportMethod, sourceType: "url" | "text", name: string, version: string, source: ImportSource, requireVersion: boolean): boolean {
+  // Every Registry import requires a non-empty service display name.
   if (!name.trim()) return false;
+  // Require an explicit version for docs crawls or once Registry validation flags one as missing.
   if ((requireVersion || method === "docs") && !version.trim()) return false;
+  // MCP and docs always validate a URL input.
+  if (method === "mcp" || method === "docs") return Boolean(source.url);
+  // Match the required payload field to the active upload/paste or URL tab.
   return sourceType === "text" ? Boolean(source.content) : Boolean(source.url);
 }
 
@@ -177,44 +185,11 @@ async function createSpecificationPlan(
   }
 }
 
-// selectedServicesView converts an untrusted URL tab into one supported view.
-function selectedServicesView(tab: string | null): ServicesView {
-  // Imports retain a separate progress view; legacy catalogue links now resolve to the combined workspace surface.
-  if (tab === "pending") return tab;
-  return "workspace";
-}
-
 // workspaceListProjection derives stable empty-state and pagination values from one optional page response.
 function workspaceListProjection(page: { data: ActivatedService[]; total: number } | null) {
   const data = page?.data ?? [];
   const total = page?.total ?? 0;
   return { integrations: data.map(fromActivatedService), total, pages: Math.ceil(total / 10) || 1 };
-}
-
-// ServicesTabs uses the inner underline treatment beneath the segmented integration source navigation.
-function ServicesTabs({ isAuth, view, activeSessions, setView }: {
-  isAuth: boolean;
-  view: ServicesView;
-  activeSessions: DiscoverySnapshot[];
-  setView: (view: ServicesView) => void;
-}) {
-  // Workspace and import management are available only to signed-in visitors.
-  if (!isAuth) return null;
-  return (
-    <div className="fused-tabs-scroll mb-6 -mt-1 items-center gap-1 border-b border-slate-200">
-      <button data-track="view_workspace_tab" type="button" onClick={() => setView("workspace")}
-        // Underlines mark the selected service view without competing with the outer source selector.
-        className={`shrink-0 min-h-11 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-950 ${view === "workspace" ? "border-slate-900 text-slate-900" : "border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300"} cursor-pointer`}>
-        Workspace
-      </button>
-      <button data-track="view_imports_tab" type="button" onClick={() => setView("pending")}
-        // Keep the same inner selection treatment when the import queue is active.
-        className={`relative shrink-0 min-h-11 border-b-2 px-4 py-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-950 ${view === "pending" ? "border-slate-900 text-slate-900" : "border-transparent text-slate-500 hover:text-slate-700 hover:border-slate-300"} cursor-pointer`}>
-        Imports
-        {activeSessions.length > 0 && <span className="ml-2 text-[10px] font-bold text-amber-700">{activeSessions.length}</span>}
-      </button>
-    </div>
-  );
 }
 
 // EmptyWorkspaceCatalogIntro explains why catalogue discovery is expanded for a new workspace.
@@ -249,16 +224,6 @@ function workspaceIsEmpty(isAuth: boolean, serviceIDs: string[] | null): boolean
 function catalogErrorForAuth(isAuth: boolean, error: string): string {
   // Public visitors have only the catalogue collection, so it owns request feedback there.
   return isAuth ? "" : error;
-}
-
-// PendingImports renders active extraction work only in its authenticated view.
-function PendingImports({ isAuth, view, props }: {
-  isAuth: boolean;
-  view: ServicesView;
-  props: ComponentProps<typeof IntegrationsPendingTab>;
-}) {
-  if (!isAuth || view !== "pending") return null;
-  return <div className="mb-6"><IntegrationsPendingTab {...props} /></div>;
 }
 
 // CatalogToggle keeps discovery subordinate to Workspace instead of presenting it as another navigation destination.
@@ -299,9 +264,8 @@ function combinedSearchPage(workspace: ComponentProps<typeof IntegrationsListTab
 }
 
 // ServicesContent shares progress feedback across workspace and catalogue loads while preserving separate browse results.
-function ServicesContent({ isAuth, view, showCatalog, emptyWorkspace, onToggleCatalog, catalog, workspace }: {
+function ServicesContent({ isAuth, showCatalog, emptyWorkspace, onToggleCatalog, catalog, workspace }: {
   isAuth: boolean;
-  view: ServicesView;
   showCatalog: boolean;
   emptyWorkspace: boolean;
   onToggleCatalog: () => void;
@@ -310,8 +274,6 @@ function ServicesContent({ isAuth, view, showCatalog, emptyWorkspace, onToggleCa
 }) {
   // Anonymous visitors have no local workspace projection to place above the catalogue.
   if (!isAuth) return <IntegrationsListTab {...catalog} />;
-  // Import progress owns the content area until the user returns to Workspace.
-  if (view !== "workspace") return null;
   const isSearch = Boolean(workspace.query.trim());
   // One list owns loading, pagination and empty feedback across both search sources.
   if (isSearch) return <IntegrationsListTab {...workspace} {...combinedSearchPage(workspace, catalog)}
@@ -381,12 +343,9 @@ export default function IntegrationsIndex() {
   const workspaceRequest = useRef(0);
   const catalogRequest = useRef(0);
   const loadedBrowsePageRef = useRef<number | null>(null);
-  const [activeSessions, setActiveSessions] = useState<DiscoverySnapshot[]>([]);
   const [totalPages, setTotalPages] = useState(1);
   const [totalItems, setTotalItems] = useState(0);
   const navigate = useNavigate();
-  const urlTab = searchParams.get("tab");
-  const view = selectedServicesView(urlTab);
   const discoveryNavigation = discoveryNavigationFromQuery(searchParams);
   const activeDiscoverySessionID = discoveryNavigation.sessionID;
 
@@ -418,13 +377,6 @@ export default function IntegrationsIndex() {
 
   const catalogPagination = catalogPaginationForAuth(isAuth, page, catalogPage, setPage, setCatalogPage);
 
-  const setView = (newTab: ServicesView) => {
-    setSearchParams(prev => {
-      prev.set("tab", newTab);
-      return prev;
-    }, { replace: true });
-  };
-
   // Side panel states
   const [showNewPanel, setShowNewPanel] = useState(false);
   const [newName, setNewName] = useState("");
@@ -432,7 +384,7 @@ export default function IntegrationsIndex() {
   const [isSlugManuallyEdited, setIsSlugManuallyEdited] = useState(false);
   const [newVersion, setNewVersion] = useState("");
   const [requireVersion, setRequireVersion] = useState(false);
-  const [importMethod, setImportMethod] = useState<"openapi" | "docs">("openapi");
+  const [importMethod, setImportMethod] = useState<ServiceImportMethod>("openapi");
   const [sourceType, setSourceType] = useState<"url" | "text">("url");
   const [newUrl, setNewUrl] = useState("");
   const [newContent, setNewContent] = useState("");
@@ -539,14 +491,8 @@ export default function IntegrationsIndex() {
     }
 
     // Workspace owns local results and combined search; catalog browsing loads independently below.
-    if (view === "workspace") {
-      await loadWorkspaceData(p);
-      return;
-    }
-
-    // Import progress does not participate in service search.
-    if (view === "pending") refreshSessions();
-  }, [view, isAuth, page, loadCatalogData, loadWorkspaceData]);
+    await loadWorkspaceData(p);
+  }, [isAuth, page, loadCatalogData, loadWorkspaceData]);
 
   // URL changes are the single trigger for search, browser history, and primary pagination loads.
   useEffect(() => {
@@ -560,7 +506,7 @@ export default function IntegrationsIndex() {
   // Authenticated catalog browsing loads and pages independently without reloading Workspace services.
   useEffect(() => {
     // Reset cached browse page whenever authenticated catalog browse is inactive.
-    if (!isAuth || view !== "workspace" || !showCatalog || activeSearch) {
+    if (!isAuth || !showCatalog || activeSearch) {
       loadedBrowsePageRef.current = null;
       return;
     }
@@ -573,23 +519,10 @@ export default function IntegrationsIndex() {
     });
     // Cancel stale browse pages if the user pages again, searches, or hides the catalog.
     return () => { ++catalogRequest.current; };
-  }, [isAuth, view, showCatalog, activeSearch, catalogPage, loadCatalogData]);
+  }, [isAuth, showCatalog, activeSearch, catalogPage, loadCatalogData]);
 
   // Back/forward navigation must restore the search field as well as its result set.
   useEffect(() => { setQuery(activeSearch); }, [activeSearch]);
-
-  // refreshSessions reads only authoritative version-one snapshots for the pending view.
-  const refreshSessions = () => {
-    api.integrations.getActiveDiscoverySessions()
-      .then((sessions) => setActiveSessions(sessions || []))
-      .catch((err) => console.error("Failed to load active sessions:", err));
-  };
-
-  useEffect(() => {
-    if (view === "pending") {
-      refreshSessions();
-    }
-  }, [view]);
 
 
 
@@ -639,10 +572,11 @@ export default function IntegrationsIndex() {
     setStartError("");
     setRepairDiagnostics([]);
     try {
-      if (importMethod === "openapi") {
-        await handleSpecificationImport(source);
-      } else {
+      // Docs URLs follow the discovery wizard; API specs, MCP servers, and Agent Cards share plan/apply.
+      if (importMethod === "docs") {
         await handleDocsImport(source);
+      } else {
+        await handleSpecificationImport(source);
       }
     } catch (e: unknown) {
       setStartError(e instanceof Error ? e.message : "Failed to start");
@@ -657,11 +591,14 @@ export default function IntegrationsIndex() {
     // Route to Fused Cloud Registry with public visibility only when explicitly selected by an authorized actor.
     const cloudOptIn = canPublishToCloud && publishToCloud;
     if (!importPlan) {
+      // Map the selected drawer tab to Registry's explicit target_type contract.
+      const targetType = importMethod === "mcp" ? "mcp" : importMethod === "agent" ? "agent" : undefined;
       const plan = await createSpecificationPlan(source, {
-        repair_mode: repairMode,
+        repair_mode: importMethod === "openapi" ? repairMode : undefined,
         name: newName.trim(),
         slug: newSlug.trim() || undefined,
         version: newVersion.trim() || undefined,
+        target_type: targetType,
         is_public: cloudOptIn ? true : undefined,
         registry_target: cloudOptIn ? "cloud" : undefined,
       }, setRequireVersion);
@@ -674,10 +611,11 @@ export default function IntegrationsIndex() {
       return;
     }
     const applied = await api.integrations.applyImport(importPlan.plan_id, importPlan.review_hash);
+    const landingTab = importMethod === "mcp" ? "?tab=mcp" : importMethod === "agent" ? "?tab=agent" : "";
     setShowNewPanel(false);
     setImportPlan(null);
     setPublishToCloud(false);
-    navigate(`/integrations/${applied.service_id}`);
+    navigate(`/integrations/${applied.service_id}${landingTab}`);
   }
 
   // handleChangeImportSource resets the planned source receipt and inferred version when switching inputs.
@@ -706,6 +644,8 @@ export default function IntegrationsIndex() {
       crawl: { max_pages: 0, max_depth: 0 },
     });
     openUIDiscoverySession(res.session_id);
+    // Notify the bell and Notifications page immediately when a new discovery run begins.
+    notifyDiscoverySessionsChanged();
     setShowNewPanel(false);
     setNewName("");
     setNewSlug("");
@@ -766,16 +706,8 @@ export default function IntegrationsIndex() {
         } />
       </div>
 
-      <ServicesTabs
-        isAuth={isAuth}
-        view={view}
-        activeSessions={activeSessions}
-        setView={setView}
-      />
-      <PendingImports isAuth={isAuth} view={view} props={{ activeSessions, setNewSessionId: openUIDiscoverySession, onRefresh: refreshSessions }} />
       <ServicesContent
         isAuth={isAuth}
-        view={view}
         showCatalog={showCatalog}
         emptyWorkspace={emptyWorkspace}
         onToggleCatalog={handleCatalogToggle}
@@ -822,11 +754,15 @@ export default function IntegrationsIndex() {
         sessionID={activeDiscoverySessionID}
         reviewOnly={discoveryNavigation.cliHandoff}
         onClose={() => {
-          // Closing preserves the durable session so it can be resumed from Imports.
+          // Closing preserves the durable session so it can be resumed from Notifications.
           closeDiscoverySession();
+          notifyDiscoverySessionsChanged();
           loadVisibleData();
         }}
-        onComplete={closeDiscoverySession}
+        onComplete={() => {
+          closeDiscoverySession();
+          notifyDiscoverySessionsChanged();
+        }}
       />
     </div>
   );

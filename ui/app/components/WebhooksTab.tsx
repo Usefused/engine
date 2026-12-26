@@ -115,8 +115,16 @@ export default function WebhooksTab({
             />
           ))
         ) : (
-          <div className="p-8 text-center text-slate-500 text-sm">
-            No webhooks defined for this service.
+          <div className="flex flex-col items-center justify-center gap-3 px-5 py-12 text-center">
+            <p className="text-sm text-slate-500">
+              {search.trim() ? "No matching webhooks." : "No webhooks defined for this service yet."}
+            </p>
+            {/* Surface the owner webhook import action directly in the empty state rather than hiding it in Options. */}
+            {!search.trim() && onImport && (
+              <button type="button" onClick={onImport} className="inline-flex items-center justify-center rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 cursor-pointer">
+                Import webhooks
+              </button>
+            )}
           </div>
         )}
       </div>

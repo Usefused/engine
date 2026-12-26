@@ -5,11 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/Usefused/engine/internal/engine/bridgehost"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/Usefused/engine/internal/engine/bridgehost"
 	"github.com/Usefused/engine/internal/engine/executionappvm"
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
@@ -285,6 +285,90 @@ func (host *replayCapabilityHost) Determinism() sandbox.CapabilityDeterminism {
 		return sandbox.CapabilityDeterminism{}
 	}
 	return host.determinism
+}
+
+// calledServiceNames extracts the admitted services invoked across consumed replay calls.
+func (host *replayCapabilityHost) calledServiceNames(bindings map[string]sandbox.ExactOperationBinding) []string {
+	// Nil hosts have no replay transcript to project.
+	if host == nil {
+		return nil
+	}
+	host.mu.Lock()
+	consumed := make([]capabilityReplayCall, 0, len(host.consumed))
+	for _, call := range host.calls {
+		// host.consumed is keyed by call.Ordinal (assigned in claimReplayCall), not slice index.
+		if _, ok := host.consumed[call.Ordinal]; ok {
+			consumed = append(consumed, call)
+		}
+	}
+	host.mu.Unlock()
+	return extractReplayCalledServices(consumed, bindings)
+}
+
+// extractReplayCalledServices reconstructs distinct manifest-admitted services from a recorded call list.
+func extractReplayCalledServices(calls []capabilityReplayCall, bindings map[string]sandbox.ExactOperationBinding) []string {
+	// Return nil when no calls were recorded so omitempty suppresses empty JSON arrays.
+	if len(calls) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	// add records non-empty service keys once while preserving first-invocation order.
+	add := func(service string) {
+		service = strings.TrimSpace(service)
+		// Ignore blank service keys that cannot name a configured workspace service.
+		if service == "" {
+			return
+		}
+		// Deduplicate repeated calls to the same service while retaining invocation order.
+		if _, dup := seen[service]; dup {
+			return
+		}
+		seen[service] = struct{}{}
+		out = append(out, service)
+	}
+	for _, call := range calls {
+		var envelope struct {
+			Snapshot   string `json:"snapshot"`
+			UnifiedApp string `json:"unifiedApp"`
+			Bridge     string `json:"bridge"`
+			Service    string `json:"service"`
+			Operation  string `json:"operation"`
+		}
+		// Skip empty or malformed recorded host payloads without failing result recovery.
+		if len(call.Request) == 0 || json.Unmarshal(call.Request, &envelope) != nil {
+			continue
+		}
+		// Snapshots and local bridges are internal host steps rather than workspace provider services.
+		if strings.TrimSpace(envelope.Snapshot) != "" || strings.TrimSpace(envelope.Bridge) != "" {
+			continue
+		}
+		// Nested Unified App calls propagate whichever workspace services the child execution invoked.
+		if strings.TrimSpace(envelope.UnifiedApp) != "" {
+			var child struct {
+				CalledServices []string `json:"calledServices"`
+			}
+			// Merge child calledServices only when the recorded child response decoded cleanly.
+			if len(call.Response) > 0 && json.Unmarshal(call.Response, &child) == nil {
+				for _, svc := range child.CalledServices {
+					add(svc)
+				}
+			}
+			continue
+		}
+		// Direct workspace operation requests identify their target service by service + operation pair.
+		if envelope.Service != "" && envelope.Operation != "" {
+			// Filter against admitted manifest bindings when present so rejected attempts never appear.
+			if len(bindings) > 0 {
+				// Exclude operations outside the version's admitted binding set.
+				if _, allowed := bindings[executionOperationKey(envelope.Service, envelope.Operation)]; !allowed {
+					continue
+				}
+			}
+			add(envelope.Service)
+		}
+	}
+	return out
 }
 
 // validateReplayCalls requires a complete permutation of completion ordinals and canonical call JSON.

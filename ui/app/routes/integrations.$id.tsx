@@ -3,7 +3,7 @@ import { ServiceLifecycleEditor, ServiceLifecycleNotice } from "~/components/int
 import { ServiceDetailsEditor } from "~/components/integration-details/ServiceDetailsEditor";
 import { PageBackLink } from "~/components/layout/PageBackLink";
 import { AgentServiceImport } from "~/components/integration-details/AgentServiceImport";
-import { CopyButton } from "~/components/CopyValue";
+import { CopyButton, CopyValue } from "~/components/CopyValue";
 import { CreateAppMenu } from "~/components/apps/CreateAppMenu";
 import { createContext, useContext, useState, useEffect, useRef } from "react";
 import { AuthNameField } from "~/components/AuthNameField";
@@ -93,8 +93,8 @@ import {
 import { canEditWebhook } from "~/lib/webhook-editor-draft";
 import { WebhookDefinitionEditor } from "~/components/webhooks/WebhookDefinitionEditor";
 import { ServiceEndpointImport } from "~/components/integration-details/ServiceEndpointImport";
-import { importedMcpEnabled } from "~/lib/features";
 import McpCatalogTab from "~/components/mcp/McpCatalogTab";
+import ServiceAgentTab from "~/components/agents/ServiceAgentTab";
 import EndpointsTab from "~/components/EndpointsTab";
 import WebhooksTab from "~/components/WebhooksTab";
 import ActivityTab from "~/components/AnalyticsTab";
@@ -199,17 +199,15 @@ function canManageService(
   return !provider && !!routeId && !isUUID(routeId);
 }
 
-type DetailTab = "endpoints" | "webhooks" | "mcp" | "analytics";
+type DetailTab = "endpoints" | "webhooks" | "mcp" | "agent" | "analytics";
 
 function resolvedRouteID(loaderID: string | null | undefined, routeID?: string) {
   return loaderID ?? routeID;
 }
 
-/** Admits only supported service tabs from the URL, including the private MCP catalog. */
+/** Admits all supported service tabs from the URL, including MCP and Agent views. */
 function resolvedDetailTab(value: string | null): DetailTab {
-  // Direct links to a disabled catalog fall back to normal operation browsing.
-  if (value === "mcp" && !importedMcpEnabled()) return "endpoints";
-  const tabs: DetailTab[] = ["endpoints", "webhooks", "mcp", "analytics"];
+  const tabs: DetailTab[] = ["endpoints", "webhooks", "mcp", "agent", "analytics"];
   // Unknown links retain the ordinary operations landing view.
   return tabs.includes(value as DetailTab) ? (value as DetailTab) : "endpoints";
 }
@@ -434,8 +432,10 @@ function serviceDetailQuery(provider?: string): string {
           default_headers provider { name handle } canonical_ref is_owner webhook_count endpoint_count
           webhooks { id name description method request_body }
           resources { id name endpointCount }
+          mcp_catalog
+          agent_card
         }
-        serviceVersions(serviceId: $id, provider: $provider) { id name is_public status created_at updated_at }
+        serviceVersions(serviceId: $id, provider: $provider) { id name is_public status created_at updated_at mcp_catalog agent_card }
       }
     `;
   }
@@ -457,8 +457,10 @@ function serviceDetailQuery(provider?: string): string {
         default_headers provider { name handle } canonical_ref is_owner webhook_count endpoint_count
         webhooks { id name description method request_body }
         resources { id name endpointCount }
+        mcp_catalog
+        agent_card
       }
-      serviceVersions(serviceId: $id) { id name is_public status created_at updated_at }
+      serviceVersions(serviceId: $id) { id name is_public status created_at updated_at mcp_catalog agent_card }
     }
   `;
 }
@@ -1737,10 +1739,15 @@ function ServiceConfigurationMenuItems({ srv, onClose }: { srv: Service; onClose
 function DetailNotices({ srv, importWarnings }: { srv: Service; importWarnings: NonNullable<Service["import_warnings"]> }) {
   const detail = useDetail();
   const canManage = canManageService(detail.isAuth, srv.is_owner, detail.paramId, detail.provider);
+  const versionName = selectedVersionName(detail.version, srv.current_service_version);
+  const selectedVersion = detail.serviceVersions.find((item) => item.name === versionName);
+  const hasMcp = Boolean(selectedVersion?.mcp_catalog ?? srv.mcp_catalog);
+  const hasAgent = Boolean(selectedVersion?.agent_card ?? srv.agent_card);
+  const hasEndpoints = (srv.endpoint_count ?? 0) > 0;
   return (
     <>
       <ServiceLifecycleNotice serviceId={srv.id} />
-      <ImportMethodBadge method={srv.import_method} canManage={canManage} />
+      <ImportMethodBadge method={srv.import_method} canManage={canManage} hasMcp={hasMcp} hasAgent={hasAgent} hasEndpoints={hasEndpoints} />
       {srv.description && <p className="text-sm text-slate-600">{srv.description}</p>}
       <ImportWarningPanel warnings={importWarnings} onClear={detail.handleClearImportWarnings} />
       <ServiceNotificationBanner />
@@ -1748,12 +1755,25 @@ function DetailNotices({ srv, importWarnings }: { srv: Service; importWarnings: 
   );
 }
 
-function ImportMethodBadge({ method, canManage }: { method?: string; canManage: boolean }) {
+// ImportMethodBadge displays how the service was originally imported for actors who can manage it.
+function ImportMethodBadge({ method, canManage, hasMcp, hasAgent, hasEndpoints }: { method?: string; canManage: boolean; hasMcp: boolean; hasAgent: boolean; hasEndpoints: boolean }) {
+  // Keep header spacing consistent when import provenance is absent or hidden from non-managers.
   if (!method || !canManage) return <div className="mb-4" />;
+  // Derive an accurate import label instead of treating every non-openapi value as Docs.
+  const label =
+    method === "docs" || method === "crawl"
+      ? "Imported via Docs"
+      : hasMcp && hasAgent && !hasEndpoints
+      ? "MCP & A2A Agent"
+      : hasAgent && !hasEndpoints && !hasMcp
+      ? "Imported via Agent Card"
+      : hasMcp && !hasEndpoints && !hasAgent
+      ? "Imported via MCP"
+      : "Imported via Specification";
   return (
     <div className="mb-4 flex gap-4 text-xs">
       <span className="rounded-md border border-slate-200 bg-slate-100 px-2 py-1 font-medium uppercase tracking-wider text-slate-600">
-        {method === "openapi" ? "Imported via OpenAPI" : "Imported via Docs"}
+        {label}
       </span>
     </div>
   );
@@ -1769,18 +1789,154 @@ function ServiceNotificationBanner() {
 
 const configCardClass = "group rounded-lg border border-slate-100 bg-slate-50 p-3";
 
-/** Provides a stable destination for the service-level configuration menu. */
+/** Provides a stable destination for the service-level configuration menu, including MCP and Agent metadata. */
 function ServiceConfiguration({ srv }: { srv: Service }) {
+  const detail = useDetail();
+  const versionName = selectedVersionName(detail.version, srv.current_service_version);
+  const selectedVersion = detail.serviceVersions.find((item) => item.name === versionName);
+  const mcpCatalog = selectedVersion?.mcp_catalog ?? srv.mcp_catalog;
+  const agentCard = selectedVersion?.agent_card ?? srv.agent_card;
+
   return (
     <section id="service-configuration" tabIndex={-1} className="scroll-mt-24 rounded-lg border border-slate-200 bg-white p-4 sm:p-5">
       <h2 className="mb-4 text-sm font-semibold text-slate-900">Service configuration</h2>
-      <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
+      {/* Align cards to the top of each track so expanding one disclosure never stretches its neighbors. */}
+      <dl className="grid items-start gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
         <ServerConfigCard srv={srv} />
         <AuthConfigCard srv={srv} />
         <RateLimitConfigCard srv={srv} />
         <RetryConfigCard srv={srv} />
+        {/* Surface attached MCP server and A2A Agent Card URLs/metadata alongside REST config. */}
+        {mcpCatalog && <McpServerConfigCard catalog={mcpCatalog} />}
+        {agentCard && <AgentCardConfigCard card={agentCard} />}
       </dl>
     </section>
+  );
+}
+
+/** Shows the attached MCP server URL and expandable protocol/capability summary in Service configuration. */
+function McpServerConfigCard({ catalog }: { catalog: NonNullable<Service["mcp_catalog"]> }) {
+  const serverName = catalog.server?.title || catalog.server?.name || "";
+  const counts = [
+    catalog.tools?.length ? `${catalog.tools.length} tools` : null,
+    catalog.prompts?.length ? `${catalog.prompts.length} prompts` : null,
+    catalog.resources?.length ? `${catalog.resources.length} resources` : null,
+    catalog.resource_templates?.length ? `${catalog.resource_templates.length} templates` : null,
+  ].filter(Boolean).join(" · ");
+  // Combine server identity and capability counts into one compact subtitle line below the endpoint URL.
+  const subtitle = [serverName, counts].filter(Boolean).join(" · ");
+
+  return (
+    <details className={`${configCardClass} cursor-pointer transition-colors hover:bg-slate-100 sm:col-span-2`}>
+      <summary className="block list-none outline-none [&::-webkit-details-marker]:hidden">
+        <div className="flex items-center justify-between gap-2">
+          <dt className="text-xs font-medium text-slate-500">MCP Server</dt>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {/* Show negotiated protocol version in the header so collapsed cards still convey runtime metadata. */}
+            {catalog.protocol_version && (
+              <span className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600">
+                MCP {catalog.protocol_version}
+              </span>
+            )}
+            <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" />
+          </div>
+        </div>
+        <dd className="mt-1.5 flex min-w-0 items-center gap-1">
+          <code className="min-w-0 truncate select-all font-mono text-xs font-medium text-slate-800" title={catalog.url}>
+            {catalog.url}
+          </code>
+          {/* Anchor the copy button directly next to the URL with negative vertical margin so row height stays tight. */}
+          {catalog.url && (
+            <span className="-my-1.5 shrink-0">
+              <CopyButton value={catalog.url} label="MCP server URL" />
+            </span>
+          )}
+        </dd>
+        {subtitle && <p className="mt-1 truncate text-xs text-slate-500" title={subtitle}>{subtitle}</p>}
+      </summary>
+      <div className="mt-3 space-y-1.5 border-t border-slate-200 pt-3 text-xs text-slate-700">
+        {serverName && <ConfigRow label="Server" value={serverName} />}
+        {catalog.server?.version && <ConfigRow label="Version" value={catalog.server.version} mono />}
+        {catalog.protocol_version && <ConfigRow label="Protocol" value={`MCP ${catalog.protocol_version}`} mono />}
+        {counts && <ConfigRow label="Capabilities" value={counts} />}
+      </div>
+    </details>
+  );
+}
+
+/** Shows the attached A2A Agent Card interface URL and expandable protocol/mode metadata in Service configuration. */
+function AgentCardConfigCard({ card }: { card: NonNullable<Service["agent_card"]> }) {
+  const interfaces = card.supportedInterfaces ?? [];
+  // Prefer HTTP+JSON as the primary displayed interface when multiple A2A bindings are declared.
+  const primaryInterface = interfaces.find((iface) => iface.protocolBinding === "HTTP+JSON") ?? interfaces[0];
+  const primaryURL = primaryInterface?.url || card.source_url || "";
+  const skillCount = card.skills?.length ?? 0;
+  const protocolBadge = primaryInterface
+    ? `${primaryInterface.protocolBinding} ${primaryInterface.protocolVersion}`
+    : "A2A";
+  // Keep collapsed metadata scannable on one line matching the sibling MCP Server card.
+  const subtitle = [
+    card.name,
+    card.version ? `v${card.version}` : null,
+    `${skillCount} ${skillCount === 1 ? "skill" : "skills"}`,
+  ].filter(Boolean).join(" · ");
+
+  return (
+    <details className={`${configCardClass} cursor-pointer transition-colors hover:bg-slate-100 sm:col-span-2`}>
+      <summary className="block list-none outline-none [&::-webkit-details-marker]:hidden">
+        <div className="flex items-center justify-between gap-2">
+          <dt className="text-xs font-medium text-slate-500">Agent Card</dt>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600">
+              {protocolBadge}
+            </span>
+            <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" />
+          </div>
+        </div>
+        <dd className="mt-1.5 flex min-w-0 items-center gap-1">
+          <code className="min-w-0 truncate select-all font-mono text-xs font-medium text-slate-800" title={primaryURL || "Not declared"}>
+            {primaryURL || "Not declared"}
+          </code>
+          {primaryURL && (
+            <span className="-my-1.5 shrink-0">
+              <CopyButton value={primaryURL} label="agent interface URL" />
+            </span>
+          )}
+        </dd>
+        {subtitle && <p className="mt-1 truncate text-xs text-slate-500" title={subtitle}>{subtitle}</p>}
+      </summary>
+      <div className="mt-3 space-y-2 border-t border-slate-200 pt-3 text-xs text-slate-700">
+        <div className="space-y-1">
+          {card.name && <ConfigRow label="Agent" value={card.name} />}
+          {card.version && <ConfigRow label="Card version" value={card.version} mono />}
+          <ConfigRow label="Skills" value={`${skillCount}`} />
+          {card.defaultInputModes?.length > 0 && <ConfigRow label="Input modes" value={card.defaultInputModes.join(", ")} mono />}
+          {card.defaultOutputModes?.length > 0 && <ConfigRow label="Output modes" value={card.defaultOutputModes.join(", ")} mono />}
+        </div>
+        {/* Use CopyValue inside expanded disclosures so long card and interface URLs stay on one scrollable row. */}
+        {card.source_url && (
+          <div className="space-y-1 border-t border-slate-200 pt-2">
+            <div className="text-slate-500">Agent Card URL</div>
+            <CopyValue value={card.source_url} label="Agent Card URL" className="bg-white" sensitive={false} />
+          </div>
+        )}
+        {interfaces.length > 1 && (
+          <div className="space-y-1.5 border-t border-slate-200 pt-2">
+            <div className="text-slate-500">Supported interfaces</div>
+            {interfaces.map((iface, index) => (
+              <CopyValue
+                key={`${iface.protocolBinding}:${iface.url}:${index}`}
+                prefix={iface.protocolBinding}
+                value={iface.url}
+                label={`${iface.protocolBinding} URL`}
+                className="bg-white"
+                sensitive={false}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+    </details>
   );
 }
 
@@ -1789,17 +1945,29 @@ function ServerConfigCard({ srv }: { srv: Service }) {
   const multiple = Boolean(srv.servers && srv.servers.length > 1);
   const baseURL = srv.base_url || srv.servers?.[0]?.url || "";
   return (
-    <details className={`${configCardClass} ${multiple ? "cursor-pointer hover:bg-slate-100" : ""}`}>
-      <summary className="flex list-none items-start justify-between outline-none">
-        <div className="min-w-0 flex-1"><dt className="text-xs text-slate-500">Base URL</dt><dd className="mt-1 flex min-w-0 items-start gap-2"><code className="min-w-0 flex-1 select-all break-all text-xs text-slate-800">{baseURL || "Not declared"}</code>{/* Missing URLs are not copyable placeholders. */}{baseURL && <CopyButton value={baseURL} label="base URL" />}</dd></div>
-        {multiple && <ChevronDown className="mt-1 h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" />}
+    <details className={`${configCardClass} ${multiple ? "cursor-pointer transition-colors hover:bg-slate-100" : ""}`}>
+      <summary className="block list-none outline-none [&::-webkit-details-marker]:hidden">
+        <div className="flex items-center justify-between gap-2">
+          <dt className="text-xs text-slate-500">Base URL</dt>
+          {/* Keep the disclosure chevron aligned with the label row rather than diagonally offset from the copy button. */}
+          {multiple && <ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" />}
+        </div>
+        <dd className="mt-1 flex min-w-0 items-center gap-1">
+          <code className="min-w-0 truncate select-all text-xs text-slate-800" title={baseURL || "Not declared"}>{baseURL || "Not declared"}</code>
+          {/* Missing URLs are not copyable placeholders. */}
+          {baseURL && (
+            <span className="-my-1.5 shrink-0">
+              <CopyButton value={baseURL} label="base URL" />
+            </span>
+          )}
+        </dd>
       </summary>
       {multiple && (
         <div className="mt-3 space-y-2 border-t border-slate-200 pt-3 text-xs text-slate-700">
           {srv.servers?.map((server, index) => (
-            <div key={index}>
-              <div className="flex min-w-0 items-center gap-2"><code className="min-w-0 flex-1 select-all break-all text-slate-800">{server.url}</code><CopyButton value={server.url} label="server URL" /></div>
-              <div className="mt-0.5 flex gap-2 text-slate-500">
+            <div key={index} className="space-y-1">
+              <CopyValue value={server.url} label="server URL" className="bg-white" sensitive={false} />
+              <div className="flex gap-2 text-slate-500">
                 {server.environment && <span>{server.environment}</span>}
                 {server.is_default && <span className="rounded bg-blue-100 px-1 text-[10px] font-bold uppercase text-blue-700">Default</span>}
               </div>
@@ -1855,8 +2023,14 @@ function AuthConfigDetails({ authConfigs }: { authConfigs: AuthConfig[] }) {
   );
 }
 
+/** Renders one aligned key-value metadata row inside an expanded configuration card. */
 function ConfigRow({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
-  return <div className="mt-1 flex justify-between"><span className="text-slate-500">{label}</span><span className={mono ? "font-mono text-slate-900" : "font-medium text-slate-900"}>{value}</span></div>;
+  return (
+    <div className="mt-1 flex items-baseline justify-between gap-4">
+      <span className="shrink-0 text-slate-500">{label}</span>
+      <span className={mono ? "min-w-0 break-all text-right font-mono text-slate-900" : "min-w-0 break-words text-right font-medium text-slate-900"}>{value}</span>
+    </div>
+  );
 }
 
 // ExpandablePolicyCard renders a collapsible policy summary tile shared by rate-limit and retry policies.
@@ -2031,15 +2205,19 @@ function DetailTabs({ srv, totalEndpoints }: { srv: Service; totalEndpoints: num
   );
 }
 
-/** Keeps provider catalogs alongside operations and webhooks in service navigation. */
+/** Keeps provider catalogs (operations, webhooks, MCP, agent) in service navigation. */
 function TabNavigation({ srv, totalEndpoints }: { srv: Service; totalEndpoints: number }) {
   const { activeTab, handleTabChange, isAuth, workspaceServiceActive, canReadActivity } = useDetail();
+  const mcpCount = srv.mcp_catalog
+    ? (srv.mcp_catalog.tools?.length ?? 0) + (srv.mcp_catalog.prompts?.length ?? 0) + (srv.mcp_catalog.resources?.length ?? 0) + (srv.mcp_catalog.resource_templates?.length ?? 0)
+    : 0;
+  const skillCount = srv.agent_card?.skills?.length ?? 0;
   return (
     <div className="mb-6 flex max-w-full overflow-x-auto whitespace-nowrap rounded-lg bg-slate-100/80 p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       <button data-track="view_endpoints_tab" onClick={() => handleTabChange("endpoints")} className={tabClass(activeTab === "endpoints")}>Operations ({totalEndpoints})</button>
       <button data-track="view_webhooks_tab" onClick={() => handleTabChange("webhooks")} className={tabClass(activeTab === "webhooks")}>Webhooks ({srv.webhook_count ?? 0})</button>
-      {/* Import navigation is exposed only after the Engine operator opts in. */}
-      {importedMcpEnabled() && <button data-track="view_mcp_catalog_tab" onClick={() => handleTabChange("mcp")} className={tabClass(activeTab === "mcp")}>MCP</button>}
+      <button data-track="view_mcp_catalog_tab" onClick={() => handleTabChange("mcp")} className={tabClass(activeTab === "mcp")}>MCP{mcpCount > 0 ? ` (${mcpCount})` : ""}</button>
+      <button data-track="view_agent_tab" onClick={() => handleTabChange("agent")} className={tabClass(activeTab === "agent")}>Agent{skillCount > 0 ? ` (${skillCount})` : ""}</button>
       {/* Activity requires audit access to an enabled workspace service. */}
       {isAuth && workspaceServiceActive === true && canReadActivity && (
         <button data-track="view_activity_tab" onClick={() => handleTabChange("analytics")} className={tabClass(activeTab === "analytics")}>Activity</button>
@@ -2066,8 +2244,10 @@ function ActiveTabContent({ srv }: { srv: Service }) {
   if (activeTab === "endpoints") return <EndpointTabContent />;
   // Webhook definitions and their owner import action share the tab-local header.
   if (activeTab === "webhooks") return <ServiceWebhooks srv={srv} />;
-  // MCP catalog identity is resolved independently of the public Registry details.
+  // MCP catalog displays Registry-backed catalogs and legacy Engine-local snapshots.
   if (activeTab === "mcp") return <ServiceMcpCatalog srv={srv} />;
+  // Agent tab renders A2A Agent Card capabilities and unified import controls.
+  if (activeTab === "agent") return <ServiceAgentCatalog srv={srv} />;
   // A direct analytics URL must fall back to ordinary service content when
   // the Activity capability is absent; its data effects are also gated.
   return canReadActivity ? <ActivityTabContent /> : <EndpointTabContent />;
@@ -2095,18 +2275,54 @@ function ServiceWebhooks({ srv }: { srv: Service }) {
   return <WebhooksTab srv={srv} setSelectedEndpoint={detail.setSelectedEndpoint} onImport={onImport} />;
 }
 
-/** Binds the private catalog to the exact selected version and the actor's service permissions. */
+/** Binds the MCP catalog tab to the selected version and Registry-backed unified import flow. */
 function ServiceMcpCatalog({ srv }: { srv: Service }) {
   const detail = useDetail();
   // The resolved service UUID owns catalog identity; public route slugs never become storage keys.
   const serviceID = detail.serviceId ?? srv.id;
   const versionName = selectedVersionName(detail.version, srv.current_service_version);
-  const versionID = detail.serviceVersions.find((item) => item.name === versionName)?.id;
-  // Public Registry browsing never implies access to a private Engine catalog.
-  const canRead = detail.isAuth && hasResourcePermission(detail.access, "service.read", "SERVICE", serviceID);
+  const selectedVersion = detail.serviceVersions.find((item) => item.name === versionName);
+  const versionID = selectedVersion?.id;
+  const registryCatalog = selectedVersion?.mcp_catalog ?? srv.mcp_catalog;
+  // Public Registry browsing can display published mcp_catalog snapshots; private mutations require ownership.
+  const canRead = Boolean(registryCatalog) || (detail.isAuth && hasResourcePermission(detail.access, "service.read", "SERVICE", serviceID));
   // A workspace management grant never substitutes for Registry-confirmed service ownership.
-  const canManage = canRead && canEditWebhook(srv.is_owner, detail.access) && hasResourcePermission(detail.access, "service.manage", "SERVICE", serviceID);
-  return <McpCatalogTab serviceID={serviceID} versionID={versionID} canRead={canRead} canManage={canManage} />;
+  const canManage = detail.isAuth && canEditWebhook(srv.is_owner, detail.access) && hasResourcePermission(detail.access, "service.manage", "SERVICE", serviceID);
+  return (
+    <McpCatalogTab
+      serviceID={serviceID}
+      versionID={versionID}
+      canRead={canRead}
+      canManage={canManage}
+      registryCatalog={registryCatalog}
+      serviceName={srv.name}
+      serviceSlug={srv.slug}
+      versionName={versionName}
+      onSaved={() => detail.loadData()}
+    />
+  );
+}
+
+/** Binds the lightweight Agent tab to the selected service version's A2A Agent Card. */
+function ServiceAgentCatalog({ srv }: { srv: Service }) {
+  const detail = useDetail();
+  const serviceID = detail.serviceId ?? srv.id;
+  const versionName = selectedVersionName(detail.version, srv.current_service_version);
+  const selectedVersion = detail.serviceVersions.find((item) => item.name === versionName);
+  const card = selectedVersion?.agent_card ?? srv.agent_card;
+  const canManage = detail.isAuth && canEditWebhook(srv.is_owner, detail.access) && hasResourcePermission(detail.access, "service.manage", "SERVICE", serviceID);
+  const canReadAgents = hasWorkspacePermission(detail.access, "agent.read");
+  return (
+    <ServiceAgentTab
+      serviceName={srv.name}
+      serviceSlug={srv.slug ?? ""}
+      versionName={versionName ?? ""}
+      card={card}
+      canManage={canManage}
+      canReadAgents={canReadAgents}
+      onSaved={() => detail.loadData()}
+    />
+  );
 }
 
 /** Mounts import editors only after an explicit owner-menu action, including direct component access. */

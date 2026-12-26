@@ -117,18 +117,16 @@ func DefaultRuntimeEntitlement() RuntimeEntitlement {
 		MaxUnifiedAppConcurrency: IntPtr(4),
 		MaxServices:              IntPtr(-1),
 		MaxSandboxConcurrency:    IntPtr(-1),
-		DriftMonitoringEnabled:   true,
+		DriftMonitoringEnabled:   false,
 		WebhookIngestionEnabled:  false,
 		SSOEnabled:               false,
 		ExecutionRetentionDays:   IntPtr(30),
 	}
 }
 
+// Normalized preserves Registry's explicit drift capability, including a temporary pause.
 func (e RuntimeEntitlement) Normalized() RuntimeEntitlement {
 	defaults := DefaultRuntimeEntitlement()
-	// Drift monitoring is part of every plan. Normalizing it to true also
-	// unlocks Engines that persisted the former Dev-plan false value.
-	e.DriftMonitoringEnabled = true
 	e = e.withRuntimeDefaults(defaults)
 	return e.withMissingLimitDefaults(defaults)
 }
