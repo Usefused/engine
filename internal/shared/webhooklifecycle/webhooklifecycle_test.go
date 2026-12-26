@@ -2,13 +2,12 @@ package webhooklifecycle
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
+	webhooklifecyclefixtures "github.com/Usefused/engine/internal/testcontract/webhooklifecycle"
 	"gopkg.in/yaml.v3"
 )
 
@@ -612,15 +611,10 @@ func TestValidateWithContractChecksEveryStepOperationID(t *testing.T) {
 	}
 }
 
-// readFixtureBytes loads one frozen webhook lifecycle fixture from contract-fixtures.
+// readFixtureBytes loads one Engine-owned frozen webhook lifecycle fixture.
 func readFixtureBytes(t *testing.T, name string) []byte {
 	t.Helper()
-	path := filepath.Join("..", "..", "..", "..", "contract-fixtures", "webhooklifecycle", name)
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read fixture %s: %v", path, err)
-	}
-	return payload
+	return webhooklifecyclefixtures.JSON(name)
 }
 
 // loadFixtureConfig strictly decodes a frozen fixture into Config for mutation tests.

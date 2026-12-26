@@ -10,8 +10,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +34,7 @@ import (
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
 	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
+	webhooklifecyclefixtures "github.com/Usefused/engine/internal/testcontract/webhooklifecycle"
 )
 
 // e2eClock provides a thread-safe injectable UTC clock shared by workers, coordinator, and store.
@@ -821,15 +820,10 @@ func (s *e2eWebhookLifecycleStore) ListWebhookSubscriptionSummaries(_ context.Co
 	return out, nil
 }
 
-// loadWebhookLifecycleFixture reads and normalizes one frozen contract fixture JSON file.
+// loadWebhookLifecycleFixture reads and normalizes one Engine-owned frozen contract fixture JSON.
 func loadWebhookLifecycleFixture(t *testing.T, filename string) *webhooklifecycle.Config {
 	t.Helper()
-	fixturePath := filepath.Join("..", "..", "..", "..", "contract-fixtures", "webhooklifecycle", filename)
-	raw, err := os.ReadFile(fixturePath)
-	// Missing fixture files indicate a broken checkout or misnamed contract path.
-	if err != nil {
-		t.Fatalf("read fixture %s: %v", fixturePath, err)
-	}
+	raw := webhooklifecyclefixtures.JSON(filename)
 	var cfg webhooklifecycle.Config
 	// Decode strictly so unknown fields or schema drift fail the E2E test immediately.
 	dec := json.NewDecoder(bytes.NewReader(raw))

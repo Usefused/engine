@@ -2,23 +2,17 @@ package models
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
+	webhooklifecyclefixtures "github.com/Usefused/engine/internal/testcontract/webhooklifecycle"
 )
 
 // TestIncomingWebhookConfigDecodesLifecycleStrictly ensures Engine's custom
 // IncomingWebhookConfig unmarshaler preserves lifecycle contracts, rejects
 // unknown nested lifecycle fields, and continues blocking plaintext signing_secret.
 func TestIncomingWebhookConfigDecodesLifecycleStrictly(t *testing.T) {
-	fixturePath := filepath.Join("..", "..", "..", "..", "contract-fixtures", "webhooklifecycle", "v1_googledrive.json")
-	lifecycleJSON, err := os.ReadFile(fixturePath)
-	// Fail loudly if the frozen Google Drive lifecycle fixture is unavailable.
-	if err != nil {
-		t.Fatalf("read lifecycle fixture: %v", err)
-	}
+	lifecycleJSON := webhooklifecyclefixtures.JSON("v1_googledrive.json")
 
 	validPayload := []byte(`{"auth_type":"none","lifecycle":` + string(lifecycleJSON) + `}`)
 	var cfg IncomingWebhookConfig
