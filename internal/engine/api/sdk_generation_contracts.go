@@ -22,7 +22,9 @@ type generationPlanningClient struct {
 	pinWriter            store.GenerationPinWriter
 	observed             map[uuid.UUID]string
 	requireGenerationPin bool
-	generationTargets    map[string]bool
+	// preserveRuntimeHash keeps RuntimeContractHash on v2 Unified App plans that store both hashes.
+	preserveRuntimeHash bool
+	generationTargets   map[string]bool
 }
 
 // workspaceServicesByKeys composes canonical identity resolution with the existing SQL-filtered metadata reader.
@@ -197,8 +199,8 @@ func (c *generationPlanningClient) FetchServiceVersionRevisions(ctx context.Cont
 		if hash := c.observed[binding.ServiceVersionID]; hash != "" && hash != planningContractIdentity(binding.GenerationContractHash, binding.RuntimeContractHash, generated) {
 			return nil, errors.New("contract_revision_stale")
 		}
-		// Registry requests carry only the generation reference; MCP instead retains its local runtime staleness fence.
-		if generated {
+		// Registry requests carry only the generation reference; MCP and v2 Unified Apps retain the runtime staleness fence.
+		if generated && !c.preserveRuntimeHash {
 			binding.RuntimeContractHash = ""
 		}
 		revisions[i] = sandbox.ServiceVersionRevision{

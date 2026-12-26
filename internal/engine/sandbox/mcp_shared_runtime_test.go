@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Usefused/engine/internal/engine"
+	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/executionevent"
 	enginev1 "github.com/Usefused/engine/internal/engine/grpc/v1"
 	"github.com/Usefused/engine/internal/engine/store"
@@ -90,10 +91,25 @@ func fixtureForTest(t *testing.T, raw string) *Fixture {
 func registerTestMCPSession(t *testing.T, token string, fixture *Fixture) string {
 	t.Helper()
 	sessionID := uuid.NewString()
+	appID := uuid.New()
+	tokenID := uuid.New()
+	// Install an MCP-kind validator for legacy unit tests that do not supply their own.
+	if globalTokenValidator == nil {
+		originalValidator := globalTokenValidator
+		globalTokenValidator = mcpTestTokenValidator{fn: func(_ context.Context, id uuid.UUID, tok string) (auth.RuntimeIdentity, error) {
+			return auth.RuntimeIdentity{
+				AccountID: uuid.New(), AppFamilyID: uuid.New(), AppID: id, TokenID: tokenID,
+				AppVersion: "1.0.0", Kind: store.AppKindMCP, Status: store.AppStatusActive,
+				TokenPolicy: store.AppTokenPolicy{AllowAll: true},
+			}, nil
+		}}
+		t.Cleanup(func() { globalTokenValidator = originalValidator })
+	}
 	mcpSessions.Lock()
 	mcpSessions.m[sessionID] = &mcpSession{
-		appID:           uuid.NewString(),
+		appID:           appID.String(),
 		sessionID:       sessionID,
+		tokenID:         tokenID,
 		token:           token,
 		pendingRequests: make(map[string]struct{}),
 		fixture:         fixture,
@@ -785,7 +801,8 @@ func configureMCPPhysicalCallTest(t *testing.T, vendorURL string) (string, strin
 	})
 	globalObjectCache = cache
 	globalDispatcher = engine.NewDispatcher()
-	globalTokenValidator = &dummyTokenValidator{}
+	// Nil here lets registerTestMCPSession install an MCP-kind validator matching the session token ID.
+	globalTokenValidator = nil
 	resolver := &mockSecretResolver{creds: map[string]any{"bearerAuth": "server-side-token"}}
 	globalSecretResolver = resolver
 	return registerTestMCPSession(t, "tok", fixture), endpointName, resolver

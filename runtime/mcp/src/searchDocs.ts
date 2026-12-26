@@ -16,7 +16,7 @@ export const SEARCH_DOCS_DEFAULT_LIMIT = 3;
 export const SEARCH_DOCS_MAX_LIMIT = 5;
 export const SEARCH_DOCS_LIST_LIMIT = 20;
 
-export type DocumentationSection = "params_schema" | "parameters" | "request" | `response:${string}` | "definitions";
+export type DocumentationSection = "params_schema" | "output_schema" | "parameters" | "request" | `response:${string}` | "definitions";
 
 /** Admits only bounded public section names, including exact response statuses. */
 export function isDocumentationSection(value: unknown): value is DocumentationSection {
@@ -24,8 +24,8 @@ export function isDocumentationSection(value: unknown): value is DocumentationSe
   if (typeof value !== "string") {
     return false;
   }
-  // Fixed sections cover public request contracts without accepting private namespaces.
-  if (["params_schema", "parameters", "request", "definitions"].includes(value)) {
+  // Fixed sections cover public request/output contracts without accepting private namespaces.
+  if (["params_schema", "output_schema", "parameters", "request", "definitions"].includes(value)) {
     return true;
   }
   // A bounded status suffix permits exact response retrieval without accepting arbitrary private namespaces.
@@ -35,6 +35,7 @@ export function isDocumentationSection(value: unknown): value is DocumentationSe
 /** Bare callable identity used by bounded schema-free list mode. */
 export interface OperationSummary {
   operation_id: string;
+  kind?: "native" | "function";
   method?: string;
   path?: string;
   description: string;
@@ -78,6 +79,7 @@ export interface OperationDetail extends OperationSummary, ExecutionReadiness {
   pagination: PaginationGuidance;
   response_summary?: { status: string; type: string; fields?: string[]; fields_truncated?: true };
   params_schema?: CanonicalParamsSchema;
+  output_schema?: Record<string, unknown>;
   parameters?: FixtureParameter[];
   request_content?: FixtureRequestContent | null;
   responses?: Record<string, FixtureResponseContract>;
@@ -447,15 +449,20 @@ function exactCandidate(fixture: Fixture, operationId: string): SearchCandidate 
   return undefined;
 }
 
-/** Projects one physical operation into independently packable request and response sections. */
+/** Projects one operation (function export or physical/native endpoint) into packable sections. */
 function toPhysicalCandidate(operation: FixtureOperation, fixture: Fixture): SearchCandidate {
+  // Function exports carry JSON Schema input/output contracts with no HTTP method, path, or pagination.
+  if (operation.kind === "function") {
+    return toFunctionCandidate(operation);
+  }
   const summary = physicalSummary(operation);
   const pagination = paginationGuidance(operation);
   const paramsSchema = canonicalParamsSchema(operation, fixture);
+  const responses = operation.responses ?? {};
   return {
     summary,
     response_summary: responseSummary(operation, fixture),
-    detail_metadata: { path: operation.path, pagination, query_pagination: queryPaginationGuidance(operation, pagination) },
+    detail_metadata: { path: operation.path ?? "", pagination, query_pagination: queryPaginationGuidance(operation, pagination) },
     search_aliases: [operation.name],
     score: 0,
     sections: [
@@ -477,24 +484,57 @@ function toPhysicalCandidate(operation: FixtureOperation, fixture: Fixture): Sea
         fragment: { request_content: operation.request_content ?? null },
         value: operation.request_content ?? null,
       },
-      ...Object.keys(operation.responses).sort().map((status) => ({
+      ...Object.keys(responses).sort().map((status) => ({
         name: `response:${status}` as const,
         priority: 2,
-        fragment: { responses: { [status]: operation.responses[status] } },
-        value: operation.responses[status],
+        fragment: { responses: { [status]: responses[status] } },
+        value: responses[status],
       })),
       ...definitionSections(operation, fixture),
     ],
   };
 }
 
+/** Projects one Unified App function export cleanly without HTTP method or path fields. */
+function toFunctionCandidate(operation: FixtureOperation): SearchCandidate {
+  const summary = physicalSummary(operation);
+  const pagination = paginationGuidance(operation);
+  // Fall back to a closed object schema only if the fixture omitted an authored input schema.
+  const paramsSchema = (operation.input_schema ?? { type: "object", description: "Authored function input schema.", properties: {}, required: [], additionalProperties: false }) as unknown as CanonicalParamsSchema;
+  const sections: DocumentationSectionValue[] = [
+    {
+      name: "params_schema",
+      priority: 0,
+      fragment: { params_schema: paramsSchema },
+      value: paramsSchema,
+    },
+  ];
+  // Attach authored output schema lazily so callers can inspect the return contract on demand.
+  if (operation.output_schema !== undefined) {
+    sections.push({
+      name: "output_schema",
+      priority: 2,
+      fragment: { output_schema: operation.output_schema },
+      value: operation.output_schema,
+    });
+  }
+  return {
+    summary,
+    detail_metadata: { path: "", pagination, query_pagination: { supported: false, usage: pagination.usage } },
+    search_aliases: [operation.name],
+    score: 0,
+    sections,
+  };
+}
+
 /** Shows declared response shape without copying full schemas or guessing across ambiguous success representations. */
 function responseSummary(operation: FixtureOperation, fixture: Fixture): OperationDetail["response_summary"] {
-  const statuses = Object.keys(operation.responses).filter(status => /^2\d\d$/.test(status));
+  const responses = operation.responses ?? {};
+  const statuses = Object.keys(responses).filter(status => /^2\d\d$/.test(status));
   // Multiple success contracts require the caller to choose a response section instead of receiving a guessed shape.
   if (statuses.length !== 1) return undefined;
   const status = statuses[0];
-  const representations = operation.responses[status].representations;
+  const representations = responses[status].representations;
   // Legacy catalogues can omit representations; absent or multiple entries provide no unambiguous shape.
   if (!Array.isArray(representations) || representations.length !== 1) return undefined;
   const schema = resolvedJsonSchema(representations[0].schema, operation.service_version_id, fixture);
@@ -728,11 +768,15 @@ function projectionToJsonSchema(projection: FixtureSchemaProjection): Record<str
 
 /** Converts the effective fixture policy into one stable, provider-neutral call instruction. */
 function paginationGuidance(operation: FixtureOperation): ExactPaginationGuidance {
+  // Function exports never accept Engine pagination controls.
+  if (operation.kind === "function") {
+    return { supported: false, caller_bound_supported: false, usage: "Authored function export. Omit pagination options." };
+  }
   const pagination = operation.pagination;
   // Unsupported operations need manual-provider guidance without exposing a decorative Engine bound.
   if (!pagination.supported) {
-    // Only GET receives manual-paging guidance; absent policy never grants a caller bound.
-    const methodUsage = operation.method.toUpperCase() === "GET" ? ` ${MANUAL_GET_PAGINATION_USAGE}` : "";
+    // Only GET receives manual-paging guidance; missing method or absent policy never grants a caller bound.
+    const methodUsage = (operation.method ?? "").toUpperCase() === "GET" ? ` ${MANUAL_GET_PAGINATION_USAGE}` : "";
     const usage = `One provider request. Omit pagination options.${methodUsage}`;
     return { supported: false, caller_bound_supported: false, usage };
   }
@@ -791,8 +835,10 @@ function toDetailShell(candidate: SearchCandidate, mode: "query" | "operationId"
     throw new Error("physical search candidate missing execution metadata");
   }
   const { path, pagination, query_pagination: queryPagination } = candidate.detail_metadata;
+  // Omit empty path for function exports while preserving path on physical/native operations.
+  const pathField = candidate.summary.kind === "function" && !path ? {} : { path };
   // Ranked results withhold reusable caller bounds; exact lookup remains the authoritative numeric policy.
-  return withExecutionReadiness({ ...candidate.summary, path, response_summary: candidate.response_summary, pagination: mode === "query" ? queryPagination : pagination, schema_status: schemaStatus, execution_ready: false });
+  return withExecutionReadiness({ ...candidate.summary, ...pathField, response_summary: candidate.response_summary, pagination: mode === "query" ? queryPagination : pagination, schema_status: schemaStatus, execution_ready: false });
 }
 
 /** Scores public physical metadata with identity weighted most strongly. */
@@ -816,11 +862,14 @@ function compareCandidates(left: SearchCandidate, right: SearchCandidate): numbe
   return left.summary.operation_id < right.summary.operation_id ? -1 : left.summary.operation_id > right.summary.operation_id ? 1 : 0;
 }
 
-/** Builds a bounded physical summary while retaining the exact callable ID. */
+/** Builds a bounded summary while omitting absent HTTP method on function exports. */
 function physicalSummary(operation: FixtureOperation): OperationSummary {
+  const kindField = operation.kind ? { kind: operation.kind } : {};
+  const methodField = operation.method ? { method: operation.method } : {};
   return {
     operation_id: operation.operation_id,
-    method: operation.method,
+    ...kindField,
+    ...methodField,
     ...boundedDescription(operation.description ?? operation.name),
   };
 }

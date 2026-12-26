@@ -519,6 +519,8 @@ func TestPersistProjectPlanRequiresBucketForServiceCalls(t *testing.T) {
 		nil,
 		nil,
 		1,
+		nil,
+		"",
 	)
 	var httpErr workspaceConfigHTTPError
 	if !errors.As(err, &httpErr) || httpErr.status != http.StatusBadRequest {

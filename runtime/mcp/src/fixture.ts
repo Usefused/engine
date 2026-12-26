@@ -168,17 +168,20 @@ export interface FixtureResponseContract {
 }
 
 export interface FixtureOperation {
+  kind?: "native" | "function";
+  input_schema?: Record<string, unknown>;
+  output_schema?: Record<string, unknown>;
   imported_input_schema?: Record<string, unknown>;
   service_version_id?: string;
   operation_id: string;
   service_id: string;
   name: string;
   description?: string;
-  method: string;
-  path: string;
+  method?: string;
+  path?: string;
   parameters?: FixtureParameter[];
   request_content?: FixtureRequestContent | null;
-  responses: Record<string, FixtureResponseContract>;
+  responses?: Record<string, FixtureResponseContract>;
   pagination: FixturePagination;
 }
 

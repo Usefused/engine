@@ -456,6 +456,8 @@ func handleUnifiedAppProjectPlan(
 	r *http.Request,
 	configStore store.ConfigRepository,
 	s store.Store,
+	registryClient sandbox.RegistryClient,
+	defaultEngineURL string,
 ) {
 	ctx, span := otel.Tracer("engine").Start(r.Context(), "engine.unified_app_project.plan")
 	defer span.End()
@@ -471,7 +473,7 @@ func handleUnifiedAppProjectPlan(
 		writeSDKConfigError(w, withWorkspaceConfigErrorMetadata(err, "plan_admission", "", "not_committed"), ctx)
 		return
 	}
-	resp, err := planUnifiedAppProject(ctx, configStore, s, actor, req)
+	resp, err := planUnifiedAppProject(ctx, configStore, s, actor, req, registryClient, r.Header.Get("X-API-Key"), defaultEngineURL)
 	// Return structured errors (including 403 operation_grant_denied with zero plan persisted).
 	if err != nil {
 		span.SetStatus(codes.Error, "project_plan_failed")
@@ -519,7 +521,20 @@ func planUnifiedAppProject(
 	s store.Store,
 	actor accesscontrol.Actor,
 	req UnifiedAppPlanRequest,
+	registryOpts ...any,
 ) (map[string]any, error) {
+	var registryClient sandbox.RegistryClient
+	var apiKey, defaultEngineURL string
+	// Preserve variadic compatibility for internal unit tests while wiring Registry/URL in production handlers.
+	if len(registryOpts) > 0 {
+		registryClient, _ = registryOpts[0].(sandbox.RegistryClient)
+	}
+	if len(registryOpts) > 1 {
+		apiKey, _ = registryOpts[1].(string)
+	}
+	if len(registryOpts) > 2 {
+		defaultEngineURL, _ = registryOpts[2].(string)
+	}
 	fileMap, err := validateProjectEnvelope(req.Project)
 	if err != nil {
 		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
@@ -607,8 +622,41 @@ func planUnifiedAppProject(
 		return nil, err
 	}
 
+	// Extract and canonicalize optional multi-language SDK delivery targets.
+	var sdkLanguages []string
+	if manifest.Delivery.SDK != nil && len(manifest.Delivery.SDK.Languages) > 0 {
+		sdkLanguages, err = normalizeSDKLanguages(manifest.Delivery.SDK.Languages)
+		if err != nil {
+			return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+		}
+		// Ensure Registry generation contract pins ONLY for exported native operations, never private calls.
+		nativeBindings := exportedNativeOperationBindings(manifest, contractBindings)
+		if len(nativeBindings) > 0 && registryClient != nil {
+			planningClient, planErr := localSnapshotPlanningClient(s, registryClient, true)
+			// Fail closed if the local snapshot planning client cannot be constructed for exported native bindings.
+			if planErr != nil {
+				return nil, fmt.Errorf("initialize local snapshot planning client for exported native bindings: %w", planErr)
+			}
+			// Enforce generation pin acquisition only when the planning client manages local contract snapshots.
+			if local, ok := planningClient.(*generationPlanningClient); ok {
+				local.setGenerationTargetBindings(nativeBindings)
+				if err := local.ensureGenerationPins(ctx, sdkBindingVersionRefs(nativeBindings), apiKey); err != nil {
+					return nil, generationPinPlanError(err, workspaceConfigHTTPError{status: http.StatusConflict, message: err.Error()})
+				}
+				// Refresh contractBindings after pin acquisition so newly attached GenerationContractHash values
+				// are persisted into the plan instead of the pre-pin empty hashes loaded by resolveProjectServices.
+				refreshed, refreshErr := local.contracts.ListGenerationContractBindings(ctx, sdkBindingVersionRefs(contractBindings), false)
+				// Surface binding refresh failures as 503 rather than silently persisting stale empty pins.
+				if refreshErr != nil {
+					return nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "failed to refresh service contract bindings"}
+				}
+				contractBindings = refreshed
+			}
+		}
+	}
+
 	// Persist reviewed plan payload with project envelope and sealed compiler artifact.
-	plan, err := persistProjectPlan(ctx, configStore, s, actor, owner, configKey, currentState, req, manifest, analysis, bundle, inspectedManifest, svcSelections, contractBindings, appBindings, approvalRev)
+	plan, err := persistProjectPlan(ctx, configStore, s, actor, owner, configKey, currentState, req, manifest, analysis, bundle, inspectedManifest, svcSelections, contractBindings, appBindings, approvalRev, sdkLanguages, defaultEngineURL)
 	if err != nil {
 		return nil, err
 	}
@@ -1565,6 +1613,8 @@ func persistProjectPlan(
 	contractBindings []sdkContractBinding,
 	appBindings []models.UnifiedAppBinding,
 	approvalRev int64,
+	sdkLanguages []string,
+	defaultEngineURL string,
 ) (*store.ConfigPlan, error) {
 	bucketName := strings.TrimSpace(req.Bucket)
 	var bucket store.Bucket
@@ -1581,25 +1631,39 @@ func persistProjectPlan(
 		}
 		bucket = *foundBucket
 	}
+	// Reconcile the persisted bundle manifest's delivery.publicContractDigest with the canonical Pass 2 analyzed digest.
+	persistedManifest, err := reconcileManifestPublicContractDigest(inspectedManifest, manifest.Delivery.PublicContractDigest)
+	if err != nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to reconcile manifest public contract digest"}
+	}
 	artifact := &executionPlanArtifact{
 		Digest:   bundle.BundleDigest,
 		BundleJS: bundle.Code,
-		Manifest: inspectedManifest,
+		Manifest: persistedManifest,
+	}
+	description := ""
+	// Persist authored MCP server description onto fused_apps so hosted MCP sessions pass metadata validation.
+	if manifest.Delivery.MCP != nil && manifest.Delivery.MCP.Enabled {
+		description = strings.TrimSpace(manifest.Delivery.MCP.Description)
 	}
 	payload := appResolvedPayload{
-		BucketID:         bucket.ID,
-		UnifiedApps:      appBindings,
-		Name:             manifest.App.Name,
-		Version:          manifest.App.Version,
-		Selections:       selections,
-		ContractBindings: contractBindings,
-		SkipPackaging:    true,
-		HostedMCP:        manifest.Delivery.MCP != nil && manifest.Delivery.MCP.Enabled,
-		TargetType:       store.AppKindUnifiedApp.String(),
-		TargetLanguage:   "typescript",
-		ExecutionBundle:  artifact,
-		ApprovalRevision: approvalRev,
-		Project:          req.Project,
+		BucketID:             bucket.ID,
+		UnifiedApps:          appBindings,
+		Name:                 manifest.App.Name,
+		Description:          description,
+		Version:              manifest.App.Version,
+		Selections:           selections,
+		ContractBindings:     contractBindings,
+		SkipPackaging:        len(sdkLanguages) == 0,
+		SDKLanguages:         sdkLanguages,
+		PublicContractDigest: strings.TrimSpace(manifest.Delivery.PublicContractDigest),
+		DefaultEngineURL:     strings.TrimSpace(defaultEngineURL),
+		HostedMCP:            manifest.Delivery.MCP != nil && manifest.Delivery.MCP.Enabled,
+		TargetType:           store.AppKindUnifiedApp.String(),
+		TargetLanguage:       "typescript",
+		ExecutionBundle:      artifact,
+		ApprovalRevision:     approvalRev,
+		Project:              req.Project,
 	}
 	desired := map[string]any{
 		"apiVersion":    "fused/v2",
@@ -1610,6 +1674,10 @@ func persistProjectPlan(
 		"bundle_digest": bundle.BundleDigest,
 		"project":       req.Project,
 		"manifest":      manifest,
+	}
+	// Persist normalized SDK target languages in desired state so sdkConfigGeneratesPackage recognizes v2 SDK builds.
+	if len(sdkLanguages) > 0 {
+		desired["sdk_languages"] = sdkLanguages
 	}
 	// Persist bucket name in desired state so apply-time decodeAppApplyPlan matches payload.BucketID.
 	if bucketName != "" {
@@ -1695,6 +1763,37 @@ func persistProjectPlan(
 		CreatedBy:           actor.AccountID,
 		SupersedeExisting:   true,
 	})
+}
+
+// reconcileManifestPublicContractDigest preserves the canonical Pass 2 analyzed
+// delivery.publicContractDigest on the persisted bundle manifest.
+func reconcileManifestPublicContractDigest(inspectedManifest json.RawMessage, canonicalDigest string) (json.RawMessage, error) {
+	// Skip rewriting when Pass 2 supplied no digest (e.g. direct unit test fixtures).
+	if strings.TrimSpace(canonicalDigest) == "" {
+		return inspectedManifest, nil
+	}
+	var doc map[string]json.RawMessage
+	// Preserve inspected bytes unchanged if the raw payload is null or not a JSON object.
+	if err := json.Unmarshal(inspectedManifest, &doc); err != nil || doc == nil {
+		return inspectedManifest, nil
+	}
+	var delivery map[string]any
+	// Require a delivery object before replacing its publicContractDigest field.
+	if rawDelivery, ok := doc["delivery"]; !ok || json.Unmarshal(rawDelivery, &delivery) != nil || delivery == nil {
+		return inspectedManifest, nil
+	}
+	// Avoid re-marshaling when the inspected digest already matches Pass 2 analysis.
+	if existing, _ := delivery["publicContractDigest"].(string); existing == canonicalDigest {
+		return inspectedManifest, nil
+	}
+	delivery["publicContractDigest"] = canonicalDigest
+	encodedDelivery, err := json.Marshal(delivery)
+	// Fail cleanly if encoding the updated delivery object fails.
+	if err != nil {
+		return nil, err
+	}
+	doc["delivery"] = encodedDelivery
+	return json.Marshal(doc)
 }
 
 // hasErrorDiagnostics reports whether any compiler diagnostic carries severity "error".

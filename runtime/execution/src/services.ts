@@ -1,4 +1,11 @@
-import { assertNonEmptyString, isNonEmptyString, isPlainObject } from "./aliases";
+import {
+  PROTOTYPE_SEGMENTS,
+  RESERVED_EXPORT_CONTROLS,
+  SINGLE_SEGMENT_PATTERN,
+  assertNonEmptyString,
+  isNonEmptyString,
+  isPlainObject,
+} from "./aliases";
 
 export type ServiceSourceKind =
   | "openapi"
@@ -118,12 +125,68 @@ export interface UseServiceOptions {
   policies?: readonly ServicePolicy[];
 }
 
+export interface NativeOperationRef {
+  readonly kind: "native_op";
+  readonly service: string;
+  readonly operation: string;
+}
+
 export interface ServiceRef {
   readonly kind: "service_ref";
   readonly ref: string;
   readonly version?: string;
   readonly bucket?: string;
   readonly policies: readonly ServicePolicy[];
+  /** Operation properties (e.g. jira.getIssue) resolve lazily to NativeOperationRef handles. */
+  readonly [operation: string]: unknown;
+}
+
+// Own metadata properties exposed by ServiceRef that must never masquerade as native operations.
+export const SERVICE_REF_OWN_KEYS = new Set<string>(["kind", "ref", "version", "bucket", "policies"]);
+
+// Reserved JavaScript and Object.prototype keys forbidden as native operation names on ServiceRef proxies.
+export const SERVICE_REF_RESERVED_KEYS = new Set<string>([
+  "then",
+  "toJSON",
+  "__defineGetter__",
+  "__defineSetter__",
+  "__lookupGetter__",
+  "__lookupSetter__",
+  ...PROTOTYPE_SEGMENTS,
+  ...RESERVED_EXPORT_CONTROLS,
+]);
+
+// Runtime brand registry preventing forged plain objects from posing as issued NativeOperationRef handles.
+const ISSUED_NATIVE_OPS = new WeakSet<object>();
+
+// Check whether a value is an authentic frozen native operation reference produced by wrapServiceRef.
+export function isNativeOperationRef(value: unknown): value is NativeOperationRef {
+  // Reject non-objects and plain forged literals that were never branded when issued by a ServiceRef proxy.
+  return typeof value === "object" && value !== null && ISSUED_NATIVE_OPS.has(value);
+}
+
+// Wrap a ServiceRef metadata object in a Proxy so dot-access on operation names yields branded NativeOperationRef leaves.
+function wrapServiceRef(target: ServiceRef): ServiceRef {
+  return new Proxy(target, {
+    // Serve own metadata directly, block reserved/Object.prototype keys, and mint branded native op handles.
+    get(obj, prop, receiver) {
+      // Leave symbol probes (such as Symbol.toStringTag) on the underlying target.
+      if (typeof prop !== "string") {
+        return Reflect.get(obj, prop, receiver);
+      }
+      // Return only genuine own ServiceRef metadata properties verbatim.
+      if (Object.prototype.hasOwnProperty.call(obj, prop) && SERVICE_REF_OWN_KEYS.has(prop)) {
+        return Reflect.get(obj, prop, receiver);
+      }
+      // Return undefined for prototype, control, legacy __define*/__lookup*, or non-identifier keys so Object.prototype.* never leaks.
+      if (SERVICE_REF_RESERVED_KEYS.has(prop) || !SINGLE_SEGMENT_PATTERN.test(prop)) {
+        return undefined;
+      }
+      const handle: NativeOperationRef = Object.freeze({ kind: "native_op" as const, service: obj.ref, operation: prop });
+      ISSUED_NATIVE_OPS.add(handle);
+      return handle;
+    },
+  });
 }
 
 export interface ServiceSourceHandle {
@@ -386,13 +449,13 @@ export function useService(ref: string | ServiceRef, opts: UseServiceOptions = {
   const version = opts.version ?? (typeof ref === "object" ? ref?.version : undefined);
   const bucket = opts.bucket ?? (typeof ref === "object" ? ref?.bucket : undefined);
   const policies = validateLayerPolicies(opts.policies);
-  const handle: ServiceRef = Object.freeze({
+  const handle: ServiceRef = wrapServiceRef(Object.freeze({
     kind: "service_ref",
     ref: target,
     version,
     bucket,
     policies,
-  });
+  }));
   ctx.services.push(handle);
   return handle;
 }

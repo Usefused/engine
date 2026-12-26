@@ -209,7 +209,7 @@ describe("searchDocs", () => {
     expect(result.operation).not.toHaveProperty("responses");
     // Full response contracts remain retrievable without duplication in every exact lookup.
     const response = searchDocs(testFixture(), { operationId: "github.getRepo", section: "response:200" });
-    expect(response).toMatchObject({ mode: "section", value: getRepo.responses["200"] });
+    expect(response).toMatchObject({ mode: "section", value: getRepo.responses?.["200"] });
     expect(result.operation.execution_ready).toBe(true);
     expect(result.operation).not.toHaveProperty("next_action");
     expect(result.operation.schema_status).toEqual({
@@ -548,7 +548,7 @@ it("packs classified operation names as query results and preserves abstention",
 
 // Response summaries must stay bounded and cannot guess one shape across different success responses.
 it("omits ambiguous response summaries and bounds advertised field names", () => {
-  const ambiguous = { ...getRepo, responses: { ...getRepo.responses, "201": getRepo.responses["200"] } };
+  const ambiguous = { ...getRepo, responses: { ...getRepo.responses, "201": getRepo.responses!["200"] } };
   const result = searchDocs(new Fixture([ambiguous]), { operationId: ambiguous.operation_id });
   expect(result).not.toHaveProperty("operation.response_summary.type");
   const fields = Object.fromEntries(Array.from({ length: 50 }, (_, index) => [`field${index}`, { type: "string" }]));
@@ -567,4 +567,35 @@ it("does not invent an empty executable example for a constrained imported schem
   const operation: FixtureOperation = { ...getRepo, imported_input_schema: { type: "object", properties: {}, required: [], additionalProperties: false, minProperties: 1 } };
   const result = searchDocs(new Fixture([operation]), { operationId: operation.operation_id });
   expect(result).not.toHaveProperty("operation.execute_example");
+});
+
+// Unified App function exports carry authored input/output schemas without HTTP method, path, or pagination.
+it("renders kind=function exports cleanly without HTTP method or path", () => {
+  const fnOp: FixtureOperation = {
+    kind: "function",
+    operation_id: "orders.summarize",
+    service_id: "",
+    name: "orders.summarize",
+    description: "Summarize recent orders.",
+    input_schema: { type: "object", properties: { limit: { type: "integer" } }, required: ["limit"], additionalProperties: false },
+    output_schema: { type: "object", properties: { total: { type: "number" } }, required: ["total"], additionalProperties: false },
+    pagination: { supported: false, caller_bound_supported: false },
+  };
+  const fnFixture = new Fixture([fnOp]);
+  const list = searchDocs(fnFixture, {});
+  // Narrow explicitly so a mode regression fails instead of silently skipping assertions.
+  if (list.mode !== "list") throw new Error(`expected list mode, got ${list.mode}`);
+  expect(list.operations[0].kind).toBe("function");
+  expect(list.operations[0].method).toBeUndefined();
+  const detail = searchDocs(fnFixture, { operationId: "orders.summarize" });
+  // Narrow explicitly so unexpected error or mode regressions fail loudly.
+  if (detail.mode !== "operationId" || "error" in detail) throw new Error(`expected exact operationId detail, got ${JSON.stringify(detail)}`);
+  expect(detail.operation.kind).toBe("function");
+  expect(detail.operation.method).toBeUndefined();
+  expect(detail.operation.path).toBeUndefined();
+  expect(detail.operation.execution_ready).toBe(true);
+  expect(detail.operation.pagination).toMatchObject({ supported: false, caller_bound_supported: false });
+  expect(detail.operation.schema_status.available_sections).toEqual(["params_schema", "output_schema"]);
+  const output = searchDocs(fnFixture, { operationId: "orders.summarize", section: "output_schema" });
+  expect(output).toMatchObject({ mode: "section", value: fnOp.output_schema });
 });

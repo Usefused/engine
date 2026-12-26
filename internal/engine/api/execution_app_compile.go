@@ -90,10 +90,7 @@ func validateCompiledExecutionPinsV2(inspectedRaw json.RawMessage, admitted []co
 	if len(inspected.Operations) != len(analyzed.Operations) {
 		return workspaceConfigHTTPError{status: 503, message: "unified app bundle altered manifest operations"}
 	}
-	inspectedOps := make(map[string]ManifestV2OperationPin, len(inspected.Operations))
-	for _, op := range inspected.Operations {
-		inspectedOps[op.ID] = op
-	}
+	inspectedOps := indexOperationsByID(inspected.Operations)
 	for _, wantOp := range analyzed.Operations {
 		gotOp, ok := inspectedOps[wantOp.ID]
 		// Reject any renamed op ID or rebound physical identity across analyzed and inspected manifests.
@@ -120,6 +117,10 @@ func validateCompiledExecutionPinsV2(inspectedRaw json.RawMessage, admitted []co
 			!sameSortedStrings(gotEntry.ApprovedEntryCalls, wantEntry.ApprovedEntryCalls) {
 			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app bundle altered entry %q metadata or calls", wantEntry.ID)}
 		}
+		// Native entries must always retain a non-empty pinned operation identifier.
+		if wantEntry.Kind == "native" && wantEntry.NativeOperationID == "" {
+			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app native entry %q is missing nativeOperationId", wantEntry.ID)}
+		}
 		// Preserve snapshot mode and recovery policy exactly so durability guarantees cannot be downgraded.
 		if gotEntry.Snapshot != wantEntry.Snapshot || !sameRecoveryPolicy(gotEntry.Recovery, wantEntry.Recovery) {
 			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app bundle altered entry %q durability policy", wantEntry.ID)}
@@ -142,7 +143,20 @@ func validateCompiledExecutionPinsV2(inspectedRaw json.RawMessage, admitted []co
 	if !sameJSONValue(inspected.Lifecycle, analyzed.Lifecycle) {
 		return workspaceConfigHTTPError{status: 503, message: "unified app bundle altered manifest lifecycle"}
 	}
+	// Verify delivery SDK target languages match Pass 2 analysis so bundling cannot drop or inject SDK targets.
+	if !sameSDKDelivery(inspected.Delivery.SDK, analyzed.Delivery.SDK) {
+		return workspaceConfigHTTPError{status: 503, message: "unified app bundle altered delivery sdk languages"}
+	}
 	return nil
+}
+
+// sameSDKDelivery compares optional SDK language configurations identically (nil vs empty vs sorted contents).
+func sameSDKDelivery(a, b *ManifestV2SDKDeliveryConfig) bool {
+	// Treat nil and non-nil configs as distinct even when the non-nil slice is empty.
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return sameSortedStrings(a.Languages, b.Languages)
 }
 
 // sameRecoveryPolicy compares optional recovery policies field-by-field.

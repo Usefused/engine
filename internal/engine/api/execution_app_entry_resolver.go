@@ -56,8 +56,14 @@ func resolveUnifiedAppEntry(manifestRaw []byte, publicPath string) (*resolvedUni
 	if err != nil {
 		return nil, err
 	}
-	// Reject blank paths immediately so callers cannot probe empty export keys.
-	if !isNonEmptyTrimmed(publicPath) {
+	return resolveUnifiedAppEntryFromManifest(manifest, publicPath)
+}
+
+// resolveUnifiedAppEntryFromManifest resolves one public export path strictly
+// through an already-parsed Manifest v2 without repeating structural parsing.
+func resolveUnifiedAppEntryFromManifest(manifest *UnifiedAppManifestV2, publicPath string) (*resolvedUnifiedAppEntry, error) {
+	// Reject nil manifests and blank paths immediately so callers cannot probe empty export keys.
+	if manifest == nil || !isNonEmptyTrimmed(publicPath) {
 		return nil, ErrUnifiedAppExportNotFound
 	}
 	entryID, exported := manifest.Exports[publicPath]
@@ -134,6 +140,41 @@ func indexEntriesByID(entries []ManifestV2EntryDefinition) map[string]ManifestV2
 	return out
 }
 
+// indexOperationsByID builds a lookup map from operation pin ID to pin definition for manifest verification and resolution.
+func indexOperationsByID(ops []ManifestV2OperationPin) map[string]ManifestV2OperationPin {
+	out := make(map[string]ManifestV2OperationPin, len(ops))
+	for _, op := range ops {
+		out[op.ID] = op
+	}
+	return out
+}
+
+// parseManifestV2OperationPin parses the immutable UUID tuple of a Manifest v2 operation pin into a sandbox binding.
+func parseManifestV2OperationPin(op ManifestV2OperationPin) (sandbox.ExactOperationBinding, error) {
+	serviceID, err := uuid.Parse(op.ServiceID)
+	// Reject malformed service UUIDs before inserting or resolving a pin.
+	if err != nil {
+		return sandbox.ExactOperationBinding{}, newManifestV2Error(ManifestV2ErrInvalidField, "operations.serviceId", "serviceId must be a valid UUID")
+	}
+	serviceVersionID, err := uuid.Parse(op.ServiceVersionID)
+	// Reject malformed version UUIDs so pin comparisons always bind an immutable snapshot.
+	if err != nil {
+		return sandbox.ExactOperationBinding{}, newManifestV2Error(ManifestV2ErrInvalidField, "operations.serviceVersionId", "serviceVersionId must be a valid UUID")
+	}
+	endpointID, err := uuid.Parse(op.EndpointID)
+	// Reject malformed endpoint UUIDs to guarantee exact endpoint-level authorization.
+	if err != nil {
+		return sandbox.ExactOperationBinding{}, newManifestV2Error(ManifestV2ErrInvalidField, "operations.endpointId", "endpointId must be a valid UUID")
+	}
+	return sandbox.ExactOperationBinding{
+		ServiceID:        serviceID,
+		ServiceVersionID: serviceVersionID,
+		EndpointID:       endpointID,
+		EndpointName:     op.Operation,
+		StableKey:        op.StableKey,
+	}, nil
+}
+
 // entryBindingsForID builds the exact physical operation allowlist containing ONLY
 // the direct and transitive operations declared for entryID.
 func entryBindingsForID(manifest *UnifiedAppManifestV2, entryID string) (map[string]sandbox.ExactOperationBinding, error) {
@@ -146,10 +187,7 @@ func entryBindingsForID(manifest *UnifiedAppManifestV2, entryID string) (map[str
 	if entry == nil {
 		return nil, fmt.Errorf("%w: entry %q", ErrUnifiedAppExportNotFound, entryID)
 	}
-	opsByID := make(map[string]ManifestV2OperationPin, len(manifest.Operations))
-	for _, op := range manifest.Operations {
-		opsByID[op.ID] = op
-	}
+	opsByID := indexOperationsByID(manifest.Operations)
 	pins := make(map[string]sandbox.ExactOperationBinding, len(entry.DirectOperationIds)+len(entry.TransitiveOperationIds))
 	// Union directOperationIds and transitiveOperationIds strictly for this single entry.
 	for _, opID := range entry.DirectOperationIds {
@@ -173,29 +211,13 @@ func addManifestV2EntryPin(pins map[string]sandbox.ExactOperationBinding, opsByI
 	if !ok {
 		return newManifestV2Error(ManifestV2ErrDanglingOperationID, "operationId", fmt.Sprintf("referenced operation %q does not exist", opID))
 	}
-	serviceID, err := uuid.Parse(op.ServiceID)
-	// Reject malformed service UUIDs before inserting a pin into the allowlist.
+	binding, err := parseManifestV2OperationPin(op)
+	// Propagate malformed UUID diagnostics without weakening pin identity checks.
 	if err != nil {
-		return newManifestV2Error(ManifestV2ErrInvalidField, "operations.serviceId", "serviceId must be a valid UUID")
-	}
-	serviceVersionID, err := uuid.Parse(op.ServiceVersionID)
-	// Reject malformed version UUIDs so pin comparisons always bind an immutable snapshot.
-	if err != nil {
-		return newManifestV2Error(ManifestV2ErrInvalidField, "operations.serviceVersionId", "serviceVersionId must be a valid UUID")
-	}
-	endpointID, err := uuid.Parse(op.EndpointID)
-	// Reject malformed endpoint UUIDs to guarantee exact endpoint-level authorization.
-	if err != nil {
-		return newManifestV2Error(ManifestV2ErrInvalidField, "operations.endpointId", "endpointId must be a valid UUID")
+		return err
 	}
 	key := executionOperationKey(op.Service, op.Operation)
-	pins[key] = sandbox.ExactOperationBinding{
-		ServiceID:        serviceID,
-		ServiceVersionID: serviceVersionID,
-		EndpointID:       endpointID,
-		EndpointName:     op.Operation,
-		StableKey:        op.StableKey,
-	}
+	pins[key] = binding
 	return nil
 }
 
@@ -223,6 +245,35 @@ func findManifestV2Entry(manifest *UnifiedAppManifestV2, entryID string) *Manife
 		}
 	}
 	return nil
+}
+
+// singleExactOperationBinding extracts the sole exact physical pin required by
+// a native Unified App export and fails closed for zero or multiple pins.
+func singleExactOperationBinding(resolved *resolvedUnifiedAppEntry) (sandbox.ExactOperationBinding, bool) {
+	// Native fast-path dispatch is valid only when one exact operation pin matches nativeOperationId.
+	if resolved == nil || resolved.NativeOperationID == "" || len(resolved.AllowedOperationPins) != 1 {
+		return sandbox.ExactOperationBinding{}, false
+	}
+	for _, binding := range resolved.AllowedOperationPins {
+		return binding, true
+	}
+	return sandbox.ExactOperationBinding{}, false
+}
+
+// manifestHasNonNativeEntries reports whether a verified Manifest v2 contains any
+// entry requiring a JS/WASM worker (function, trigger, or lifecycle).
+func manifestHasNonNativeEntries(manifest *UnifiedAppManifestV2) bool {
+	// Treat nil manifests as requiring no warm worker allocation.
+	if manifest == nil {
+		return false
+	}
+	for _, entry := range manifest.Entries {
+		// Only native entries execute purely in Go without a JS/WASM runtime.
+		if entry.Kind != "native" {
+			return true
+		}
+	}
+	return false
 }
 
 // synthesizeV2RunManifest projects only durable execution metadata (snapshot and

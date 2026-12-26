@@ -1,22 +1,25 @@
 import ts from "typescript";
 import {
-  EXPORT_PATH_PATTERN,
   IDEMPOTENCY_MODES,
   MAX_SEARCHABLE_PATHS,
-  SDK_RESERVED_NAMES,
+  SINGLE_SEGMENT_PATTERN,
   exportEntryId,
   hasDottedPrefixCollision,
   isNonEmptyString,
   isPlainObject,
-  operationIdentifier,
+  resolveAppRefWith,
+  validateExportReservationWith,
   validateExportSegmentWith,
   validateRecoveryFields,
+  validateSdkLanguagesWith,
   validateSearchablePathsWith,
 } from "./aliases";
 import { lowerAuthPolicy, splitAndValidateHeaders, type LoweredAuthPolicy } from "./auth_headers";
 import {
   MAX_CACHE_TTL_MS,
   MAX_TIMEOUT_MS,
+  SERVICE_REF_OWN_KEYS,
+  SERVICE_REF_RESERVED_KEYS,
   parseDurationMs,
   validateCacheScope,
   validateRetryAttempts,
@@ -114,6 +117,15 @@ export interface DiscoveredFunction {
   span: SourceSpan;
 }
 
+export interface DiscoveredNativeExport {
+  id: string;
+  exportPath: string;
+  serviceRef: string;
+  operation: string;
+  fromFused?: boolean;
+  span: SourceSpan;
+}
+
 export interface DiscoveredTrigger {
   id: string;
   serviceRef: string;
@@ -145,6 +157,7 @@ export interface DiscoverResult {
   buckets: Array<{ localName?: string; name: string; span: SourceSpan }>;
   delivery: DiscoveredDelivery;
   functions: DiscoveredFunction[];
+  nativeExports: DiscoveredNativeExport[];
   exports: Record<string, string>;
   triggers: DiscoveredTrigger[];
   lifecycle: DiscoveredLifecycle[];
@@ -182,6 +195,7 @@ interface DiscoveryState {
   buckets: Array<{ localName?: string; name: string; span: SourceSpan }>;
   delivery: DiscoveredDelivery;
   functions: DiscoveredFunction[];
+  nativeExports: DiscoveredNativeExport[];
   fnByVar: Map<string, DiscoveredFunction>;
   fnCounter: number;
   exports: Record<string, string>;
@@ -744,39 +758,266 @@ function discoverRootDeclaration(
   state.kind = kind;
   state.identity = identity;
   const setupFn = call.arguments[2] ? unwrapExpression(call.arguments[2]) : undefined;
-  // Only app() roots return a public function namespace tree from their setup callback.
+  // Only app() roots return a public function or native-operation namespace tree from their setup callback.
   if (kind === "app" && setupFn && (ts.isArrowFunction(setupFn) || ts.isFunctionExpression(setupFn))) {
-    // Pre-discover named useFunction() declarations inside setup() before resolving export leaves.
-    preDiscoverSetupFunctions(source, setupFn, bindings, state);
-    discoverSetupExports(source, setupFn, bindings, state);
+    // Pre-discover named useFunction(), useService(), and native-op aliases before resolving export leaves.
+    const nativeBindings = preDiscoverSetupBindings(source, setupFn, bindings, state);
+    discoverSetupExports(source, setupFn, bindings, nativeBindings, state);
   }
 }
 
-// Pre-scan setup() body for variable-bound useFunction() calls so export objects can reference them.
-function preDiscoverSetupFunctions(
+interface NativeOpCandidate {
+  serviceRef: string;
+  operation: string;
+  fromFused?: boolean;
+}
+
+interface SetupNativeBindings {
+  serviceVars: Map<string, string>;
+  fusedNames: Set<string>;
+  fusedNs: Set<string>;
+  fusedSvcVars: Map<string, string>;
+  nativeOpVars: Map<string, NativeOpCandidate>;
+}
+
+// Combine own ServiceRef metadata keys and reserved JS/Object.prototype keys so AST discovery matches runtime Proxy guards.
+const RESERVED_NATIVE_OPS = new Set<string>([...SERVICE_REF_OWN_KEYS, ...SERVICE_REF_RESERVED_KEYS]);
+
+// Seed file-level @fused/operations and prior useService bindings before scanning setup() statements.
+function initSetupNativeBindings(bindings: ImportBindingMap, state: DiscoveryState): SetupNativeBindings {
+  const fusedNames = new Set<string>();
+  const fusedNs = new Set<string>();
+  for (const [local, info] of bindings.named) {
+    // Capture named or aliased imports of `fused` from @fused/operations.
+    if (info.pkg === "@fused/operations" && info.imported === "fused") fusedNames.add(local);
+  }
+  for (const [local, pkg] of bindings.namespaces) {
+    // Capture namespace imports (`import * as ops from "@fused/operations"`).
+    if (pkg === "@fused/operations") fusedNs.add(local);
+  }
+  return {
+    serviceVars: new Map(state.serviceVarRefs),
+    fusedNames,
+    fusedNs,
+    fusedSvcVars: new Map(),
+    nativeOpVars: new Map(),
+  };
+}
+
+// Extract a static root identifier and member-property chain from nested dot/element accesses.
+function readMemberChain(expr: ts.Expression): { root: string; segments: string[] } | null {
+  const unwrapped = unwrapExpression(expr);
+  // Base case: stop recursing at the root identifier starting the member chain.
+  if (ts.isIdentifier(unwrapped)) return { root: unwrapped.text, segments: [] };
+  // Append static dot-access property names while propagating unresolved bases as null.
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    const base = readMemberChain(unwrapped.expression);
+    return base ? { root: base.root, segments: [...base.segments, unwrapped.name.text] } : null;
+  }
+  // Support literal bracket access (e.g. jira["getIssue"]) alongside dot access.
+  if (ts.isElementAccessExpression(unwrapped) && unwrapped.argumentExpression) {
+    const base = readMemberChain(unwrapped.expression);
+    const key = evalStaticValue(unwrapped.argumentExpression);
+    return base && key.ok && typeof key.value === "string"
+      ? { root: base.root, segments: [...base.segments, key.value] }
+      : null;
+  }
+  return null;
+}
+
+// Reject metadata, reserved JS control, prototype, or non-identifier segments as native operation names.
+function isValidNativeOpName(name: string): boolean {
+  return SINGLE_SEGMENT_PATTERN.test(name) && !RESERVED_NATIVE_OPS.has(name);
+}
+
+// Match a static member chain rooted at fused or ops.fused to a service alias or operation reference.
+function matchFusedMemberChain(chain: { root: string; segments: string[] }, native: SetupNativeBindings): { service?: string; op?: string } | null {
+  let segs = chain.segments;
+  // Unwrap leading `fused` segment when accessed through an `@fused/operations` namespace import.
+  if (native.fusedNs.has(chain.root) && segs[0] === "fused") segs = segs.slice(1);
+  // Reject chains not rooted at a tracked `fused` import binding.
+  else if (!native.fusedNames.has(chain.root)) return null;
+  // One trailing segment names a service handle (e.g. fused.jira).
+  if (segs.length === 1) return { service: segs[0] };
+  // Two trailing segments name a service operation leaf when the operation name is valid.
+  if (segs.length === 2 && isValidNativeOpName(segs[1])) return { service: segs[0], op: segs[1] };
+  return null;
+}
+
+// Resolve a single-segment member access on a tracked service or fused-service variable.
+function resolveServiceMemberRef(chain: { root: string; segments: string[] }, native: SetupNativeBindings): NativeOpCandidate | null {
+  // Only single-segment accesses on a service handle name an operation directly.
+  if (chain.segments.length !== 1) return null;
+  const op = chain.segments[0];
+  // Block own metadata and reserved prototype/control keys from resolving as native operations.
+  if (!isValidNativeOpName(op)) return null;
+  // Direct service handle member access: jira.getIssue (rejecting own metadata like jira.version).
+  if (native.serviceVars.has(chain.root)) return { serviceRef: native.serviceVars.get(chain.root)!, operation: op };
+  // Aliased fused service variable: stripe.listCustomers.
+  if (native.fusedSvcVars.has(chain.root)) return { serviceRef: native.fusedSvcVars.get(chain.root)!, operation: op, fromFused: true };
+  return null;
+}
+
+// Resolve an expression directly to a native service operation candidate, or null if not a service op.
+function resolveNativeExportRef(expr: ts.Expression, native: SetupNativeBindings): NativeOpCandidate | null {
+  const unwrapped = unwrapExpression(expr);
+  // Reuse destructured or aliased native operation variables captured in setup().
+  if (ts.isIdentifier(unwrapped)) return native.nativeOpVars.get(unwrapped.text) ?? null;
+  const chain = readMemberChain(unwrapped);
+  // Dynamic or non-member expressions cannot identify a static native operation.
+  if (!chain) return null;
+  const svcMember = resolveServiceMemberRef(chain, native);
+  // Prefer direct tracked service-variable accesses before checking fused.* chains.
+  if (svcMember) return svcMember;
+  const fused = matchFusedMemberChain(chain, native);
+  // Return fused references only when both service and operation segments resolved.
+  return fused?.service && fused.op ? { serviceRef: fused.service, operation: fused.op, fromFused: true } : null;
+}
+
+// Record a pre-discovered useService() variable binding without duplicating global service discovery.
+function recordPreDiscoveredServiceVar(decl: ts.VariableDeclaration, init: ts.CallExpression, native: SetupNativeBindings): void {
+  // Ignore destructured useService() calls because they do not bind a single service variable.
+  if (!ts.isIdentifier(decl.name)) return;
+  const arg = init.arguments[0] ? unwrapExpression(init.arguments[0]) : undefined;
+  // Missing service arguments are reported elsewhere by full useService discovery.
+  if (!arg) return;
+  // Propagate parent service identity when extending an existing useService() handle.
+  if (ts.isIdentifier(arg) && native.serviceVars.has(arg.text)) {
+    native.serviceVars.set(decl.name.text, native.serviceVars.get(arg.text)!);
+    return;
+  }
+  const val = evalStaticValue(arg);
+  // Record only non-empty static literal service refs as pre-discovered bindings.
+  if (val.ok && isNonEmptyString(val.value)) native.serviceVars.set(decl.name.text, val.value);
+}
+
+// Check whether a chain directly names a tracked fused root import.
+function isFusedRootChain(chain: { root: string; segments: string[] }, native: SetupNativeBindings): boolean {
+  return chain.segments.length === 0 && (native.fusedNames.has(chain.root) || native.fusedNs.has(chain.root));
+}
+
+// Determine what kind of source object a destructured initializer points at.
+function classifyDestructuredSource(
+  chain: { root: string; segments: string[] },
+  native: SetupNativeBindings,
+): { kind: "op"; serviceRef: string; fromFused?: boolean } | { kind: "fused_root" } | null {
+  // Bare identifier may alias a tracked useService or fused service handle.
+  if (chain.segments.length === 0) {
+    // Tracked useService() handles yield direct native operation candidates when destructured.
+    if (native.serviceVars.has(chain.root)) return { kind: "op", serviceRef: native.serviceVars.get(chain.root)! };
+    // Tracked fused service aliases also yield native operation candidates when destructured.
+    if (native.fusedSvcVars.has(chain.root)) return { kind: "op", serviceRef: native.fusedSvcVars.get(chain.root)!, fromFused: true };
+    // Destructuring directly off `fused` binds service aliases rather than operations.
+    if (isFusedRootChain(chain, native)) return { kind: "fused_root" };
+  }
+  const fusedSvc = matchFusedMemberChain(chain, native)?.service;
+  // Destructuring off `fused.<service>` binds native operations scoped to that service alias.
+  return fusedSvc ? { kind: "op", serviceRef: fusedSvc, fromFused: true } : null;
+}
+
+// Record one destructured binding element onto either fused service aliases or native op aliases.
+function recordDestructuredElement(
+  el: ts.BindingElement,
+  target: { kind: "op"; serviceRef: string; fromFused?: boolean } | { kind: "fused_root" },
+  native: SetupNativeBindings,
+): void {
+  // Skip nested binding patterns because operations and services are flat properties.
+  if (!ts.isIdentifier(el.name)) return;
+  const prop = el.propertyName && ts.isIdentifier(el.propertyName) ? el.propertyName.text : el.name.text;
+  // Destructuring directly off fused binds service aliases; destructuring off a service binds native ops.
+  if (target.kind === "fused_root") {
+    native.fusedSvcVars.set(el.name.text, prop);
+  } else if (isValidNativeOpName(prop)) {
+    native.nativeOpVars.set(el.name.text, { serviceRef: target.serviceRef, operation: prop, fromFused: target.fromFused });
+  }
+}
+
+// Record object-destructured service or native operation bindings inside setup().
+function recordDestructuredNativeVars(decl: ts.VariableDeclaration, native: SetupNativeBindings): void {
+  // Only initialized object destructuring can alias service handles or native operations.
+  if (!ts.isObjectBindingPattern(decl.name) || !decl.initializer) return;
+  const chain = readMemberChain(decl.initializer);
+  const target = chain ? classifyDestructuredSource(chain, native) : null;
+  // Ignore destructuring from unrelated values outside tracked service or fused handles.
+  if (!target) return;
+  for (const el of decl.name.elements) {
+    recordDestructuredElement(el, target, native);
+  }
+}
+
+// Handle pre-discovery of useFunction() and useService() call initializers inside setup().
+function preDiscoverSetupCall(
+  source: ts.SourceFile,
+  decl: ts.VariableDeclaration,
+  init: ts.CallExpression,
+  bindings: ImportBindingMap,
+  state: DiscoveryState,
+  native: SetupNativeBindings,
+): boolean {
+  const callee = resolveFusedCallee(init.expression, bindings);
+  // Register useFunction() entries before resolving return-object leaves.
+  if (callee?.pkg === "@fused/unified-app" && callee.name === "useFunction") {
+    discoverUseFunction(source, init, state);
+    return true;
+  }
+  // Track useService() bindings locally so native export leaves resolve prior to the outer walk.
+  if (callee?.pkg === "@fused/services" && callee.name === "useService") {
+    recordPreDiscoveredServiceVar(decl, init, native);
+    return true;
+  }
+  return false;
+}
+
+// Record one variable declaration for useFunction(), useService(), or native operation aliases.
+function preDiscoverSetupDecl(
+  source: ts.SourceFile,
+  decl: ts.VariableDeclaration,
+  bindings: ImportBindingMap,
+  state: DiscoveryState,
+  native: SetupNativeBindings,
+): void {
+  // Declarations without initializers cannot bind functions, services, or native operations.
+  if (!decl.initializer) return;
+  const init = unwrapExpression(decl.initializer);
+  // Stop once a useFunction() or useService() call initializer claimed this declaration.
+  if (ts.isCallExpression(init) && preDiscoverSetupCall(source, decl, init, bindings, state, native)) return;
+  // Record destructured service or operation aliases (`const { getIssue } = jira`).
+  if (ts.isObjectBindingPattern(decl.name)) {
+    recordDestructuredNativeVars(decl, native);
+    return;
+  }
+  // Only plain identifier bindings can create single native-op or fused-service aliases.
+  if (!ts.isIdentifier(decl.name)) return;
+  const op = resolveNativeExportRef(init, native);
+  // Track direct aliases to native operations (e.g. `const get = jira.getIssue`).
+  if (op) {
+    native.nativeOpVars.set(decl.name.text, op);
+    return;
+  }
+  const chain = readMemberChain(init);
+  const fused = chain ? matchFusedMemberChain(chain, native) : null;
+  // Track direct aliases to fused service namespaces (e.g. `const stripe = fused.stripe`).
+  if (fused?.service && !fused.op) native.fusedSvcVars.set(decl.name.text, fused.service);
+}
+
+// Pre-scan setup() body for variable-bound useFunction(), useService(), and native op aliases.
+function preDiscoverSetupBindings(
   source: ts.SourceFile,
   setupFn: ts.ArrowFunction | ts.FunctionExpression,
   bindings: ImportBindingMap,
   state: DiscoveryState,
-): void {
+): SetupNativeBindings {
+  const native = initSetupNativeBindings(bindings, state);
   // Concise arrow bodies cannot host preceding variable declarations to pre-discover.
-  if (!ts.isBlock(setupFn.body)) return;
+  if (!ts.isBlock(setupFn.body)) return native;
   for (const stmt of setupFn.body.statements) {
-    // Only variable declarations can bind named useFunction() references ahead of the return object.
+    // Only variable declarations can bind named factories or native operation references.
     if (!ts.isVariableStatement(stmt)) continue;
     for (const decl of stmt.declarationList.declarations) {
-      // Uninitialized declarations cannot hold a useFunction() call.
-      if (!decl.initializer) continue;
-      const init = unwrapExpression(decl.initializer);
-      // Skip non-call initializers so only direct factory calls are resolved.
-      if (!ts.isCallExpression(init)) continue;
-      const callee = resolveFusedCallee(init.expression, bindings);
-      // Register only @fused/unified-app useFunction() calls so export leaves can resolve by identifier.
-      if (callee && callee.pkg === "@fused/unified-app" && callee.name === "useFunction") {
-        discoverUseFunction(source, init, state);
-      }
+      preDiscoverSetupDecl(source, decl, bindings, state, native);
     }
   }
+  return native;
 }
 
 // Extract useFunction() metadata without executing Zod schemas or handlers.
@@ -904,6 +1145,7 @@ function discoverSetupExports(
   source: ts.SourceFile,
   setupFn: ts.ArrowFunction | ts.FunctionExpression,
   bindings: ImportBindingMap,
+  nativeBindings: SetupNativeBindings,
   state: DiscoveryState,
 ): void {
   const ret = findSetupReturnObject(setupFn);
@@ -913,7 +1155,7 @@ function discoverSetupExports(
     return;
   }
   const sdkNames = new Set<string>();
-  walkExportObject(source, ret, "", bindings, state, sdkNames);
+  walkExportObject(source, ret, "", bindings, nativeBindings, state, sdkNames);
   // Reject overlapping export prefixes such as "orders" alongside "orders.get" that conflict in SDK namespaces.
   if (hasDottedPrefixCollision(Object.keys(state.exports))) {
     state.diagnostics.push(diagAt(source, ret, "ambiguous_export_path", "Export paths cannot collide by prefix"));
@@ -926,6 +1168,7 @@ function walkExportObject(
   obj: ts.ObjectLiteralExpression,
   prefix: string,
   bindings: ImportBindingMap,
+  nativeBindings: SetupNativeBindings,
   state: DiscoveryState,
   sdkNames: Set<string>,
 ): void {
@@ -947,10 +1190,10 @@ function walkExportObject(
     const init = ts.isShorthandPropertyAssignment(prop) ? prop.name : unwrapExpression(prop.initializer);
     // Nested object literals introduce dotted sub-namespaces rather than leaf entries.
     if (ts.isObjectLiteralExpression(init)) {
-      walkExportObject(source, init, fullPath, bindings, state, sdkNames);
+      walkExportObject(source, init, fullPath, bindings, nativeBindings, state, sdkNames);
       continue;
     }
-    bindExportLeaf(source, init, fullPath, bindings, state, sdkNames);
+    bindExportLeaf(source, init, fullPath, bindings, nativeBindings, state, sdkNames);
   }
 }
 
@@ -969,43 +1212,38 @@ function validateExportSegment(
   });
 }
 
-// Bind a validated export leaf to an inline or previously declared useFunction() entry.
+// Bind a validated export leaf to an inline/declared useFunction() entry or native service operation.
 function bindExportLeaf(
   source: ts.SourceFile,
   init: ts.Expression,
   fullPath: string,
   bindings: ImportBindingMap,
+  nativeBindings: SetupNativeBindings,
   state: DiscoveryState,
   sdkNames: Set<string>,
 ): void {
-  // Re-verify the flattened dotted path grammar matches Manifest v2 rules.
-  if (!EXPORT_PATH_PATTERN.test(fullPath)) {
-    state.diagnostics.push(diagAt(source, init, "invalid_export_key", `Invalid export path "${fullPath}"`));
-    return;
+  // Reuse the shared export reservation check so grammar, duplicates, and SDK collisions match runtime.
+  const reserved = validateExportReservationWith(fullPath, state.exports, sdkNames, (kind, message) => {
+    const code = kind === "invalid" ? "invalid_export_key" : kind === "duplicate" ? "duplicate_export_path" : "sdk_name_collision";
+    state.diagnostics.push(diagAt(source, init, code, message));
+  });
+  // Stop binding when the export path failed reservation checks.
+  if (!reserved) return;
+  const entryId = resolveExportTargetEntry(source, init, fullPath, bindings, nativeBindings, state);
+  // Record sdkNames and exports only after confirming the leaf resolves to a valid entry.
+  if (entryId) {
+    sdkNames.add(reserved.sdkName);
+    state.exports[fullPath] = entryId;
   }
-  // Duplicate export keys would silently shadow an earlier handler binding.
-  if (Object.prototype.hasOwnProperty.call(state.exports, fullPath)) {
-    state.diagnostics.push(diagAt(source, init, "duplicate_export_path", `Duplicate export path "${fullPath}"`));
-    return;
-  }
-  const sdkName = operationIdentifier(fullPath, "op");
-  // Prevent normalized SDK collisions (e.g. foo_bar vs fooBar or reserved facade names).
-  if (SDK_RESERVED_NAMES.has(fullPath) || sdkNames.has(sdkName)) {
-    state.diagnostics.push(diagAt(source, init, "sdk_name_collision", `Export path "${fullPath}" collides with reserved or sibling SDK name "${sdkName}"`));
-    return;
-  }
-  sdkNames.add(sdkName);
-  const entryId = resolveExportTargetEntry(source, init, fullPath, bindings, state);
-  // Record the export only after confirming it points to a valid useFunction() entry.
-  if (entryId) state.exports[fullPath] = entryId;
 }
 
-// Resolve a setup() return leaf to a discovered function entry ID.
+// Resolve a setup() return leaf to a discovered function or native operation entry ID.
 function resolveExportTargetEntry(
   source: ts.SourceFile,
   init: ts.Expression,
   fullPath: string,
   bindings: ImportBindingMap,
+  nativeBindings: SetupNativeBindings,
   state: DiscoveryState,
 ): string | null {
   // Reuse pre-discovered variable-bound useFunction() entries when exported by identifier.
@@ -1025,7 +1263,18 @@ function resolveExportTargetEntry(
       return fn.id;
     }
   }
-  state.diagnostics.push(diagAt(source, init, "invalid_export_leaf", `Export "${fullPath}" must reference a useFunction() entry`));
+  const nativeOp = resolveNativeExportRef(init, nativeBindings);
+  // Record exported native service operations so Pass 2 lowers them to kind: "native" entries.
+  if (nativeOp) {
+    const id = exportEntryId(fullPath);
+    state.nativeExports.push({ id, exportPath: fullPath, ...nativeOp, span: spanOf(source, init) });
+    return id;
+  }
+  const isWholeService = ts.isIdentifier(init) && nativeBindings.serviceVars.has(init.text);
+  const message = isWholeService
+    ? `Export "${fullPath}" cannot export a whole service handle; select a specific operation`
+    : `Export "${fullPath}" must reference a useFunction() entry or native service operation`;
+  state.diagnostics.push(diagAt(source, init, "invalid_export_leaf", message));
   return null;
 }
 
@@ -1055,14 +1304,91 @@ function recordFunctionIfNew(source: ts.SourceFile, call: ts.CallExpression, sta
   if (!exists) discoverUseFunction(source, call, state);
 }
 
-// Extract literal language arguments from a useSdk(...) call.
-function discoverUseSdk(call: ts.CallExpression, state: DiscoveryState): void {
-  const langs: string[] = [];
-  for (const arg of call.arguments) {
-    const res = evalStaticValue(arg);
-    if (res.ok && typeof res.value === "string") langs.push(res.value);
+// Extract static language argument expressions from useSdk({ languages }) or useSdk(...languages).
+function extractSdkLanguageSpecs(
+  source: ts.SourceFile,
+  call: ts.CallExpression,
+  state: DiscoveryState,
+): Array<{ value: unknown; node: ts.Node }> | null {
+  // Require at least one argument when opting into SDK delivery.
+  if (call.arguments.length === 0) {
+    state.diagnostics.push(diagAt(source, call, "invalid_sdk_languages", "useSdk requires at least one target language"));
+    return null;
   }
-  state.delivery = { ...state.delivery, sdk: { languages: langs } };
+  // Handle object form useSdk({ languages: [...] }) when a single object literal argument is passed.
+  if (call.arguments.length === 1) {
+    const unwrapped = unwrapExpression(call.arguments[0]);
+    if (ts.isObjectLiteralExpression(unwrapped)) {
+      return extractSdkLanguagesObjectProp(source, unwrapped, state);
+    }
+  }
+  return extractSdkVariadicArgs(source, call.arguments, state);
+}
+
+// Extract literal element values from the languages: [...] property of a useSdk options object.
+function extractSdkLanguagesObjectProp(
+  source: ts.SourceFile,
+  obj: ts.ObjectLiteralExpression,
+  state: DiscoveryState,
+): Array<{ value: unknown; node: ts.Node }> | null {
+  const langsExpr = findObjectProp(obj, "languages");
+  const unwrapped = langsExpr ? unwrapExpression(langsExpr) : undefined;
+  // Require a static array literal so individual bad languages report exact source spans.
+  if (!unwrapped || !ts.isArrayLiteralExpression(unwrapped)) {
+    state.diagnostics.push(diagAt(source, langsExpr ?? obj, "invalid_sdk_languages", "useSdk({ languages }) requires a static array literal"));
+    return null;
+  }
+  return extractSdkVariadicArgs(source, unwrapped.elements, state);
+}
+
+// Evaluate every element expression in a useSdk language list while preserving element source nodes.
+function extractSdkVariadicArgs(
+  source: ts.SourceFile,
+  nodes: readonly ts.Expression[],
+  state: DiscoveryState,
+): Array<{ value: unknown; node: ts.Node }> | null {
+  const out: Array<{ value: unknown; node: ts.Node }> = [];
+  for (const node of nodes) {
+    const res = evalStaticValue(node);
+    // Non-literal entries cannot be validated against the closed SDK language set at compile time.
+    if (!res.ok) {
+      state.diagnostics.push(diagAt(source, node, "invalid_sdk_languages", "useSdk languages must be static string literals"));
+      return null;
+    }
+    out.push({ value: res.value, node });
+  }
+  return out;
+}
+
+// Extract and strictly validate literal language arguments from a useSdk(...) call.
+function discoverUseSdk(source: ts.SourceFile, call: ts.CallExpression, state: DiscoveryState): void {
+  // Reject duplicate useSdk declarations so generated targets remain singular and deterministic.
+  if (state.delivery.sdk !== undefined) {
+    state.diagnostics.push(diagAt(source, call, "duplicate_delivery_config", "useSdk may only be called once per app"));
+    return;
+  }
+  const items = extractSdkLanguageSpecs(source, call, state);
+  // Stop when argument extraction already emitted a concrete diagnostic.
+  if (!items) return;
+  // Reuse the shared validator so discovery reports every invalid or duplicate target with its source span.
+  const validated = validateSdkLanguagesWith(
+    items.map((item) => item.value),
+    (kind, index, value) => {
+      // Emit a call-level diagnostic when the extracted language list is empty.
+      if (kind === "empty") {
+        state.diagnostics.push(diagAt(source, call, "invalid_sdk_languages", "useSdk requires at least one target language"));
+        return;
+      }
+      const node = items[index].node;
+      // Preserve distinct messages for unsupported vs duplicate language literals.
+      const message = kind === "duplicate"
+        ? `Duplicate useSdk language "${String(value)}"`
+        : `Unsupported useSdk language "${String(value)}"; allowed: typescript, python, go`;
+      state.diagnostics.push(diagAt(source, node, "invalid_sdk_languages", message));
+    },
+  );
+  // Attach delivery.sdk only when all declared languages are valid and unique.
+  if (validated) state.delivery = { ...state.delivery, sdk: { languages: [...validated] } };
 }
 
 type CallHandler = (source: ts.SourceFile, call: ts.CallExpression, bindings: ImportBindingMap, state: DiscoveryState) => void;
@@ -1087,7 +1413,7 @@ const UNIFIED_APP_HANDLERS: Readonly<Record<string, CallHandler>> = {
     if (desc) st.delivery = { ...st.delivery, mcp: { enabled: true, description: desc } };
   },
   // Record opt-in SDK delivery target languages.
-  useSdk: (_s, c, _b, st) => discoverUseSdk(c, st),
+  useSdk: (s, c, _b, st) => discoverUseSdk(s, c, st),
   // Record provider event trigger subscriptions tied to a service ref.
   useEvent: (s, c, _b, st) => discoverUseEvent(s, c, st),
 };
@@ -1105,7 +1431,56 @@ function handleUnifiedAppCall(
   if (handler) handler(source, call, bindings, state);
 }
 
-// Discover useApp(ref) cross-app dependency declarations.
+// Read optional literal version and team fields from an object expression.
+function readAppRefOpts(expr: ts.Expression | undefined): { version?: string; team?: string } {
+  const val = expr ? evalStaticValue(expr) : { ok: false as const };
+  // Non-literal or non-object options contribute no static version/team overrides.
+  if (!val.ok || !isPlainObject(val.value)) return {};
+  return pickVersionTeam(val.value);
+}
+
+// Merge inline "name@version" shorthand with explicit { version, team } options, rejecting conflicts.
+function resolveUseAppFields(
+  source: ts.SourceFile,
+  call: ts.CallExpression,
+  rawName: string,
+  opts: { version?: string; team?: string },
+  state: DiscoveryState,
+): { name: string; version?: string; team?: string } | null {
+  // Reuse the shared ref parser and conflict detector so runtime and discovery reject identical inputs.
+  return resolveAppRefWith(rawName, opts, (kind, message) => {
+    // Map malformed refs to the first argument span and conflicting pins to the full call.
+    const code = kind === "invalid" ? "invalid_app_ref" : "conflicting_app_version";
+    const target = kind === "invalid" ? (call.arguments[0] ?? call) : call;
+    state.diagnostics.push(diagAt(source, target, code, message));
+  });
+}
+
+// Extract optional literal version and team fields from a static plain object value.
+function pickVersionTeam(obj: Record<string, unknown>): { version?: string; team?: string } {
+  return {
+    version: typeof obj.version === "string" ? obj.version : undefined,
+    team: typeof obj.team === "string" ? obj.team : undefined,
+  };
+}
+
+// Extract raw app ref name and explicit options from either string+opts or single options object form.
+function extractRawAppRef(
+  value: unknown,
+  optsExpr: ts.Expression | undefined,
+): { rawName: string; opts: { version?: string; team?: string } } | null {
+  // Handle string ref form ("name" or "name@version") with optional second options object.
+  if (typeof value === "string") {
+    return { rawName: value, opts: readAppRefOpts(optsExpr) };
+  }
+  // Handle single options object form ({ name, version?, team? }).
+  if (isPlainObject(value) && typeof value.name === "string") {
+    return { rawName: value.name, opts: pickVersionTeam(value) };
+  }
+  return null;
+}
+
+// Discover useApp(ref, opts?) cross-app dependency declarations including "name@version" shorthand.
 function discoverUseApp(source: ts.SourceFile, call: ts.CallExpression, state: DiscoveryState): void {
   const arg = call.arguments[0] ? evalStaticValue(call.arguments[0]) : { ok: false as const };
   const localName = enclosingVarName(call);
@@ -1114,21 +1489,15 @@ function discoverUseApp(source: ts.SourceFile, call: ts.CallExpression, state: D
     state.diagnostics.push(diagAt(source, call, "non_literal_argument", "useApp requires a literal app ref or options object"));
     return;
   }
-  // Shorthand string form uses the app name as its default localId when unbound.
-  if (typeof arg.value === "string") {
-    state.apps.push({ localId: localName ?? arg.value, name: arg.value, span: spanOf(source, call) });
+  const raw = extractRawAppRef(arg.value, call.arguments[1]);
+  // Emit a diagnostic when a literal argument is neither a string ref nor an options object with a string name.
+  if (!raw) {
+    state.diagnostics.push(diagAt(source, call.arguments[0] ?? call, "invalid_app_ref", "useApp requires a string ref or options object with a string name"));
     return;
   }
-  // Object form allows optional version and team pins alongside the required name.
-  if (isPlainObject(arg.value) && typeof arg.value.name === "string") {
-    state.apps.push({
-      localId: localName ?? arg.value.name,
-      name: arg.value.name,
-      version: typeof arg.value.version === "string" ? arg.value.version : undefined,
-      team: typeof arg.value.team === "string" ? arg.value.team : undefined,
-      span: spanOf(source, call),
-    });
-  }
+  const fields = resolveUseAppFields(source, call, raw.rawName, raw.opts, state);
+  // Record the dependency only after ref syntax and version-pin conflict checks pass.
+  if (fields) state.apps.push({ localId: localName ?? fields.name, ...fields, span: spanOf(source, call) });
 }
 
 // Discover useEvent(service, eventName, handler) trigger declarations.
@@ -1242,6 +1611,7 @@ export function discoverProject(request: DiscoverRequest): DiscoverResult {
     buckets: [],
     delivery: { rest: true },
     functions: [],
+    nativeExports: [],
     fnByVar: new Map(),
     fnCounter: 0,
     exports: {},
@@ -1283,6 +1653,7 @@ export function discoverProject(request: DiscoverRequest): DiscoverResult {
     buckets: state.buckets,
     delivery: state.delivery,
     functions: state.functions,
+    nativeExports: state.nativeExports,
     exports: state.exports,
     triggers: state.triggers,
     lifecycle: state.lifecycle,

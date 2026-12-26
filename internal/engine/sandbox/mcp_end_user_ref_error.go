@@ -19,6 +19,29 @@ const (
 var errMCPEndUserRefRequired = errors.New(mcpEndUserRefRequiredMessage)
 
 type mcpConnectionSelectorsContextKey struct{}
+type mcpAuthContextKey struct{}
+
+// WithMCPAuthContext attaches a defensive copy of the MCP handshake auth context
+// so Unified App execution receives session-level connected-auth selectors.
+func WithMCPAuthContext(ctx context.Context, authContext map[string]any) context.Context {
+	copied := copyCredentialEnvelope(authContext)
+	// Skip storing empty maps so downstream checks can treat presence as a supplied selector envelope.
+	if len(copied) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, mcpAuthContextKey{}, copied)
+}
+
+// MCPAuthContextFromContext returns a defensive copy of the MCP handshake auth
+// context attached by /mcp/call, or nil when absent.
+func MCPAuthContextFromContext(ctx context.Context) map[string]any {
+	// Guard nil contexts defensively for direct helper calls in unit tests.
+	if ctx == nil {
+		return nil
+	}
+	authContext, _ := ctx.Value(mcpAuthContextKey{}).(map[string]any)
+	return copyCredentialEnvelope(authContext)
+}
 
 // contextWithMCPConnectionSelectors marks physical calls whose auth selectors came from the MCP connection handshake.
 func contextWithMCPConnectionSelectors(ctx context.Context) context.Context {

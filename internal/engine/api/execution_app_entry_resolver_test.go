@@ -292,7 +292,7 @@ func TestCleanupDeactivatedAppRuntimeAlwaysTerminatesMCPSessions(t *testing.T) {
 	})
 	defer cleanup()
 
-	cleanupDeactivatedAppRuntime(context.Background(), app, nil)
+	cleanupDeactivatedAppRuntime(context.Background(), nil, app, nil)
 	if !cancelled.Load() {
 		t.Fatal("expected cleanupDeactivatedAppRuntime to terminate the live MCP session for a generated SDK")
 	}

@@ -1,20 +1,30 @@
 import { $ZodType, parseAsync, toJSONSchema, type $ZodTypeDef, type input, type output } from "zod/v4/core";
 import {
-  EXPORT_PATH_PATTERN,
   IDEMPOTENCY_MODES,
   MAX_SEARCHABLE_PATHS,
-  SDK_RESERVED_NAMES,
   assertNonEmptyString,
-  exportEntryId,
+  computePublicContractDigest,
   hasDottedPrefixCollision,
+  isNonEmptyString,
   isPlainObject,
   isValidAlias,
-  operationIdentifier,
+  resolveAppRefWith,
+  validateExportReservationWith,
   validateExportSegmentWith,
   validateRecoveryFields,
+  validateSdkLanguagesWith,
   validateSearchablePathsWith,
 } from "./aliases";
-import { beginBuildContext, freezeBuildContext, requireBuildContext, type ServiceRef } from "./services";
+export { computePublicContractDigest };
+import {
+  beginBuildContext,
+  freezeBuildContext,
+  isNativeOperationRef,
+  requireBuildContext,
+  type NativeOperationRef,
+  type ServiceRef,
+} from "./services";
+export type { NativeOperationRef };
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
@@ -135,6 +145,7 @@ export interface V2UnifiedApp {
   readonly team?: string;
   readonly idempotency: IdempotencyMode;
   readonly entries: Readonly<Record<string, RegisteredFunction>>;
+  readonly nativeEntries: Readonly<Record<string, NativeOperationRef>>;
   readonly exports: Readonly<Record<string, string>>;
   readonly delivery: AppDeliveryMetadata;
   readonly services: readonly ServiceRef[];
@@ -155,7 +166,7 @@ export interface RunnableApp {
 }
 
 const MAX_JSON_BYTES = 512 * 1024;
-const DEFAULT_SUPPORTED_LANGUAGES = new Set(["typescript", "python", "go"]);
+const HANDLE_OBJECT_KINDS = new Set(["service_ref", "app_ref", "bucket_ref"]);
 
 // Identify values that need no recursive JSON validation.
 function isJsonScalar(value: unknown): value is null | string | boolean {
@@ -205,38 +216,27 @@ function assertExportSegment(segment: string, fullPath: string): void {
   });
 }
 
-// Check that a flattened export path is unique and does not collide with normalized SDK identifiers.
-function recordExportEntry(
+// Reserve and validate a unique flattened export path, returning its deterministic entry ID.
+function reserveExportId(
   fullPath: string,
-  leaf: RegisteredFunction,
-  entries: Record<string, RegisteredFunction>,
   exportsMap: Record<string, string>,
   sdkNames: Set<string>,
-): void {
-  // Dotted path grammar double-checks the assembled export key matches Manifest v2 rules.
-  if (!EXPORT_PATH_PATTERN.test(fullPath)) {
-    throw new Error(`Invalid export path "${fullPath}"`);
-  }
-  // Duplicate export paths would overwrite an earlier entry silently.
-  if (Object.prototype.hasOwnProperty.call(exportsMap, fullPath)) {
-    throw new Error(`Duplicate export path "${fullPath}"`);
-  }
-  const sdkName = operationIdentifier(fullPath, "op");
-  // Colliding normalized SDK names (e.g. foo_bar vs fooBar or reserved facade names) break client codegen.
-  if (SDK_RESERVED_NAMES.has(fullPath) || sdkNames.has(sdkName)) {
-    throw new Error(`Export path "${fullPath}" collides with reserved or sibling SDK name "${sdkName}"`);
-  }
-  sdkNames.add(sdkName);
-  const entryId = exportEntryId(fullPath);
-  entries[entryId] = leaf;
-  exportsMap[fullPath] = entryId;
+): string {
+  // Reuse the shared export reservation validator so runtime and Pass 1 discovery agree on collisions and grammar.
+  const reserved = validateExportReservationWith(fullPath, exportsMap, sdkNames, (_kind, message) => {
+    throw new Error(message);
+  })!;
+  sdkNames.add(reserved.sdkName);
+  exportsMap[fullPath] = reserved.entryId;
+  return reserved.entryId;
 }
 
-// Recursively flatten the plain object returned by setup() into dotted export entries.
+// Recursively flatten the plain object returned by setup() into dotted function or native export entries.
 function flattenNamespace(
   node: Record<string, unknown>,
   prefix: string,
   entries: Record<string, RegisteredFunction>,
+  nativeEntries: Record<string, NativeOperationRef>,
   exportsMap: Record<string, string>,
   sdkNames: Set<string>,
 ): void {
@@ -244,17 +244,21 @@ function flattenNamespace(
     const fullPath = prefix ? `${prefix}.${key}` : key;
     assertExportSegment(key, fullPath);
     const value = node[key];
-    // Leaf values must be registered functions created with useFunction().
+    // Leaf values may be registered useFunction() entries or native service operation refs.
     if (isRegisteredFunction(value)) {
-      recordExportEntry(fullPath, value, entries, exportsMap, sdkNames);
+      entries[reserveExportId(fullPath, exportsMap, sdkNames)] = value;
       continue;
     }
-    // Nested plain objects establish sub-namespaces flattened with dots.
-    if (isPlainObject(value)) {
-      flattenNamespace(value, fullPath, entries, exportsMap, sdkNames);
+    if (isNativeOperationRef(value)) {
+      nativeEntries[reserveExportId(fullPath, exportsMap, sdkNames)] = value;
       continue;
     }
-    throw new Error(`Export "${fullPath}" must be a useFunction() result or nested plain object`);
+    // Nested plain objects establish sub-namespaces, except Fused dependency handles which are never namespaces.
+    if (isPlainObject(value) && !(typeof value.kind === "string" && HANDLE_OBJECT_KINDS.has(value.kind))) {
+      flattenNamespace(value, fullPath, entries, nativeEntries, exportsMap, sdkNames);
+      continue;
+    }
+    throw new Error(`Export "${fullPath}" must be a useFunction() result, native service operation, or nested plain object`);
   }
 }
 
@@ -317,13 +321,24 @@ function validateUsesList(uses: readonly string[] | undefined): readonly string[
   return Object.freeze([...uses]);
 }
 
+// Normalize string ("name@version"), string + opts, or object useApp() arguments into one validated reference.
+function normalizeAppRefArgs(
+  ref: string | AppRefOptions,
+  opts?: Omit<AppRefOptions, "name">,
+): { name: string; version?: string; team?: string } {
+  const rawName = typeof ref === "string" ? ref : ref?.name;
+  assertNonEmptyString(rawName, "useApp ref");
+  const explicitOpts = typeof ref === "object" ? ref : opts;
+  // Share ref parsing and inline-vs-options conflict detection with Pass 1 AST discovery.
+  return resolveAppRefWith(rawName, explicitOpts, (_kind, message) => {
+    throw new Error(message);
+  })!;
+}
+
 // Declare a cross-app dependency handle inside setup(); callable members are enforced by AST analysis.
-export function useApp(ref: string | AppRefOptions): AppDependencyHandle {
+export function useApp(ref: string | AppRefOptions, opts?: Omit<AppRefOptions, "name">): AppDependencyHandle {
   const ctx = requireBuildContext("useApp");
-  const name = typeof ref === "string" ? ref : ref?.name;
-  assertNonEmptyString(name, "useApp ref");
-  const version = typeof ref === "object" ? ref?.version : undefined;
-  const team = typeof ref === "object" ? ref?.team : undefined;
+  const { name, version, team } = normalizeAppRefArgs(ref, opts);
   const prior = ctx.apps.get(name);
   const fingerprint = `${version ?? ""}:${team ?? ""}`;
   // Conflicting version or team pins for the same app name cannot be merged silently.
@@ -368,27 +383,36 @@ export function useMcp(description: string): void {
   ctx.mcp = description;
 }
 
+// Extract the raw languages list from either useSdk({ languages }) or useSdk(...languages).
+function extractSdkLanguagesArg(args: readonly unknown[]): readonly unknown[] {
+  // Support the canonical object form useSdk({ languages: [...] }) alongside legacy variadic string args.
+  if (args.length === 1 && isPlainObject(args[0])) {
+    // Reject missing or non-array languages field loudly instead of treating it as empty.
+    if (!Array.isArray(args[0].languages)) {
+      throw new Error("useSdk({ languages }) requires a languages array");
+    }
+    return args[0].languages;
+  }
+  return args;
+}
+
 // Enable generated SDK delivery for one or more unique target languages inside setup().
-export function useSdk(...languages: string[]): void {
+export function useSdk(...args: [opts: { readonly languages: readonly string[] }] | string[]): void {
   const ctx = requireBuildContext("useSdk");
   // Reject duplicate declarations so generated language sets remain singular and deterministic.
   if (ctx.sdkLanguages !== undefined) {
     throw new Error("useSdk may only be called once per app");
   }
-  // At least one language must be named explicitly when opting into SDK delivery.
-  if (languages.length === 0) {
-    throw new Error("useSdk requires at least one target language");
-  }
-  const seen = new Set<string>();
-  for (const lang of languages) {
-    assertNonEmptyString(lang, "useSdk language");
-    // Limit SDK targets to supported generators and forbid duplicates.
-    if (!DEFAULT_SUPPORTED_LANGUAGES.has(lang) || seen.has(lang)) {
-      throw new Error(`Invalid or duplicate useSdk language "${lang}"`);
-    }
-    seen.add(lang);
-  }
-  ctx.sdkLanguages = Object.freeze([...seen]);
+  const languages = extractSdkLanguagesArg(args);
+  // Reuse the shared language validator so runtime errors match discovery and Manifest v2 policy.
+  const validated = validateSdkLanguagesWith(languages, (kind, _index, value) => {
+    // Reject empty lists explicitly before inspecting individual target names.
+    if (kind === "empty") throw new Error("useSdk requires at least one target language");
+    // Preserve clear blank/non-string diagnostics ahead of unsupported/duplicate errors.
+    if (!isNonEmptyString(value)) throw new Error("useSdk language must be a non-empty string");
+    throw new Error(`Invalid or duplicate useSdk language "${value}"`);
+  })!;
+  ctx.sdkLanguages = validated;
 }
 
 // Register a provider event trigger handler inside the active app setup context.
@@ -443,8 +467,9 @@ export function app(name: string, opts: AppOptions, setup: () => Record<string, 
     throw new Error("app setup() must return a plain object namespace");
   }
   const entries: Record<string, RegisteredFunction> = {};
+  const nativeEntries: Record<string, NativeOperationRef> = {};
   const exportsMap: Record<string, string> = {};
-  flattenNamespace(returned, "", entries, exportsMap, new Set());
+  flattenNamespace(returned, "", entries, nativeEntries, exportsMap, new Set());
   // Prefix collision check defends against any subtle nesting ambiguity.
   if (hasDottedPrefixCollision(Object.keys(exportsMap))) {
     throw new Error("App export paths cannot collide by prefix");
@@ -456,6 +481,7 @@ export function app(name: string, opts: AppOptions, setup: () => Record<string, 
     team: opts.team,
     idempotency,
     entries: Object.freeze(entries),
+    nativeEntries: Object.freeze(nativeEntries),
     exports: Object.freeze(exportsMap),
     delivery: buildDeliveryMetadata(ctx.mcp, ctx.sdkLanguages),
     services: Object.freeze([...ctx.services]),

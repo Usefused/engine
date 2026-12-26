@@ -66,6 +66,11 @@ func (p *HybridRegistryProxy) Forward(w http.ResponseWriter, r *http.Request, st
 		p.forwardHybridSDKGenerate(w, r, stripPrefix)
 		return
 	}
+	// Route thin zero-gRPC v2 app SDK artifact routes Local-first with Cloud fallback only for reads/deletes.
+	if strings.HasPrefix(r.URL.Path, "/app-sdk-artifacts/") {
+		p.forwardHybridAppSDKArtifacts(w, r, stripPrefix)
+		return
+	}
 	p.forwardHybridServiceREST(w, r, stripPrefix)
 }
 
@@ -191,15 +196,7 @@ func (p *HybridRegistryProxy) admitImportOrMutationTarget(w http.ResponseWriter,
 
 // forwardHybridServiceREST routes service-scoped and SDK REST paths to the owning Registry or Local-first with Cloud fallback.
 func (p *HybridRegistryProxy) forwardHybridServiceREST(w http.ResponseWriter, r *http.Request, stripPrefix string) {
-	if normalizedRegistryTarget(r.Header.Get(RegistryTargetHeader)) == sandbox.RegistrySourceCloud {
-		if !requireCloudPermission(w, r.Context(), cloudPermissionForMethod(r.Method)) {
-			return
-		}
-		w.Header().Set(RegistrySourceHeader, sandbox.RegistrySourceCloud)
-		p.cloud.Forward(w, stripTargetHeader(r), stripPrefix)
-		return
-	}
-	if !requireLocalRegistryEntitled(w, r.Context()) {
+	if !p.admitExplicitCloudOrLocal(w, r, stripPrefix) {
 		return
 	}
 	serviceID := extractIntegrationServiceID(r.URL.Path)
@@ -214,16 +211,45 @@ func (p *HybridRegistryProxy) forwardHybridServiceREST(w http.ResponseWriter, r 
 	}
 	// Read-only unpinned GETs try Local first and fall back to Cloud on 404 when permitted.
 	if !isMutatingMethod(r.Method) {
-		p.forwardHybridGETWithFallback(w, r, stripPrefix)
+		p.forwardHybridWithFallback(w, r, stripPrefix, accesscontrol.PermissionCatalogueCloudRead)
 		return
 	}
 	// Package compensation deletes try Local first and fall back to Cloud on 404 when permitted.
 	if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/sdk-packages/") {
-		p.forwardHybridGETWithFallback(w, r, stripPrefix)
+		p.forwardHybridWithFallback(w, r, stripPrefix, accesscontrol.PermissionCatalogueCloudPublish)
 		return
 	}
 	w.Header().Set(RegistrySourceHeader, sandbox.RegistrySourceLocal)
 	p.local.Forward(w, stripTargetHeader(r), stripPrefix)
+}
+
+// forwardHybridAppSDKArtifacts keeps v2 artifact generation Local-first while supporting Cloud fallback for downloads and cleanup deletes.
+func (p *HybridRegistryProxy) forwardHybridAppSDKArtifacts(w http.ResponseWriter, r *http.Request, stripPrefix string) {
+	if !p.admitExplicitCloudOrLocal(w, r, stripPrefix) {
+		return
+	}
+	// Downloads and compensation deletes check Local first and fall back to Cloud on 404 under the method's permission.
+	if r.Method == http.MethodGet || r.Method == http.MethodDelete {
+		p.forwardHybridWithFallback(w, r, stripPrefix, cloudPermissionForMethod(r.Method))
+		return
+	}
+	w.Header().Set(RegistrySourceHeader, sandbox.RegistrySourceLocal)
+	p.local.Forward(w, stripTargetHeader(r), stripPrefix)
+}
+
+// admitExplicitCloudOrLocal handles explicit Cloud Registry targeting or enforces Local Registry entitlement.
+// It returns true only when the caller should proceed with Local-first routing.
+func (p *HybridRegistryProxy) admitExplicitCloudOrLocal(w http.ResponseWriter, r *http.Request, stripPrefix string) bool {
+	// Honor explicit Cloud targeting only when the actor holds the corresponding Cloud Registry permission.
+	if normalizedRegistryTarget(r.Header.Get(RegistryTargetHeader)) == sandbox.RegistrySourceCloud {
+		if !requireCloudPermission(w, r.Context(), cloudPermissionForMethod(r.Method)) {
+			return false
+		}
+		w.Header().Set(RegistrySourceHeader, sandbox.RegistrySourceCloud)
+		p.cloud.Forward(w, stripTargetHeader(r), stripPrefix)
+		return false
+	}
+	return requireLocalRegistryEntitled(w, r.Context())
 }
 
 // cloudPermissionForMethod maps HTTP methods to catalogue.cloud.publish for mutations and catalogue.cloud.read for reads.
@@ -328,11 +354,12 @@ func (p *HybridRegistryProxy) enrichSDKGenerateBodyWithCloudSnapshots(ctx contex
 	return json.Marshal(req)
 }
 
-// forwardHybridGETWithFallback serves Local 2xx/non-404 responses directly and falls back to Cloud on 404 if permitted.
-func (p *HybridRegistryProxy) forwardHybridGETWithFallback(w http.ResponseWriter, r *http.Request, stripPrefix string) {
+// forwardHybridWithFallback serves Local 2xx/non-404 responses directly and falls back to Cloud on 404 when authorized for permission.
+func (p *HybridRegistryProxy) forwardHybridWithFallback(w http.ResponseWriter, r *http.Request, stripPrefix string, permission accesscontrol.Permission) {
 	localRec := newBufferedResponseWriter()
 	p.local.Forward(localRec, stripTargetHeader(r), stripPrefix)
-	if localRec.status != http.StatusNotFound || !ActorHasCloudReadPermission(r.Context()) {
+	// Never escalate non-404 responses or unauthorized actors to Cloud Registry.
+	if localRec.status != http.StatusNotFound || !actorHasCloudPermission(r.Context(), permission) {
 		localRec.Header().Set(RegistrySourceHeader, sandbox.RegistrySourceLocal)
 		localRec.flushTo(w)
 		return
@@ -356,13 +383,18 @@ func (p *HybridRegistryProxy) lookupServiceSource(ctx context.Context, serviceID
 
 // ActorHasCloudReadPermission reports whether ctx is either a background worker or an actor holding catalogue.cloud.read.
 func ActorHasCloudReadPermission(ctx context.Context) bool {
+	return actorHasCloudPermission(ctx, accesscontrol.PermissionCatalogueCloudRead)
+}
+
+// actorHasCloudPermission reports whether ctx is either a background worker or an actor holding the given Cloud Registry permission.
+func actorHasCloudPermission(ctx context.Context, permission accesscontrol.Permission) bool {
 	actor, ok := accesscontrol.ActorFromContext(ctx)
 	// Internal Engine background workers carry no control actor and remain authorized for already-activated Cloud services.
 	if !ok {
 		return true
 	}
 	req := accesscontrol.Requirement{
-		Permission: accesscontrol.PermissionCatalogueCloudRead,
+		Permission: permission,
 		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: actor.WorkspaceID},
 	}
 	return accesscontrol.AuthorizeAll(ctx, accesscontrol.SnapshotAuthorizer{}, req) == nil

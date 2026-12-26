@@ -16,7 +16,7 @@ import (
 func TestDirectAPIDownloadNeverContactsRegistry(t *testing.T) {
 	// Delivery rejection must not depend on Registry availability.
 	for _, packages := range []SDKPackageClient{nil, &sdkPackageClientStub{}} {
-		err := serveSDKPackage(context.Background(), httptest.NewRecorder(), "control", accesscontrol.Actor{AccountID: uuid.New()}, uuid.New(), &sdkPackageBuildStoreStub{err: store.ErrSDKPackageNotGenerated}, nil, packages)
+		err := serveSDKPackage(context.Background(), httptest.NewRecorder(), "control", accesscontrol.Actor{AccountID: uuid.New()}, uuid.New(), "", "", &sdkPackageBuildStoreStub{err: store.ErrSDKPackageNotGenerated}, nil, packages)
 		var typed workspaceConfigHTTPError
 		// A permanent mode rejection must precede dependency availability and cache-miss generation.
 		if !errors.As(err, &typed) || typed.status != http.StatusConflict || typed.code != "sdk_package_not_generated" || typed.retryable {

@@ -108,20 +108,31 @@ func appTrySelections(ctx context.Context, s store.Store, contracts appOpenAPICo
 		return nil, nil, err
 	}
 	filter := operation
-	// Unified Apps accept any declared Manifest v2 public export and reject private or unknown names.
+	// Unified Apps accept any declared Manifest v2 public export and narrow selections
+	// strictly to that entry's AllowedOperationPins so sibling service requirements never leak.
 	if family.Kind == store.AppKindUnifiedApp {
 		bundles, ok := s.(store.UnifiedAppBundleStore)
+		// Fail closed when immutable bundle storage is unavailable instead of widening readiness scope.
 		if !ok {
 			return nil, nil, unavailableAppOpenAPISchemaError()
 		}
-		bundle, err := bundles.GetUnifiedAppBundle(ctx, app.AppID)
-		if err != nil || bundle == nil {
-			return nil, nil, unavailableAppOpenAPISchemaError()
+		manifest, err := verifiedUnifiedAppOpenAPIManifest(ctx, bundles, app)
+		// Reject missing, tampered, or structurally invalid bundles before inspecting credentials.
+		if err != nil {
+			return nil, nil, err
 		}
-		if _, err := resolveUnifiedAppEntry(bundle.Manifest, operation); errors.Is(err, ErrUnifiedAppExportNotFound) {
+		resolvedEntry, err := resolveUnifiedAppEntryFromManifest(manifest, operation)
+		// Distinguish caller export selection errors from corrupt persisted bundle failures.
+		if errors.Is(err, ErrUnifiedAppExportNotFound) {
 			return nil, nil, workspaceConfigHTTPError{status: 400, message: "select a valid public export operation"}
 		} else if err != nil {
 			return nil, nil, unavailableAppOpenAPISchemaError()
+		}
+		// Retain only selections and exact endpoint IDs pinned by this single export.
+		selections = filterSelectionsToOperationPins(selections, resolvedEntry.AllowedOperationPins)
+		// Pure compute or app-only exports require no direct provider connections.
+		if len(selections) == 0 {
+			return []models.SDKSelection{}, map[uuid.UUID]string{}, nil
 		}
 		filter = ""
 	}
@@ -139,6 +150,49 @@ func appTrySelections(ctx context.Context, s store.Store, contracts appOpenAPICo
 		return nil, nil, workspaceConfigHTTPError{status: 400, message: "select one physical REST operation"}
 	}
 	return appTrySelectionAuth(ctx, contracts, selections, matches)
+}
+
+// filterSelectionsToOperationPins narrows app.Selections strictly to the exact
+// (ServiceID, ServiceVersionID, EndpointID) tuples authorized for one resolved export.
+func filterSelectionsToOperationPins(selections []models.SDKSelection, pins map[string]sandbox.ExactOperationBinding) []models.SDKSelection {
+	// Return empty when an export performs no direct or transitive provider calls.
+	if len(pins) == 0 {
+		return nil
+	}
+	type serviceVersionKey struct {
+		serviceID        uuid.UUID
+		serviceVersionID uuid.UUID
+	}
+	allowedByService := make(map[serviceVersionKey]map[uuid.UUID]struct{}, len(pins))
+	for _, pin := range pins {
+		key := serviceVersionKey{serviceID: pin.ServiceID, serviceVersionID: pin.ServiceVersionID}
+		// Initialize each service-version pin bucket lazily on its first referenced endpoint.
+		if allowedByService[key] == nil {
+			allowedByService[key] = make(map[uuid.UUID]struct{})
+		}
+		allowedByService[key][pin.EndpointID] = struct{}{}
+	}
+	filtered := make([]models.SDKSelection, 0, len(allowedByService))
+	for _, sel := range selections {
+		key := serviceVersionKey{serviceID: sel.ServiceID, serviceVersionID: sel.ServiceVersionID}
+		endpointSet, ok := allowedByService[key]
+		// Exclude services that the resolved export does not call at all.
+		if !ok {
+			continue
+		}
+		endpointIDs := make([]uuid.UUID, 0, len(endpointSet))
+		for id := range endpointSet {
+			endpointIDs = append(endpointIDs, id)
+		}
+		// Sort deterministically so downstream batch lookups and diffs stay stable.
+		sort.Slice(endpointIDs, func(i, j int) bool { return endpointIDs[i].String() < endpointIDs[j].String() })
+		narrowed := sel
+		narrowed.SelectAll = false
+		narrowed.OperationNames = nil
+		narrowed.EndpointIDs = endpointIDs
+		filtered = append(filtered, narrowed)
+	}
+	return filtered
 }
 
 // appTrySelectionAuth shares the planner's auth resolver using one immutable metadata batch.

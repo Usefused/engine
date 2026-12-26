@@ -5,13 +5,14 @@ import {
   MAX_SEARCHABLE_PATHS,
   PROTECTED_HEADERS,
   UUID_PATTERN,
-  compareUtf8,
+  canonicalJsonV1With,
   hasDottedPrefixCollision,
   isNonEmptyString,
   isPlainObject,
   isValidHeaderNameValue,
   validateExportSegmentWith,
   validateRecoveryFields,
+  validateSdkLanguagesWith,
   validateSearchablePathsWith,
 } from "./aliases";
 
@@ -21,8 +22,6 @@ export const MANIFEST_V2_MAX_OPERATIONS = 64;
 export const MANIFEST_V2_MAX_SEARCHABLE_PATHS = MAX_SEARCHABLE_PATHS;
 
 const CANONICAL_MAX_DEPTH = 64;
-const CANONICAL_MAX_VALUES = 65536;
-const CANONICAL_MAX_EXP = 16383;
 
 const JSON_WS_RE = /[ \t\n\r]*/y;
 const JSON_LITERAL_RE = /(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/y;
@@ -298,109 +297,9 @@ function requireBoundedInt(value: unknown, min: number, max: number, field: stri
   return value;
 }
 
-// Reject lone UTF-16 surrogates so canonical strings always encode valid Unicode scalars.
-function assertValidUnicode(text: string): void {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    // Non-surrogate BMP code units are already complete Unicode scalar values and need no pair check.
-    if (code < 0xd800 || code > 0xdfff) continue;
-    // A high surrogate must be immediately followed by a low surrogate.
-    if (code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      // Advance past the validated low surrogate so it is not re-checked as an orphan unit.
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        i += 1;
-        continue;
-      }
-    }
-    fail("invalid_json", "", "canonical JSON rejects lone surrogate code units");
-  }
-}
-
-// Escape a string according to fused-canonical-json-v1 including HTML-sensitive and line-separator scalars.
-function encodeCanonicalString(text: string): string {
-  assertValidUnicode(text);
-  return JSON.stringify(text)
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/&/g, "\\u0026")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
-}
-
-// Split a decimal/scientific number string into mantissa and signed base-10 exponent.
-function splitExponent(unsigned: string): [string, number] {
-  const match = /[eE]/.exec(unsigned);
-  // Plain decimal literals have implicit exponent 0.
-  if (!match) return [unsigned, 0];
-  const exp = Number.parseInt(unsigned.slice(match.index + 1), 10);
-  // Reject exponents outside the shared contract ceiling before adjusting digits.
-  if (!Number.isSafeInteger(exp) || Math.abs(exp) > CANONICAL_MAX_EXP) {
-    fail("invalid_json", "", "canonical JSON exponent out of bounds");
-  }
-  return [unsigned.slice(0, match.index), exp];
-}
-
-// Normalize a finite JS number to fused-canonical-json-v1 decimal/scientific form.
-function normalizeCanonicalNumber(value: number): string {
-  // Non-finite numbers have no valid JSON spelling.
-  if (!Number.isFinite(value)) fail("invalid_json", "", "canonical JSON rejects non-finite numbers");
-  // Collapse every zero spelling (including -0) to "0".
-  if (value === 0) return "0";
-  const raw = String(value);
-  const negative = raw.startsWith("-");
-  const [mantissa, rawExp] = splitExponent(negative ? raw.slice(1) : raw);
-  const dot = mantissa.indexOf(".");
-  const combined = dot < 0 ? mantissa : mantissa.slice(0, dot) + mantissa.slice(dot + 1);
-  const fracDigits = dot < 0 ? 0 : mantissa.length - dot - 1;
-  const trimmed = combined.replace(/^0+/, "");
-  const digits = trimmed.replace(/0+$/, "");
-  const trailingZeros = trimmed.length - digits.length;
-  const exponent = rawExp + trailingZeros - fracDigits + digits.length - 1;
-  // Guard normalized exponents against overflowing the cross-runtime limit.
-  if (Math.abs(exponent) > CANONICAL_MAX_EXP) fail("invalid_json", "", "canonical JSON exponent out of bounds");
-  const head = digits.length > 1 ? `${digits[0]}.${digits.slice(1)}` : digits[0];
-  return `${negative ? "-" : ""}${head}${exponent === 0 ? "" : `e${exponent}`}`;
-}
-
-interface CanonicalState {
-  values: number;
-}
-
-// Serialize any JSON value using fused-canonical-json-v1 rules and shared resource bounds.
-function encodeCanonicalValue(value: unknown, depth: number, state: CanonicalState): string {
-  state.values += 1;
-  // Cap total decoded nodes to prevent DoS during hashing.
-  if (state.values > CANONICAL_MAX_VALUES) fail("invalid_json", "", "canonical JSON exceeds max value count");
-  // Handle JSON scalar primitives without recursion.
-  if (value === null) return "null";
-  if (typeof value === "boolean") return value ? "true" : "false";
-  if (typeof value === "number") return normalizeCanonicalNumber(value);
-  if (typeof value === "string") return encodeCanonicalString(value);
-  // Reject non-JSON JS types explicitly instead of dropping them.
-  if (typeof value !== "object") fail("invalid_json", "", "value is not JSON-serializable");
-  // Cap container nesting depth identically to Registry's canonicaljson package.
-  if (depth >= CANONICAL_MAX_DEPTH) fail("invalid_json", "", "canonical JSON exceeds max depth");
-  return Array.isArray(value) ? encodeCanonicalArray(value, depth + 1, state) : encodeCanonicalObject(value, depth + 1, state);
-}
-
-// Encode a JSON array while preserving element order.
-function encodeCanonicalArray(items: unknown[], depth: number, state: CanonicalState): string {
-  return `[${items.map((item) => encodeCanonicalValue(item, depth, state)).join(",")}]`;
-}
-
-// Encode a plain JSON object with keys sorted in UTF-8 byte order via aliases.compareUtf8.
-function encodeCanonicalObject(value: object, depth: number, state: CanonicalState): string {
-  // Reject class instances whose serialization could drift across runtimes.
-  if (!isPlainObject(value)) fail("invalid_json", "", "canonical JSON requires plain objects");
-  const keys = Object.keys(value).sort(compareUtf8);
-  const parts = keys.map((key) => `${encodeCanonicalString(key)}:${encodeCanonicalValue(value[key], depth, state)}`);
-  return `{${parts.join(",")}}`;
-}
-
-// Produce canonical UTF-8 JSON bytes as a string per fused-canonical-json-v1.
+// Produce canonical UTF-8 JSON bytes as a string per fused-canonical-json-v1, mapping failures to ManifestV2ValidationError.
 export function canonicalJsonV1(value: unknown): string {
-  return encodeCanonicalValue(value, 0, { values: 0 });
+  return canonicalJsonV1With(value, (message) => fail("invalid_json", "", message));
 }
 
 interface JsonCursor {
@@ -550,7 +449,8 @@ function scanJsonValue(cursor: JsonCursor, isRoot: boolean): string | undefined 
 function toManifestUtf8(raw: string | Uint8Array): string {
   // Handle JS strings directly while rejecting lone surrogates before UTF-8 byte accounting.
   if (typeof raw === "string") {
-    assertValidUnicode(raw);
+    // Reuse canonicalJsonV1 surrogate validation without duplicating UTF-16 pair scanning.
+    canonicalJsonV1(raw);
     // Count encoded UTF-8 bytes rather than UTF-16 code units to match the Go byte ceiling.
     if (Buffer.byteLength(raw, "utf8") > MANIFEST_V2_MAX_BYTES) {
       fail("manifest_too_large", "", `manifest exceeds ${MANIFEST_V2_MAX_BYTES} bytes`);
@@ -919,6 +819,17 @@ function validateLifecycle(raw: unknown, serviceIds: Set<string>, entryIds: Set<
   }
 }
 
+// Enforce non-empty, unique, closed-vocabulary SDK target languages in Manifest v2 delivery config.
+function validateSdkLanguages(languages: string[]): void {
+  // Reuse the shared validator so runtime, AST discovery, and Manifest v2 stay aligned on allowed languages.
+  validateSdkLanguagesWith(languages, (kind, index, value) => {
+    // Map each shared error kind to the stable Manifest v2 invalid_field code and path.
+    if (kind === "empty") fail("invalid_field", "delivery.sdk.languages", "languages must not be empty");
+    if (kind === "duplicate") fail("invalid_field", `delivery.sdk.languages[${index}]`, `duplicate SDK language ${String(value)}`);
+    fail("invalid_field", `delivery.sdk.languages[${index}]`, `unsupported SDK language ${String(value)}`);
+  });
+}
+
 // Validate delivery adapter configuration and required publicContractDigest.
 function validateDelivery(raw: unknown): void {
   const delivery = requireObject(raw, DELIVERY_KEYS, "delivery");
@@ -934,7 +845,7 @@ function validateDelivery(raw: unknown): void {
   // Validate optional SDK target languages whenever the key is present (rejecting explicit null).
   if (hasOwn(delivery, "sdk")) {
     const sdk = requireObject(delivery.sdk, SDK_KEYS, "delivery.sdk");
-    requireStringArray(sdk.languages, "delivery.sdk.languages");
+    validateSdkLanguages(requireStringArray(sdk.languages, "delivery.sdk.languages"));
   }
   requireNonEmpty(delivery.publicContractDigest, "delivery.publicContractDigest");
 }

@@ -1724,17 +1724,30 @@ export const api = {
   },
 
   sdks: {
-    download: async (id: string, name: string, version: string) => {
-      const res = await fetch(`${BASE}/sdks/${id}/download`, {
+    /** Downloads an SDK zip archive, optionally targeting one per-language v2 app SDK artifact. */
+    download: async (id: string, name: string, version: string, language?: string) => {
+      const normalizedLang = language?.trim().toLowerCase();
+      // Reject unexpected or traversal-like language values before building the download URL or filename.
+      if (normalizedLang && !/^[a-z0-9][a-z0-9_-]*$/.test(normalizedLang)) {
+        throw new Error(`Invalid SDK language: ${language}`);
+      }
+      // Legacy kind: sdk downloads omit ?language= so their URL and archive stay unchanged;
+      // multi-language v2 downloads pass a validated language to select one artifact package.
+      const downloadURL = normalizedLang
+        ? `${BASE}/sdks/${id}/download?language=${encodeURIComponent(normalizedLang)}`
+        : `${BASE}/sdks/${id}/download`;
+      const res = await fetch(downloadURL, {
         credentials: "include",
       });
       handleCredentialedResponse(res);
+      // Fail loudly on non-2xx responses instead of saving an error payload as a zip archive.
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const blob = await res.blob();
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `${name}-v${version}.zip`;
+      // Omit the suffix for legacy single-language archives; include the validated language on multi-language v2 archives to prevent filename collisions.
+      a.download = normalizedLang ? `${name}-v${version}-${normalizedLang}.zip` : `${name}-v${version}.zip`;
       document.body.appendChild(a);
       a.click();
       a.remove();

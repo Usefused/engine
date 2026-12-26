@@ -94,6 +94,16 @@ func (s *EngineGRPCServer) reconcileUnifiedAppWarmTargets(ctx context.Context) {
 	}
 	targets := make([]sandbox.CapabilityWarmTarget, 0, len(bundles))
 	for _, bundle := range bundles {
+		// Parse the verified manifest so native-only apps allocate zero JS/WASM workers.
+		manifest, parseErr := ParseUnifiedAppManifestV2(bundle.Manifest)
+		if parseErr != nil {
+			slog.WarnContext(ctx, "Skipping invalid Unified App warm target manifest", "app_id", bundle.AppID, "error", parseErr)
+			continue
+		}
+		// Skip worker warming when every entry is native (no function, trigger, or lifecycle handlers).
+		if !manifestHasNonNativeEntries(manifest) {
+			continue
+		}
 		// The SQL result contains only one attached traffic version per family.
 		targets = append(targets, sandbox.CapabilityWarmTarget{
 			FamilyID: bundle.FamilyID.String(), AppID: bundle.AppID.String(), Bundle: []byte(bundle.BundleJS),

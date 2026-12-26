@@ -1,143 +1,209 @@
 package api
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 
+	"github.com/Usefused/engine/internal/engine"
 	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
-	"github.com/Usefused/engine/internal/shared/strictjson"
+	"github.com/Usefused/engine/internal/shared/models"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 )
 
-// UnifiedAppInputSchema exposes the Manifest v2 public export input schemas for an exact hosted MCP Unified App.
-func (s *EngineGRPCServer) UnifiedAppInputSchema(ctx context.Context, identity auth.RuntimeIdentity) (json.RawMessage, bool, error) {
-	// Direct adapter calls cannot widen the modern route's immutable SDK authority.
+// ListUnifiedAppMCPOperations returns the token-filtered Manifest v2 public exports
+// for an exact hosted MCP Unified App version without exposing private selections.
+func (s *EngineGRPCServer) ListUnifiedAppMCPOperations(ctx context.Context, identity auth.RuntimeIdentity) ([]sandbox.MCPUnifiedAppOperation, error) {
+	// Direct adapter calls cannot widen the route's immutable hosted MCP authority.
 	if !admittedUnifiedAppMCPIdentity(s, identity) {
-		return nil, false, sandbox.ErrMCPCapabilityUnavailable
+		return nil, sandbox.ErrMCPCapabilityUnavailable
 	}
-	// An old pinned MCP version cannot advertise authored execution after promotion.
+	// An old pinned MCP version cannot advertise operations after promotion.
 	if s.admitUnifiedAppTraffic(ctx, identity.AppID) != nil {
-		return nil, false, sandbox.ErrMCPCapabilityUnavailable
+		return nil, sandbox.ErrMCPCapabilityUnavailable
 	}
 	_, manifest, found, requestErr := s.findUnifiedAppBundle(ctx, identity.AppID)
-	if requestErr != nil {
-		return nil, false, errors.New("unified app bundle is unavailable")
+	// Missing or invalid bundles fail closed instead of falling back to raw app.Selections.
+	if requestErr != nil || !found {
+		return nil, sandbox.ErrMCPCapabilityUnavailable
 	}
-	// A version without attached authored code retains selected raw MCP tools.
-	if !found {
-		return nil, false, nil
-	}
-	exportNames := sortedMapKeys(manifest.Exports)
-	// Apps with zero public exports expose no authored MCP input contract.
-	if len(exportNames) == 0 {
-		return nil, false, nil
-	}
-	// Single-export apps advertise that export's input schema directly for concise MCP ergonomics.
-	if len(exportNames) == 1 {
-		entry := findManifestV2Entry(manifest, manifest.Exports[exportNames[0]])
-		if entry == nil {
-			return nil, false, sandbox.ErrMCPCapabilityUnavailable
-		}
-		raw, err := json.Marshal(entry.InputSchema)
-		return raw, err == nil, err
-	}
-	// Multi-export apps advertise a closed oneOf union keyed strictly by public export path.
-	branches := make([]map[string]any, 0, len(exportNames))
-	for _, exportPath := range exportNames {
-		entry := findManifestV2Entry(manifest, manifest.Exports[exportPath])
-		if entry == nil {
+	entriesByID := indexEntriesByID(manifest.Entries)
+	opsByID := indexOperationsByID(manifest.Operations)
+	exportPaths := sortedMapKeys(manifest.Exports)
+	out := make([]sandbox.MCPUnifiedAppOperation, 0, len(exportPaths))
+	for _, exportPath := range exportPaths {
+		// Filter strictly against the live token policy before advertising any export.
+		if !identity.AllowsOperation(exportPath) {
 			continue
 		}
-		branches = append(branches, map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"operation": map[string]any{"type": "string", "const": exportPath},
-				"input":     entry.InputSchema,
-			},
-			"required":             []string{"operation", "input"},
-			"additionalProperties": false,
-		})
+		entry, ok := entriesByID[manifest.Exports[exportPath]]
+		// Validated manifests guarantee targets exist; fail closed if inconsistent.
+		if !ok {
+			return nil, sandbox.ErrMCPCapabilityUnavailable
+		}
+		item, err := buildMCPUnifiedAppOperation(exportPath, entry, opsByID)
+		// Abort catalogue construction if any exported entry has corrupt or missing pin metadata.
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
 	}
-	raw, err := json.Marshal(map[string]any{"type": "object", "oneOf": branches})
-	return raw, err == nil, err
+	return out, nil
 }
 
-// ExecuteUnifiedApp resolves the target Manifest v2 public export and invokes the shared durable executor.
-func (s *EngineGRPCServer) ExecuteUnifiedApp(ctx context.Context, identity auth.RuntimeIdentity, input json.RawMessage) (json.RawMessage, error) {
+// buildMCPUnifiedAppOperation projects one verified Manifest v2 export entry into
+// the narrow transport DTO shared with the sandbox package.
+func buildMCPUnifiedAppOperation(exportPath string, entry ManifestV2EntryDefinition, opsByID map[string]ManifestV2OperationPin) (sandbox.MCPUnifiedAppOperation, error) {
+	item := sandbox.MCPUnifiedAppOperation{
+		OperationID: exportPath,
+		Kind:        entry.Kind,
+		Description: entry.Description,
+	}
+	// Native exports expose their sole exact operation pin so sandbox loads only that endpoint.
+	if entry.Kind == "native" {
+		pin, ok := opsByID[entry.NativeOperationID]
+		// Reject dangling nativeOperationId references instead of advertising an uncallable export.
+		if !ok {
+			return sandbox.MCPUnifiedAppOperation{}, sandbox.ErrMCPCapabilityUnavailable
+		}
+		binding, err := parseManifestV2OperationPin(pin)
+		// Fail closed if any immutable UUID on the pin is malformed.
+		if err != nil {
+			return sandbox.MCPUnifiedAppOperation{}, sandbox.ErrMCPCapabilityUnavailable
+		}
+		item.ServiceID = binding.ServiceID
+		item.ServiceVersionID = binding.ServiceVersionID
+		item.EndpointID = binding.EndpointID
+		item.EndpointName = binding.EndpointName
+		return item, nil
+	}
+	// Function exports carry authored JSON schemas with no physical pin metadata.
+	if entry.InputSchema != nil {
+		raw, err := json.Marshal(entry.InputSchema)
+		// Reject unserializable authored schemas rather than advertising an empty input object.
+		if err != nil {
+			return sandbox.MCPUnifiedAppOperation{}, sandbox.ErrMCPCapabilityUnavailable
+		}
+		item.InputSchema = raw
+	}
+	if entry.OutputSchema != nil {
+		raw, err := json.Marshal(entry.OutputSchema)
+		// Reject unserializable authored output schemas instead of silently omitting them.
+		if err != nil {
+			return sandbox.MCPUnifiedAppOperation{}, sandbox.ErrMCPCapabilityUnavailable
+		}
+		item.OutputSchema = raw
+	}
+	return item, nil
+}
+
+// ExecuteUnifiedAppMCPOperation resolves one public Manifest v2 export and dispatches
+// it through the shared native-vs-function Unified App executor used by REST.
+func (s *EngineGRPCServer) ExecuteUnifiedAppMCPOperation(
+	ctx context.Context,
+	identity auth.RuntimeIdentity,
+	operation string,
+	params json.RawMessage,
+	pagination *engine.PaginationIntent,
+) (json.RawMessage, error) {
 	ctx, span := otel.Tracer("engine").Start(ctx, "engine.unified_app.execute")
 	defer span.End()
 	span.SetAttributes(attribute.String("execution.trigger", "mcp"), attribute.String("execution.mode", "live"), attribute.String("app.id", identity.AppID.String()))
-	// Only an exact runnable Unified App opted into hosted MCP may enter the shared command.
+	// Only an exact runnable Unified App opted into hosted MCP may invoke exports over MCP.
 	if !admittedUnifiedAppMCPIdentity(s, identity) {
 		span.SetStatus(codes.Error, "mcp_unified_app_denied")
 		return nil, sandbox.ErrMCPCapabilityUnavailable
 	}
-	// A session pinned before promotion must recheck the family target at each invocation.
+	// Recheck the family traffic target on every call so promoted-over sessions stop immediately.
 	if s.admitUnifiedAppTraffic(ctx, identity.AppID) != nil {
 		span.SetStatus(codes.Error, "mcp_unified_app_not_current")
 		return nil, sandbox.ErrMCPCapabilityUnavailable
 	}
-	bundle, manifest, found, requestErr := s.findUnifiedAppBundle(ctx, identity.AppID)
-	// Missing or invalid authored code cannot fall through to the raw MCP child runtime.
+	bundle, resolvedEntry, found, requestErr := s.findUnifiedAppBundleForOperation(ctx, identity, identity.AppVersion, operation)
+	// Reject missing, stale, or unauthorized exports before dispatching any runtime call.
 	if requestErr != nil || !found {
-		span.SetStatus(codes.Error, "mcp_unified_app_unavailable")
-		return nil, sandbox.ErrMCPCapabilityUnavailable
+		span.SetStatus(codes.Error, "mcp_unified_app_rejected")
+		return nil, mcpSentinelFromRESTError(requestErr)
 	}
-	publicPath, callInput, err := selectMCPPublicExport(manifest, input)
-	if err != nil {
-		span.SetStatus(codes.Error, "mcp_unified_app_invalid_export")
-		return nil, sandbox.ErrMCPCapabilityUnavailable
+	var restPagination *restPaginationIntent
+	// Convert MCP pagination intent into the REST representation and enforce identical MaxPages bounds.
+	if pagination != nil {
+		restPagination = &restPaginationIntent{MaxPages: pagination.MaxPages}
+		if requestErr = validateRESTPaginationIntent(restPagination); requestErr != nil {
+			span.SetStatus(codes.Error, "mcp_unified_app_pagination_invalid")
+			return nil, mcpSentinelFromRESTError(requestErr)
+		}
 	}
-	resolvedEntry, err := resolveUnifiedAppEntry(bundle.Manifest, publicPath)
-	if err != nil {
-		span.SetStatus(codes.Error, "mcp_unified_app_invalid_export")
-		return nil, sandbox.ErrMCPCapabilityUnavailable
+	// Forward MCP handshake connected-auth selectors onto native exports (function exports read context inside fetchWorkspaceOperation).
+	var selector *restExecutionSelector
+	if resolvedEntry.EntryKind == "native" {
+		selector, requestErr = mcpAuthSelectors(ctx)
+		if requestErr != nil {
+			span.SetStatus(codes.Error, "mcp_unified_app_selector_invalid")
+			return nil, mcpSentinelFromRESTError(requestErr)
+		}
 	}
-	result, requestErr := s.executeCapabilityRun(ctx, capabilityRunSpec{
-		transport: "mcp",
-		identity:  identity, version: identity.AppVersion, bundle: bundle,
-		manifest: synthesizeV2RunManifest(resolvedEntry), resolvedEntry: resolvedEntry,
-		EntryID: resolvedEntry.EntryID, PublicOperation: resolvedEntry.PublicPath,
-		input: callInput, mode: "live",
-	})
-	// A preflight or storage failure has no public execution envelope to return.
+	decoded := restExecutionRequest{
+		Operation:  resolvedEntry.PublicPath,
+		Input:      params,
+		Selector:   selector,
+		Pagination: restPagination,
+	}
+	result, requestErr := s.dispatchUnifiedAppEntry(ctx, identity, identity.AppVersion, bundle, resolvedEntry, decoded, nil, "", models.EngineExecutionTransportMCP, 0, false)
+	// Map dispatcher failures onto typed MCP sentinels without exposing internal details.
 	if requestErr != nil {
-		span.SetStatus(codes.Error, "mcp_unified_app_runtime_unavailable")
-		return nil, errors.New("unified app runtime is unavailable")
+		span.SetStatus(codes.Error, "mcp_unified_app_failed")
+		return nil, mcpSentinelFromRESTError(requestErr)
 	}
 	span.SetAttributes(attribute.String("execution.id", result.ExecutionID.String()), attribute.String("execution.status", result.Status))
-	// The same typed output and metadata projection is used by the REST response.
 	return json.Marshal(result)
 }
 
-// selectMCPPublicExport picks the requested public export path from a multi-export MCP envelope
-// or passes raw input straight through when the app exposes exactly one public export (matching UnifiedAppInputSchema).
-func selectMCPPublicExport(manifest *UnifiedAppManifestV2, raw json.RawMessage) (string, json.RawMessage, error) {
-	// Single-export MCP apps advertise entry.InputSchema directly without an {operation, input}
-	// wrapper, so checking sole export first prevents misclassifying inputs that legitimately have those keys.
-	if solePath, ok := soleManifestV2Export(manifest); ok {
-		return solePath, raw, nil
+// mcpSentinelFromRESTError maps shared dispatcher REST errors onto the typed
+// sentinel errors expected by /mcp/call without leaking internal details.
+func mcpSentinelFromRESTError(err *restExecutionError) error {
+	// Treat nil REST errors defensively as unavailable rather than panicking.
+	if err == nil {
+		return sandbox.ErrMCPCapabilityUnavailable
 	}
-	var envelope struct {
-		Operation string          `json:"operation"`
-		Input     json.RawMessage `json:"input"`
+	// Map REST status codes onto the closed set of MCP bridge sentinel errors.
+	switch err.status {
+	case http.StatusForbidden:
+		return sandbox.ErrMCPCapabilityForbidden
+	case http.StatusNotFound:
+		return sandbox.ErrMCPCapabilityNotFound
+	case http.StatusBadRequest:
+		return errors.Join(sandbox.ErrMCPCapabilityInvalidInput, errors.New(err.message))
+	default:
+		return sandbox.ErrMCPCapabilityUnavailable
 	}
-	// Multi-export apps must send the strict closed {operation, input} envelope targeting a declared export.
-	if err := strictjson.Decode(raw, &envelope, "mcp unified app invocation"); err != nil {
-		return "", nil, ErrUnifiedAppExportNotFound
+}
+
+// mcpAuthSelectors extracts and validates connected-auth routing selectors from
+// the MCP handshake context so native and function exports enforce identical bounds.
+func mcpAuthSelectors(ctx context.Context) (*restExecutionSelector, *restExecutionError) {
+	mcpAuth := sandbox.MCPAuthContextFromContext(ctx)
+	// Skip selector allocation when the call carries no MCP handshake auth context.
+	if len(mcpAuth) == 0 {
+		return nil, nil
 	}
-	// Reject unknown export names, missing input, and explicit JSON null input before invoking the executor.
-	trimmedInput := bytes.TrimSpace(envelope.Input)
-	if _, known := manifest.Exports[envelope.Operation]; !known || len(trimmedInput) == 0 || bytes.Equal(trimmedInput, []byte("null")) {
-		return "", nil, ErrUnifiedAppExportNotFound
+	endUserRef, _ := mcpAuth["fused_end_user_ref"].(string)
+	resourceID, _ := mcpAuth["fused_resource_id"].(string)
+	// Omit the selector struct when neither connected-auth claim is present.
+	if endUserRef == "" && resourceID == "" {
+		return nil, nil
 	}
-	return envelope.Operation, envelope.Input, nil
+	selector := &restExecutionSelector{EndUserRef: endUserRef, ResourceID: resourceID}
+	// Enforce the shared REST selector bounds and UUID syntax before dispatch.
+	if err := validateRESTSelector(selector); err != nil {
+		return nil, err
+	}
+	return selector, nil
 }
 
 // admittedUnifiedAppMCPIdentity checks the exact Unified App token scope before reading authored code.

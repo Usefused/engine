@@ -30,7 +30,8 @@ func (fixture *appOpenAPIBundleFixture) GetUnifiedAppBundle(_ context.Context, a
 	return &copy, nil
 }
 
-// newAppOpenAPIBundleFixture models a planned version with one singular authored execute contract.
+// newAppOpenAPIBundleFixture models a planned version with one authored function export
+// whose private underlying operation (createIssue) must not leak into OpenAPI.
 func newAppOpenAPIBundleFixture(t *testing.T) *appOpenAPIBundleFixture {
 	t.Helper()
 	base, _ := newAppOpenAPIFixture(t)
@@ -61,8 +62,9 @@ func newAppOpenAPIBundleFixture(t *testing.T) *appOpenAPIBundleFixture {
 	return &appOpenAPIBundleFixture{appOpenAPITestStore: base, bundle: bundle}
 }
 
-// TestAppOpenAPIExportsAuthoredExecuteAlongsideRawOperation keeps one REST route and both exact schemas.
-func TestAppOpenAPIExportsAuthoredExecuteAlongsideRawOperation(t *testing.T) {
+// TestAppOpenAPIExportsPublicSurfaceOnly verifies Unified Apps export strictly their
+// Manifest v2 public exports with appFamilyId and omit private app.Selections operations.
+func TestAppOpenAPIExportsPublicSurfaceOnly(t *testing.T) {
 	fixture := newAppOpenAPIBundleFixture(t)
 	document, err := buildAppOpenAPIDocumentWithBundle(context.Background(), fixture, fixture, fixture.app, fixture.family, "")
 	if err != nil {
@@ -72,11 +74,18 @@ func TestAppOpenAPIExportsAuthoredExecuteAlongsideRawOperation(t *testing.T) {
 	if err := json.Unmarshal(document, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	// The authored operation must retain typed input/output while the original raw branch remains present.
+	// The exported function must retain typed input/output without selector or pagination controls.
 	request := openAPITestOperationRequest(t, decoded, "execute")
-	input := request["properties"].(map[string]any)["input"].(map[string]any)
+	props := request["properties"].(map[string]any)
+	input := props["input"].(map[string]any)
 	if _, ok := input["properties"].(map[string]any)["name"]; !ok {
 		t.Fatal("authored input schema is missing name")
+	}
+	if _, hasSelector := props["selector"]; hasSelector {
+		t.Fatal("function export must not expose selector")
+	}
+	if _, hasPagination := props["pagination"]; hasPagination {
+		t.Fatal("function export must not expose pagination")
 	}
 	components := decoded["components"].(map[string]any)["schemas"].(map[string]any)
 	security := decoded["components"].(map[string]any)["securitySchemes"].(map[string]any)
@@ -85,18 +94,39 @@ func TestAppOpenAPIExportsAuthoredExecuteAlongsideRawOperation(t *testing.T) {
 		t.Fatal("Unified App bearer scheme is unavailable")
 	}
 	response := components[openAPIOperationComponentKey("execute")+"Response"].(map[string]any)
-	output := response["properties"].(map[string]any)["output"].(map[string]any)
+	respProps := response["properties"].(map[string]any)
+	// Response uses v2 envelope with operation const and appFamilyId, never internal appId or data.
+	if _, ok := respProps["appFamilyId"]; !ok {
+		t.Fatal("v2 response schema is missing appFamilyId")
+	}
+	if _, ok := respProps["appId"]; ok {
+		t.Fatal("v2 response schema must not expose internal appId")
+	}
+	if opConst, _ := respProps["operation"].(map[string]any)["const"].(string); opConst != "execute" {
+		t.Fatalf("v2 response schema operation.const = %q, want execute", opConst)
+	}
+	output := respProps["output"].(map[string]any)
 	if _, ok := output["properties"].(map[string]any)["greeting"]; !ok {
 		t.Fatal("authored output schema is missing greeting")
 	}
-	// Generated contracts must not promise the private search document as response data.
-	if _, ok := response["properties"].(map[string]any)["data"]; ok {
+	if _, ok := respProps["data"]; ok {
 		t.Fatal("authored response schema exposes stored search data")
 	}
-	openAPITestOperationRequest(t, decoded, "createIssue")
+	// Private raw operation createIssue must NOT leak into the Unified App OpenAPI document.
+	if _, leaked := components[openAPIOperationComponentKey("createIssue")+"Request"]; leaked {
+		t.Fatal("private operation createIssue leaked into Unified App OpenAPI export")
+	}
+	// x-fused-public-operations lists exactly the public exports.
+	pubOps, ok := decoded["x-fused-public-operations"].([]any)
+	if !ok || len(pubOps) != 1 || pubOps[0] != "execute" {
+		t.Fatalf("x-fused-public-operations = %#v, want [execute]", decoded["x-fused-public-operations"])
+	}
+	if decoded["x-fused-operation-count"] != float64(1) {
+		t.Fatalf("x-fused-operation-count = %#v, want 1", decoded["x-fused-operation-count"])
+	}
 }
 
-// TestAppOpenAPIExportsFilteredExecute keeps a bound app's selected raw operation out of one filtered export.
+// TestAppOpenAPIExportsFilteredExecute keeps a bound app's private operations out of filtered exports.
 func TestAppOpenAPIExportsFilteredExecute(t *testing.T) {
 	fixture := newAppOpenAPIBundleFixture(t)
 	document, err := buildAppOpenAPIDocumentWithBundle(context.Background(), fixture, fixture, fixture.app, fixture.family, "execute")
@@ -108,8 +138,8 @@ func TestAppOpenAPIExportsFilteredExecute(t *testing.T) {
 		t.Fatal(err)
 	}
 	openAPITestOperationRequest(t, decoded, "execute")
-	// The filter is pushed into the immutable provider lookup while retaining only execute in the document.
-	if len(fixture.queryNames) != 1 || fixture.queryNames[0] != "execute" || decoded["x-fused-operation-count"] != float64(1) {
+	// Function-only filtered exports must not query raw provider endpoints at all.
+	if len(fixture.queryNames) != 0 || decoded["x-fused-operation-count"] != float64(1) {
 		t.Fatalf("filtered export query=%#v count=%#v", fixture.queryNames, decoded["x-fused-operation-count"])
 	}
 }

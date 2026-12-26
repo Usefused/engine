@@ -35,6 +35,7 @@ type restExecutionRuntime interface {
 	ConnectAppRuntime(context.Context, uuid.UUID) error
 	DisconnectAppRuntime(uuid.UUID)
 	ResolvePhysicalOperationByName(context.Context, uuid.UUID, string) (sandbox.ResolvedPhysicalOperation, bool, error)
+	ResolveExactPhysicalOperations(context.Context, uuid.UUID, []sandbox.ExactOperationBinding) ([]sandbox.ResolvedPhysicalOperation, error)
 	ValidateResolvedPhysicalSelectors(sandbox.ResolvedPhysicalOperation, sandbox.PhysicalExecutionSelectors) error
 	ExecuteResolvedPhysicalJSON(context.Context, auth.RuntimeIdentity, sandbox.ResolvedPhysicalOperation, sandbox.PhysicalExecutionRequest) (sandbox.PhysicalExecutionResult, error)
 }
@@ -130,7 +131,7 @@ func (s *EngineGRPCServer) handleRESTExecution(writer http.ResponseWriter, reque
 	// Unified Apps execute strictly through their immutable entry resolver and never
 	// fall through to raw physical operation, attachment, bridge, or agent dispatch.
 	if scope.Kind == store.AppKindUnifiedApp {
-		if !s.tryUnifiedAppRun(writer, request, scope, identity, decoded) {
+		if !s.tryUnifiedAppRun(writer, request, scope, identity, decoded, canonical) {
 			writeRESTExecutionError(writer, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable"))
 		}
 		return
@@ -384,33 +385,55 @@ func (s *EngineGRPCServer) executeRESTPlan(ctx context.Context, scope *store.App
 // executeRESTPhysical validates its singular selector, binds full public
 // intent to idempotency, and collects one successful bounded JSON response.
 func (s *EngineGRPCServer) executeRESTPhysical(ctx context.Context, identity auth.RuntimeIdentity, request restExecutionRequest, canonical []byte, plan restExecutionPlan, idempotencyKey string) (restExecutionSuccess, *restExecutionError) {
-	// Invocation-local routing never mutates the shared app scope or its configured buckets.
-	ctx = sandbox.WithUnifiedAppBucket(ctx, identity.AppID, request.BucketID)
-	selectors := physicalRESTSelectors(request.Selector)
-	// Typed auth corrections must reach the shared public projector instead of being collapsed into the legacy selector mask.
-	if err := s.restRuntime.ValidateResolvedPhysicalSelectors(plan.physical, selectors); err != nil {
-		return restExecutionSuccess{}, restErrorFromExecution(err)
-	}
-	pagination := runtimeRESTPaginationIntent(request.Pagination)
-	if err := sandbox.ValidateResolvedPhysicalPaginationIntent(plan.physical, pagination); err != nil {
-		return restExecutionSuccess{}, newRESTExecutionError(http.StatusBadRequest, "pagination_invalid", "pagination intent is incompatible with this operation")
-	}
-	input, err := decodeRESTInput(request.Input)
-	if err != nil {
-		return restExecutionSuccess{}, newRESTExecutionError(http.StatusBadRequest, "invalid_request", "input must be a JSON object")
-	}
-	requestHash := restPhysicalRequestHash(request, canonical)
-	result, err := s.restRuntime.ExecuteResolvedPhysicalJSON(ctx, identity, plan.physical, sandbox.PhysicalExecutionRequest{
-		Params: input, Credentials: physicalRESTCredentials(request.Selector), Environment: selectors.Environment,
-		IdempotencyKey: idempotencyKey, RequestBodyHash: requestHash, Pagination: pagination, Transport: models.EngineExecutionTransportREST,
-	})
-	if err != nil {
-		return restExecutionSuccess{}, restErrorFromExecution(err)
+	result, requestErr := s.executePhysicalRESTCall(ctx, identity, plan.physical, request, canonical, idempotencyKey, models.EngineExecutionTransportREST)
+	if requestErr != nil {
+		return restExecutionSuccess{}, requestErr
 	}
 	return restExecutionSuccess{
 		AppID: identity.AppID.String(), Operation: plan.operation, Kind: plan.kind,
 		StatusCode: result.StatusCode, Results: []json.RawMessage{json.RawMessage(result.Body)},
 	}, nil
+}
+
+// executePhysicalRESTCall shares invocation-local bucket routing, selector and
+// pagination validation, input decoding, request hashing, and physical execution
+// between SDK REST and native Unified App fast paths.
+func (s *EngineGRPCServer) executePhysicalRESTCall(
+	ctx context.Context,
+	identity auth.RuntimeIdentity,
+	physical sandbox.ResolvedPhysicalOperation,
+	request restExecutionRequest,
+	hashSource []byte,
+	idempotencyKey string,
+	transport string,
+) (sandbox.PhysicalExecutionResult, *restExecutionError) {
+	// Invocation-local routing never mutates the shared app scope or its configured buckets.
+	ctx = sandbox.WithUnifiedAppBucket(ctx, identity.AppID, request.BucketID)
+	selectors := physicalRESTSelectors(request.Selector)
+	// Typed auth corrections must reach the shared public projector instead of being collapsed into the legacy selector mask.
+	if err := s.restRuntime.ValidateResolvedPhysicalSelectors(physical, selectors); err != nil {
+		return sandbox.PhysicalExecutionResult{}, restErrorFromExecution(err)
+	}
+	pagination := runtimeRESTPaginationIntent(request.Pagination)
+	// Reject pagination on non-paginated or non-read operations before dispatching any HTTP call.
+	if err := sandbox.ValidateResolvedPhysicalPaginationIntent(physical, pagination); err != nil {
+		return sandbox.PhysicalExecutionResult{}, newRESTExecutionError(http.StatusBadRequest, "pagination_invalid", "pagination intent is incompatible with this operation")
+	}
+	input, err := decodeRESTInput(request.Input)
+	// Physical execution requires a JSON object payload.
+	if err != nil {
+		return sandbox.PhysicalExecutionResult{}, newRESTExecutionError(http.StatusBadRequest, "invalid_request", "input must be a JSON object")
+	}
+	requestHash := restPhysicalRequestHash(request, hashSource)
+	result, err := s.restRuntime.ExecuteResolvedPhysicalJSON(ctx, identity, physical, sandbox.PhysicalExecutionRequest{
+		Params: input, Credentials: physicalRESTCredentials(request.Selector), Environment: selectors.Environment,
+		IdempotencyKey: idempotencyKey, RequestBodyHash: requestHash, Pagination: pagination, Transport: transport,
+	})
+	// Normalize physical dispatch errors into stable REST responses without leaking raw provider text.
+	if err != nil {
+		return sandbox.PhysicalExecutionResult{}, restErrorFromExecution(err)
+	}
+	return result, nil
 }
 
 // restPhysicalRequestHash leaves pagination for the shared physical hash binder while retaining every other public REST input.

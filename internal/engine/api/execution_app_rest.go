@@ -15,6 +15,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/executionappvm"
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
+	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
@@ -24,6 +25,7 @@ import (
 )
 
 type capabilityExecutionEnvelope struct {
+	Operation            string                  `json:"operation,omitempty"`
 	RunID                *uuid.UUID              `json:"runId,omitempty"`
 	Attempt              int                     `json:"attempt,omitempty"`
 	BucketID             *uuid.UUID              `json:"bucketId,omitempty"`
@@ -56,7 +58,7 @@ func MountUnifiedAppRoutes(router chi.Router, server *EngineGRPCServer) {
 
 // tryUnifiedAppRun resolves and invokes a Unified App operation strictly through its
 // immutable Manifest v2 (manifest.Exports) contract.
-func (s *EngineGRPCServer) tryUnifiedAppRun(writer http.ResponseWriter, request *http.Request, scope *store.AppRuntime, identity auth.RuntimeIdentity, decoded restExecutionRequest) bool {
+func (s *EngineGRPCServer) tryUnifiedAppRun(writer http.ResponseWriter, request *http.Request, scope *store.AppRuntime, identity auth.RuntimeIdentity, decoded restExecutionRequest, canonical []byte) bool {
 	ctx, span := otel.Tracer("engine").Start(request.Context(), "engine.unified_app.execute")
 	defer span.End()
 	span.SetAttributes(attribute.String("execution.trigger", "caller"), attribute.String("execution.mode", "live"))
@@ -65,40 +67,142 @@ func (s *EngineGRPCServer) tryUnifiedAppRun(writer http.ResponseWriter, request 
 	if !found && requestErr == nil {
 		return false
 	}
+	// Preserve resolved runtime errors (auth, version conflict, or invalid bundle) instead of falling through.
 	if requestErr != nil {
 		writeCapabilityError(writer, span, requestErr)
 		return true
 	}
-	requestErr = validateUnifiedAppRESTControls(decoded)
 	// A schema-bound client must never run a promoted replacement between selection and dispatch.
-	if requestErr == nil {
-		requestErr = validateUnifiedAppExpectedVersion(decoded.ExpectedAppID, identity.AppID)
+	if requestErr = validateUnifiedAppExpectedVersion(decoded.ExpectedAppID, identity.AppID); requestErr != nil {
+		writeCapabilityError(writer, span, requestErr)
+		return true
 	}
+	idempotencyKey, requestErr := restIdempotencyKey(request)
+	// Reject malformed or unbounded idempotency headers before dispatching any work.
 	if requestErr != nil {
 		writeCapabilityError(writer, span, requestErr)
 		return true
+	}
+	wait, requested, requestErr := capabilityWaitBudget(request)
+	// Reject invalid wait header bounds before executing or queuing the operation.
+	if requestErr != nil {
+		writeCapabilityError(writer, span, requestErr)
+		return true
+	}
+	result, requestErr := s.dispatchUnifiedAppEntry(ctx, identity, scope.Version, bundle, resolvedEntry, decoded, canonical, idempotencyKey, models.EngineExecutionTransportREST, wait, requested)
+	writeCapabilityRun(writer, span, result, requestErr)
+	return true
+}
+
+// dispatchUnifiedAppEntry routes native exports to the zero-JS physical fast path
+// and function exports to the durable JS/WASM capability executor.
+func (s *EngineGRPCServer) dispatchUnifiedAppEntry(
+	ctx context.Context,
+	identity auth.RuntimeIdentity,
+	version string,
+	bundle *store.UnifiedAppBundle,
+	resolvedEntry *resolvedUnifiedAppEntry,
+	decoded restExecutionRequest,
+	canonical []byte,
+	idempotencyKey string,
+	transport string,
+	wait time.Duration,
+	waitRequested bool,
+) (capabilityExecutionEnvelope, *restExecutionError) {
+	// Enforce entry-kind-specific control rules before touching any runtime or store.
+	if requestErr := validateUnifiedAppRESTControls(decoded, resolvedEntry.EntryKind); requestErr != nil {
+		return capabilityExecutionEnvelope{}, requestErr
+	}
+	// Native exports execute purely in Go without allocating a JS/WASM worker.
+	if resolvedEntry.EntryKind == "native" {
+		return s.executeNativeUnifiedAppEntry(ctx, identity, version, resolvedEntry, decoded, canonical, idempotencyKey, transport)
 	}
 	manifest := synthesizeV2RunManifest(resolvedEntry)
 	spec := capabilityRunSpec{
-		identity: identity, version: scope.Version, bundle: bundle,
+		transport: transport,
+		identity:  identity, version: version, bundle: bundle,
 		manifest: manifest, resolvedEntry: resolvedEntry,
 		EntryID: resolvedEntry.EntryID, PublicOperation: resolvedEntry.PublicPath,
 		input: decoded.Input, mode: "live", bucketID: decoded.BucketID,
 	}
-	wait, requested, requestErr := capabilityWaitBudget(request)
-	if requestErr != nil {
-		writeCapabilityError(writer, span, requestErr)
-		return true
-	}
-	var result capabilityExecutionEnvelope
 	// A caller asking for a wait budget receives a durable pending handle when that budget ends.
-	if requested {
-		result, requestErr = s.executeCapabilityRunWithWait(ctx, spec, wait)
-	} else {
-		result, requestErr = s.executeCapabilityRun(ctx, spec)
+	if waitRequested {
+		return s.executeCapabilityRunWithWait(ctx, spec, wait)
 	}
-	writeCapabilityRun(writer, span, result, requestErr)
-	return true
+	return s.executeCapabilityRun(ctx, spec)
+}
+
+// executeNativeUnifiedAppEntry invokes a single pinned physical operation with zero
+// JS/WASM execution and projects the result into the v2 execution envelope.
+func (s *EngineGRPCServer) executeNativeUnifiedAppEntry(
+	ctx context.Context,
+	identity auth.RuntimeIdentity,
+	version string,
+	resolvedEntry *resolvedUnifiedAppEntry,
+	decoded restExecutionRequest,
+	canonical []byte,
+	idempotencyKey string,
+	transport string,
+) (capabilityExecutionEnvelope, *restExecutionError) {
+	binding, ok := singleExactOperationBinding(resolvedEntry)
+	// Fail closed unless this native entry pins exactly one immutable physical endpoint.
+	if !ok {
+		return capabilityExecutionEnvelope{}, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "native unified app entry must pin exactly one operation")
+	}
+	// Guard against unwired runtime adapters before allocating execution context.
+	if s.restRuntime == nil {
+		return capabilityExecutionEnvelope{}, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "app runtime is unavailable")
+	}
+	// Attach Go-only entry authorization before runtime calls so physical dispatch enforces exact pins.
+	ctx = withInternalEntryInvocation(ctx, newInternalEntryInvocation(resolvedEntry.EntryID, resolvedEntry.PublicPath, identity.TokenID.String(), resolvedEntry.AllowedOperationPins))
+	// Preserve REST transport context on REST ingress so downstream accounting matches SDK REST.
+	physTransport := transport
+	if physTransport == "" || physTransport == models.EngineExecutionTransportREST {
+		ctx = sandbox.ContextWithRESTExecutionTransport(ctx)
+		physTransport = models.EngineExecutionTransportREST
+	}
+	// Acquire the app runtime connection for the duration of exact-pin resolution and dispatch.
+	if err := s.restRuntime.ConnectAppRuntime(ctx, identity.AppID); err != nil {
+		return capabilityExecutionEnvelope{}, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "app runtime is unavailable")
+	}
+	defer s.restRuntime.DisconnectAppRuntime(identity.AppID)
+	resolvedOps, err := s.restRuntime.ResolveExactPhysicalOperations(ctx, identity.AppID, []sandbox.ExactOperationBinding{binding})
+	// Missing or failed exact pin resolution cannot fall back to name-based lookup.
+	if err != nil {
+		return capabilityExecutionEnvelope{}, restErrorFromExecution(err)
+	}
+	// Fail closed unless resolution returned exactly the single pinned endpoint.
+	if len(resolvedOps) != 1 {
+		return capabilityExecutionEnvelope{}, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "app runtime is unavailable")
+	}
+	// Derive a deterministic replay hash even for in-process callers (MCP/attached) without raw HTTP bytes.
+	hashSource := canonical
+	if len(hashSource) == 0 {
+		if encoded, marshalErr := json.Marshal(decoded); marshalErr == nil {
+			hashSource = encoded
+		}
+	}
+	createdAt := time.Now().UTC()
+	executionID := uuid.New()
+	result, requestErr := s.executePhysicalRESTCall(ctx, identity, resolvedOps[0], decoded, hashSource, idempotencyKey, physTransport)
+	// Propagate validation or physical execution failures unchanged.
+	if requestErr != nil {
+		return capabilityExecutionEnvelope{}, requestErr
+	}
+	completedAt := time.Now().UTC()
+	return capabilityExecutionEnvelope{
+		Operation:   resolvedEntry.PublicPath,
+		BucketID:    decoded.BucketID,
+		ExecutionID: executionID,
+		AppID:       identity.AppID,
+		AppFamilyID: identity.AppFamilyID,
+		Version:     version,
+		Status:      "succeeded",
+		Mode:        "live",
+		Output:      json.RawMessage(result.Body),
+		CreatedAt:   createdAt,
+		CompletedAt: &completedAt,
+	}, nil
 }
 
 // admitUnifiedAppTraffic rejects old exact versions after their family promotes a ready replacement.
@@ -120,11 +224,16 @@ func (s *EngineGRPCServer) admitUnifiedAppTraffic(ctx context.Context, appID uui
 	return nil
 }
 
-// validateUnifiedAppRESTControls keeps provider routing options out of the one authored input contract.
-func validateUnifiedAppRESTControls(request restExecutionRequest) *restExecutionError {
-	// The authored script owns its selected workspace calls and selectors.
+// validateUnifiedAppRESTControls allows provider selector/pagination only on native exports
+// and keeps them out of authored function contracts.
+func validateUnifiedAppRESTControls(request restExecutionRequest, entryKind string) *restExecutionError {
+	// Native exports map directly to a single pinned physical endpoint and accept provider controls.
+	if entryKind == "native" {
+		return nil
+	}
+	// Authored functions own their selected workspace calls and selectors.
 	if request.Selector != nil || request.Pagination != nil {
-		return newRESTExecutionError(http.StatusBadRequest, "invalid_request", "execute accepts only operation, input and optional bucket_id")
+		return newRESTExecutionError(http.StatusBadRequest, "invalid_request", "function exports accept only operation, input and optional bucket_id")
 	}
 	return nil
 }
@@ -295,7 +404,8 @@ func capabilityPublicError(code string, failures ...error) string {
 // projectCapabilityExecution returns the authored output and one-time read handle while keeping stored search data private.
 func projectCapabilityExecution(record *store.ExecutionResult, readHandle string) capabilityExecutionEnvelope {
 	projected := capabilityExecutionEnvelope{
-		RunID: record.RunID, Attempt: record.Attempt,
+		Operation: record.PublicOperation,
+		RunID:     record.RunID, Attempt: record.Attempt,
 		BucketID:    record.BucketID,
 		ExecutionID: record.ID, AppID: record.AppID, AppFamilyID: record.AppFamilyID, Version: record.AppVersion,
 		Status: record.Status, Mode: record.Mode,

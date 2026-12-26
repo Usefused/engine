@@ -35,22 +35,33 @@ func buildSessionFixture(ctx context.Context, cache ObjectCache, appID string, s
 		return nil, err
 	}
 	// Retired graph descriptors stay out of discovery, including for older immutable versions.
+	serverMeta, err := loadValidatedMCPServerMetadata(ctx, cache, appID)
+	// Missing or invalid server metadata stops session creation rather than inventing generic identity.
+	if err != nil {
+		return nil, err
+	}
+	fixture.Server = serverMeta
+	return fixture, nil
+}
+
+// loadValidatedMCPServerMetadata loads and validates exact immutable server identity for an MCP session.
+func loadValidatedMCPServerMetadata(ctx context.Context, cache ObjectCache, appID string) (FixtureServerMetadata, error) {
 	metadataLoader, ok := cache.(mcpServerMetadataLoader)
 	// Server identity must describe the same immutable app version as the catalogue, never a process-wide runtime.
 	if !ok {
-		return nil, fmt.Errorf("MCP server metadata lookup unavailable")
+		return FixtureServerMetadata{}, fmt.Errorf("MCP server metadata lookup unavailable")
 	}
 	metadata, err := metadataLoader.GetMCPServerMetadata(ctx, appID)
 	// Persistence failures must not silently relabel one app as a generic shared server.
 	if err != nil {
-		return nil, err
+		return FixtureServerMetadata{}, err
 	}
-	fixture.Server, err = validateMCPServerMetadata(metadata)
+	validated, err := validateMCPServerMetadata(metadata)
 	// Missing authored identity is an invalid app version, not a reason to invent generic server capabilities.
 	if err != nil {
-		return nil, err
+		return FixtureServerMetadata{}, err
 	}
-	return fixture, nil
+	return validated, nil
 }
 
 type mcpServerMetadataLoader interface {
@@ -89,6 +100,162 @@ func validateMCPServerMetadata(metadata FixtureServerMetadata) (FixtureServerMet
 		return FixtureServerMetadata{}, fmt.Errorf("MCP server description exceeds %d bytes", models.MCPServerDescriptionMaxBytes)
 	}
 	return metadata, nil
+}
+
+// buildUnifiedAppSessionFixture constructs an MCP fixture strictly from the
+// Unified App's verified Manifest v2 public exports filtered by identity.
+// Private app.Selections (e.g., internal Slack calls) never enter the fixture.
+func buildUnifiedAppSessionFixture(ctx context.Context, cache ObjectCache, appID string, identity auth.RuntimeIdentity) (*Fixture, error) {
+	adapter := loadMCPCapabilityAdapter()
+	// Fail closed when the shared Unified App executor is not wired on this Engine process.
+	if adapter == nil {
+		return nil, ErrMCPCapabilityUnavailable
+	}
+	publicOps, err := adapter.ListUnifiedAppMCPOperations(ctx, identity)
+	// Missing or stale traffic targets must not fall back to raw app.Selections.
+	if err != nil {
+		return nil, err
+	}
+	operations, referencedSelections, err := buildUnifiedAppFixtureOperations(ctx, cache, appID, identity, publicOps)
+	// Abort session initialization if any exported operation pin cannot be resolved safely.
+	if err != nil {
+		return nil, err
+	}
+	fixture := newFixtureFromOperations(ctx, operations)
+	// Attach shared schema definitions only for service versions owned by exported native pins.
+	if len(referencedSelections) > 0 {
+		// Fail closed if referenced schema definitions cannot be loaded for native exports.
+		if err := attachMCPDefinitions(fixture, cache, referencedSelections); err != nil {
+			return nil, err
+		}
+	}
+	serverMeta, err := loadValidatedMCPServerMetadata(ctx, cache, appID)
+	// Server identity must describe the same immutable app version as the catalogue.
+	if err != nil {
+		return nil, err
+	}
+	fixture.Server = serverMeta
+	return fixture, nil
+}
+
+// buildUnifiedAppFixtureOperations projects only token-allowed public exports into
+// FixtureOperation entries without ever exposing unselected service endpoints.
+func buildUnifiedAppFixtureOperations(
+	ctx context.Context,
+	cache ObjectCache,
+	appID string,
+	identity auth.RuntimeIdentity,
+	publicOps []MCPUnifiedAppOperation,
+) ([]FixtureOperation, []models.SDKSelection, error) {
+	// Pre-filter exports once against the live token policy and collect native pins needing exact lookup.
+	allowedOps := make([]MCPUnifiedAppOperation, 0, len(publicOps))
+	var nativeBindings []ExactOperationBinding
+	for _, op := range publicOps {
+		// Defense-in-depth token allowlist check keeps unauthorized exports out of discovery.
+		if !identity.AllowsOperation(op.OperationID) {
+			continue
+		}
+		allowedOps = append(allowedOps, op)
+		// Only native exports require immutable endpoint contract lookup from storage.
+		if op.Kind == "native" {
+			nativeBindings = append(nativeBindings, ExactOperationBinding{
+				ServiceID:        op.ServiceID,
+				ServiceVersionID: op.ServiceVersionID,
+				EndpointID:       op.EndpointID,
+				EndpointName:     op.EndpointName,
+			})
+		}
+	}
+	var nativeResolved map[int]fusedobject.Endpoint
+	var alignedSelections []models.SDKSelection
+	var nativePagination map[int]*fusedobject.PaginationConfig
+	// Perform a single exact-binding batch lookup only when native exports exist.
+	if len(nativeBindings) > 0 {
+		selections, err := validateAndParseScope(ctx, cache, appID)
+		// Abort if the immutable app selection scope cannot be loaded or parsed.
+		if err != nil {
+			return nil, nil, fmt.Errorf("load unified app scope: %w", err)
+		}
+		alignedSelections, err = alignExactBindingsToScope(selections, nativeBindings)
+		// Reject pins outside the app version's persisted selection scope.
+		if err != nil {
+			return nil, nil, err
+		}
+		nativeResolved, err = listExactBindingEndpoints(ctx, cache, alignedSelections, nativeBindings)
+		// Abort on missing or unreadable endpoint contract rows.
+		if err != nil {
+			return nil, nil, err
+		}
+		nativePagination, err = mcpPaginationForSelections(ctx, cache, alignedSelections)
+		// Abort when effective service pagination metadata cannot be loaded.
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	operations := make([]FixtureOperation, 0, len(allowedOps))
+	referencedSelections := make([]models.SDKSelection, 0, len(alignedSelections))
+	seenRef := make(map[store.ServiceContractMetadataRef]struct{}, len(alignedSelections))
+	nativeIdx := 0
+	for _, op := range allowedOps {
+		// Project function exports from authored schemas and native exports from verified endpoint contracts.
+		switch op.Kind {
+		case "function":
+			// Function exports expose authored schemas with no HTTP metadata and no pagination.
+			operations = append(operations, FixtureOperation{
+				Kind:         "function",
+				OperationID:  op.OperationID,
+				ServiceID:    "",
+				Name:         op.OperationID,
+				Description:  op.Description,
+				InputSchema:  op.InputSchema,
+				OutputSchema: op.OutputSchema,
+				Pagination:   FixturePagination{Supported: false, CallerBoundSupported: false},
+			})
+		case "native":
+			idx := nativeIdx
+			nativeIdx++
+			endpoint, found := nativeResolved[idx]
+			binding := nativeBindings[idx]
+			selection := alignedSelections[idx]
+			// Fail closed if the pinned endpoint cannot be verified against the exact binding.
+			if !found || endpoint.ID != binding.EndpointID || endpoint.Name != binding.EndpointName {
+				return nil, nil, fmt.Errorf("native export %q pin is unavailable", op.OperationID)
+			}
+			// Populate pagination only on eligible read methods; mutations always advertise unsupported.
+			isRead := isMCPReadMethod(endpoint.Method)
+			var svcPagination *fusedobject.PaginationConfig
+			if isRead {
+				svcPagination = nativePagination[idx]
+			}
+			fixtureOp, err := endpointToFixtureOperation(selection.ServiceID.String(), endpoint, svcPagination)
+			// Abort fixture construction if the endpoint schema cannot be projected cleanly.
+			if err != nil {
+				return nil, nil, fmt.Errorf("convert native export %s: %w", op.OperationID, err)
+			}
+			// Override endpoint-level pagination on non-read exports so callers never attempt paging mutations.
+			if !isRead {
+				fixtureOp.Pagination = FixturePagination{Supported: false, CallerBoundSupported: false}
+			}
+			stripMCPAuthParameters(&fixtureOp, selection.AuthName)
+			// Key the fixture operation strictly by the public export path, never the raw endpoint name.
+			fixtureOp.Kind = "native"
+			fixtureOp.OperationID = op.OperationID
+			fixtureOp.Name = op.OperationID
+			fixtureOp.ServiceVersionID = selection.ServiceVersionID.String()
+			// Prefer the manifest's authored export description when provided.
+			if op.Description != "" {
+				fixtureOp.Description = op.Description
+			}
+			operations = append(operations, fixtureOp)
+			ref := store.ServiceContractMetadataRef{ServiceID: selection.ServiceID, ServiceVersionID: selection.ServiceVersionID}
+			// Track each referenced service version once so shared schema definitions attach without duplicates.
+			if _, dup := seenRef[ref]; !dup {
+				seenRef[ref] = struct{}{}
+				referencedSelections = append(referencedSelections, selection)
+			}
+		}
+	}
+	return operations, referencedSelections, nil
 }
 
 type endpointBatchLister interface {

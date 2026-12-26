@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -13,6 +14,7 @@ type WarmUnifiedAppBundle struct {
 	FamilyID uuid.UUID
 	AppID    uuid.UUID
 	BundleJS string
+	Manifest json.RawMessage
 }
 
 // UnifiedAppWarmStore lists only ready traffic targets for Engine startup and plan refresh.
@@ -23,7 +25,7 @@ type UnifiedAppWarmStore interface {
 // ListWarmUnifiedAppBundles reads every eligible bundle in one bounded, set-based query.
 func (s *postgresStore) ListWarmUnifiedAppBundles(ctx context.Context) ([]WarmUnifiedAppBundle, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT family.app_family_id, app.app_id, bundle.bundle_js, app.bundle_digest
+		SELECT family.app_family_id, app.app_id, bundle.bundle_js, app.bundle_digest, bundle.manifest
 		FROM fused_app_families family
 		JOIN fused_apps app ON app.app_id = family.unified_active_app_id
 		JOIN fused_unified_app_bundles bundle ON bundle.app_id = app.app_id
@@ -40,7 +42,8 @@ func (s *postgresStore) ListWarmUnifiedAppBundles(ctx context.Context) ([]WarmUn
 	for rows.Next() {
 		var bundle WarmUnifiedAppBundle
 		var digest string
-		if err := rows.Scan(&bundle.FamilyID, &bundle.AppID, &bundle.BundleJS, &digest); err != nil {
+		// Fail the entire warm snapshot if any row cannot be decoded cleanly.
+		if err := rows.Scan(&bundle.FamilyID, &bundle.AppID, &bundle.BundleJS, &digest, &bundle.Manifest); err != nil {
 			return nil, fmt.Errorf("scan warm unified app: %w", err)
 		}
 		// Persisted code must still match the exact bundle that won traffic promotion.

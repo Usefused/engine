@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/Usefused/engine/internal/engine"
+	"github.com/Usefused/engine/internal/engine/auth"
 	enginev1 "github.com/Usefused/engine/internal/engine/grpc/v1"
+	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/authselector"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
@@ -101,6 +103,15 @@ func mcpCallHandler(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	r = r.WithContext(callCtx)
 
+	// Re-validate bearer token and active Unified App traffic target on every /mcp/call
+	// so revoked tokens stop immediately and post-promotion sessions must reconnect.
+	identity, err := validateMCPToken(callCtx, sess.appID, sess.token)
+	// Enforce strict token ID equality matching authenticateMCPStreamableSession.
+	if err != nil || identity.TokenID != sess.tokenID {
+		writeMCPCallResult(w, http.StatusUnauthorized, mcpCallResponse{Error: "MCP session authorization expired or revoked; reconnect the MCP client", Code: "MCP_AUTH_INVALID"})
+		return
+	}
+
 	var req mcpCallRequest
 	statusCode, errorCode := decodeBoundedMCPCallRequest(w, r, &req)
 	// Internal child-runtime calls share the public MCP payload budget before decoding.
@@ -119,6 +130,13 @@ func mcpCallHandler(w http.ResponseWriter, r *http.Request) {
 		slog.WarnContext(r.Context(), "mcp call() rejected: unregistered operationId",
 			slog.String("operation_id", req.OperationID))
 		writeMCPCallResult(w, http.StatusNotFound, mcpCallResponse{Error: fmt.Sprintf("unknown operationId %q", req.OperationID)})
+		return
+	}
+
+	// Unified Apps execute strictly through the shared v2 entry dispatcher with
+	// per-operation token checks and native-vs-function pagination rules.
+	if identity.Kind == store.AppKindUnifiedApp {
+		handleUnifiedAppMCPCall(callCtx, w, sess, identity, op, req)
 		return
 	}
 
@@ -146,6 +164,93 @@ func mcpCallHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeMCPCallResult(w, http.StatusOK, mcpCallResponse{Result: result})
+}
+
+// handleUnifiedAppMCPCall enforces token allowlists, pagination rules, output limits,
+// and connected-auth elicitation for Unified App v2 public exports invoked via /mcp/call.
+func handleUnifiedAppMCPCall(ctx context.Context, w http.ResponseWriter, sess *mcpSession, identity auth.RuntimeIdentity, op *FixtureOperation, req mcpCallRequest) {
+	// Reject exports disallowed by the live token policy even if present in an older session fixture.
+	if !identity.AllowsOperation(req.OperationID) {
+		writeMCPCallResult(w, http.StatusForbidden, mcpCallResponse{Error: "token does not allow this operation", Code: "operation_not_allowed"})
+		return
+	}
+	adapter := loadMCPCapabilityAdapter()
+	// Fail closed if the shared Unified App executor is unavailable on this Engine process.
+	if adapter == nil {
+		writeMCPCallResult(w, http.StatusServiceUnavailable, mcpCallResponse{Error: "unified app runtime is unavailable"})
+		return
+	}
+	var intent *engine.PaginationIntent
+	var err error
+	// Function exports reject pagination controls and pass raw JSON input (already validated by json.RawMessage decode) to the JS/WASM sandbox.
+	if op.Kind == "function" {
+		if req.Pagination != nil {
+			writeMCPCallResult(w, http.StatusBadRequest, mcpCorrectArgumentsResponse("mcp_pagination_not_supported", "function exports do not support pagination"))
+			return
+		}
+	} else {
+		// Native exports reuse physical parameter validation and reject pagination on non-read methods.
+		var statusCode int
+		var failure mcpCallResponse
+		_, intent, statusCode, failure = decodeMCPPhysicalCallInput(op, req)
+		// Abort immediately on invalid physical parameters or pagination bounds.
+		if statusCode != 0 {
+			writeMCPCallResult(w, statusCode, failure)
+			return
+		}
+		// Mutation exports never accept pagination even when the underlying spec declared paging metadata.
+		if intent != nil && !isMCPReadMethod(op.Method) {
+			writeMCPCallResult(w, http.StatusBadRequest, mcpCorrectArgumentsResponse("mcp_pagination_not_supported", "pagination is not supported for non-read operations"))
+			return
+		}
+	}
+	rawParams := req.Params
+	// Default omitted input to an empty object so downstream validators see a uniform JSON root.
+	if len(rawParams) == 0 {
+		rawParams = json.RawMessage(`{}`)
+	}
+	ctx = contextWithExecutionTransport(ctx, models.EngineExecutionTransportMCP)
+	ctx = contextWithMCPConnectionSelectors(ctx)
+	ctx = WithMCPAuthContext(ctx, sess.authContext)
+	envelope, err := adapter.ExecuteUnifiedAppMCPOperation(ctx, identity, req.OperationID, rawParams, intent)
+	// Surface connected-auth elicitation before mapping remaining failures onto bounded MCP statuses.
+	if err != nil {
+		// Connected-auth failures still initiate browser handoff elicitation on Unified App calls.
+		if statusCode, failure, handled := mcpConnectedAuthResponse(ctx, sess, err, "not_started"); handled {
+			writeMCPCallResult(w, statusCode, failure)
+			return
+		}
+		statusCode, failure := mapUnifiedAppMCPCallError(req.OperationID, err)
+		recordMCPCallLimit(ctx, sess, failure.Error)
+		writeMCPCallResult(w, statusCode, failure)
+		return
+	}
+	// Preserve the session result byte cap so Unified App outputs cannot overflow the sandbox.
+	bounded, err := bufferToBoundedJSONResult(envelope, maxMCPPhysicalResultBytes)
+	if err != nil {
+		statusCode, failure := boundedMCPPhysicalCallResponse(req.OperationID, err)
+		recordMCPCallLimit(ctx, sess, failure.Error)
+		writeMCPCallResult(w, statusCode, failure)
+		return
+	}
+	writeMCPCallResult(w, http.StatusOK, mcpCallResponse{Result: bounded})
+}
+
+// mapUnifiedAppMCPCallError maps shared adapter sentinel errors onto bounded MCP HTTP statuses.
+func mapUnifiedAppMCPCallError(operationID string, err error) (int, mcpCallResponse) {
+	// Translate adapter sentinels into fixed client messages so internal runtime errors never cross the bridge.
+	switch {
+	case errors.Is(err, ErrMCPCapabilityForbidden):
+		return http.StatusForbidden, mcpCallResponse{Error: "token does not allow this operation", Code: "operation_not_allowed"}
+	case errors.Is(err, ErrMCPCapabilityNotFound):
+		return http.StatusNotFound, mcpCallResponse{Error: fmt.Sprintf("unknown operationId %q", operationID)}
+	case errors.Is(err, ErrMCPCapabilityInvalidInput):
+		return http.StatusBadRequest, mcpCallResponse{Error: err.Error()}
+	case errors.Is(err, ErrMCPCapabilityUnavailable):
+		return http.StatusServiceUnavailable, mcpCallResponse{Error: "unified app is unavailable"}
+	default:
+		return boundedMCPPhysicalCallResponse(operationID, err)
+	}
 }
 
 // mcpCorrectArgumentsResponse creates the one closed bridge recovery proven to stop before provider or coordinator execution.

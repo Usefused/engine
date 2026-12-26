@@ -16,12 +16,15 @@ func buildStoredAppOpenAPIDocument(ctx context.Context, engineStore store.Store,
 		return nil, err
 	}
 	var agents []models.AgentBinding
-	// Optional agent storage preserves compatibility for existing provider-only adapters.
-	if repository := agentRepository(engineStore); repository != nil {
-		agents, err = repository.ReadBindings(ctx, app.AccountID, app.AppID)
-		// An unreadable selection must not silently disappear from the exported contract.
-		if err != nil {
-			return nil, err
+	// Unified Apps project strictly Manifest v2 exports; legacy agent bindings apply only to sdk/mcp families.
+	if family.Kind != store.AppKindUnifiedApp {
+		// Optional agent storage preserves compatibility for existing provider-only adapters.
+		if repository := agentRepository(engineStore); repository != nil {
+			agents, err = repository.ReadBindings(ctx, app.AccountID, app.AppID)
+			// An unreadable selection must not silently disappear from the exported contract.
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	return buildAppOpenAPIWithAgents(ctx, contracts, bundles, app, family, filter, bindings, agents)

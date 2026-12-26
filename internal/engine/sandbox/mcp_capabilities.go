@@ -1,22 +1,36 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
 	"sync/atomic"
 
+	"github.com/Usefused/engine/internal/engine"
 	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/store"
+	"github.com/google/uuid"
 )
 
-// MCPCapabilityAdapter connects the existing modern execute tool to the durable Unified App command.
+// MCPUnifiedAppOperation describes one token-allowed Manifest v2 public export
+// surfaced to MCP discovery without exposing private service selections.
+type MCPUnifiedAppOperation struct {
+	OperationID      string
+	Kind             string // "native" or "function"
+	Description      string
+	ServiceID        uuid.UUID
+	ServiceVersionID uuid.UUID
+	EndpointID       uuid.UUID
+	EndpointName     string
+	InputSchema      json.RawMessage
+	OutputSchema     json.RawMessage
+}
+
+// MCPCapabilityAdapter connects MCP discovery and /mcp/call execution to the
+// shared Unified App v2 entry resolver and executor owned by the API package.
 type MCPCapabilityAdapter interface {
-	UnifiedAppInputSchema(context.Context, auth.RuntimeIdentity) (json.RawMessage, bool, error)
-	ExecuteUnifiedApp(context.Context, auth.RuntimeIdentity, json.RawMessage) (json.RawMessage, error)
+	ListUnifiedAppMCPOperations(context.Context, auth.RuntimeIdentity) ([]MCPUnifiedAppOperation, error)
+	ExecuteUnifiedAppMCPOperation(context.Context, auth.RuntimeIdentity, string, json.RawMessage, *engine.PaginationIntent) (json.RawMessage, error)
 }
 
 type mcpCapabilityAdapterHolder struct{ adapter MCPCapabilityAdapter }
@@ -25,6 +39,15 @@ var mcpCapabilityAdapter atomic.Pointer[mcpCapabilityAdapterHolder]
 
 // ErrMCPCapabilityUnavailable distinguishes an absent immutable app execute contract from a runtime failure.
 var ErrMCPCapabilityUnavailable = errors.New("MCP unified app is unavailable")
+
+// ErrMCPCapabilityForbidden indicates a valid token does not allow the requested public export.
+var ErrMCPCapabilityForbidden = errors.New("MCP unified app operation is forbidden")
+
+// ErrMCPCapabilityNotFound indicates the requested operation is not a public export of the Unified App.
+var ErrMCPCapabilityNotFound = errors.New("MCP unified app operation not found")
+
+// ErrMCPCapabilityInvalidInput indicates caller params or pagination controls are invalid for the export.
+var ErrMCPCapabilityInvalidInput = errors.New("MCP unified app invocation input is invalid")
 
 // SetMCPCapabilityAdapter installs the API-owned executor shared by SDK, REST, and MCP on this Engine process.
 func SetMCPCapabilityAdapter(adapter MCPCapabilityAdapter) {
@@ -36,12 +59,8 @@ func SetMCPCapabilityAdapter(adapter MCPCapabilityAdapter) {
 	mcpCapabilityAdapter.Store(&mcpCapabilityAdapterHolder{adapter: adapter})
 }
 
-// admittedMCPCapabilityAdapter permits only exact authenticated Unified App versions opted into hosted MCP.
-func admittedMCPCapabilityAdapter(admission *mcpModernAdmission) MCPCapabilityAdapter {
-	// SDK and MCP-kind apps retain their existing transport behavior.
-	if admission == nil || admission.target == nil || admission.identity.Kind != store.AppKindUnifiedApp || !admission.identity.HostedMCP || admission.identity.AppID != admission.target.AppID {
-		return nil
-	}
+// loadMCPCapabilityAdapter returns the installed Unified App adapter, or nil when unwired.
+func loadMCPCapabilityAdapter() MCPCapabilityAdapter {
 	holder := mcpCapabilityAdapter.Load()
 	// Missing startup wiring cannot grant a second execution path.
 	if holder == nil {
@@ -50,55 +69,47 @@ func admittedMCPCapabilityAdapter(admission *mcpModernAdmission) MCPCapabilityAd
 	return holder.adapter
 }
 
-// appendMCPHostedCapabilityTools adds the authored request variant to the existing execute tool.
+// admittedMCPCapabilityAdapter permits only exact authenticated Unified App versions opted into hosted MCP.
+func admittedMCPCapabilityAdapter(admission *mcpModernAdmission) MCPCapabilityAdapter {
+	// SDK and MCP-kind apps retain their existing transport behavior.
+	if admission == nil || admission.target == nil || admission.identity.Kind != store.AppKindUnifiedApp || !admission.identity.HostedMCP || admission.identity.AppID != admission.target.AppID {
+		return nil
+	}
+	return loadMCPCapabilityAdapter()
+}
+
+// appendMCPHostedCapabilityTools verifies the Unified App's public Manifest v2
+// export catalog is live and updates execute guidance without injecting a
+// singleton "operation": {"const": "execute"} schema branch.
 func appendMCPHostedCapabilityTools(ctx context.Context, result map[string]any, admission *mcpModernAdmission) error {
 	adapter := admittedMCPCapabilityAdapter(admission)
-	// Legacy MCP and SDK apps keep their existing catalogue.
+	// Legacy MCP and SDK apps keep their existing catalogue unchanged.
 	if adapter == nil {
 		return nil
 	}
-	inputSchema, found, err := adapter.UnifiedAppInputSchema(ctx, admission.identity)
+	ops, err := adapter.ListUnifiedAppMCPOperations(ctx, admission.identity)
+	// Fail closed when the immutable v2 bundle or active traffic pointer cannot be verified.
 	if err != nil {
 		return err
 	}
-	// A Unified App version without an attached bundle still exposes selected raw MCP tools.
-	if !found {
-		return nil
-	}
-	// MCP tools/call arguments must remain an object even for a valid authored schema.
-	if !validMCPToolInputSchema(inputSchema) {
-		return errors.New("unified app input schema is invalid for MCP")
-	}
+	// Preserve standard search_docs/execute tool definitions while clarifying that
+	// callers should discover public export names via search_docs.
 	tools, ok := result["tools"].([]any)
+	// Refuse to mutate a malformed tool catalogue missing its tools slice.
 	if !ok {
 		return errors.New("MCP tool catalogue is invalid")
 	}
-	return extendMCPExecuteTool(tools, inputSchema)
-}
-
-// extendMCPExecuteTool preserves raw script mode and adds operation execute with typed input.
-func extendMCPExecuteTool(tools []any, inputSchema json.RawMessage) error {
+	// Nothing to update when the caller's token admits zero public exports.
+	if len(ops) == 0 {
+		return nil
+	}
 	for _, rawTool := range tools {
 		tool, ok := rawTool.(map[string]any)
-		// A malformed base descriptor cannot establish the union contract.
-		if !ok {
-			return errors.New("MCP tool catalogue is invalid")
-		}
-		if tool["name"] != "execute" {
+		// Non-execute tools keep their standard discovery schema.
+		if !ok || tool["name"] != "execute" {
 			continue
 		}
-		base, ok := tool["inputSchema"].(map[string]any)
-		if !ok {
-			return errors.New("MCP execute tool has no input schema")
-		}
-		tool["inputSchema"] = map[string]any{"type": "object", "oneOf": []any{base, map[string]any{
-			"type": "object", "properties": map[string]any{
-				"operation": map[string]any{"const": "execute"}, "input": inputSchema,
-			}, "required": []string{"operation", "input"}, "additionalProperties": false,
-		}}}
-		tool["description"] = mcpModernExecuteToolDescription + " For this Unified App, pass operation=execute and typed input to run its authored function."
-		// The two modes have different result envelopes, so a single output schema would mislead clients.
-		delete(tool, "outputSchema")
+		tool["description"] = mcpModernExecuteToolDescription + " For this Unified App, discover public operations with search_docs and invoke them by exact operationId via execute or call()."
 		return nil
 	}
 	return errors.New("MCP execute tool is unavailable")
@@ -112,84 +123,4 @@ func validMCPToolInputSchema(raw json.RawMessage) bool {
 		return false
 	}
 	return string(schema["type"]) == `"object"`
-}
-
-// handleMCPHostedCapabilityCall routes operation execute through the shared durable app command.
-func handleMCPHostedCapabilityCall(ctx context.Context, w http.ResponseWriter, r *http.Request, request mcpJSONRPCRequest, admission *mcpModernAdmission) bool {
-	input, handled, err := decodeMCPHostedExecute(request)
-	// Script-based execute and other names retain the existing MCP runtime path.
-	if !handled {
-		return false
-	}
-	// Hosted execute retains the connected-user selector admission used by other modern tool calls.
-	if _, selectorErr := mcpSessionAuthContext(r.Header); selectorErr != nil {
-		writeMCPModernError(w, request.ID, -32602, selectorErr.Error(), http.StatusBadRequest, nil)
-		return true
-	}
-	adapter := admittedMCPCapabilityAdapter(admission)
-	// An unopted SDK cannot call authored code through the MCP transport.
-	if adapter == nil {
-		writeMCPModernError(w, request.ID, -32602, "unknown MCP tool", http.StatusBadRequest, nil)
-		return true
-	}
-	if err != nil {
-		writeMCPModernError(w, request.ID, -32602, err.Error(), http.StatusBadRequest, nil)
-		return true
-	}
-	envelope, err := adapter.ExecuteUnifiedApp(ctx, admission.identity, input)
-	// A missing exact-version bundle cannot become a child script fallback.
-	if errors.Is(err, ErrMCPCapabilityUnavailable) {
-		writeMCPModernError(w, request.ID, -32602, "unified app is unavailable", http.StatusBadRequest, nil)
-		return true
-	}
-	if err != nil {
-		writeMCPModernError(w, request.ID, -32603, "unified app runtime is unavailable", http.StatusServiceUnavailable, nil)
-		return true
-	}
-	// The structured result carries the same execution ID, status, typed output, and read handle as REST.
-	writeMCPModernResult(w, request.ID, map[string]any{
-		"content":           []any{map[string]any{"type": "text", "text": string(envelope)}},
-		"structuredContent": json.RawMessage(envelope),
-	}, admission.server)
-	return true
-}
-
-// decodeMCPHostedExecute selects only the app-level operation and rejects extra controls.
-func decodeMCPHostedExecute(request mcpJSONRPCRequest) (json.RawMessage, bool, error) {
-	var params struct {
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
-	}
-	// Modern admission has already validated the routed name and envelope.
-	if json.Unmarshal(request.Params, &params) != nil || params.Name != "execute" {
-		return nil, false, nil
-	}
-	var route struct {
-		Operation string `json:"operation"`
-	}
-	// Only explicit app-level operation execute diverts from the existing script tool.
-	if json.Unmarshal(params.Arguments, &route) != nil || route.Operation != "execute" {
-		return nil, false, nil
-	}
-	input, err := decodeMCPHostedExecuteArguments(params.Arguments)
-	return input, true, err
-}
-
-// decodeMCPHostedExecuteArguments admits only typed input for the existing execute tool.
-func decodeMCPHostedExecuteArguments(raw json.RawMessage) (json.RawMessage, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	var arguments struct {
-		Operation string          `json:"operation"`
-		Input     json.RawMessage `json:"input"`
-	}
-	// Additional state or script controls would make this execution ambiguous.
-	if decoder.Decode(&arguments) != nil || arguments.Operation != "execute" || len(arguments.Input) == 0 || len(arguments.Input) > maxCapabilityInputBytes || !json.Valid(arguments.Input) {
-		return nil, errors.New("unified app arguments are invalid")
-	}
-	var trailing any
-	if decoder.Decode(&trailing) != io.EOF {
-		return nil, errors.New("unified app arguments are invalid")
-	}
-	return arguments.Input, nil
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/Usefused/engine/internal/engine"
 	"github.com/Usefused/engine/internal/engine/auth"
 	enginev1 "github.com/Usefused/engine/internal/engine/grpc/v1"
+	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/trace"
@@ -96,8 +97,13 @@ func (s *EngineGRPCServer) Connect(ctx context.Context, req *enginev1.ConnectReq
 		return nil, status.Error(codes.InvalidArgument, "SDK app ID must be a valid UUID")
 	}
 	if globalTokenValidator != nil {
-		if _, err := globalTokenValidator.Validate(ctx, uid, token); err != nil {
+		identity, err := globalTokenValidator.Validate(ctx, uid, token)
+		if err != nil {
 			return nil, status.Error(codes.Unauthenticated, "SDK authentication failed; check the token and confirm this SDK version is active")
+		}
+		// Unified Apps cannot open raw gRPC SDK channels; callers must use REST or MCP public exports.
+		if identity.Kind == store.AppKindUnifiedApp {
+			return nil, status.Error(codes.PermissionDenied, "Unified App versions do not accept raw gRPC Connect")
 		}
 	}
 

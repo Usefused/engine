@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
+import { Simulate } from 'react-dom/test-utils';
 import { JSDOM } from 'jsdom';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { hasResourcePermission } from './current-actor-permissions.ts';
@@ -43,6 +44,8 @@ const { AppExecutionTokens, customTokenExpirySeconds } = load('../components/app
   '~/components/CopyValue': load('../components/CopyValue.tsx'),
   '~/components/forms/FieldLabel': load('../components/forms/FieldLabel.ts'),
   '~/components/forms/Select': load('../components/forms/Select.ts'),
+  // Provide an isolated public-export stub so the unit harness avoids live OpenAPI fetches.
+  './usePublicOperations': { usePublicOperations: () => ({ contracts: [], activeContract: null, selectedOperation: '', setSelectedOperation: () => {}, loading: false, error: '', reload: () => {} }) },
 });
 
 // App managers, sibling-family grants, and another app type's token grants must never unlock issuance.
@@ -193,4 +196,132 @@ test('custom token durations preserve exact positive units and Engine limits', (
     assert.equal(customTokenExpirySeconds(amount, '86400'), null);
   }
   assert.equal(customTokenExpirySeconds('1', 'unknown'), null);
+});
+
+// Verify PublicTokenScopePicker renders public operations, fails closed at zero selections, and submits the exact allow list.
+test('PublicTokenScopePicker renders public operations, fails closed on zero selection, and submits exact allow list', async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' });
+  const previous = { window: globalThis.window, document: globalThis.document, act: globalThis.IS_REACT_ACT_ENVIRONMENT };
+  globalThis.window = dom.window; globalThis.document = dom.window.document; globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+  const generateCalls = [];
+  const publicContracts = [
+    { operation: 'alpha.list', method: 'POST', path: '/alpha/list' },
+    { operation: 'beta.create', method: 'POST', path: '/beta/create' },
+  ];
+  const scopedAccess = {
+    subject_id: 'manager',
+    workspace_id: 'workspace',
+    grants: [{ permission: 'app.unified_app.tokens.manage', resource_type: 'APP', resource_id: 'family' }],
+  };
+  const { AppExecutionTokens: ScopedTokens } = load('../components/apps/AppExecutionTokens.tsx', {
+    '~/components/agent/FusedAgentContext': { useFusedAgent: () => null },
+    './AppExecutionTokenList': load('../components/apps/AppExecutionTokenList.tsx', {
+      '~/lib/api': { api: { mcpGraphql: async () => ({ appTokens: [] }) } },
+      '~/components/Toast': { useToast: () => ({}) },
+      '~/components/forms/Select': load('../components/forms/Select.ts'),
+    }),
+    '~/lib/api': {
+      api: {
+        appTokens: {
+          generate: async (familyID, payload) => {
+            generateCalls.push({ familyID, payload });
+            return { token: 'fused_tok_example', name: payload.name, expires_at: null };
+          },
+        },
+      },
+    },
+    '~/lib/current-actor-access': { hasResourcePermission },
+    '~/components/access/CurrentActorAccess': { useCurrentActorAccess: () => ({ access: scopedAccess, loading: false, failed: false }) },
+    '~/components/CopyValue': load('../components/CopyValue.tsx'),
+    '~/components/forms/FieldLabel': load('../components/forms/FieldLabel.ts'),
+    '~/components/forms/Select': load('../components/forms/Select.ts'),
+    './usePublicOperations': {
+      usePublicOperations: () => ({
+        contracts: publicContracts,
+        activeContract: publicContracts[0],
+        selectedOperation: 'alpha.list',
+        setSelectedOperation: () => {},
+        loading: false,
+        error: '',
+        reload: () => {},
+      }),
+    },
+  });
+
+  /** Sets a controlled React input value through the native descriptor and triggers React's change event directly. */
+  function setInputValue(input, value) {
+    const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set;
+    setter.call(input, value);
+    // Use Simulate.change so the test stays immune to react-dom's pre-JSDOM IE8 input polyfill fallback.
+    Simulate.change(input);
+  }
+
+  const root = createRoot(document.getElementById('root'));
+  try {
+    await act(async () => {
+      root.render(createElement(ScopedTokens, {
+        key: 'ver-1',
+        familyID: 'family',
+        kind: 'unified_app',
+        appID: 'ver-1',
+        publicExports: ['alpha.list', 'beta.create'],
+      }));
+    });
+    await act(async () => document.querySelector('button').click());
+    const openFormButton = [...document.querySelectorAll('[role="dialog"] header button')].find((b) => b.textContent === 'Generate token');
+    await act(async () => openFormButton.click());
+
+    const nameInput = document.querySelector('input[name="tokenName"]');
+    await act(async () => setInputValue(nameInput, 'scoped-client'));
+
+    const radios = [...document.querySelectorAll('input[type="radio"]')];
+    assert.equal(radios.length, 2);
+    // Scoped radio names prevent collisions when more than one picker renders in the same document.
+    assert.equal(radios[0].name, radios[1].name);
+    assert.notEqual(radios[0].name, 'tokenScopeMode');
+
+    await act(async () => radios[1].click());
+    const checkboxes = [...document.querySelectorAll('input[type="checkbox"]')];
+    assert.equal(checkboxes.length, 2);
+    assert.match(document.body.textContent, /alpha\.list/);
+    assert.match(document.body.textContent, /beta\.create/);
+
+    const submitButton = [...document.querySelectorAll('form button[type="submit"]')][0];
+    assert.equal(submitButton.disabled, true);
+    // Even a programmatic submit must fail closed without issuing a credential when zero ops are checked.
+    await act(async () => {
+      document.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    });
+    assert.equal(generateCalls.length, 0);
+    assert.match(document.querySelector('[role="alert"]').textContent, /Select at least one public operation/);
+
+    // Checking operations out of order submits the exact sorted allowlist.
+    await act(async () => checkboxes[1].click());
+    await act(async () => checkboxes[0].click());
+    assert.equal(submitButton.disabled, false);
+    await act(async () => {
+      document.querySelector('form').dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
+    });
+    assert.equal(generateCalls.length, 1);
+    assert.deepEqual(generateCalls[0], {
+      familyID: 'family',
+      payload: { name: 'scoped-client', allow: ['alpha.list', 'beta.create'], expires_in: 2592000 },
+    });
+
+    // Re-keying by immutable version resets the panel so stale scoped selections cannot carry across versions.
+    await act(async () => {
+      root.render(createElement(ScopedTokens, {
+        key: 'ver-2',
+        familyID: 'family',
+        kind: 'unified_app',
+        appID: 'ver-2',
+        publicExports: ['alpha.list'],
+      }));
+    });
+    assert.equal(document.querySelector('[role="dialog"]'), null);
+  } finally {
+    await act(async () => root.unmount()); dom.window.close();
+    globalThis.window = previous.window; globalThis.document = previous.document; globalThis.IS_REACT_ACT_ENVIRONMENT = previous.act;
+  }
 });

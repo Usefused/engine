@@ -78,9 +78,23 @@ func validateMCPFixtureSchemas(fixture *Fixture) error {
 	return validateMCPSharedSchemaReferences(fixture)
 }
 
-// admitOperation scans every schema-bearing physical contract, including
-// nested media encodings that are easy to omit from a top-level check.
+// admitOperation scans every schema-bearing contract, including authored function
+// schemas and nested media encodings that are easy to omit from a top-level check.
 func (a *mcpSchemaAdmission) admitOperation(operation *FixtureOperation) error {
+	// Function exports carry JSON Schema input/output contracts instead of HTTP parameter definitions.
+	if operation.Kind == "function" {
+		// Validate authored input schema against the shared fixture complexity budget.
+		if len(operation.InputSchema) > 0 {
+			if err := a.admitRawSchema(operation.InputSchema); err != nil {
+				return err
+			}
+		}
+		// Validate authored output schema against the shared fixture complexity budget.
+		if len(operation.OutputSchema) > 0 {
+			return a.admitRawSchema(operation.OutputSchema)
+		}
+		return nil
+	}
 	for index := range operation.Parameters {
 		// Each parameter can carry either a direct schema or media-type content schemas.
 		if err := a.admitParameter(&operation.Parameters[index]); err != nil {

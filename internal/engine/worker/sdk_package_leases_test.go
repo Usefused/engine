@@ -150,3 +150,57 @@ func formatOrderedUUID(value int) string {
 	}
 	return string(result)
 }
+
+type appSDKArtifactLeaseStub struct {
+	sdkPackageLeaseStoreStub
+	sdkPackageLeaseClientStub
+	artifacts []models.AppSDKArtifactLeaseRenewal
+	batches   [][]models.AppSDKArtifactLeaseRenewal
+}
+
+// ListAppSDKArtifactLeaseRenewals returns a bounded keyset slice ordered by (app_id, target_language).
+func (s *appSDKArtifactLeaseStub) ListAppSDKArtifactLeaseRenewals(_ context.Context, afterApp uuid.UUID, afterLang string, limit int) ([]models.AppSDKArtifactLeaseRenewal, error) {
+	start := 0
+	for start < len(s.artifacts) {
+		item := s.artifacts[start]
+		// Skip entries already processed at or before the current keyset cursor.
+		if afterApp != uuid.Nil && (item.AppID.String() < afterApp.String() || (item.AppID == afterApp && item.TargetLanguage <= afterLang)) {
+			start++
+			continue
+		}
+		break
+	}
+	end := min(start+limit, len(s.artifacts))
+	return append([]models.AppSDKArtifactLeaseRenewal(nil), s.artifacts[start:end]...), nil
+}
+
+// RenewAppSDKArtifactLeases records renewed v2 artifact batches.
+func (s *appSDKArtifactLeaseStub) RenewAppSDKArtifactLeases(_ context.Context, apps []models.AppSDKArtifactLeaseRenewal) (int64, error) {
+	s.batches = append(s.batches, append([]models.AppSDKArtifactLeaseRenewal(nil), apps...))
+	return int64(len(apps)), nil
+}
+
+// TestSDKPackageLeaseWorkerRenewsAppSDKArtifacts verifies v2 artifact leases paginate cleanly by (app_id, target_language).
+func TestSDKPackageLeaseWorkerRenewsAppSDKArtifacts(t *testing.T) {
+	appA := uuid.MustParse(formatOrderedUUID(1))
+	appB := uuid.MustParse(formatOrderedUUID(2))
+	familyID := uuid.New()
+	stub := &appSDKArtifactLeaseStub{
+		artifacts: []models.AppSDKArtifactLeaseRenewal{
+			{AppID: appA, AppFamilyID: familyID, TargetLanguage: "go"},
+			{AppID: appA, AppFamilyID: familyID, TargetLanguage: "python"},
+			{AppID: appB, AppFamilyID: familyID, TargetLanguage: "typescript"},
+		},
+	}
+	w := NewSDKPackageLeaseWorker(stub, stub, SDKPackageLeaseOptions{BatchSize: 2})
+	requested, renewed, batches, err := w.renewArtifactPages(context.Background())
+	if err != nil {
+		t.Fatalf("renewArtifactPages() error = %v", err)
+	}
+	if requested != 3 || renewed != 3 || batches != 2 {
+		t.Fatalf("renewArtifactPages() = requested %d renewed %d batches %d, want 3/3/2", requested, renewed, batches)
+	}
+	if w.resumeArtifactApp != uuid.Nil || w.resumeArtifactLang != "" {
+		t.Fatalf("expected reset cursor after final short page, got %s/%s", w.resumeArtifactApp, w.resumeArtifactLang)
+	}
+}

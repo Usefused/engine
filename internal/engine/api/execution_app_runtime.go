@@ -235,6 +235,20 @@ func (host *executionCapabilityHost) fetchWorkspaceOperation(ctx context.Context
 		Environment: request.Selector.Environment, EndUserRef: request.Selector.EndUserRef,
 		AuthType: request.Selector.AuthType, AuthName: request.Selector.AuthName, ResourceID: request.Selector.ResourceID,
 	}
+	// Fall back to validated MCP handshake connected-auth selectors when authored code omits them.
+	mcpSel, selErr := mcpAuthSelectors(ctx)
+	if selErr != nil {
+		return nil, errors.New(selErr.message)
+	}
+	if mcpSel != nil {
+		// Preserve explicit authored selectors instead of overwriting them with handshake defaults.
+		if selectors.EndUserRef == "" {
+			selectors.EndUserRef = mcpSel.EndUserRef
+		}
+		if selectors.ResourceID == "" {
+			selectors.ResourceID = mcpSel.ResourceID
+		}
+	}
 	host.mu.Lock()
 	host.called = true
 	host.mu.Unlock()

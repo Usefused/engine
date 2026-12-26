@@ -254,7 +254,7 @@ func startMCPRuntimeSession(ctx context.Context, routeID, appID, token, protocol
 	}
 	sessionID := uuid.NewString()
 	runtimeCtx, cancel := mcpSessionContext(context.WithoutCancel(ctx), identity.TokenPolicy.ExpiresAt)
-	fixture, err := prepareSessionFixture(runtimeCtx, appID, identity.TokenPolicy)
+	fixture, err := prepareSessionFixture(runtimeCtx, appID, identity)
 	// Failed preparation must release the exact app's connection ownership.
 	if err != nil {
 		cleanupFailedMCPSessionStart(appID, sessionID, cancel)

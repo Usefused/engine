@@ -37,7 +37,7 @@ func TestUnifiedAppNestedPlanRejectsLegacyV1Source(t *testing.T) {
 	configs := &mockConfigStore{}
 	router := newControlTestRouter(workspace.accountID)
 	router.Post("/unified-app-config/plan", UnifiedAppConfigPlanHandler(configs, workspace, &mockRegistryClient{}))
-	router.Post("/unified-app-config/apply", UnifiedAppConfigApplyHandler(configs, workspace, &mockRegistryClient{}))
+	router.Post("/unified-app-config/apply", UnifiedAppConfigApplyHandler(configs, workspace, nil, &mockRegistryClient{}))
 	body, _ := json.Marshal(map[string]any{"source_hash": "sha256:parent", "config_key": "unified_app:Parent:1.0.0", "owner_team": "platform", "config": map[string]any{
 		"apiVersion": "fused/v1", "kind": "unified_app", "name": "Parent", "version": "1.0.0", "bucket": "default", "source": "export default {};",
 		"unified_apps": map[string]any{"child": map[string]any{"name": "Child", "version": "1.0.0"}},

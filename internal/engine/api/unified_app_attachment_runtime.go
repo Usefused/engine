@@ -25,10 +25,12 @@ func (s *EngineGRPCServer) AttachedUnifiedApps(ctx context.Context, identity aut
 		return nil, sandbox.ErrMCPCapabilityUnavailable
 	}
 	repository, ok := s.store.(store.UnifiedAppAttachmentStore)
+	// Fail closed when the backing store cannot read immutable attachment bindings.
 	if !ok {
 		return nil, sandbox.ErrMCPCapabilityUnavailable
 	}
 	bindings, err := repository.ReadUnifiedAppBindings(ctx, identity.AccountID, identity.AppID)
+	// Propagate store failures rather than returning an empty attachment list.
 	if err != nil {
 		return nil, err
 	}
@@ -73,11 +75,13 @@ func (s *EngineGRPCServer) ExecuteAttachedUnifiedApp(ctx context.Context, identi
 	}
 	// Resolve the target public export strictly through Manifest v2 exports (never private entries or "execute").
 	if requestedExport == "" {
+		// Auto-select only when the target app declares exactly one unambiguous public export.
 		if solePath, ok := soleManifestV2Export(manifest); ok {
 			requestedExport = solePath
 		}
 	}
-	resolvedEntry, err := resolveUnifiedAppEntry(bundle.Manifest, requestedExport)
+	resolvedEntry, err := resolveUnifiedAppEntryFromManifest(manifest, requestedExport)
+	// Fail closed if the requested export is missing or non-exported.
 	if err != nil {
 		return nil, errors.New("attached Unified App export unavailable")
 	}
@@ -97,14 +101,20 @@ func (s *EngineGRPCServer) ExecuteAttachedUnifiedApp(ctx context.Context, identi
 		Status:         scope.Status,
 		TokenPolicy:    store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{resolvedEntry.PublicPath}},
 	}
-	ctx = withInternalEntryInvocation(ctx, newInternalEntryInvocation(resolvedEntry.EntryID, resolvedEntry.PublicPath, identity.TokenID.String(), resolvedEntry.AllowedOperationPins))
-	result, requestErr := s.executeCapabilityRun(ctx, capabilityRunSpec{
-		transport: string(identity.Kind), identity: delegated, version: scope.Version,
-		bundle: bundle, manifest: synthesizeV2RunManifest(resolvedEntry), resolvedEntry: resolvedEntry,
-		EntryID: resolvedEntry.EntryID, PublicOperation: resolvedEntry.PublicPath,
-		input: input, mode: "live",
-	})
-	// Control-plane details stay private when durable child execution cannot start.
+	result, requestErr := s.dispatchUnifiedAppEntry(
+		ctx,
+		delegated,
+		scope.Version,
+		bundle,
+		resolvedEntry,
+		restExecutionRequest{Operation: resolvedEntry.PublicPath, Input: input},
+		nil,
+		"",
+		string(identity.Kind),
+		0,
+		false,
+	)
+	// Control-plane details stay private when attached execution cannot start.
 	if requestErr != nil {
 		return nil, errors.New("attached Unified App execution unavailable")
 	}
@@ -165,7 +175,7 @@ func (s *EngineGRPCServer) tryAttachedUnifiedAppRun(w http.ResponseWriter, r *ht
 	if !strings.HasPrefix(decoded.Operation, attachedAppOperationPrefix) {
 		return false
 	}
-	if requestErr := validateUnifiedAppRESTControls(decoded); requestErr != nil {
+	if requestErr := validateUnifiedAppRESTControls(decoded, "function"); requestErr != nil {
 		writeRESTExecutionError(w, requestErr)
 		return true
 	}

@@ -86,44 +86,6 @@ func (j *phase2JiraRecorder) snapshot() (int, []string) {
 	return j.getAttempts, headers
 }
 
-// phase2SlackRecorder records every received postMessage payload and total hit count.
-type phase2SlackRecorder struct {
-	server   *httptest.Server
-	mu       sync.Mutex
-	messages []map[string]any
-}
-
-// newPhase2SlackRecorder starts a local Slack mock capturing POST /chat.postMessage requests.
-func newPhase2SlackRecorder(t *testing.T) *phase2SlackRecorder {
-	t.Helper()
-	rec := &phase2SlackRecorder{}
-	rec.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		// Capture only the postMessage endpoint so unexpected routes fail loudly.
-		if r.Method == http.MethodPost && r.URL.Path == "/chat.postMessage" {
-			var payload map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&payload)
-			rec.mu.Lock()
-			rec.messages = append(rec.messages, payload)
-			rec.mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ts": "1700000000.0042"})
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(rec.server.Close)
-	return rec
-}
-
-// snapshot returns a copy of all recorded Slack postMessage payloads.
-func (s *phase2SlackRecorder) snapshot() []map[string]any {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]map[string]any, len(s.messages))
-	copy(out, s.messages)
-	return out
-}
-
 // buildPhase2CLIBinary compiles the real fused-cli binary from the sibling cli sub-repo into t.TempDir().
 func buildPhase2CLIBinary(t *testing.T) string {
 	t.Helper()
@@ -208,39 +170,6 @@ func buildPhase2RetryPolicy(maxAttempts int) *retrypolicy.Config {
 	}
 }
 
-// postPhase2JSON issues an authenticated JSON HTTP request against engineURL and returns status + body.
-func postPhase2JSON(t *testing.T, client *http.Client, engineURL, path, apiKey, bearer string, body map[string]any) (int, []byte) {
-	t.Helper()
-	raw, err := json.Marshal(body)
-	// Abort if the test payload fails JSON encoding.
-	if err != nil {
-		t.Fatalf("marshal request body for %s: %v", path, err)
-	}
-	req, err := http.NewRequest(http.MethodPost, engineURL+path, bytes.NewReader(raw))
-	// Abort if the HTTP request cannot be constructed.
-	if err != nil {
-		t.Fatalf("new request %s: %v", path, err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	// Attach management API key for control-plane endpoints.
-	if apiKey != "" {
-		req.Header.Set("X-API-Key", apiKey)
-	}
-	// Attach execution bearer token for runtime /v1/apps/{id}/executions calls.
-	if bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+bearer)
-	}
-	resp, err := client.Do(req)
-	// Fail immediately on transport errors against the in-process httptest Engine server.
-	if err != nil {
-		t.Fatalf("POST %s failed: %v", path, err)
-	}
-	defer resp.Body.Close()
-	var buf bytes.Buffer
-	_, _ = buf.ReadFrom(resp.Body)
-	return resp.StatusCode, buf.Bytes()
-}
-
 // readPhase2ApplyResponse decodes the single-element JSON array returned by `fused-cli app apply --json`
 // or the single JSON object returned by `POST /unified-app-config/apply`.
 func readPhase2ApplyResponse(t *testing.T, rawApplyJSON string) (familyID, appID, execToken string) {
@@ -318,91 +247,22 @@ func TestFusedAsCodePhase2E2E(t *testing.T) {
 	accountID := uuid.New()
 	ownerAPIKey := "fsk_p2e2e_" + hex.EncodeToString([]byte(uuid.NewString()[:8]))
 
-	// Bootstrap an isolated workspace, owner subject/credential, and owning team.
-	workspaceID, err := baseStore.BootstrapWorkspace(ctx, accountID, "Phase 2 E2E Workspace")
-	// Abort if the fresh workspace cannot be initialized.
-	if err != nil {
-		t.Fatalf("BootstrapWorkspace: %v", err)
-	}
-	bootstrapRepo, ok := baseStore.(accesscontrol.BootstrapRepository)
-	// Require bootstrap repository support so the real owner API key seeds cleanly.
-	if !ok {
-		t.Fatal("postgres store does not implement accesscontrol.BootstrapRepository")
-	}
-	owner, err := accesscontrol.BootstrapOwner(ctx, bootstrapRepo, accountID, ownerAPIKey)
-	// Abort if owner bootstrap fails.
-	if err != nil {
-		t.Fatalf("BootstrapOwner: %v", err)
-	}
-	teamRepo := baseStore.(store.TeamRepository)
-	mutActor := store.MutationActor{SubjectID: owner.SubjectID, CredentialID: owner.CredentialID, TraceID: "trace-p2e2e-" + uuid.NewString()[:8]}
-	createdTeam, err := teamRepo.CreateTeam(ctx, store.TeamMutation{Name: "Incident Ops", Slug: "incident-ops", Actor: mutActor})
-	// Abort if the owning team cannot be persisted.
-	if err != nil {
-		t.Fatalf("CreateTeam: %v", err)
-	}
-	teamID := createdTeam.Team.ID
-
-	// Seed the system app-manager role and a workspace-owner role binding for both owner subject
-	// and owning team so real Postgres PreflightAppOwnership authorizes plan and apply.
-	appManagerRoleID := uuid.New()
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO fused_roles (id, slug, display_name, scope_type, system_role)
-		VALUES ($1, $2, 'App Manager', 'app', true)
-		ON CONFLICT (slug) DO NOTHING
-	`, appManagerRoleID, accesscontrol.RoleAppManager); err != nil {
-		t.Fatalf("seed app manager role: %v", err)
-	}
-	e2eRoleID := uuid.New()
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO fused_roles (id, slug, display_name, scope_type)
-		VALUES ($1, 'p2-e2e-owner', 'Phase 2 E2E Owner', 'workspace')
-	`, e2eRoleID); err != nil {
-		t.Fatalf("seed e2e owner role: %v", err)
-	}
-	for _, perm := range accesscontrol.AllPermissions() {
-		if _, err := pool.Exec(ctx, `INSERT INTO fused_role_permissions (role_id, permission) VALUES ($1, $2)`, e2eRoleID, string(perm)); err != nil {
-			t.Fatalf("seed e2e role permission %s: %v", perm, err)
-		}
-	}
-	for _, rb := range []struct {
-		subjectType string
-		subjectID   uuid.UUID
-	}{
-		{"subject", owner.SubjectID},
-		{"team", teamID},
-	} {
-		if _, err := pool.Exec(ctx, `
-			INSERT INTO fused_role_bindings (subject_type, subject_id, role_id, resource_type, resource_id)
-			VALUES ($1, $2, $3, 'workspace', $4)
-		`, rb.subjectType, rb.subjectID, e2eRoleID, workspaceID); err != nil {
-			t.Fatalf("seed owner role binding (%s): %v", rb.subjectType, err)
-		}
-	}
-	// Ensure owner subject belongs to incident-ops for team-scoped planning.
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO fused_team_memberships (team_id, member_subject_id)
-		VALUES ($1, $2)
-		ON CONFLICT DO NOTHING
-	`, teamID, owner.SubjectID); err != nil {
-		t.Fatalf("seed team membership: %v", err)
-	}
-
-	// Seed two distinct buckets so employee-directory and support remain bucket-isolated.
-	dirBucket, err := baseStore.CreateBucket(ctx, "directory-bucket", false)
-	// Abort if the directory bucket cannot be created.
-	if err != nil {
-		t.Fatalf("CreateBucket(directory-bucket): %v", err)
-	}
-	supportBucket, err := baseStore.CreateBucket(ctx, "support-bucket", false)
-	// Abort if the support bucket cannot be created.
-	if err != nil {
-		t.Fatalf("CreateBucket(support-bucket): %v", err)
-	}
+	// Bootstrap an isolated workspace, owner subject/credential, owning team, role bindings,
+	// and two distinct buckets so employee-directory and support remain bucket-isolated.
+	ws := bootstrapE2EWorkspace(t, ctx, pool, baseStore, accountID,
+		"Phase 2 E2E Workspace", "p2-e2e-owner", "Phase 2 E2E Owner",
+		"trace-p2e2e-", ownerAPIKey, "directory-bucket", "support-bucket")
+	owner := ws.owner
+	teamID := ws.teamID
+	mutActor := ws.mutActor
+	ownerSnapshot := ws.ownerSnapshot
+	ownerActor := ws.ownerActor
+	dirBucket := ws.buckets["directory-bucket"]
+	supportBucket := ws.buckets["support-bucket"]
 
 	// Start fake Jira (503 on attempt 1, 200 on attempt 2), Slack, and Directory HTTP servers.
 	jira := newPhase2JiraRecorder(t)
-	slack := newPhase2SlackRecorder(t)
+	slack := newTestSlackRecorder(t)
 	var directoryHits atomic.Int64
 	directoryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		directoryHits.Add(1)
@@ -507,28 +367,6 @@ func TestFusedAsCodePhase2E2E(t *testing.T) {
 		}
 	}
 
-	// Build full owner authorization snapshot mirroring BootstrapOwner for management HTTP calls.
-	ownerGrants := make([]accesscontrol.Grant, 0, len(accesscontrol.AllPermissions()))
-	for _, perm := range accesscontrol.AllPermissions() {
-		ownerGrants = append(ownerGrants, accesscontrol.Grant{
-			Permission: perm,
-			Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID},
-		})
-	}
-	ownerSnapshot, err := appPermissionTestSnapshot(1, ownerGrants...)
-	// Abort if the owner authorization snapshot cannot be constructed.
-	if err != nil {
-		t.Fatalf("appPermissionTestSnapshot: %v", err)
-	}
-	ownerActor := accesscontrol.Actor{
-		AccountID:     accountID,
-		WorkspaceID:   workspaceID,
-		SubjectID:     owner.SubjectID,
-		CredentialID:  owner.CredentialID,
-		Kind:          accesscontrol.SubjectUser,
-		Authorization: ownerSnapshot,
-	}
-
 	// Stand up the real HTTP Engine server mounting management, GraphQL sync, and runtime execution routes.
 	validator := auth.NewTokenValidator(baseStore)
 	localCache := sandbox.NewLocalObjectCache(baseStore)
@@ -596,7 +434,7 @@ func TestFusedAsCodePhase2E2E(t *testing.T) {
 			"source_hash":               "sha256:" + strings.Repeat("2", 64),
 		},
 	} {
-		status, respBody := postPhase2JSON(t, httpClient, engineHTTP.URL, "/services/publish", ownerAPIKey, "", pubBody)
+		status, respBody := doTestJSON(t, httpClient, http.MethodPost, engineHTTP.URL+"/services/publish", ownerAPIKey, "", pubBody)
 		// Abort if publishing either shared service extension fails.
 		if status != http.StatusOK {
 			t.Fatalf("POST /services/publish (%s) status=%d body=%s", pubBody["service_ref"], status, string(respBody))
@@ -662,7 +500,7 @@ export default app("employee-directory", { version: "1.0.0", team: "incident-ops
 	}
 	_, dirAppID, _ := readPhase2ApplyResponse(t, dirApplyOut)
 	// Promote employee-directory@1.0.0 so support.ts can bind to its promoted public export contract.
-	promoStatus, promoBody := postPhase2JSON(t, httpClient, engineHTTP.URL, "/apps/"+dirAppID+"/promote", ownerAPIKey, "", map[string]any{
+	promoStatus, promoBody := doTestJSON(t, httpClient, http.MethodPost, engineHTTP.URL+"/apps/"+dirAppID+"/promote", ownerAPIKey, "", map[string]any{
 		"expected_active_app_id": "",
 	})
 	// Abort if promoting employee-directory fails.
@@ -860,7 +698,7 @@ export default app("dynamic-bad", { version: "1.0.0", team: "incident-ops", buck
 		t.Fatalf("expected one-time execution token from support apply, got: %s", supportApplyOut)
 	}
 	// Promote support@1.0.0 explicitly before invoking live REST executions.
-	promoStatus, promoBody = postPhase2JSON(t, httpClient, engineHTTP.URL, "/apps/"+supportAppID+"/promote", ownerAPIKey, "", map[string]any{
+	promoStatus, promoBody = doTestJSON(t, httpClient, http.MethodPost, engineHTTP.URL+"/apps/"+supportAppID+"/promote", ownerAPIKey, "", map[string]any{
 		"expected_active_app_id": "",
 	})
 	if promoStatus != http.StatusOK {
@@ -875,7 +713,7 @@ export default app("dynamic-bad", { version: "1.0.0", team: "incident-ops", buck
 	}
 
 	// Step 6a: Invoke escalate end-to-end via real HTTP /v1/apps/{family}/executions.
-	execStatus, execBody := postPhase2JSON(t, httpClient, engineHTTP.URL, "/v1/apps/"+supportFamilyID+"/executions", "", supportToken, map[string]any{
+	execStatus, execBody := doTestJSON(t, httpClient, http.MethodPost, engineHTTP.URL+"/v1/apps/"+supportFamilyID+"/executions", "", supportToken, map[string]any{
 		"operation": "escalate",
 		"input":     map[string]any{"issueKey": "SUP-42", "team": "eu-west"},
 	})
@@ -919,7 +757,7 @@ export default app("dynamic-bad", { version: "1.0.0", team: "incident-ops", buck
 	}
 
 	// Step 6b: Direct external HTTP call to private slack.postMessage must be denied (403/404).
-	privStatus, privBody := postPhase2JSON(t, httpClient, engineHTTP.URL, "/v1/apps/"+supportFamilyID+"/executions", "", supportToken, map[string]any{
+	privStatus, privBody := doTestJSON(t, httpClient, http.MethodPost, engineHTTP.URL+"/v1/apps/"+supportFamilyID+"/executions", "", supportToken, map[string]any{
 		"operation": "slack.postMessage",
 		"input":     map[string]any{"channel": "incidents", "text": "direct attack"},
 	})

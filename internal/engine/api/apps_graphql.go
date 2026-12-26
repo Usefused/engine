@@ -43,7 +43,21 @@ var appSummaryGraphQLType = graphql.NewObject(graphql.ObjectConfig{
 		"stable":                       &graphql.Field{Type: graphql.Boolean},
 		"stable_version_id":            &graphql.Field{Type: graphql.String},
 		"selections":                   &graphql.Field{Type: graphql.NewNonNull(graphql.NewList(graphql.NewNonNull(appSelectionGraphQLType)))},
+		"sdk_artifacts":                &graphql.Field{Type: graphql.NewNonNull(graphql.NewList(graphql.NewNonNull(appSDKArtifactGraphQLType)))},
 		"planned_deactivation_at":      &graphql.Field{Type: graphql.String},
+	},
+})
+
+var appSDKArtifactGraphQLType = graphql.NewObject(graphql.ObjectConfig{
+	Name: "AppSDKArtifact",
+	Fields: graphql.Fields{
+		"language":          &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
+		"status":            &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
+		"generator_version": &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
+		"checksum_sha256":   &graphql.Field{Type: graphql.String},
+		"size_bytes":        &graphql.Field{Type: graphql.Int},
+		"failure_code":      &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
+		"ready_at":          &graphql.Field{Type: graphql.String},
 	},
 })
 
@@ -175,7 +189,9 @@ func appsGraphQLField(s store.Store, downloadClient sandbox.SDKPackageDownloadCo
 			return nil, err
 		}
 		counts, available := appDownloadCounts(p, downloadClient, items)
-		return map[string]interface{}{"items": appSummaryFields(requestFromContext(p.Context), items, counts, available), "total": total}, nil
+		fields := appSummaryFields(requestFromContext(p.Context), items, counts, available)
+		attachAppSDKArtifacts(p, s, items, fields)
+		return map[string]interface{}{"items": fields, "total": total}, nil
 	}}
 }
 
@@ -198,7 +214,9 @@ func appGraphQLField(s store.Store, downloadClient sandbox.SDKPackageDownloadCou
 			return nil, errors.New("app was not found")
 		}
 		counts, available := appDownloadCounts(p, downloadClient, []store.AppCatalogItem{*item})
-		return appSummaryField(requestFromContext(p.Context), *item, counts, available), nil
+		field := appSummaryField(requestFromContext(p.Context), *item, counts, available)
+		attachAppSDKArtifacts(p, s, []store.AppCatalogItem{*item}, []map[string]interface{}{field})
+		return field, nil
 	}}
 }
 
@@ -221,7 +239,9 @@ func appVersionsGraphQLField(s store.Store, downloadClient sandbox.SDKPackageDow
 			return nil, err
 		}
 		counts, available := appDownloadCounts(p, downloadClient, items)
-		return appSummaryFields(requestFromContext(p.Context), items, counts, available), nil
+		fields := appSummaryFields(requestFromContext(p.Context), items, counts, available)
+		attachAppSDKArtifacts(p, s, items, fields)
+		return fields, nil
 	}}
 }
 
@@ -278,8 +298,13 @@ func mcpAppOperationsGraphQLField(s store.Store) *graphql.Field {
 	}}
 }
 
-// loadMCPAppOperationCatalogue resolves physical selections through one bounded set-based read.
+// loadMCPAppOperationCatalogue resolves Unified App public exports from their verified
+// Manifest v2 bundle or physical selections for MCP/SDK apps via one bounded set-based read.
 func loadMCPAppOperationCatalogue(ctx context.Context, source any, item store.AppCatalogItem) (mcpAppOperationCatalogue, error) {
+	// Unified Apps must expose strictly their verified public exports, never raw app.Selections.
+	if item.Kind == store.AppKindUnifiedApp {
+		return loadUnifiedAppMCPCatalogue(ctx, source, item)
+	}
 	endpointStore, ok := source.(store.ServiceContractEndpointSelectionBatchStore)
 	// Registry fallback or per-selection reads would make exact-version discovery mutable and N+1.
 	if !ok {
@@ -301,6 +326,54 @@ func loadMCPAppOperationCatalogue(ctx context.Context, source any, item store.Ap
 		return mcpAppOperationCatalogue{}, err
 	}
 	return mcpAppOperationCatalogue{AppFamilyID: item.AppFamilyID, AppID: item.AppID, Name: item.Name, Version: item.Version, Operations: operations}, nil
+}
+
+// loadUnifiedAppMCPCatalogue projects only verified Manifest v2 public exports
+// so GraphQL callers never observe private service operations in app.Selections.
+func loadUnifiedAppMCPCatalogue(ctx context.Context, source any, item store.AppCatalogItem) (mcpAppOperationCatalogue, error) {
+	bundleStore, ok := source.(store.UnifiedAppBundleStore)
+	// Fail closed when immutable bundle storage is unavailable instead of falling back to selections.
+	if !ok {
+		return mcpAppOperationCatalogue{}, errors.New("MCP operation catalogue is unavailable")
+	}
+	appStore, ok := source.(interface {
+		GetApp(context.Context, uuid.UUID) (*store.App, error)
+	})
+	// Fail closed when the immutable app record cannot be fetched to verify source hash and bundle digest.
+	if !ok {
+		return mcpAppOperationCatalogue{}, errors.New("MCP operation catalogue is unavailable")
+	}
+	app, err := appStore.GetApp(ctx, item.AppID)
+	// Refuse to advertise exports when the exact version identity cannot be confirmed.
+	if err != nil || app == nil {
+		return mcpAppOperationCatalogue{}, errors.New("MCP operation catalogue is unavailable")
+	}
+	manifest, err := verifiedUnifiedAppOpenAPIManifest(ctx, bundleStore, app)
+	// Reject missing, tampered, or structurally invalid Manifest v2 bundles before exposing exports.
+	if err != nil {
+		return mcpAppOperationCatalogue{}, errors.New("MCP operation catalogue is unavailable")
+	}
+	entriesByID := indexEntriesByID(manifest.Entries)
+	exportPaths := sortedMapKeys(manifest.Exports)
+	operations := make([]mcpAppOperation, 0, len(exportPaths))
+	for _, exportPath := range exportPaths {
+		entry, found := entriesByID[manifest.Exports[exportPath]]
+		// Validated manifests guarantee export targets exist; reject corrupt bundles cleanly.
+		if !found {
+			return mcpAppOperationCatalogue{}, errors.New("MCP operation catalogue is invalid")
+		}
+		operations = append(operations, mcpAppOperation{
+			OperationID: exportPath,
+			Kind:        entry.Kind,
+		})
+	}
+	return mcpAppOperationCatalogue{
+		AppFamilyID: item.AppFamilyID,
+		AppID:       item.AppID,
+		Name:        item.Name,
+		Version:     item.Version,
+		Operations:  operations,
+	}, nil
 }
 
 // mcpEndpointSelections converts immutable public selections into the narrow store batch contract.
@@ -440,7 +513,7 @@ func appSummaryField(r *http.Request, item store.AppCatalogItem, counts map[uuid
 		"name": item.Name, "description": item.Description, "fused_intelligent_classifier": item.FusedIntelligentClassifier, "version": item.Version,
 		"kind": item.Kind, "delivery_mode": item.DeliveryMode, "hosted_mcp": item.HostedMCP, "status": item.Status, "created_at": item.CreatedAt.Format(mcpGraphQLTimeFormat),
 		"target_language": item.TargetLanguage, "generator_version": item.GeneratorVersion,
-		"readme": item.Readme, "selections": appSelectionFields(item), "planned_deactivation_at": planned,
+		"readme": item.Readme, "selections": appSelectionFields(item), "sdk_artifacts": []map[string]interface{}{}, "planned_deactivation_at": planned,
 	}
 	if item.Kind == store.AppKindSDK && countsAvailable {
 		fields["downloads"] = strconv.FormatInt(counts[item.AppID], 10)
@@ -472,7 +545,7 @@ func optionalUUIDString(id uuid.UUID) string {
 // selected downloads; Registry outages leave that nullable field unavailable
 // without hiding Engine-owned app lifecycle state.
 func appDownloadCounts(p graphql.ResolveParams, client sandbox.SDKPackageDownloadCountClient, items []store.AppCatalogItem) (map[uuid.UUID]int64, bool) {
-	if client == nil || !appDownloadsRequested(p.Info) {
+	if client == nil || !appFieldRequested(p.Info, "downloads") {
 		return nil, false
 	}
 	appIDs := sdkAppIDs(items)
@@ -487,6 +560,59 @@ func appDownloadCounts(p graphql.ResolveParams, client sandbox.SDKPackageDownloa
 	return counts, true
 }
 
+// attachAppSDKArtifacts enriches projected app summaries with per-language v2 SDK artifacts in one batched query when requested.
+func attachAppSDKArtifacts(p graphql.ResolveParams, s store.Store, items []store.AppCatalogItem, fields []map[string]interface{}) {
+	artStore, ok := s.(store.AppSDKArtifactStore)
+	// Skip database queries when the store lacks artifact persistence or the query omitted sdk_artifacts.
+	if !ok || !appFieldRequested(p.Info, "sdk_artifacts") {
+		return
+	}
+	unifiedIDs := make([]uuid.UUID, 0, len(items))
+	for _, item := range items {
+		// Only hosted unified_app versions track multi-language v2 artifacts.
+		if item.Kind == store.AppKindUnifiedApp {
+			unifiedIDs = append(unifiedIDs, item.AppID)
+		}
+	}
+	// Avoid issuing an empty batch query when the page contains no unified apps.
+	if len(unifiedIDs) == 0 {
+		return
+	}
+	byAppID, err := artStore.ListAppSDKArtifactsByAppIDs(p.Context, unifiedIDs)
+	if err != nil {
+		slog.WarnContext(p.Context, "failed to load app SDK artifacts for GraphQL", slog.Any("error", err))
+		return
+	}
+	for i, item := range items {
+		// Leave non-unified rows untouched so legacy SDK/MCP projections remain unchanged.
+		if item.Kind != store.AppKindUnifiedApp {
+			continue
+		}
+		artifacts := byAppID[item.AppID]
+		projected := make([]map[string]interface{}, 0, len(artifacts))
+		for _, a := range artifacts {
+			entry := map[string]interface{}{
+				"language":          a.TargetLanguage,
+				"status":            a.Status,
+				"generator_version": a.GeneratorVersion,
+				"failure_code":      a.FailureCode,
+			}
+			// Preserve nullability for checksum, size, and ready_at on non-ready rows.
+			if a.ChecksumSHA256 != nil {
+				entry["checksum_sha256"] = *a.ChecksumSHA256
+			}
+			if a.SizeBytes != nil {
+				entry["size_bytes"] = int(*a.SizeBytes)
+			}
+			if a.ReadyAt != nil {
+				entry["ready_at"] = a.ReadyAt.Format(mcpGraphQLTimeFormat)
+			}
+			projected = append(projected, entry)
+		}
+		fields[i]["sdk_artifacts"] = projected
+	}
+}
+
 // sdkAppIDs keeps MCP identities outside Registry's SDK package analytics
 // boundary while preserving the requested catalogue order.
 func sdkAppIDs(items []store.AppCatalogItem) []uuid.UUID {
@@ -499,48 +625,47 @@ func sdkAppIDs(items []store.AppCatalogItem) []uuid.UUID {
 	return ids
 }
 
-// appDownloadsRequested recognizes aliases and fragments so GraphQL never
-// creates an unrequested Registry analytics dependency.
-func appDownloadsRequested(info graphql.ResolveInfo) bool {
+// appFieldRequested recognizes aliases, inline fragments, and named fragments so GraphQL never
+// creates unrequested database or Registry dependencies.
+func appFieldRequested(info graphql.ResolveInfo, fieldName string) bool {
 	for _, field := range info.FieldASTs {
-		if appSelectionRequestsDownloads(field.SelectionSet, info.Fragments, map[string]bool{}) {
+		if appSelectionSetRequestsField(field.SelectionSet, info.Fragments, map[string]bool{}, fieldName) {
 			return true
 		}
 	}
 	return false
 }
 
-// appSelectionRequestsDownloads walks one validated selection tree without
+// appSelectionSetRequestsField walks one validated selection tree without
 // allowing fragment cycles to create unbounded work.
-func appSelectionRequestsDownloads(selectionSet *ast.SelectionSet, fragments map[string]ast.Definition, visiting map[string]bool) bool {
+func appSelectionSetRequestsField(selectionSet *ast.SelectionSet, fragments map[string]ast.Definition, visiting map[string]bool, fieldName string) bool {
 	if selectionSet == nil {
 		return false
 	}
 	for _, selection := range selectionSet.Selections {
-		if appSelectionRequestsDownload(selection, fragments, visiting) {
+		if appSelectionRequestsField(selection, fragments, visiting, fieldName) {
 			return true
 		}
 	}
 	return false
 }
 
-// appSelectionRequestsDownload evaluates one field or fragment edge.
-func appSelectionRequestsDownload(selection ast.Selection, fragments map[string]ast.Definition, visiting map[string]bool) bool {
+// appSelectionRequestsField evaluates one field or fragment edge for fieldName.
+func appSelectionRequestsField(selection ast.Selection, fragments map[string]ast.Definition, visiting map[string]bool, fieldName string) bool {
 	switch selected := selection.(type) {
 	case *ast.Field:
-		return selected.Name.Value == "downloads" || appSelectionRequestsDownloads(selected.SelectionSet, fragments, visiting)
+		return selected.Name.Value == fieldName || appSelectionSetRequestsField(selected.SelectionSet, fragments, visiting, fieldName)
 	case *ast.InlineFragment:
-		return appSelectionRequestsDownloads(selected.SelectionSet, fragments, visiting)
+		return appSelectionSetRequestsField(selected.SelectionSet, fragments, visiting, fieldName)
 	case *ast.FragmentSpread:
-		return appFragmentRequestsDownloads(selected, fragments, visiting)
+		return appFragmentRequestsField(selected, fragments, visiting, fieldName)
 	default:
 		return false
 	}
 }
 
-// appFragmentRequestsDownloads resolves each named fragment at most once on
-// the active recursion path.
-func appFragmentRequestsDownloads(spread *ast.FragmentSpread, fragments map[string]ast.Definition, visiting map[string]bool) bool {
+// appFragmentRequestsField resolves each named fragment at most once on the active recursion path.
+func appFragmentRequestsField(spread *ast.FragmentSpread, fragments map[string]ast.Definition, visiting map[string]bool, fieldName string) bool {
 	name := spread.Name.Value
 	fragment, ok := fragments[name].(*ast.FragmentDefinition)
 	if !ok || visiting[name] {
@@ -548,7 +673,7 @@ func appFragmentRequestsDownloads(spread *ast.FragmentSpread, fragments map[stri
 	}
 	visiting[name] = true
 	defer delete(visiting, name)
-	return appSelectionRequestsDownloads(fragment.SelectionSet, fragments, visiting)
+	return appSelectionSetRequestsField(fragment.SelectionSet, fragments, visiting, fieldName)
 }
 
 // appSelectionFields projects immutable public app policy while keeping internal credential-source IDs private.

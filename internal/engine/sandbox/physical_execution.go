@@ -31,6 +31,21 @@ type PhysicalExecutionRequest struct {
 	Transport string
 }
 
+// IsReadMethod reports whether a resolved physical endpoint uses a read-only HTTP method
+// eligible for caller-bounded pagination.
+func (operation ResolvedPhysicalOperation) IsReadMethod() bool {
+	// Invalid or missing handles cannot establish read-only safety.
+	if operation.match == nil {
+		return false
+	}
+	return isMCPReadMethod(operation.match.endpoint.Method)
+}
+
+// isMCPReadMethod recognizes read-only HTTP methods eligible for caller-supplied pagination caps.
+func isMCPReadMethod(method string) bool {
+	return strings.EqualFold(strings.TrimSpace(method), "GET") || strings.EqualFold(strings.TrimSpace(method), "HEAD")
+}
+
 // ValidateResolvedPhysicalPaginationIntent checks request controls against the exact immutable operation before fanout begins.
 func ValidateResolvedPhysicalPaginationIntent(operation ResolvedPhysicalOperation, intent *engine.PaginationIntent) error {
 	// Omitted intent preserves the resolved operation's automatic pagination behavior.
@@ -40,6 +55,10 @@ func ValidateResolvedPhysicalPaginationIntent(operation ResolvedPhysicalOperatio
 	// Invalid opaque handles must fail closed before their cached service metadata is read.
 	if operation.match == nil || operation.match.service == nil || !operation.match.allowed {
 		return engine.ErrPaginationIntentInvalid
+	}
+	// Reject caller pagination bounds on non-read methods even if a misconfigured spec carries pagination config.
+	if !isMCPReadMethod(operation.match.endpoint.Method) {
+		return &engine.PaginationIntentValidationError{Reason: engine.PaginationIntentNotSupported}
 	}
 	object := fusedToIntegrationObject(operation.match.service, operation.match.endpoint)
 	return engine.ValidatePaginationIntentPolicy(intent, object.Pagination)

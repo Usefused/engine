@@ -4,10 +4,31 @@ import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import type { ExecutionRequest, Transport } from './types.js';
+import {
+  DEFAULT_MAX_RESPONSE_BYTES,
+  MAX_INPUT_BYTES,
+  validateIdempotencyKey,
+  validateMaxResponseBytes,
+  validateOperation,
+  validateOptionalUuid,
+  validatePaginationMaxPages,
+  validateSelectorValue,
+  validateToken,
+  validateUuid,
+} from './validation.js';
 
 const definition = loader.loadSync(fileURLToPath(new URL('./engine.proto', import.meta.url)), { keepCase: true, longs: String, enums: String, defaults: false, oneofs: true });
 export const engineDefinition = definition;
-const EngineService = ((grpc.loadPackageDefinition(definition).engine as any).v1.EngineService) as grpc.ServiceClientConstructor;
+/** Shared protobuf EngineService constructor reused by execution and webhook gRPC transports. */
+export const EngineService = ((grpc.loadPackageDefinition(definition).engine as any).v1.EngineService) as grpc.ServiceClientConstructor;
+
+/** Build per-RPC auth metadata matching the EngineService gRPC authentication contract. */
+export function buildMetadata(appId: string, token: string): grpc.Metadata {
+  const metadata = new grpc.Metadata();
+  metadata.set('x-app-id', appId);
+  metadata.set('x-api-key', token);
+  return metadata;
+}
 export interface EngineOptions { grpcUrl: string; appId: string; token: string; timeoutMs?: number; maxResponseBytes?: number }
 export class EngineError extends Error {
   /** Never include raw gRPC/provider messages, which can contain connection details. */
@@ -41,17 +62,17 @@ export class EngineTransport implements Transport {
   // Validate scope and resource bounds before opening a channel.
   constructor(options: EngineOptions) {
     // Execution requires an immutable version UUID, never a mutable app name.
-    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(options.appId)) throw new Error('An immutable Engine app UUID is required');
+    validateUuid(options.appId, 'An immutable Engine app UUID is required');
     // Keep authentication metadata bounded and free of header control characters.
-    if (!options.token || options.token.length > 8192 || /[^\x21-\x7e]/.test(options.token)) throw new Error('An Engine execution token is required');
+    validateToken(options.token);
     // Prevent unbounded or immediately expired RPC deadlines.
     if (options.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 600000)) throw new Error('Invalid Engine timeout');
     // Reject unsafe response allocation limits before configuring gRPC.
-    if (options.maxResponseBytes !== undefined && (!Number.isSafeInteger(options.maxResponseBytes) || options.maxResponseBytes < 1 || options.maxResponseBytes > 64 * 1024 * 1024)) throw new Error('Invalid response limit');
+    validateMaxResponseBytes(options.maxResponseBytes);
     const address = engineAddress(options.grpcUrl);
     this.options = { ...options };
     // Use the validated TLS policy and disable retries to avoid execution replay.
-    this.client = new EngineService(address.target, address.secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(), { 'grpc.enable_retries': 0, 'grpc.max_receive_message_length': options.maxResponseBytes ?? 4 * 1024 * 1024 });
+    this.client = new EngineService(address.target, address.secure ? grpc.credentials.createSsl() : grpc.credentials.createInsecure(), { 'grpc.enable_retries': 0, 'grpc.max_receive_message_length': options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES });
     this.watchChannel();
   }
 
@@ -77,10 +98,7 @@ export class EngineTransport implements Transport {
 
   /** Authenticate each RPC independently so a warm connection never replaces token checks. */
   private metadata(): grpc.Metadata {
-    const metadata = new grpc.Metadata();
-    metadata.set('x-app-id', this.options.appId);
-    metadata.set('x-api-key', this.options.token);
-    return metadata;
+    return buildMetadata(this.options.appId, this.options.token);
   }
 
   /** Deduplicate simultaneous startup handshakes and allow a failed handshake to be attempted again. */
@@ -113,10 +131,10 @@ export class EngineTransport implements Transport {
     // Shutdown must prevent new admission, RPCs and connectivity watches.
     if (this.closed) throw new EngineError('ENGINE_CLOSED');
     // Bound operation identity before constructing the wire request.
-    if (!request.endpoint || request.endpoint.length > 512) throw new Error('Invalid operation');
+    validateOperation(request.endpoint);
     const encoded = JSON.stringify(request.input);
     // Reject missing JSON and oversized inputs before buffering them.
-    if (encoded === undefined || Buffer.byteLength(encoded) > 1024 * 1024) throw new Error('Invalid or oversized operation input');
+    if (encoded === undefined || Buffer.byteLength(encoded) > MAX_INPUT_BYTES) throw new Error('Invalid or oversized operation input');
     const params = Buffer.from(encoded);
     const credentials: Record<string, string> = {};
     for (const [key, wire] of Object.entries({ endUserRef: 'fused_end_user_ref', authType: 'fused_auth_type', authName: 'fused_auth_name', resourceId: 'fused_resource_id' })) {
@@ -124,19 +142,14 @@ export class EngineTransport implements Transport {
       // Absent selectors leave Engine routing defaults intact.
       if (value !== undefined) {
         // Selectors are bounded non-secret identifiers without control characters.
-        if (!value || value.length > 512 || /[\x00-\x1f]/.test(value)) throw new Error('Invalid Fused selector');
-        credentials[wire] = value;
+        credentials[wire] = validateSelectorValue(value, 'Invalid Fused selector');
       }
     }
-    const pages = request.pagination?.maxPages;
+    const pages = validatePaginationMaxPages(request.pagination?.maxPages);
     // Explicit selection must never degrade into the default bucket on malformed input.
-    if (request.bucketId !== undefined && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(request.bucketId)) throw new Error('Invalid Fused bucket identity');
-    // Pagination must fit a positive protobuf uint32.
-    if (pages !== undefined && (!Number.isSafeInteger(pages) || pages < 1 || pages > 0xffffffff)) throw new Error('Invalid pagination bound');
+    validateOptionalUuid(request.bucketId, 'Invalid Fused bucket identity');
     // An omitted key identifies this single execution with a fresh UUID.
-    const idempotency = request.idempotencyKey ?? randomUUID();
-    // Bound the idempotency identity and reject ambiguous whitespace.
-    if (!idempotency || idempotency.length > 256 || /[\x00-\x20]/.test(idempotency)) throw new Error('Invalid idempotency key');
+    const idempotency = validateIdempotencyKey(request.idempotencyKey ?? randomUUID());
     // Translate asynchronous RPC completion into one bounded result.
     return new Promise((resolve, reject) => {
       // Omit unspecified bucket and pagination fields to preserve Engine defaults.
@@ -176,7 +189,7 @@ export class EngineTransport implements Transport {
         if (frame.result?.length) {
           size += frame.result.length;
           // Cancel before an oversized aggregate response consumes further memory.
-          if (size > (this.options.maxResponseBytes ?? 4 * 1024 * 1024)) return finish(new EngineError('ENGINE_RESPONSE_TOO_LARGE'));
+          if (size > (this.options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES)) return finish(new EngineError('ENGINE_RESPONSE_TOO_LARGE'));
           chunks.push(Buffer.from(frame.result));
         }
       });

@@ -6,18 +6,19 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { z } from "zod";
-import { analyzeProject, type ResolvedServiceContract } from "../src/analyze";
+import { analyzeProject, computePublicContractDigest, type ResolvedServiceContract } from "../src/analyze";
 import { lowerAuthPolicy, splitAndValidateHeaders } from "../src/auth_headers";
 import { buildVirtualExecutionBundle } from "../src/bundle";
 import { parseGraphQLDocument } from "../src/graphql_ast";
-import { app, runUnifiedApp, useFunction } from "../src/index";
-import { manifestV2Digest, validateManifestV2 } from "../src/manifest_v2";
+import { app, runUnifiedApp, useApp, useFunction, useSdk } from "../src/index";
+import { ManifestV2ValidationError, manifestV2Digest, validateManifestV2 } from "../src/manifest_v2";
 import { discoverProject } from "../src/project";
 import {
   beginBuildContext,
   cache,
   defineServiceSource,
   freezeBuildContext,
+  isNativeOperationRef,
   retry,
   service,
   timeout,
@@ -25,7 +26,9 @@ import {
   useService,
   useWebhook,
 } from "../src/services";
+import { sha256Hex } from "../src/aliases";
 import { computeSourceSetDigest } from "../src/virtual_fs";
+import { createMockHost, executeBundleInVm } from "./helpers";
 
 const SVC_ID = "11111111-1111-4111-8111-000000000101";
 const VER_ID = "11111111-1111-4111-8111-000000000201";
@@ -487,4 +490,477 @@ test("computeSourceSetDigest uses UTF-8 byte length prefixes for multi-byte path
   const actual = computeSourceSetDigest({ [key]: content });
   assert.equal(actual, expected);
   assert.notEqual(actual, utf16Digest);
+});
+
+// Build a deterministic Jira service fixture with explicit operation schemas for native export tests.
+function jiraService(): ResolvedServiceContract {
+  return {
+    localId: "svc_jira",
+    serviceKey: "@public/jira",
+    serviceId: "22222222-2222-4222-8222-000000000101",
+    serviceVersionId: "22222222-2222-4222-8222-000000000201",
+    contractDigest: `sha256:${"c".repeat(64)}`,
+    operations: [
+      {
+        id: "op_jira_get",
+        operation: "GetIssue",
+        stableKey: "jira:getIssue",
+        endpointId: "22222222-2222-4222-8222-000000000301",
+        protocol: "http",
+        contractDigest: `sha256:${"d".repeat(64)}`,
+        inputSchema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+        outputSchema: { type: "object", properties: { key: { type: "string" }, summary: { type: "string" } } },
+      },
+      {
+        id: "op_jira_search",
+        operation: "SearchIssues",
+        stableKey: "jira:searchIssues",
+        endpointId: "22222222-2222-4222-8222-000000000302",
+        protocol: "http",
+        contractDigest: `sha256:${"e".repeat(64)}`,
+        inputSchema: { type: "object", properties: { jql: { type: "string" } }, required: ["jql"] },
+        outputSchema: { type: "object", properties: { issues: { type: "array" } } },
+      },
+    ],
+  };
+}
+
+// Verify native service exports lower cleanly in nested, bare, destructured, fused, and mixed apps.
+test("native exports lower to kind:native entries across nested, bare, destructured, and mixed apps", () => {
+  const files = {
+    "app.ts": `
+      import { z } from "zod";
+      import { app, useFunction } from "@fused/unified-app";
+      import { useService } from "@fused/services";
+      import { fused } from "@fused/operations";
+      export default app("support", { version: "1.0.0", idempotency: "required" }, () => {
+        const jira = useService("@public/jira");
+        const { searchIssues } = jira;
+        const escalate = useFunction({
+          input: z.object({ key: z.string() }),
+          output: z.object({ ok: z.boolean() }),
+          execute() { return { ok: true }; },
+        });
+        return {
+          jira: { getIssue: jira.getIssue, searchIssues },
+          directGet: fused.jira.getIssue,
+          escalate,
+        };
+      });
+    `,
+  };
+  const analyzed = analyzeProject({ files, resolvedServices: [jiraService()] });
+  assert.deepEqual(analyzed.diagnostics, []);
+  assert.equal(analyzed.manifest.exports["jira.getIssue"], "entry_jira_getIssue");
+  assert.equal(analyzed.manifest.exports["jira.searchIssues"], "entry_jira_searchIssues");
+  assert.equal(analyzed.manifest.exports["directGet"], "entry_directGet");
+  assert.equal(analyzed.manifest.exports["escalate"], "entry_escalate");
+  const getEntry = analyzed.manifest.entries.find((e) => e.id === "entry_jira_getIssue");
+  assert.ok(getEntry);
+  assert.equal(getEntry.kind, "native");
+  assert.equal(getEntry.nativeOperationId, "op_jira_get");
+  assert.deepEqual(getEntry.directOperationIds, ["op_jira_get"]);
+  assert.deepEqual(getEntry.transitiveOperationIds, ["op_jira_get"]);
+  assert.equal(getEntry.idempotency, "required");
+  assert.equal(getEntry.snapshot, false);
+  assert.equal(getEntry.handlerId, undefined);
+  assert.deepEqual(getEntry.inputSchema, jiraService().operations[0].inputSchema);
+  assert.equal(analyzed.admittedOperations.length, 2);
+});
+
+// Verify native-only apps pass discover -> analyze -> bundle and emit valid empty-handler runtime bundles.
+test("native-only app completes discover, analyze, and deterministic VM bundle execution", async () => {
+  const files = {
+    "app.ts": `
+      import { app } from "@fused/unified-app";
+      import { useService } from "@fused/services";
+      export default app("jira-facade", { version: "1.0.0" }, () => {
+        const jira = useService("@public/jira");
+        return { getIssue: jira.getIssue, jira: { searchIssues: jira.searchIssues } };
+      });
+    `,
+  };
+  const analyzed = analyzeProject({ files, resolvedServices: [jiraService()] });
+  assert.deepEqual(analyzed.diagnostics, []);
+  assert.equal(analyzed.discovery.functions.length, 0);
+  assert.equal(analyzed.manifest.entries.length, 2);
+  const b1 = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: analyzed.admittedOperations,
+    manifest: analyzed.manifest,
+    sourceSetDigest: analyzed.discovery.sourceSetDigest,
+  });
+  const b2 = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: analyzed.admittedOperations,
+    manifest: analyzed.manifest,
+    sourceSetDigest: analyzed.discovery.sourceSetDigest,
+  });
+  assert.ok(b1.code.length > 0);
+  assert.equal(b1.bundleDigest, b2.bundleDigest);
+  const vmApp = executeBundleInVm(b1.code, createMockHost(() => ({})));
+  // Native entries carry metadata stubs in app.entries (matching executionappvm inspection) without JS handlers.
+  assert.deepEqual(Object.keys(vmApp.app.entries).sort(), ["entry_getIssue", "entry_jira_searchIssues"]);
+  assert.equal(vmApp.app.entries["entry_getIssue"].kind, "native");
+  assert.equal(vmApp.app.entries["entry_getIssue"].execute, undefined);
+  assert.equal(vmApp.app.entries["entry_jira_searchIssues"].kind, "native");
+  assert.equal(vmApp.app.entries["entry_jira_searchIssues"].execute, undefined);
+  assert.equal(vmApp.app.exports["getIssue"], "entry_getIssue");
+  assert.equal(vmApp.app.exports["jira.searchIssues"], "entry_jira_searchIssues");
+  assert.equal(vmApp.manifest.delivery.publicContractDigest, analyzed.manifest.delivery.publicContractDigest);
+  assert.equal(validateManifestV2(JSON.parse(JSON.stringify(vmApp.manifest))).entries.length, 2);
+});
+
+// Verify invalid export leaves (non-service props, whole handles, metadata props, calls) are rejected in Pass 1 and runtime.
+test("native exports reject non-service references, whole handles, metadata fields, and direct calls", () => {
+  const disc = discoverProject({
+    files: {
+      "app.ts": `
+        import { app } from "@fused/unified-app";
+        import { useService } from "@fused/services";
+        export default app("bad-native", { version: "1.0.0" }, () => {
+          const jira = useService("@public/jira");
+          const other = { getIssue: () => ({}) };
+          return {
+            a: other.getIssue,
+            b: jira,
+            c: jira.version,
+            d: jira.getIssue(),
+            e: () => jira.getIssue,
+            f: 123,
+          };
+        });
+      `,
+    },
+  });
+  assert.equal(disc.diagnostics.filter((d) => d.code === "invalid_export_leaf").length, 6);
+  assert.equal(Object.keys(disc.exports).length, 0);
+
+  assert.throws(() => app("bad-rt", { version: "1.0.0" }, () => ({ whole: useService("@public/jira") })), /useFunction\(\) result/);
+  assert.throws(() => app("bad-rt", { version: "1.0.0" }, () => ({ meta: useService("@public/jira").version })), /useFunction\(\) result/);
+  assert.throws(() => app("bad-rt", { version: "1.0.0" }, () => ({ num: 42 })), /useFunction\(\) result/);
+  const rtOk = app("ok-rt", { version: "1.0.0" }, () => {
+    const jira = useService("@public/jira");
+    return { jira: { getIssue: jira.getIssue }, bare: jira.searchIssues };
+  });
+  assert.deepEqual(Object.keys(rtOk.entries), []);
+  assert.deepEqual(rtOk.nativeEntries["entry_jira_getIssue"], { kind: "native_op", service: "@public/jira", operation: "getIssue" });
+  assert.deepEqual(rtOk.nativeEntries["entry_bare"], { kind: "native_op", service: "@public/jira", operation: "searchIssues" });
+});
+
+// Verify useApp("name@version") shorthand, scoped names, explicit options, and conflict/syntax rejections.
+test("useApp supports name@version shorthand, explicit options, and rejects invalid or conflicting pins", () => {
+  const disc = discoverProject({
+    files: {
+      "app.ts": `
+        import { app, useApp } from "@fused/unified-app";
+        export default app("deps", { version: "1.0.0" }, () => {
+          const dir = useApp("employee-directory@1");
+          const scoped = useApp("@hr/payroll@2.1.0");
+          const explicit = useApp("ledger", { version: "3.0.0", team: "finance" });
+          const obj = useApp({ name: "crm", version: "1.2.3", team: "sales" });
+          useApp("broken@");
+          useApp("conflict@1", { version: "2" });
+          return { dir: undefined as any };
+        });
+      `,
+    },
+  });
+  assert.deepEqual(
+    disc.apps.map((a) => ({ localId: a.localId, name: a.name, version: a.version, team: a.team })),
+    [
+      { localId: "dir", name: "employee-directory", version: "1", team: undefined },
+      { localId: "scoped", name: "@hr/payroll", version: "2.1.0", team: undefined },
+      { localId: "explicit", name: "ledger", version: "3.0.0", team: "finance" },
+      { localId: "obj", name: "crm", version: "1.2.3", team: "sales" },
+    ],
+  );
+  assert.ok(disc.diagnostics.some((d) => d.code === "invalid_app_ref"));
+  assert.ok(disc.diagnostics.some((d) => d.code === "conflicting_app_version"));
+
+  beginBuildContext("app");
+  try {
+    assert.deepEqual(useApp("employee-directory@1"), { kind: "app_ref", name: "employee-directory", version: "1", team: undefined });
+    assert.throws(() => useApp("employee-directory@2"), /Conflicting/);
+    assert.throws(() => useApp("broken@"), /Invalid useApp ref/);
+    assert.throws(() => useApp("conflict@1", { version: "2" }), /Conflicting version pins/);
+  } finally {
+    freezeBuildContext();
+  }
+});
+
+// Verify useSdk({ languages }) and Manifest v2 allow only unique typescript/python/go values.
+test("useSdk and Manifest v2 strictly validate SDK target languages", () => {
+  const validDisc = discoverProject({
+    files: { "app.ts": `import { app, useSdk } from "@fused/unified-app"; export default app("a", { version: "1.0.0" }, () => { useSdk({ languages: ["typescript", "python", "go"] }); return {}; });` },
+  });
+  assert.deepEqual(validDisc.diagnostics, []);
+  assert.deepEqual(validDisc.delivery.sdk, { languages: ["typescript", "python", "go"] });
+
+  const invalidCases = [
+    `useSdk({ languages: [] });`,
+    `useSdk({ languages: ["rust"] });`,
+    `useSdk({ languages: ["typescript", "typescript"] });`,
+    `useSdk({ languages: ["typescript"] }); useSdk({ languages: ["go"] });`,
+  ];
+  for (const snippet of invalidCases) {
+    const res = discoverProject({
+      files: { "app.ts": `import { app, useSdk } from "@fused/unified-app"; export default app("a", { version: "1.0.0" }, () => { ${snippet} return {}; });` },
+    });
+    assert.ok(res.diagnostics.some((d) => d.code === "invalid_sdk_languages" || d.code === "duplicate_delivery_config"), snippet);
+  }
+
+  const base = analyzeProject({
+    files: { "app.ts": `import { app } from "@fused/unified-app"; export default app("a", { version: "1.0.0" }, () => ({}));` },
+    resolvedServices: [],
+  }).manifest;
+  for (const bad of [[], ["java"], ["go", "go"]]) {
+    assert.throws(
+      () => validateManifestV2({ ...base, delivery: { ...base.delivery, sdk: { languages: bad } } }),
+      (err: unknown) => err instanceof ManifestV2ValidationError && err.code === "invalid_field",
+    );
+  }
+
+  beginBuildContext("app");
+  try {
+    assert.throws(() => useSdk({ languages: [] }), /at least one/);
+    assert.throws(() => useSdk({ languages: ["ruby"] }), /Invalid or duplicate/);
+    assert.throws(() => useSdk({ languages: ["python", "python"] }), /Invalid or duplicate/);
+    useSdk({ languages: ["typescript", "go"] });
+  } finally {
+    freezeBuildContext();
+  }
+});
+
+// Verify publicContractDigest ignores private helpers and sdk languages, changes on public contract edits, and survives bundling.
+test("publicContractDigest stays stable across private-entry and sdk-language edits and matches bundle output", async () => {
+  const makeApp = (sdkLangs: string[], privateMsg: string, publicDesc: string, publicIdemp = "on", exportName = "ping") => ({
+    "app.ts": `
+      import { z } from "zod";
+      import { app, useFunction, useSdk } from "@fused/unified-app";
+      export default app("contract", { version: "1.0.0" }, () => {
+        useSdk({ languages: ${JSON.stringify(sdkLangs)} });
+        const slackHelper = useFunction({
+          input: z.object({ msg: z.string() }),
+          output: z.object({ sent: z.boolean() }),
+          description: ${JSON.stringify(privateMsg)},
+          execute() { return { sent: true }; },
+        });
+        const pub = useFunction({
+          input: z.object({ id: z.string() }),
+          output: z.object({ ok: z.boolean() }),
+          description: ${JSON.stringify(publicDesc)},
+          idempotency: ${JSON.stringify(publicIdemp)},
+          execute() { void slackHelper; return { ok: true }; },
+        });
+        return { ${exportName}: pub };
+      });
+    `,
+  });
+  const base = analyzeProject({ files: makeApp(["typescript"], "private v1", "public v1"), resolvedServices: [] });
+  const changedPrivateAndLangs = analyzeProject({ files: makeApp(["typescript", "python"], "private v2", "public v1"), resolvedServices: [] });
+  assert.equal(base.manifest.delivery.publicContractDigest, changedPrivateAndLangs.manifest.delivery.publicContractDigest);
+  assert.equal(
+    base.manifest.delivery.publicContractDigest,
+    computePublicContractDigest(base.manifest.exports, base.manifest.entries),
+  );
+  const changedDesc = analyzeProject({ files: makeApp(["typescript"], "private v1", "public v2"), resolvedServices: [] });
+  const changedIdemp = analyzeProject({ files: makeApp(["typescript"], "private v1", "public v1", "required"), resolvedServices: [] });
+  const changedName = analyzeProject({ files: makeApp(["typescript"], "private v1", "public v1", "on", "pong"), resolvedServices: [] });
+  assert.notEqual(base.manifest.delivery.publicContractDigest, changedDesc.manifest.delivery.publicContractDigest);
+  assert.notEqual(base.manifest.delivery.publicContractDigest, changedIdemp.manifest.delivery.publicContractDigest);
+  assert.notEqual(base.manifest.delivery.publicContractDigest, changedName.manifest.delivery.publicContractDigest);
+
+  // Confirm bundle.ts recomputes publicContractDigest over schema-swapped entries instead of keeping stale/source digests.
+  const bundleWithManifest = await buildVirtualExecutionBundle({
+    files: makeApp(["typescript"], "private v1", "public v1"),
+    entryFile: "app.ts",
+    selectedOperations: [],
+    manifest: base.manifest,
+    sourceSetDigest: base.discovery.sourceSetDigest,
+  });
+  const vmWithManifest = executeBundleInVm(bundleWithManifest.code, createMockHost(() => ({})));
+  assert.equal(
+    vmWithManifest.manifest.delivery.publicContractDigest,
+    computePublicContractDigest(vmWithManifest.manifest.exports, vmWithManifest.manifest.entries as any),
+  );
+  assert.notEqual(vmWithManifest.manifest.delivery.publicContractDigest, base.manifest.delivery.publicContractDigest);
+  assert.notEqual(vmWithManifest.manifest.delivery.publicContractDigest, base.discovery.sourceSetDigest);
+
+  // Confirm explicit fallback digest is honored when no manifest is embedded.
+  const fallbackBundle = await buildVirtualExecutionBundle({
+    files: makeApp(["typescript"], "private v1", "public v1"),
+    entryFile: "app.ts",
+    selectedOperations: [],
+    publicContractDigest: base.manifest.delivery.publicContractDigest,
+    sourceSetDigest: base.discovery.sourceSetDigest,
+  });
+  const vmFallback = executeBundleInVm(fallbackBundle.code, createMockHost(() => ({})));
+  assert.equal(vmFallback.manifest.delivery.publicContractDigest, base.manifest.delivery.publicContractDigest);
+
+  // Confirm no-manifest fallback without explicit digest computes over emitted entries instead of sourceSetDigest.
+  const fallbackComputed = await buildVirtualExecutionBundle({
+    files: makeApp(["typescript"], "private v1", "public v1"),
+    entryFile: "app.ts",
+    selectedOperations: [],
+    sourceSetDigest: base.discovery.sourceSetDigest,
+  });
+  const vmComputed = executeBundleInVm(fallbackComputed.code, createMockHost(() => ({})));
+  assert.equal(
+    vmComputed.manifest.delivery.publicContractDigest,
+    computePublicContractDigest(vmComputed.manifest.exports, vmComputed.manifest.entries as any),
+  );
+  assert.notEqual(vmComputed.manifest.delivery.publicContractDigest, base.discovery.sourceSetDigest);
+});
+
+// Verify ServiceRef Proxy blocks prototype/control/legacy keys and rejects forged native_op objects.
+test("wrapServiceRef blocks reserved/prototype keys and isNativeOperationRef rejects forged plain objects", () => {
+  const blocked = [
+    "__proto__",
+    "constructor",
+    "prototype",
+    "then",
+    "toJSON",
+    "toString",
+    "valueOf",
+    "hasOwnProperty",
+    "__defineGetter__",
+    "__defineSetter__",
+    "__lookupGetter__",
+    "__lookupSetter__",
+  ];
+  beginBuildContext("app");
+  let jira;
+  try {
+    jira = useService("@public/jira");
+  } finally {
+    freezeBuildContext();
+  }
+  for (const key of blocked) {
+    assert.equal(jira[key], undefined, `expected ${key} to be blocked on ServiceRef`);
+  }
+  const authentic = jira.getIssue;
+  assert.equal(isNativeOperationRef(authentic), true);
+  assert.equal(Object.isFrozen(authentic), true);
+  const forged = { kind: "native_op", service: "@public/jira", operation: "getIssue" };
+  assert.equal(isNativeOperationRef(forged), false);
+  assert.throws(
+    () => app("forged", { version: "1.0.0" }, () => ({ bad: forged })),
+    /useFunction\(\) result/,
+  );
+});
+
+// Verify pure ES2020 sha256Hex matches Node crypto across empty, ASCII, multi-block, and UTF-8 inputs.
+test("pure ES2020 sha256Hex matches node:crypto across representative inputs", () => {
+  const samples = [
+    "",
+    "abc",
+    "a".repeat(55),
+    "a".repeat(56),
+    "a".repeat(128),
+    "Fused canonical digest 🚀 — café",
+  ];
+  for (const sample of samples) {
+    const expected = createHash("sha256").update(sample, "utf8").digest("hex");
+    assert.equal(sha256Hex(sample), expected, `sha256 mismatch for length ${sample.length}`);
+  }
+});
+
+// Verify invalid literal useApp args emit diagnostics and failed export leaves do not poison sdkNames.
+test("useApp rejects invalid literal arguments and failed export leaves do not reserve sdkNames", () => {
+  const appDisc = discoverProject({
+    files: {
+      "app.ts": `
+        import { app, useApp } from "@fused/unified-app";
+        export default app("bad-use-app", { version: "1.0.0" }, () => {
+          useApp(123 as any);
+          useApp({ version: "1.0.0" } as any);
+          return {};
+        });
+      `,
+    },
+  });
+  assert.equal(appDisc.diagnostics.filter((d) => d.code === "invalid_app_ref").length, 2);
+
+  const exportDisc = discoverProject({
+    files: {
+      "app.ts": `
+        import { app } from "@fused/unified-app";
+        import { useService } from "@fused/services";
+        export default app("no-poison", { version: "1.0.0" }, () => {
+          const jira = useService("@public/jira");
+          return {
+            get_issue: 123,
+            getIssue: jira.getIssue,
+          };
+        });
+      `,
+    },
+  });
+  assert.equal(exportDisc.diagnostics.filter((d) => d.code === "invalid_export_leaf").length, 1);
+  assert.equal(exportDisc.diagnostics.filter((d) => d.code === "sdk_name_collision").length, 0);
+  assert.equal(exportDisc.exports["getIssue"], "entry_getIssue");
+});
+
+// Verify no-manifest fallback bundling supports native-only and mixed apps with valid Manifest v2.
+test("no-manifest fallback bundle emits valid Manifest v2 for native-only and mixed apps", async () => {
+  const files = {
+    "app.ts": `
+      import { z } from "zod";
+      import { app, useFunction } from "@fused/unified-app";
+      import { useService } from "@fused/services";
+      export default app("mixed-fallback", { version: "1.0.0" }, () => {
+        const jira = useService("@public/jira");
+        const escalate = useFunction({
+          input: z.object({ key: z.string() }),
+          output: z.object({ ok: z.boolean() }),
+          execute() { return { ok: true }; },
+        });
+        return { getIssue: jira.getIssue, escalate };
+      });
+    `,
+  };
+  const analyzed = analyzeProject({ files, resolvedServices: [jiraService()] });
+  const bundle = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: analyzed.admittedOperations,
+    sourceSetDigest: analyzed.discovery.sourceSetDigest,
+  });
+  const vmApp = executeBundleInVm(bundle.code, createMockHost(() => ({})));
+  const manifest = validateManifestV2(JSON.parse(JSON.stringify(vmApp.manifest)));
+  assert.equal(manifest.entries.length, 2);
+  assert.equal(manifest.operations.length, 1);
+  assert.equal(manifest.services.length, 1);
+  assert.equal(manifest.entries.find((e) => e.id === "entry_getIssue")?.kind, "native");
+  assert.equal(manifest.entries.find((e) => e.id === "entry_getIssue")?.nativeOperationId, "op_1");
+  assert.equal(
+    manifest.delivery.publicContractDigest,
+    computePublicContractDigest(manifest.exports, manifest.entries),
+  );
+  assert.notEqual(manifest.delivery.publicContractDigest, analyzed.discovery.sourceSetDigest);
+
+  // Also confirm native-only fallback without pinnedOperations keeps exports non-dangling.
+  const nativeOnly = {
+    "app.ts": `
+      import { app } from "@fused/unified-app";
+      import { useService } from "@fused/services";
+      export default app("native-fallback", { version: "1.0.0" }, () => {
+        const jira = useService("@public/jira");
+        return { getIssue: jira.getIssue };
+      });
+    `,
+  };
+  const nativeBundle = await buildVirtualExecutionBundle({
+    files: nativeOnly,
+    entryFile: "app.ts",
+    selectedOperations: [],
+  });
+  const nativeVm = executeBundleInVm(nativeBundle.code, createMockHost(() => ({})));
+  const nativeManifest = validateManifestV2(JSON.parse(JSON.stringify(nativeVm.manifest)));
+  assert.equal(nativeManifest.entries.length, 1);
+  assert.equal(nativeManifest.entries[0].kind, "native");
+  assert.equal(nativeManifest.exports["getIssue"], "entry_getIssue");
 });

@@ -133,6 +133,10 @@ func TestMCPCallHandlerReturnsEndUserRefRequired(t *testing.T) {
 		TokenPolicy: store.AppTokenPolicy{AllowAll: true},
 	}
 	globalTokenValidator = &mcpDynamicTokenValidator{identity: identity}
+	// Bind the synthetic session's token ID to the replacement dynamic validator identity.
+	mcpSessions.Lock()
+	mcpSessions.m[sessionID].tokenID = identity.TokenID
+	mcpSessions.Unlock()
 	withEntitlement(t, models.RuntimeEntitlement{MaxSandboxConcurrency: models.IntPtr(5)})
 	activeExecutions.Delete(identity.AccountID)
 	t.Cleanup(func() { activeExecutions.Delete(identity.AccountID) })

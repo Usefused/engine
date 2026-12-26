@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -52,7 +53,8 @@ func (s *postgresStore) PromoteUnifiedAppVersion(ctx context.Context, familyID, 
 		return ErrUnifiedAppTrafficChanged
 	}
 	var script, digest string
-	err = tx.QueryRow(ctx, `SELECT bundle.bundle_js, app.bundle_digest FROM fused_apps app JOIN fused_unified_app_bundles bundle ON bundle.app_id=app.app_id WHERE app.app_family_id=$1 AND app.app_id=$2 AND app.status IN ('active','deprecated') AND app.source_hash=bundle.source_hash`, familyID, appID).Scan(&script, &digest)
+	var manifestRaw json.RawMessage
+	err = tx.QueryRow(ctx, `SELECT bundle.bundle_js, app.bundle_digest, bundle.manifest FROM fused_apps app JOIN fused_unified_app_bundles bundle ON bundle.app_id=app.app_id WHERE app.app_family_id=$1 AND app.app_id=$2 AND app.status IN ('active','deprecated') AND app.source_hash=bundle.source_hash`, familyID, appID).Scan(&script, &digest, &manifestRaw)
 	// Deleted, unready and cross-family versions are never valid promotion targets.
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnifiedAppBundleNotFound
@@ -64,6 +66,10 @@ func (s *postgresStore) PromoteUnifiedAppVersion(ctx context.Context, familyID, 
 	// Verify retained code before changing the serving pointer, including idempotent retries.
 	if UnifiedAppBundleDigest([]byte(script)) != digest {
 		return ErrUnifiedAppBundleDigestMismatch
+	}
+	// Block traffic promotion unless every declared delivery.sdk.languages artifact is ready and digest-matched.
+	if err := verifyPromotionSDKArtifactsTx(ctx, tx, familyID, appID, manifestRaw); err != nil {
+		return err
 	}
 	// Reuse deployment's pointer update and retirement of sessions pinned to the previous version.
 	if err := promoteUnifiedAppVersionTx(ctx, tx, familyID, appID); err != nil {

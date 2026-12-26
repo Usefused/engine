@@ -20,6 +20,7 @@ import (
 const executionSearchGrant = "execution:read"
 
 type executionResultView struct {
+	Operation            string                  `json:"operation,omitempty"`
 	ExecutionID          uuid.UUID               `json:"executionId"`
 	AppID                uuid.UUID               `json:"-"`
 	AppFamilyID          uuid.UUID               `json:"appFamilyId"`
@@ -48,6 +49,7 @@ func MountExecutionResultRoutes(router chi.Router, server *EngineGRPCServer) {
 // publicExecutionResult projects the authored output without exposing stored search data, input, or read-handle hashes.
 func publicExecutionResult(record *store.ExecutionResult) executionResultView {
 	view := executionResultView{
+		Operation:   record.PublicOperation,
 		ExecutionID: record.ID, AppID: record.AppID, AppFamilyID: record.AppFamilyID, Version: record.AppVersion,
 		Status: record.Status, Output: record.Output,
 		Mode: record.Mode, SourceExecutionID: record.SourceExecutionID,
@@ -73,6 +75,7 @@ func executionReadHandleDigest(request *http.Request) (string, bool) {
 	if len(values) != 1 || len(values[0]) != 64 {
 		return "", false
 	}
+	// Require every handle byte to be lowercase hex before hashing.
 	for _, char := range values[0] {
 		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
 			return "", false

@@ -22,6 +22,9 @@ export const MAX_SEARCHABLE_PATHS = 32;
 // Closed idempotency mode vocabulary shared across runtime authoring, discovery, and Manifest v2.
 export const IDEMPOTENCY_MODES = new Set<string>(["on", "off", "required"]);
 
+// Closed target language vocabulary supported by generated Fused SDKs.
+export const SUPPORTED_SDK_LANGUAGES = new Set<string>(["typescript", "python", "go"]);
+
 // RFC 9110 token syntax for HTTP header names shared between Manifest v2 and AST lowering.
 export const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
@@ -103,6 +106,94 @@ export function validateExportSegmentWith(
   return true;
 }
 
+export type ExportReserveErrorKind = "invalid" | "duplicate" | "collision";
+
+// Validate a flattened export path against grammar, duplicates, and SDK name collisions without mutating caller sets.
+export function validateExportReservationWith(
+  fullPath: string,
+  exportsMap: Readonly<Record<string, string>>,
+  sdkNames: ReadonlySet<string>,
+  onError: (kind: ExportReserveErrorKind, message: string) => void,
+): { entryId: string; sdkName: string } | null {
+  // Dotted path grammar double-checks the assembled export key matches Manifest v2 rules.
+  if (!EXPORT_PATH_PATTERN.test(fullPath)) {
+    onError("invalid", `Invalid export path "${fullPath}"`);
+    return null;
+  }
+  // Duplicate export paths would overwrite an earlier entry silently.
+  if (Object.prototype.hasOwnProperty.call(exportsMap, fullPath)) {
+    onError("duplicate", `Duplicate export path "${fullPath}"`);
+    return null;
+  }
+  const sdkName = operationIdentifier(fullPath, "op");
+  // Colliding normalized SDK names (e.g. foo_bar vs fooBar or reserved facade names) break client codegen.
+  if (SDK_RESERVED_NAMES.has(fullPath) || sdkNames.has(sdkName)) {
+    onError("collision", `Export path "${fullPath}" collides with reserved or sibling SDK name "${sdkName}"`);
+    return null;
+  }
+  return { entryId: exportEntryId(fullPath), sdkName };
+}
+
+export type SdkLanguageErrorKind = "empty" | "unsupported" | "duplicate";
+
+// Validate SDK target languages against the closed supported set so runtime, discovery, and manifest stay aligned.
+export function validateSdkLanguagesWith(
+  languages: readonly unknown[],
+  onError: (kind: SdkLanguageErrorKind, index: number, value: unknown) => void,
+): readonly string[] | null {
+  // Opting into SDK delivery requires at least one concrete target language.
+  if (languages.length === 0) {
+    onError("empty", -1, undefined);
+    return null;
+  }
+  const seen = new Set<string>();
+  let valid = true;
+  for (let i = 0; i < languages.length; i++) {
+    const value = languages[i];
+    // Reject non-strings and unknown generators so unsupported target names never enter manifests or builds.
+    if (typeof value !== "string" || !SUPPORTED_SDK_LANGUAGES.has(value)) {
+      onError("unsupported", i, value);
+      valid = false;
+      continue;
+    }
+    // Reject duplicate target languages so delivery metadata remains canonical.
+    if (seen.has(value)) {
+      onError("duplicate", i, value);
+      valid = false;
+      continue;
+    }
+    seen.add(value);
+  }
+  // Return frozen normalized languages only when every declared target passed validation.
+  return valid ? Object.freeze([...seen]) : null;
+}
+
+export type AppRefErrorKind = "invalid" | "conflict";
+
+// Parse an app reference and merge optional explicit version/team pins while flagging malformed or conflicting pins.
+export function resolveAppRefWith(
+  rawName: string,
+  opts: { version?: string; team?: string } | undefined,
+  onError: (kind: AppRefErrorKind, message: string) => void,
+): { name: string; version?: string; team?: string } | null {
+  const parsed = parseAppRef(rawName);
+  // Reject malformed refs such as "employee-directory@" before recording dependency state.
+  if (!parsed) {
+    onError("invalid", `Invalid useApp ref "${rawName}"`);
+    return null;
+  }
+  // Conflicting inline "name@version" and explicit { version } pins cannot be resolved silently.
+  if (parsed.version !== undefined && opts?.version !== undefined && parsed.version !== opts.version) {
+    onError("conflict", `Conflicting version pins for useApp("${parsed.name}"): "${parsed.version}" vs "${opts.version}"`);
+    return null;
+  }
+  return {
+    name: parsed.name,
+    version: parsed.version ?? opts?.version,
+    team: opts?.team,
+  };
+}
+
 // Accept only non-null, non-array plain objects from either realm so class instances cannot slip through.
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   // Null, primitives, and arrays never satisfy plain JSON object contracts.
@@ -181,6 +272,22 @@ export function validateSearchablePathsWith(paths: readonly unknown[], options: 
   return Object.freeze([...seen]);
 }
 
+// Parse an app reference supporting optional "name@version" shorthand while preserving scoped "@scope/name".
+export function parseAppRef(raw: string): { name: string; version?: string } | null {
+  const trimmed = raw.trim();
+  // Blank references cannot identify a cross-app dependency target.
+  if (!trimmed) return null;
+  // Search past index 0 so scoped names like "@team/app" keep their leading '@' intact.
+  const at = trimmed.lastIndexOf("@");
+  // Without a trailing '@' separator, treat the entire string as an unversioned app name.
+  if (at <= 0) return { name: trimmed };
+  const name = trimmed.slice(0, at).trim();
+  const version = trimmed.slice(at + 1).trim();
+  // Reject dangling separators such as "employee-directory@" where either side is empty.
+  if (!name || !version) return null;
+  return { name, version };
+}
+
 // Reject non-string, malformed, or routing-like names before resolving a reviewed alias.
 export function isValidAlias(value: unknown): value is string {
   return typeof value === "string" && ALIAS_PATTERN.test(value);
@@ -237,4 +344,238 @@ export function operationAliases(values: readonly string[], service: boolean): M
     aliases.set(value, alias);
   }
   return aliases;
+}
+
+const CANONICAL_MAX_DEPTH = 64;
+const CANONICAL_MAX_VALUES = 65536;
+const CANONICAL_MAX_EXP = 16383;
+
+interface CanonicalState {
+  values: number;
+}
+
+// Reject lone UTF-16 surrogates so canonical strings always encode valid Unicode scalars.
+function assertValidUnicodeWith(text: string, onError: (message: string) => never): void {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    // Non-surrogate BMP code units are already complete Unicode scalar values and need no pair check.
+    if (code < 0xd800 || code > 0xdfff) continue;
+    // A high surrogate must be immediately followed by a low surrogate.
+    if (code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      // Advance past the validated low surrogate so it is not re-checked as an orphan unit.
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+    }
+    onError("canonical JSON rejects lone surrogate code units");
+  }
+}
+
+// Escape a string according to fused-canonical-json-v1 including HTML-sensitive and line-separator scalars.
+function encodeCanonicalStringWith(text: string, onError: (message: string) => never): string {
+  assertValidUnicodeWith(text, onError);
+  return JSON.stringify(text)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+// Split a decimal/scientific number string into mantissa and signed base-10 exponent.
+function splitExponentWith(unsigned: string, onError: (message: string) => never): [string, number] {
+  const match = /[eE]/.exec(unsigned);
+  // Plain decimal literals have implicit exponent 0.
+  if (!match) return [unsigned, 0];
+  const exp = Number.parseInt(unsigned.slice(match.index + 1), 10);
+  // Reject exponents outside the shared contract ceiling before adjusting digits.
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > CANONICAL_MAX_EXP) {
+    onError("canonical JSON exponent out of bounds");
+  }
+  return [unsigned.slice(0, match.index), exp];
+}
+
+// Normalize a finite JS number to fused-canonical-json-v1 decimal/scientific form.
+function normalizeCanonicalNumberWith(value: number, onError: (message: string) => never): string {
+  // Non-finite numbers have no valid JSON spelling.
+  if (!Number.isFinite(value)) onError("canonical JSON rejects non-finite numbers");
+  // Collapse every zero spelling (including -0) to "0".
+  if (value === 0) return "0";
+  const raw = String(value);
+  const negative = raw.startsWith("-");
+  const [mantissa, rawExp] = splitExponentWith(negative ? raw.slice(1) : raw, onError);
+  const dot = mantissa.indexOf(".");
+  const combined = dot < 0 ? mantissa : mantissa.slice(0, dot) + mantissa.slice(dot + 1);
+  const fracDigits = dot < 0 ? 0 : mantissa.length - dot - 1;
+  const trimmed = combined.replace(/^0+/, "");
+  const digits = trimmed.replace(/0+$/, "");
+  const exponent = rawExp + (trimmed.length - digits.length) - fracDigits + digits.length - 1;
+  // Guard normalized exponents against overflowing the cross-runtime limit.
+  if (Math.abs(exponent) > CANONICAL_MAX_EXP) onError("canonical JSON exponent out of bounds");
+  const head = digits.length > 1 ? `${digits[0]}.${digits.slice(1)}` : digits[0];
+  return `${negative ? "-" : ""}${head}${exponent === 0 ? "" : `e${exponent}`}`;
+}
+
+// Serialize any JSON value using fused-canonical-json-v1 rules and caller-supplied error handler.
+function encodeCanonicalValueWith(value: unknown, depth: number, state: CanonicalState, onError: (message: string) => never): string {
+  state.values += 1;
+  // Cap total decoded nodes to prevent DoS during hashing.
+  if (state.values > CANONICAL_MAX_VALUES) onError("canonical JSON exceeds max value count");
+  // Handle JSON scalar primitives without recursion.
+  if (value === null) return "null";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return normalizeCanonicalNumberWith(value, onError);
+  if (typeof value === "string") return encodeCanonicalStringWith(value, onError);
+  // Reject non-JSON JS types explicitly instead of dropping them.
+  if (typeof value !== "object") onError("value is not JSON-serializable");
+  // Cap container nesting depth identically to Registry's canonicaljson package.
+  if (depth >= CANONICAL_MAX_DEPTH) onError("canonical JSON exceeds max depth");
+  return Array.isArray(value)
+    ? `[${value.map((item) => encodeCanonicalValueWith(item, depth + 1, state, onError)).join(",")}]`
+    : encodeCanonicalObjectWith(value, depth + 1, state, onError);
+}
+
+// Encode a plain JSON object with keys sorted in UTF-8 byte order via compareUtf8.
+function encodeCanonicalObjectWith(value: object, depth: number, state: CanonicalState, onError: (message: string) => never): string {
+  // Reject class instances whose serialization could drift across runtimes.
+  if (!isPlainObject(value)) onError("canonical JSON requires plain objects");
+  const keys = Object.keys(value).sort(compareUtf8);
+  const parts = keys.map((key) => `${encodeCanonicalStringWith(key, onError)}:${encodeCanonicalValueWith(value[key], depth, state, onError)}`);
+  return `{${parts.join(",")}}`;
+}
+
+// Produce canonical UTF-8 JSON per fused-canonical-json-v1 with caller-scoped error conversion.
+export function canonicalJsonV1With(value: unknown, onError: (message: string) => never): string {
+  return encodeCanonicalValueWith(value, 0, { values: 0 }, onError);
+}
+
+// Produce canonical UTF-8 JSON per fused-canonical-json-v1 using pure ES2020 primitives.
+export function canonicalJsonV1(value: unknown): string {
+  return canonicalJsonV1With(value, (message) => {
+    throw new Error(message);
+  });
+}
+
+// Standard FIPS 180-4 SHA-256 round constants so digest computation works in Node-free worker VMs.
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+// Encode a validated JS string into UTF-8 bytes without requiring Node Buffer or TextEncoder globals.
+function utf8Bytes(text: string): number[] {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const code = text.codePointAt(i)!;
+    // Step over both units of a surrogate pair so supplementary scalars encode as 4 UTF-8 bytes.
+    if (code > 0xffff) i += 1;
+    // Select 1-, 2-, 3-, or 4-byte UTF-8 sequence per Unicode scalar range.
+    if (code <= 0x7f) {
+      bytes.push(code);
+    } else if (code <= 0x7ff) {
+      bytes.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code <= 0xffff) {
+      bytes.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    } else {
+      bytes.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    }
+  }
+  return bytes;
+}
+
+// Perform unsigned 32-bit right rotation required by SHA-256 schedule and compression steps.
+function rotr(value: number, bits: number): number {
+  return (value >>> bits) | (value << (32 - bits));
+}
+
+// Pad raw UTF-8 bytes to a 512-bit multiple with trailing 64-bit big-endian bit length per FIPS 180-4.
+function sha256Pad(input: number[]): Uint8Array {
+  const bitLen = input.length * 8;
+  const paddedLen = Math.ceil((input.length + 9) / 64) * 64;
+  const out = new Uint8Array(paddedLen);
+  out.set(input);
+  out[input.length] = 0x80;
+  const view = new DataView(out.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+  return out;
+}
+
+// Run one 64-round SHA-256 compression block over the pre-allocated schedule and state words.
+function sha256Compress(state: Uint32Array, w: Uint32Array): void {
+  for (let i = 16; i < 64; i++) {
+    const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+    const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+    w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+  }
+  let [a, b, c, d, e, f, g, h] = state;
+  for (let i = 0; i < 64; i++) {
+    const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+    const ch = (e & f) ^ (~e & g);
+    const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+    const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+    const maj = (a & b) ^ (a & c) ^ (b & c);
+    const t2 = (S0 + maj) >>> 0;
+    h = g; g = f; f = e; e = (d + t1) >>> 0;
+    d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+  }
+  const next = [a, b, c, d, e, f, g, h];
+  for (let i = 0; i < 8; i++) state[i] = (state[i] + next[i]) >>> 0;
+}
+
+// Compute a lowercase SHA-256 hex digest using pure ES2020 primitives so bundles stay Node-free.
+export function sha256Hex(text: string): string {
+  const padded = sha256Pad(utf8Bytes(text));
+  const state = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const w = new Uint32Array(64);
+  const view = new DataView(padded.buffer);
+  for (let offset = 0; offset < padded.length; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false);
+    sha256Compress(state, w);
+  }
+  return Array.from(state, (word) => word.toString(16).padStart(8, "0")).join("");
+}
+
+export interface PublicContractEntry {
+  id: string;
+  kind: string;
+  inputSchema: Record<string, unknown>;
+  outputSchema: Record<string, unknown>;
+  description?: string;
+  idempotency: string;
+  nativeOperationId?: string;
+}
+
+// Compute the canonical SHA-256 digest over public exports and their referenced entry contracts only.
+export function computePublicContractDigest(
+  exportsMap: Record<string, string>,
+  entries: readonly PublicContractEntry[],
+): string {
+  const exportedIds = new Set(Object.values(exportsMap));
+  // Exclude private non-exported entries and delivery config so helper/language edits leave the contract digest stable.
+  const publicEntries = entries
+    .filter((e) => exportedIds.has(e.id))
+    .sort((a, b) => compareUtf8(a.id, b.id))
+    .map((e) => ({
+      id: e.id,
+      kind: e.kind,
+      inputSchema: e.inputSchema,
+      outputSchema: e.outputSchema,
+      description: e.description ?? null,
+      idempotency: e.idempotency,
+      ...(e.nativeOperationId !== undefined ? { nativeOperationId: e.nativeOperationId } : {}),
+    }));
+  const canonical = canonicalJsonV1({ exports: exportsMap, entries: publicEntries });
+  return `sha256:${sha256Hex(canonical)}`;
 }

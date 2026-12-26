@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import ts from "typescript";
-import { compareUtf8, operationAliases } from "./aliases";
+import { compareUtf8, computePublicContractDigest, operationAliases, operationIdentifier } from "./aliases";
+export { computePublicContractDigest };
 import { parseGraphQLDocument, type GraphQLDocumentSummary } from "./graphql_ast";
 import {
-  canonicalJsonV1,
   manifestV2Digest,
   validateManifestV2,
   type ManifestV2,
@@ -14,7 +14,7 @@ import {
   type ManifestV2ServiceBinding,
   type ManifestV2TriggerBinding,
 } from "./manifest_v2";
-import { discoverProject, type DiscoverResult, type DiscoveredFunction } from "./project";
+import { discoverProject, type DiscoverResult, type DiscoveredFunction, type DiscoveredNativeExport } from "./project";
 import {
   DEFAULT_COMPILER_REVISION,
   createVirtualProgram,
@@ -985,22 +985,110 @@ function resolveExplicitUses(uses: string[], index: ProjectIndex, sf: ts.SourceF
   return ids;
 }
 
-// Compute the canonical SHA-256 digest over public exports, entry schemas, and delivery config.
-function computePublicContractDigest(
-  exportsMap: Record<string, string>,
+// Find a resolved service matching an exact serviceKey or declared localId.
+function findResolvedService(
+  resolvedServices: readonly ResolvedServiceContract[],
+  ref: string,
+): ResolvedServiceContract | undefined {
+  return resolvedServices.find((s) => s.serviceKey === ref || s.localId === ref);
+}
+
+// Resolve a discovered native export target against exact service/operation keys or normalized aliases.
+function resolveNativeOperation(
+  nat: DiscoveredNativeExport,
+  resolvedServices: readonly ResolvedServiceContract[],
+  index: ProjectIndex,
+): { op: ResolvedOperationContract; svc: ResolvedServiceContract } | null {
+  const exact = index.opByPair.get(`${nat.serviceRef}\u0000${nat.operation}`);
+  // Prefer an exact (serviceRef, operation) pair match before attempting alias resolution.
+  if (exact) return exact;
+  const svcKey = resolveNativeServiceKey(nat.serviceRef, resolvedServices, index);
+  // Return null when the service ref cannot be matched to any resolved service contract.
+  if (!svcKey) return null;
+  const exactBySvc = index.opByPair.get(`${svcKey}\u0000${nat.operation}`);
+  // Prefer an exact provider operation name once the service key is resolved.
+  if (exactBySvc) return exactBySvc;
+  const opName = index.opAliasToKey.get(svcKey)?.get(nat.operation);
+  // Fall back to the normalized camelCase operation alias exposed on ServiceRef handles.
+  return opName ? (index.opByPair.get(`${svcKey}\u0000${opName}`) ?? null) : null;
+}
+
+// Match a native export's service ref by alias, localId, exact serviceKey, or slug suffix.
+function resolveNativeServiceKey(
+  serviceRef: string,
+  resolvedServices: readonly ResolvedServiceContract[],
+  index: ProjectIndex,
+): string | null {
+  const byAlias = index.svcAliasToKey.get(serviceRef);
+  // Prefer the deterministic alias map so collisions match Registry naming.
+  if (byAlias) return byAlias;
+  const byId = findResolvedService(resolvedServices, serviceRef);
+  // Match exact serviceKey or localId declarations before falling back to slug suffixes.
+  if (byId) return byId.serviceKey;
+  const slugMatch = resolvedServices.find((s) => s.serviceKey.slice(s.serviceKey.lastIndexOf("/") + 1) === serviceRef);
+  // Allow bare slug references (e.g. "jira" for "@public/jira") when unambiguous.
+  if (slugMatch) return slugMatch.serviceKey;
+  // Last resort: match the normalized identifier alias form of the service ref.
+  return index.svcAliasToKey.get(operationIdentifier(serviceRef, "service")) ?? null;
+}
+
+// Convert resolved native service operation exports into Manifest v2 kind: "native" entries and traces.
+function analyzeNativeEntries(
+  discovery: DiscoverResult,
+  request: AnalyzeRequest,
+  index: ProjectIndex,
   entries: ManifestV2EntryDefinition[],
-  delivery: Omit<ManifestV2["delivery"], "publicContractDigest">,
-): string {
-  const publicEntries = entries.map((e) => ({
-    id: e.id,
-    kind: e.kind,
-    inputSchema: e.inputSchema,
-    outputSchema: e.outputSchema,
-    description: e.description ?? null,
-    idempotency: e.idempotency,
-  }));
-  const canonical = canonicalJsonV1({ exports: exportsMap, entries: publicEntries, delivery });
-  return `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
+  entryTraces: Record<string, EntryAnalysisTrace>,
+  usedOpIds: Set<string>,
+): void {
+  for (const nat of discovery.nativeExports) {
+    const found = resolveNativeOperation(nat, request.resolvedServices, index);
+    // Reject unresolved native exports loudly so Manifest v2 never emits dangling nativeOperationId pins.
+    if (!found) {
+      index.diagnostics.push({
+        code: "unknown_operation",
+        severity: "error",
+        message: `Service/operation verification failed: ${nat.serviceRef}.${nat.operation} is not resolved`,
+        span: nat.span,
+      });
+      continue;
+    }
+    const opId = found.op.id;
+    usedOpIds.add(opId);
+    entryTraces[nat.id] = {
+      ...emptyTrace(nat.id),
+      inferredOperationIds: [opId],
+      directOperationIds: [opId],
+      transitiveOperationIds: [opId],
+      operationTraces: [{ target: opId, reason: "native_export", chain: [nat.span] }],
+    };
+    entries.push(toManifestNativeEntry(nat, found.op, request, discovery));
+  }
+}
+
+// Build one Manifest v2 entry record for an exported native service operation.
+function toManifestNativeEntry(
+  nat: DiscoveredNativeExport,
+  op: ResolvedOperationContract,
+  request: AnalyzeRequest,
+  discovery: DiscoverResult,
+): ManifestV2EntryDefinition {
+  const override = request.schemas?.[nat.id];
+  return {
+    id: nat.id,
+    kind: "native",
+    nativeOperationId: op.id,
+    // Prefer caller-supplied schemas, then resolved operation contracts, then a generic object schema.
+    inputSchema: override?.inputSchema ?? op.inputSchema ?? { type: "object" },
+    outputSchema: override?.outputSchema ?? op.outputSchema ?? { type: "object" },
+    idempotency: discovery.identity?.idempotency ?? "on",
+    snapshot: false,
+    directOperationIds: [op.id],
+    transitiveOperationIds: [op.id],
+    calledAppExports: [],
+    approvedEntryCalls: [],
+    sourceSpan: nat.span,
+  };
 }
 
 // Build Manifest v2 entry records and traces for all discovered useFunction declarations.
@@ -1085,7 +1173,7 @@ function analyzeLifecycleEntries(
   const lifecycle: ManifestV2LifecycleBinding[] = [];
   for (const lc of discovery.lifecycle) {
     if (lc.phase === "webhook_verify") continue;
-    const svcMatch = request.resolvedServices.find((s) => s.serviceKey === lc.serviceRef || s.localId === lc.serviceRef);
+    const svcMatch = findResolvedService(request.resolvedServices, lc.serviceRef);
     const entryId = `entry_lc_${lc.phase}_${lifecycle.length + 1}`;
     const loc = lc.phase === "connect"
       ? findCallbackNode(lc.span, 1, null, index.program)
@@ -1228,7 +1316,7 @@ function buildDeliverySection(
   const deliveryBase: Omit<ManifestV2["delivery"], "publicContractDigest"> = { rest: true };
   if (discovery.delivery.mcp) deliveryBase.mcp = discovery.delivery.mcp;
   if (discovery.delivery.sdk) deliveryBase.sdk = discovery.delivery.sdk;
-  return { ...deliveryBase, publicContractDigest: computePublicContractDigest(discovery.exports, entries, deliveryBase) };
+  return { ...deliveryBase, publicContractDigest: computePublicContractDigest(discovery.exports, entries) };
 }
 
 // Pass 2: Resolve contracts, run full TS AST call-graph analysis, emit Manifest v2 + source-span traces.
@@ -1242,6 +1330,7 @@ export function analyzeProject(request: AnalyzeRequest): AnalyzeResult {
   const usedOpIds = new Set<string>();
   const usedAppExports = new Map<string, Set<string>>();
   const entries = analyzeFunctionEntries(discovery, request, index, entryTraces, usedOpIds, usedAppExports);
+  analyzeNativeEntries(discovery, request, index, entries, entryTraces, usedOpIds);
   const triggers = analyzeTriggerEntries(discovery, index, entries, entryTraces, usedOpIds);
   const lifecycle = analyzeLifecycleEntries(discovery, request, index, entries, entryTraces, usedOpIds);
   const { operations, admittedOperations } = buildOperationPins(usedOpIds, entryTraces, index);

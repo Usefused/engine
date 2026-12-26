@@ -30,17 +30,17 @@ func MountConfigRoutes(r chi.Router, configStore store.ConfigRepository, s store
 		// Polling is a local projection; the background finalizer exclusively owns Registry replay and lifecycle transitions.
 		r.Get("/generation/{app_id}", SDKConfigGenerationHandler(s))
 	})
-	// Hosted Unified Apps share plan and token lifecycle with SDKs without generating a Registry package.
+	// Hosted Unified Apps share plan and token lifecycle with SDKs; v2 projects declaring delivery.sdk.languages also stage per-language artifacts.
 	r.Route("/unified-app-config", func(r chi.Router) {
-		r.Post("/plan", UnifiedAppConfigPlanHandler(configStore, s, registryClient))
-		r.Post("/apply", authorizationRevisionSyncHandler(revisionLoader, revisionSink, UnifiedAppConfigApplyHandler(configStore, s, registryClient)))
+		r.Post("/plan", UnifiedAppConfigPlanHandler(configStore, s, registryClient, enginePublicGRPCURL))
+		r.Post("/apply", authorizationRevisionSyncHandler(revisionLoader, revisionSink, UnifiedAppConfigApplyHandler(configStore, s, proxy, registryClient)))
 	})
 	// Cross-repo published service extensions expose immutable versioned defaults for service(...) authoring.
 	r.Route("/services", func(r chi.Router) {
 		r.Post("/publish", PublishServiceHandler(s))
 		r.Get("/published", ListPublishedServicesHandler(s))
 	})
-	r.Get("/sdks/{app_id}/download", SDKPackageDownloadHandler(s, proxy, packageClient))
+	r.Get("/sdks/{app_id}/download", SDKPackageDownloadHandler(s, proxy, packageClient, enginePublicGRPCURL))
 	contractStore, _ := s.(appOpenAPIContractStore)
 	r.Get("/apps/{app_id}/openapi", AppOpenAPIHandler(s, contractStore, enginePublicGRPCURL))
 	// Try inspects only authorized credential metadata and never dispatches provider work.

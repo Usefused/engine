@@ -1641,6 +1641,35 @@ func engineSchemaQueries() []string {
 			ON fused_apps(account_id, status, created_at DESC);`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_apps_app_family_identity
 			ON fused_apps(app_id, app_family_id);`,
+		// Per-language v2 app SDK artifacts track generated packages independently of fused_apps
+		// so runtime identity and serving availability never depend on legacy single-language job columns.
+		`CREATE TABLE IF NOT EXISTS fused_app_sdk_artifacts (
+			app_id                 uuid NOT NULL REFERENCES fused_apps(app_id) ON DELETE CASCADE,
+			app_family_id          uuid NOT NULL,
+			account_id             uuid NOT NULL,
+			target_language        text NOT NULL CHECK (target_language IN ('typescript','python','go')),
+			public_contract_digest text NOT NULL CHECK (public_contract_digest ~ '^sha256:[0-9a-f]{64}$'),
+			generator_version      text NOT NULL,
+			job_id                 text NOT NULL,
+			status                 text NOT NULL CHECK (status IN ('staged','pending','ready','failed')),
+			checksum_sha256        text CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ '^[0-9a-f]{64}$'),
+			size_bytes             bigint CHECK (size_bytes IS NULL OR size_bytes >= 0),
+			failure_code           text NOT NULL DEFAULT '',
+			staged_at              timestamptz NOT NULL DEFAULT NOW(),
+			ready_at               timestamptz,
+			updated_at             timestamptz NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (app_id, target_language),
+			FOREIGN KEY (app_id, app_family_id)
+				REFERENCES fused_apps(app_id, app_family_id)
+				ON DELETE CASCADE,
+			CONSTRAINT chk_fused_app_sdk_artifacts_ready_checksum
+				CHECK (status <> 'ready' OR (checksum_sha256 IS NOT NULL AND size_bytes IS NOT NULL))
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_fused_app_sdk_artifacts_family
+			ON fused_app_sdk_artifacts(app_family_id, app_id, target_language);`,
+		`CREATE INDEX IF NOT EXISTS idx_fused_app_sdk_artifacts_lease
+			ON fused_app_sdk_artifacts(app_id, target_language)
+			WHERE status = 'ready';`,
 		// Bundles are immutable version artifacts and follow the exact app version lifecycle.
 		`CREATE TABLE IF NOT EXISTS fused_unified_app_bundles (
 			app_id uuid PRIMARY KEY REFERENCES fused_apps(app_id) ON DELETE CASCADE,

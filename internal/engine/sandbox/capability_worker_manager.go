@@ -201,6 +201,13 @@ func (manager *CapabilityWorkerManager) SetAlwaysOn(enabled bool) {
 	}
 }
 
+// WorkerCount returns the number of currently tracked family workers (loading or resident).
+func (manager *CapabilityWorkerManager) WorkerCount() int {
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	return len(manager.entries)
+}
+
 // Close terminates all resident children when the Engine shuts down.
 func (manager *CapabilityWorkerManager) Close() {
 	manager.mu.Lock()

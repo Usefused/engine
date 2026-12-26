@@ -114,10 +114,6 @@ func handleMCPModernToolsCall(ctx context.Context, span trace.Span, w http.Respo
 	if handleAttachedMCPCall(ctx, w, r, request, admission) {
 		return
 	}
-	// An authored execute request uses the durable Unified App command before legacy child admission.
-	if handleMCPHostedCapabilityCall(ctx, w, r, request, admission) {
-		return
-	}
 	params, arguments, handle, err := admitMCPModernToolCall(request)
 	// Invalid explicit state must fail before allocating a child or invoking provider-capable code.
 	if err != nil {

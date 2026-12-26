@@ -75,16 +75,18 @@ func newUnifiedAppBundleControlFixture(t *testing.T) (*unifiedAppBundleControlSt
 
 // testManifestV2Options configures a valid minimal Manifest v2 fixture for unit and integration tests.
 type testManifestV2Options struct {
-	Name       string
-	Version    string
-	ExportPath string
-	EntryID    string
-	Input      map[string]any
-	Output     map[string]any
-	Searchable []string
-	Recovery   *ManifestV2RecoveryPolicy
-	Snapshot   bool
-	Operations []ManifestV2OperationPin
+	Name              string
+	Version           string
+	ExportPath        string
+	EntryID           string
+	EntryKind         string
+	NativeOperationID string
+	Input             map[string]any
+	Output            map[string]any
+	Searchable        []string
+	Recovery          *ManifestV2RecoveryPolicy
+	Snapshot          bool
+	Operations        []ManifestV2OperationPin
 }
 
 // makeTestManifestV2 builds a strictly valid Manifest v2 JSON document with optional operations and durability metadata.
@@ -155,6 +157,16 @@ func makeTestManifestV2(t *testing.T, opts testManifestV2Options) json.RawMessag
 		ops = append(ops, op)
 		opIDs = append(opIDs, op.ID)
 	}
+	entryKind := opts.EntryKind
+	// Default fixtures to function entries unless a test explicitly requests a native export.
+	if entryKind == "" {
+		entryKind = "function"
+	}
+	handlerID := entryID
+	// Native entries dispatch purely in Go and carry no JS handler ID.
+	if entryKind == "native" {
+		handlerID = ""
+	}
 	manifest := UnifiedAppManifestV2{
 		SchemaVersion: UnifiedAppManifestV2SchemaVersion,
 		App: ManifestV2AppMetadata{
@@ -168,8 +180,9 @@ func makeTestManifestV2(t *testing.T, opts testManifestV2Options) json.RawMessag
 		Apps:     []ManifestV2AppDependency{},
 		Entries: []ManifestV2EntryDefinition{{
 			ID:                     entryID,
-			Kind:                   "function",
-			HandlerID:              entryID,
+			Kind:                   entryKind,
+			HandlerID:              handlerID,
+			NativeOperationID:      opts.NativeOperationID,
 			InputSchema:            input,
 			OutputSchema:           output,
 			Searchable:             opts.Searchable,

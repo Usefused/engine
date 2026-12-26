@@ -13,17 +13,20 @@ import (
 // intentionally reuses canonical execution-contract types so search_docs and
 // call validation cannot drift into a second request or response schema.
 type FixtureOperation struct {
+	Kind                string                 `json:"kind,omitempty"`
+	InputSchema         json.RawMessage        `json:"input_schema,omitempty"`
+	OutputSchema        json.RawMessage        `json:"output_schema,omitempty"`
 	ImportedInputSchema json.RawMessage        `json:"imported_input_schema,omitempty"`
 	ServiceVersionID    string                 `json:"service_version_id,omitempty"`
 	OperationID         string                 `json:"operation_id"`
 	ServiceID           string                 `json:"service_id"`
 	Name                string                 `json:"name"`
 	Description         string                 `json:"description"`
-	Method              string                 `json:"method"`
-	Path                string                 `json:"path"`
-	Parameters          []models.Parameter     `json:"parameters"`
+	Method              string                 `json:"method,omitempty"`
+	Path                string                 `json:"path,omitempty"`
+	Parameters          []models.Parameter     `json:"parameters,omitempty"`
 	RequestContent      *models.RequestContent `json:"request_content,omitempty"`
-	Responses           models.Responses       `json:"responses"`
+	Responses           models.Responses       `json:"responses,omitempty"`
 	Pagination          FixturePagination      `json:"pagination"`
 }
 

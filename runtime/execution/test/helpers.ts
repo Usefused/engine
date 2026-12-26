@@ -16,6 +16,8 @@ export interface MockHostOptions {
 }
 
 export interface CompiledVmEntry {
+  kind?: string;
+  nativeOperationId?: string;
   input: { parse(value: unknown): unknown };
   output: { parse(value: unknown): unknown };
   execute(context: { input: unknown; snapshot?: unknown }): Promise<unknown>;

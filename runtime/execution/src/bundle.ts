@@ -39,6 +39,7 @@ export interface VirtualBundleSpec {
   selectedAppExports?: readonly SelectedAppExport[];
   manifest?: ManifestV2;
   sourceSetDigest?: string;
+  publicContractDigest?: string;
   compilerRevision?: string;
   skipTypecheck?: boolean;
 }
@@ -51,6 +52,7 @@ export interface BundleSpec {
   selectedAppExports?: readonly SelectedAppExport[];
   manifest?: ManifestV2;
   sourceSetDigest?: string;
+  publicContractDigest?: string;
   compilerRevision?: string;
   skipTypecheck?: boolean;
 }
@@ -155,11 +157,15 @@ function syntheticV2Entry(entryRel: string, spec: VirtualBundleSpec): string {
     serviceVersionId,
     endpointId,
   })));
-  const sourceDigest = JSON.stringify(spec.sourceSetDigest ?? "sha256:0000000000000000000000000000000000000000000000000000000000000000");
+  const zeroDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+  const sourceDigest = JSON.stringify(spec.sourceSetDigest ?? zeroDigest);
+  // Keep explicit fallback digest distinct from sourceSetDigest; when absent, compute over emitted entries.
+  const explicitPublicContractDigest = JSON.stringify(spec.publicContractDigest ?? null);
   const compilerRev = JSON.stringify(spec.compilerRevision ?? DEFAULT_COMPILER_REVISION);
+  const entryRelJson = JSON.stringify(entryRel);
   return `
 import authored from ${JSON.stringify(`./${entryRel}`)};
-import { toPublicSchema, executeWithSnapshot } from "@fused/unified-app";
+import { toPublicSchema, executeWithSnapshot, computePublicContractDigest } from "@fused/unified-app";
 const appDef = authored;
 if (!appDef || appDef.kind !== "app" || !appDef.entries || !appDef.exports) {
   throw new Error("Missing default v2 app() export");
@@ -167,6 +173,8 @@ if (!appDef || appDef.kind !== "app" || !appDef.entries || !appDef.exports) {
 const runtimeEntries = Object.create(null);
 for (const entryId of Object.keys(appDef.entries)) {
   const entry = appDef.entries[entryId];
+  // Only authored function entries carry executable handlers; native operations dispatch through pinned bindings.
+  if (!entry || entry.kind !== "function") continue;
   runtimeEntries[entryId] = {
     input: entry.input,
     output: entry.output,
@@ -179,6 +187,95 @@ for (const entryId of Object.keys(appDef.entries)) {
 }
 const pinnedOperations = ${opsJson};
 const prebuiltManifest = ${embeddedManifest};
+const fallbackSourceSpan = { file: ${entryRelJson}, line: 1, column: 1 };
+const explicitPublicContractDigest = ${explicitPublicContractDigest};
+const zeroDigest = ${JSON.stringify(zeroDigest)};
+// Resolve an authored native entry's service/operation declaration to its pinned Engine binding.
+function findPinnedOp(service, operation) {
+  const lowerOp = operation.toLowerCase();
+  const exact = pinnedOperations.find((op) => op.service === service && op.operation === operation);
+  // Prefer an exact match before falling back so similarly named operations across services do not collide.
+  if (exact) return exact;
+  // Allow short service slugs and case-insensitive operation names for authored references; return null if unpinned.
+  return pinnedOperations.find((op) => {
+    const slug = op.service.slice(op.service.lastIndexOf("/") + 1);
+    return (op.service === service || slug === service) && op.operation.toLowerCase() === lowerOp;
+  }) ?? null;
+}
+// Build Manifest v2 native entry records and populate deduplicated fallback service/operation tables.
+function buildFallbackNativeEntries(services, operations) {
+  const svcByKey = new Map();
+  const opByPair = new Map();
+  // Default to an empty map when the authored app declares no native entries.
+  const nativeMap = appDef.nativeEntries || {};
+  return Object.keys(nativeMap).map((entryId) => {
+    const nat = nativeMap[entryId];
+    const rec = {
+      id: entryId,
+      kind: "native",
+      inputSchema: { type: "object" },
+      outputSchema: { type: "object" },
+      idempotency: appDef.idempotency,
+      snapshot: false,
+      directOperationIds: [],
+      transitiveOperationIds: [],
+      calledAppExports: [],
+      approvedEntryCalls: [],
+      sourceSpan: fallbackSourceSpan,
+    };
+    const pinned = findPinnedOp(nat.service, nat.operation);
+    // Leave unpinned native entries unbound so downstream manifest validation surfaces the missing target explicitly.
+    if (!pinned) return rec;
+    let svcLocalId = svcByKey.get(pinned.service);
+    // Emit each pinned service once with a deterministic local ID shared across its operations.
+    if (!svcLocalId) {
+      svcLocalId = "svc_" + (svcByKey.size + 1);
+      svcByKey.set(pinned.service, svcLocalId);
+      services.push({
+        localId: svcLocalId,
+        serviceKey: pinned.service,
+        serviceId: pinned.serviceId,
+        serviceVersionId: pinned.serviceVersionId,
+        contractDigest: zeroDigest,
+      });
+    }
+    const pair = pinned.service + "\\u0000" + pinned.operation;
+    let opId = opByPair.get(pair);
+    // Deduplicate operations per NUL-delimited service/operation pair so multiple entries reuse one op ID.
+    if (!opId) {
+      opId = "op_" + (opByPair.size + 1);
+      opByPair.set(pair, opId);
+      operations.push({
+        id: opId,
+        serviceLocalId: svcLocalId,
+        service: pinned.service,
+        operation: pinned.operation,
+        stableKey: pinned.service + ":" + pinned.operation,
+        serviceId: pinned.serviceId,
+        serviceVersionId: pinned.serviceVersionId,
+        endpointId: pinned.endpointId,
+        protocol: "http",
+        contractDigest: zeroDigest,
+      });
+    }
+    rec.nativeOperationId = opId;
+    rec.directOperationIds = [opId];
+    rec.transitiveOperationIds = [opId];
+    return rec;
+  });
+}
+// Register native metadata entries in runtimeEntries so QuickJS inspection verifies every
+// manifest export target without binding executable JS handlers for native passthrough ops.
+const nativeRuntimeSource = prebuiltManifest ? prebuiltManifest.entries : buildFallbackNativeEntries([], []);
+for (const item of nativeRuntimeSource) {
+  // Include only native entries carrying a bound operation ID matching executionappvm inspection rules.
+  if (item && item.kind === "native" && typeof item.nativeOperationId === "string" && item.nativeOperationId.length > 0) {
+    runtimeEntries[item.id] = {
+      kind: "native",
+      nativeOperationId: item.nativeOperationId,
+    };
+  }
+}
 globalThis.FusedUnifiedApp = {
   name: appDef.name,
   version: appDef.version,
@@ -190,16 +287,28 @@ Object.defineProperty(globalThis, "FusedExecutionManifest", {
   configurable: true,
   enumerable: true,
   get() {
+    // When a prebuilt manifest is embedded, refresh function entry schemas from live runtime definitions
+    // so Zod refinements stay aligned with the bundle, and recompute the public contract digest to match.
     if (prebuiltManifest) {
+      const entries = prebuiltManifest.entries.map((item) => {
+        const rt = runtimeEntries[item.id];
+        // Leave non-function (e.g., native) entries untouched because only function entries carry Zod schemas.
+        return rt && rt.kind !== "native" && rt.input && rt.output
+          ? { ...item, inputSchema: toPublicSchema(rt.input), outputSchema: toPublicSchema(rt.output) }
+          : item;
+      });
       return {
         ...prebuiltManifest,
-        entries: prebuiltManifest.entries.map((item) => {
-          const rt = runtimeEntries[item.id];
-          return rt ? { ...item, inputSchema: toPublicSchema(rt.input), outputSchema: toPublicSchema(rt.output) } : item;
-        }),
+        entries,
+        delivery: {
+          ...prebuiltManifest.delivery,
+          publicContractDigest: computePublicContractDigest(prebuiltManifest.exports, entries),
+        },
       };
     }
-    const entries = Object.keys(appDef.entries).map((entryId) => {
+    const services = [];
+    const operations = [];
+    const fnEntries = Object.keys(appDef.entries).map((entryId) => {
       const entry = appDef.entries[entryId];
       const rec = {
         id: entryId,
@@ -212,7 +321,7 @@ Object.defineProperty(globalThis, "FusedExecutionManifest", {
         transitiveOperationIds: [],
         calledAppExports: [],
         approvedEntryCalls: [],
-        sourceSpan: { file: ${JSON.stringify(entryRel)}, line: 1, column: 1 },
+        sourceSpan: fallbackSourceSpan,
       };
       if (entry.description !== undefined) rec.description = entry.description;
       if (entry.searchable && entry.searchable.length > 0) rec.searchable = [...entry.searchable];
@@ -220,7 +329,13 @@ Object.defineProperty(globalThis, "FusedExecutionManifest", {
       if (entry.recovery) rec.recovery = entry.recovery;
       return rec;
     });
-    const delivery = { rest: true, publicContractDigest: ${sourceDigest} };
+    const nativeEntries = buildFallbackNativeEntries(services, operations);
+    const entries = [...fnEntries, ...nativeEntries];
+    const exportsObj = { ...appDef.exports };
+    const delivery = {
+      rest: true,
+      publicContractDigest: explicitPublicContractDigest ?? computePublicContractDigest(exportsObj, entries),
+    };
     if (appDef.delivery?.mcp) delivery.mcp = appDef.delivery.mcp;
     if (appDef.delivery?.sdk) delivery.sdk = appDef.delivery.sdk;
     return {
@@ -232,11 +347,11 @@ Object.defineProperty(globalThis, "FusedExecutionManifest", {
         sourceSetDigest: ${sourceDigest},
         compilerRevision: ${compilerRev},
       },
-      services: [],
-      operations: [],
+      services,
+      operations,
       apps: [],
       entries,
-      exports: { ...appDef.exports },
+      exports: exportsObj,
       triggers: [],
       lifecycle: [],
       delivery,

@@ -10,7 +10,7 @@ import { UnifiedAppUsage } from "~/components/apps/UnifiedAppUsage";
 import { AppConnectedServices } from "~/components/apps/AppConnectedServices";
 import { AppExecutionEndpoint } from "~/components/apps/AppExecutionEndpoint";
 import { AppExecutionTokens } from "~/components/apps/AppExecutionTokens";
-import { Loader2 } from "lucide-react";
+import { Download, Loader2 } from "lucide-react";
 import { api } from "~/lib/api";
 import { deleteAppFamilyWithFeedback } from "~/lib/app-family-deactivation";
 import { appConnectedServiceSelections, type AppConnectedServiceSelection, type AppServiceSummary } from "~/lib/app-connected-services";
@@ -25,7 +25,17 @@ import { AppRequestsPanel } from "~/components/activity/AppRequestsPanel";
 import { useToast } from "~/components/Toast";
 import { manifestFromPayload, publicExportNamesFromManifest, repositoryUrlFromConfig, sourceFilesFromConfig, unwrapConfig, type ManifestV2, type ManifestV2SourceFile } from "~/lib/unified-app-manifest-inspector";
 
-interface UnifiedApp { app_id: string; app_family_id: string; name: string; description: string; version: string; status: string; kind: string; created_at: string; selections: AppSelectionPayload[] }
+interface AppSDKArtifactSummary {
+  language: string;
+  status: string;
+  generator_version: string;
+  checksum_sha256?: string | null;
+  size_bytes?: number | null;
+  failure_code: string;
+  ready_at?: string | null;
+}
+
+interface UnifiedApp { app_id: string; app_family_id: string; name: string; description: string; version: string; status: string; kind: string; created_at: string; selections: AppSelectionPayload[]; sdk_artifacts?: AppSDKArtifactSummary[] }
 interface ManifestSnapshot {
   manifest: ManifestV2 | null;
   promotedManifest: ManifestV2 | null;
@@ -81,6 +91,7 @@ export default function UnifiedAppDetails() {
         const data = await api.mcpGraphql<{ app: UnifiedApp; appServices: AppServiceSummary[] }>(`query UnifiedAppDetails($id: String!) {
           app(app_id: $id) {
             app_id app_family_id name description version status kind created_at
+            sdk_artifacts { language status generator_version checksum_sha256 size_bytes failure_code ready_at }
             selections { mcp_capabilities { kind name operation_id } service_id service_version_id schema_version endpoint_ids operation_names webhook_ids webhook_names select_all webhook_select_all }
           }
           appServices(app_id: $id) { service_id service_name service_slug version select_all endpoint_count webhook_count }
@@ -267,11 +278,16 @@ function UnifiedAppTabBody({
         <section aria-label="API endpoint" className="rounded-xl border border-slate-200 bg-white p-5">
           <div className="flex items-center justify-between gap-3">
             <h2 className="font-semibold text-slate-900">API endpoint</h2>
-            <AppExecutionTokens familyID={app.app_family_id} kind="unified_app" />
+            {/* Key by immutable version ID so switching versions clears any draft selectedOps scope. */}
+            <AppExecutionTokens key={id} familyID={app.app_family_id} kind="unified_app" appID={id} publicExports={publicExports} />
           </div>
           <AppExecutionEndpoint appID={app.app_family_id} appName={app.name} />
           <p className="mt-2 text-xs text-slate-500">This URL follows the active version. Your URL and tokens stay the same when traffic switches.</p>
         </section>
+        {/* Display per-language generated SDK artifact status and download triggers when present. */}
+        {app.sdk_artifacts && app.sdk_artifacts.length > 0 && (
+          <UnifiedAppSDKArtifacts app={app} artifacts={app.sdk_artifacts} />
+        )}
         <UnifiedAppContract key={id} appID={id} version={app.version} publicExports={publicExports} />
         {/* Mount the Services & Features Used inspector whenever a Manifest v2 contract is available. */}
         {snapshot.manifest && (
@@ -300,4 +316,64 @@ function UnifiedAppTabBody({
   if (active === "schedules") return <UnifiedAppSchedules key={app.app_family_id} appID={id} />;
   if (active === "changes") return <AppVersionSelect versions={versions} current={{ id, version: app.version, created_at: app.created_at }} activeId={traffic} busy={busy} canDelete={canManage} onSelect={onSelectVersion} onDelete={onDeleteVersion} actions={versionActions} />;
   return null;
+}
+
+/** Formats artifact status badge styling without hiding failed or staged states. */
+function artifactBadgeClass(status: string): string {
+  // Distinguish ready packages visually from staged, pending, and failed builds.
+  if (status === "ready") return "bg-emerald-50 text-emerald-700";
+  if (status === "failed") return "bg-red-50 text-red-700";
+  return "bg-amber-50 text-amber-700";
+}
+
+/** Lists per-language v2 SDK artifacts with status badges and language-scoped download actions. */
+export function UnifiedAppSDKArtifacts({ app, artifacts }: { app: UnifiedApp; artifacts: AppSDKArtifactSummary[] }) {
+  const toast = useToast();
+  const [downloading, setDownloading] = useState("");
+
+  /** Triggers a language-scoped download for one ready SDK artifact. */
+  async function handleDownload(language: string) {
+    setDownloading(language);
+    try {
+      await api.sdks.download(app.app_id, app.name, app.version, language);
+    } catch (cause) {
+      // Surface Engine's error message when present so operators can diagnose failed artifact downloads.
+      toast.error(cause instanceof Error ? cause.message : `Could not download ${language} SDK.`);
+    } finally {
+      setDownloading("");
+    }
+  }
+
+  return (
+    <section aria-label="SDK artifacts" className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+      <h2 className="font-semibold text-slate-900">SDK artifacts</h2>
+      <ul className="divide-y divide-slate-100">
+        {artifacts.map((artifact) => (
+          <li key={artifact.language} className="flex flex-wrap items-center justify-between gap-3 py-2.5">
+            <div className="flex items-center gap-2.5">
+              <span className="font-mono text-sm font-medium text-slate-900">{artifact.language}</span>
+              <span className={`rounded-md px-2 py-0.5 text-xs font-medium ${artifactBadgeClass(artifact.status)}`}>{artifact.status}</span>
+              {/* Show the Engine failure code when an artifact build failed so operators know why download is hidden. */}
+              {artifact.failure_code && <span className="text-xs text-red-700">{artifact.failure_code}</span>}
+              {/* Display archive size only when reported (0 bytes is valid, null/undefined means not yet built). */}
+              {artifact.size_bytes != null && <span className="text-xs text-slate-500">{artifact.size_bytes.toLocaleString()} bytes</span>}
+            </div>
+            {/* Offer downloads only for verified ready artifacts matching this exact version. */}
+            {artifact.status === "ready" && (
+              <button
+                type="button"
+                disabled={Boolean(downloading)}
+                onClick={() => void handleDownload(artifact.language)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                {/* Reflect the active per-language request without renaming sibling artifact buttons. */}
+                {downloading === artifact.language ? "Downloading…" : `Download ${artifact.language}`}
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
 }

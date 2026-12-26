@@ -48,7 +48,7 @@ func handleMCPModernSearchDocs(ctx context.Context, w http.ResponseWriter, reque
 		return
 	}
 	defer globalObjectCache.DisconnectSDK(appID)
-	fixture, err := prepareSessionFixture(ctx, appID, admission.identity.TokenPolicy)
+	fixture, err := prepareSessionFixture(ctx, appID, admission.identity)
 	// This is the same token, selection, Unified descriptor, and schema admission boundary used by execution.
 	if err != nil {
 		writeMCPModernError(w, request.ID, -32603, "MCP documentation is unavailable", http.StatusInternalServerError, nil)

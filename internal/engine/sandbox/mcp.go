@@ -109,7 +109,7 @@ func mcpSseHandler(w http.ResponseWriter, r *http.Request) {
 func startMCPSSESession(r *http.Request, w http.ResponseWriter, routeID, appID, token string, authContext map[string]any, identity auth.RuntimeIdentity) (string, context.Context, io.ReadCloser, bool) {
 	sessionID := uuid.NewString()
 	sessionCtx, cancel := mcpSessionContext(r.Context(), identity.TokenPolicy.ExpiresAt)
-	fixture, err := prepareSessionFixture(sessionCtx, appID, identity.TokenPolicy)
+	fixture, err := prepareSessionFixture(sessionCtx, appID, identity)
 	// Typed schema admission failures remain actionable without leaking catalogue content.
 	if err != nil {
 		failMCPSSESessionStart(w, appID, sessionID, cancel, err)
@@ -303,17 +303,31 @@ func sharedRuntimeEntrypointPath() string {
 
 // prepareSessionFixture derives discovery from the exact authorized app scope.
 // Keeping this outside the handler preserves one failure boundary for missing
-// or incomplete immutable snapshots.
-func prepareSessionFixture(ctx context.Context, appIDHex string, policy store.AppTokenPolicy) (*Fixture, error) {
-	selections, err := validateAndParseScope(ctx, globalObjectCache, appIDHex)
-	if err != nil {
-		return nil, fmt.Errorf("load app scope: %w", err)
-	}
-	fixture, err := buildSessionFixture(ctx, globalObjectCache, appIDHex, selections, policy)
-	// Source-schema admission can fail before a complete fixture exists and still needs bounded audit evidence.
-	if err != nil {
-		recordMCPSchemaLimit(ctx, appIDHex, err)
-		return nil, fmt.Errorf("build fixture: %w", err)
+// or incomplete immutable snapshots. Unified Apps project strictly from their
+// verified Manifest v2 public exports filtered by identity.
+func prepareSessionFixture(ctx context.Context, appIDHex string, identity auth.RuntimeIdentity) (*Fixture, error) {
+	var fixture *Fixture
+	var err error
+	// Unified Apps must never project raw app.Selections into MCP discovery or scripts.
+	if identity.Kind == store.AppKindUnifiedApp {
+		fixture, err = buildUnifiedAppSessionFixture(ctx, globalObjectCache, appIDHex, identity)
+		// Preserve bounded schema limit telemetry on Unified App fixture failures too.
+		if err != nil {
+			recordMCPSchemaLimit(ctx, appIDHex, err)
+			return nil, fmt.Errorf("build unified app fixture: %w", err)
+		}
+	} else {
+		selections, scopeErr := validateAndParseScope(ctx, globalObjectCache, appIDHex)
+		// Fail closed when the immutable selection scope cannot be loaded.
+		if scopeErr != nil {
+			return nil, fmt.Errorf("load app scope: %w", scopeErr)
+		}
+		fixture, err = buildSessionFixture(ctx, globalObjectCache, appIDHex, selections, identity.TokenPolicy)
+		// Source-schema admission can fail before a complete fixture exists and still needs bounded audit evidence.
+		if err != nil {
+			recordMCPSchemaLimit(ctx, appIDHex, err)
+			return nil, fmt.Errorf("build fixture: %w", err)
+		}
 	}
 	// Live catalogue admission occurs before Node starts so unsafe schema work
 	// cannot consume runtime memory or become model-visible documentation.

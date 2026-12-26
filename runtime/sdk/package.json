@@ -1,11 +1,14 @@
 {
   "name": "@fused/runtime",
   "version": "0.1.0",
-  "description": "Shared Fused Engine gRPC execution client",
+  "description": "Shared Fused Engine HTTP and gRPC execution clients",
   "type": "module",
+  "sideEffects": false,
   "engines": { "node": ">=24.0.0" },
   "exports": {
     ".": { "types": "./dist/src/index.d.ts", "import": "./dist/src/index.js" },
+    "./http": { "types": "./dist/src/http.d.ts", "import": "./dist/src/http.js" },
+    "./webhooks": { "types": "./dist/src/webhooks.d.ts", "import": "./dist/src/webhooks.js" },
     "./protocol": "./dist/src/engine.proto"
   },
   "files": ["dist/src", "README.md"],

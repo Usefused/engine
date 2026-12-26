@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"time"
 
@@ -99,7 +98,7 @@ func DeactivateAppHandler(s store.Store, proxy Forwarder) http.HandlerFunc {
 			return
 		}
 
-		cleanupDeactivatedAppRuntime(ctx, app, proxy)
+		cleanupDeactivatedAppRuntime(ctx, s, app, proxy)
 		span.SetAttributes(attribute.String("outcome", "deactivated"))
 		writeJSON(w, appLifecycleResponse{Status: "deactivated", AppFamilyID: app.AppFamilyID.String(), AppID: app.AppID.String()})
 	}
@@ -191,9 +190,9 @@ func decodeAppDeprecationRequest(r *http.Request) (appDeprecationRequest, *time.
 	return request, &plannedAt, nil
 }
 
-// cleanupDeactivatedAppRuntime deletes any generated package and always terminates
+// cleanupDeactivatedAppRuntime deletes any generated package or v2 SDK artifacts and always terminates
 // local MCP sessions bound to the deactivated app version.
-func cleanupDeactivatedAppRuntime(ctx context.Context, app *store.App, proxy Forwarder) {
+func cleanupDeactivatedAppRuntime(ctx context.Context, s store.Store, app *store.App, proxy Forwarder) {
 	// Guard nil app pointers defensively during partial test wiring.
 	if app == nil {
 		return
@@ -206,24 +205,22 @@ func cleanupDeactivatedAppRuntime(ctx context.Context, app *store.App, proxy For
 			slog.WarnContext(ctx, "app package cleanup pending", slog.Any("error", err), slog.String("app_id", app.AppID.String()))
 		}
 	}
+	// Delete Registry v2 per-language artifacts for deactivated unified apps that staged them.
+	if artStore, ok := s.(store.AppSDKArtifactStore); ok {
+		if artifacts, err := artStore.ListAppSDKArtifacts(ctx, app.AppID); err == nil && len(artifacts) > 0 {
+			if delErr := deleteRegistryResource(ctx, proxy, "/app-sdk-artifacts/", app.AppID); delErr != nil {
+				// Deactivation is already committed locally; external artifact deletion stays best-effort.
+				slog.WarnContext(ctx, "app SDK artifact cleanup pending", slog.Any("error", delErr), slog.String("app_id", app.AppID.String()))
+			}
+		}
+	}
 	// Always terminate hosted MCP sessions, including for generated SDKs with hosted_mcp enabled.
 	sandbox.TerminateMCPSessionsForApp(app.AppID.String())
 }
 
+// deleteRegistryPackage removes a legacy SDK package record via the shared Registry delete helper.
 func deleteRegistryPackage(ctx context.Context, proxy Forwarder, appID uuid.UUID) error {
-	if proxy == nil {
-		return errors.New("registry package cleanup unavailable")
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodDelete, "/sdk-packages/"+appID.String(), nil)
-	if err != nil {
-		return err
-	}
-	recorder := httptest.NewRecorder()
-	proxy.Forward(recorder, request, "")
-	if recorder.Code == http.StatusNotFound || recorder.Code >= http.StatusOK && recorder.Code < http.StatusMultipleChoices {
-		return nil
-	}
-	return sdkProxyError{status: recorder.Code, body: recorder.Body.Bytes()}
+	return deleteRegistryResource(ctx, proxy, "/sdk-packages/", appID)
 }
 
 // writeAppLifecycleError maps shared version and family outcomes to stable non-disclosing HTTP errors.

@@ -159,7 +159,7 @@ func TestProjectPlanApplyInvokeEndToEndPostgres(t *testing.T) {
 	})
 	// Passing proxy == nil explicitly verifies SkipPackaging: true bypasses runTrackedSDKGeneration.
 	router.Post("/unified-app-config/plan", UnifiedAppConfigPlanHandler(configStore, baseStore, nil))
-	router.Post("/unified-app-config/apply", UnifiedAppConfigApplyHandler(configStore, baseStore, nil))
+	router.Post("/unified-app-config/apply", UnifiedAppConfigApplyHandler(configStore, baseStore, nil, nil))
 
 	planAndApply := func(version, suffix string) (uuid.UUID, uuid.UUID) {
 		t.Helper()

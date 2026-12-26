@@ -24,7 +24,7 @@ func (f *mcpAttachedFixture) AttachedUnifiedApps(context.Context, auth.RuntimeId
 // ExecuteAttachedUnifiedApp observes transport routing before the shared durable executor.
 func (f *mcpAttachedFixture) ExecuteAttachedUnifiedApp(ctx context.Context, id auth.RuntimeIdentity, alias string, input json.RawMessage) (json.RawMessage, error) {
 	f.alias = alias
-	return f.ExecuteUnifiedApp(ctx, id, input)
+	return f.ExecuteUnifiedAppMCPOperation(ctx, id, "lookup", input, nil)
 }
 
 // TestMCPAttachedUnifiedAppCall keeps one execute tool and routes the exact authored alias and input.

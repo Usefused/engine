@@ -29,6 +29,16 @@ type SDKPackageLeaseClient interface {
 	RenewSDKPackageLeases(context.Context, []models.SDKPackageLeaseRenewal) (int64, error)
 }
 
+// AppSDKArtifactLeaseStore lists ready per-language v2 app SDK artifacts in keyset order for lease renewal.
+type AppSDKArtifactLeaseStore interface {
+	ListAppSDKArtifactLeaseRenewals(context.Context, uuid.UUID, string, int) ([]models.AppSDKArtifactLeaseRenewal, error)
+}
+
+// AppSDKArtifactLeaseClient renews per-language v2 app SDK artifact leases with Registry.
+type AppSDKArtifactLeaseClient interface {
+	RenewAppSDKArtifactLeases(context.Context, []models.AppSDKArtifactLeaseRenewal) (int64, error)
+}
+
 type SDKPackageLeaseOptions struct {
 	Interval       time.Duration
 	MaxJitter      time.Duration
@@ -37,11 +47,13 @@ type SDKPackageLeaseOptions struct {
 }
 
 type SDKPackageLeaseWorker struct {
-	store     SDKPackageLeaseStore
-	client    SDKPackageLeaseClient
-	opts      SDKPackageLeaseOptions
-	resumeAt  uuid.UUID
-	lifecycle *workerLifecycle
+	store              SDKPackageLeaseStore
+	client             SDKPackageLeaseClient
+	opts               SDKPackageLeaseOptions
+	resumeAt           uuid.UUID
+	resumeArtifactApp  uuid.UUID
+	resumeArtifactLang string
+	lifecycle          *workerLifecycle
 }
 
 // NewSDKPackageLeaseWorker constructs a non-running lease renewal worker with bounded options.
@@ -115,7 +127,22 @@ func (w *SDKPackageLeaseWorker) renew(ctx context.Context, trigger string) {
 		attribute.Int("sdk_package.batches", batches),
 	)
 	if err != nil {
-		w.recordRenewalError(ctx, span, trigger, err)
+		w.recordRenewalError(ctx, span, trigger, "sdk_package.resume_after", w.resumeAt.String(), "Failed to renew SDK package leases", err)
+		return
+	}
+	// Renew per-language v2 app SDK artifact leases independently when both store and client support them.
+	artReq, artRen, artBatches, artErr := w.renewArtifactPages(ctx)
+	if artErr != nil || artBatches > 0 {
+		span.SetAttributes(
+			attribute.Int("app_sdk_artifact.requested", artReq),
+			attribute.Int64("app_sdk_artifact.renewed", artRen),
+			attribute.Int("app_sdk_artifact.batches", artBatches),
+		)
+	}
+	// Report artifact renewal failures with the artifact keyset cursor rather than the legacy SDK cursor.
+	if artErr != nil {
+		cursor := fmt.Sprintf("%s/%s", w.resumeArtifactApp, w.resumeArtifactLang)
+		w.recordRenewalError(ctx, span, trigger, "app_sdk_artifact.resume_after", cursor, "Failed to renew app SDK artifact leases", artErr)
 		return
 	}
 	span.SetStatus(codes.Ok, "SDK package leases renewed")
@@ -167,12 +194,74 @@ func (w *SDKPackageLeaseWorker) renewPage(ctx context.Context, apps []models.SDK
 	return renewed, nil
 }
 
-func (w *SDKPackageLeaseWorker) recordRenewalError(ctx context.Context, span trace.Span, trigger string, err error) {
+// renewArtifactPages renews ready v2 app SDK artifact leases in bounded keyset batches.
+func (w *SDKPackageLeaseWorker) renewArtifactPages(ctx context.Context) (int, int64, int, error) {
+	artStore, okStore := w.store.(AppSDKArtifactLeaseStore)
+	artClient, okClient := w.client.(AppSDKArtifactLeaseClient)
+	// Skip v2 artifact lease renewal when either dependency only implements legacy SDK packages.
+	if !okStore || !okClient {
+		return 0, 0, 0, nil
+	}
+	requested, renewed, batches := 0, int64(0), 0
+	for {
+		entries, err := w.loadArtifactPage(ctx, artStore)
+		if err != nil {
+			return requested, renewed, batches, err
+		}
+		// Reset cursor when a full sweep reaches the end of ready artifacts.
+		if len(entries) == 0 {
+			w.resumeArtifactApp = uuid.Nil
+			w.resumeArtifactLang = ""
+			return requested, renewed, batches, nil
+		}
+		count, err := w.renewArtifactPage(ctx, artClient, entries)
+		if err != nil {
+			return requested, renewed, batches, err
+		}
+		requested += len(entries)
+		renewed += count
+		batches++
+		last := entries[len(entries)-1]
+		w.resumeArtifactApp = last.AppID
+		w.resumeArtifactLang = last.TargetLanguage
+		// Short page marks the end of the snapshot; reset cursor for the next periodic sweep.
+		if len(entries) < w.opts.BatchSize {
+			w.resumeArtifactApp = uuid.Nil
+			w.resumeArtifactLang = ""
+			return requested, renewed, batches, nil
+		}
+	}
+}
+
+// loadArtifactPage reads one bounded keyset page of ready v2 app SDK artifact leases.
+func (w *SDKPackageLeaseWorker) loadArtifactPage(ctx context.Context, artStore AppSDKArtifactLeaseStore) ([]models.AppSDKArtifactLeaseRenewal, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, w.opts.RequestTimeout)
+	defer cancel()
+	entries, err := artStore.ListAppSDKArtifactLeaseRenewals(requestCtx, w.resumeArtifactApp, w.resumeArtifactLang, w.opts.BatchSize)
+	if err != nil {
+		return nil, fmt.Errorf("list app SDK artifact leases after %s/%s: %w", w.resumeArtifactApp, w.resumeArtifactLang, err)
+	}
+	return entries, nil
+}
+
+// renewArtifactPage submits one bounded batch of v2 app SDK artifact lease renewals to Registry.
+func (w *SDKPackageLeaseWorker) renewArtifactPage(ctx context.Context, artClient AppSDKArtifactLeaseClient, entries []models.AppSDKArtifactLeaseRenewal) (int64, error) {
+	requestCtx, cancel := context.WithTimeout(ctx, w.opts.RequestTimeout)
+	defer cancel()
+	renewed, err := artClient.RenewAppSDKArtifactLeases(requestCtx, entries)
+	if err != nil {
+		return 0, fmt.Errorf("renew app SDK artifact lease batch after %s/%s: %w", w.resumeArtifactApp, w.resumeArtifactLang, err)
+	}
+	return renewed, nil
+}
+
+// recordRenewalError records span metadata and logs a structured warning using the failing sweep's cursor.
+func (w *SDKPackageLeaseWorker) recordRenewalError(ctx context.Context, span trace.Span, trigger, cursorAttr, cursor, msg string, err error) {
 	span.RecordError(err)
 	span.SetStatus(codes.Error, err.Error())
-	span.SetAttributes(attribute.String("sdk_package.resume_after", w.resumeAt.String()))
-	slog.WarnContext(ctx, "Failed to renew SDK package leases",
-		slog.String("trigger", trigger), slog.String("resume_after", w.resumeAt.String()), slog.Any("error", err))
+	span.SetAttributes(attribute.String(cursorAttr, cursor))
+	slog.WarnContext(ctx, msg,
+		slog.String("trigger", trigger), slog.String("resume_after", cursor), slog.Any("error", err))
 }
 
 func (w *SDKPackageLeaseWorker) nextInterval() time.Duration {

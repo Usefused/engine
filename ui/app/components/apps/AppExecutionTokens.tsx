@@ -9,6 +9,7 @@ import { useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
 import { CopyValue } from "~/components/CopyValue";
 import { Select } from "~/components/forms/Select";
 import { AppExecutionTokenList } from "./AppExecutionTokenList";
+import { usePublicOperations } from "./usePublicOperations";
 
 type TokenAppKind = "sdk" | "api" | "mcp" | "unified_app";
 const secondary = "inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50";
@@ -27,15 +28,15 @@ export function customTokenExpirySeconds(amount: string, unit: string): number |
 }
 
 /** Gates both the launcher and its mounted panel on the exact family and app type. */
-export function AppExecutionTokens({ familyID, kind }: { familyID: string; kind: TokenAppKind }) {
+export function AppExecutionTokens({ familyID, kind, appID, publicExports }: { familyID: string; kind: TokenAppKind; appID?: string; publicExports?: string[] }) {
   const { access, loading, failed } = useCurrentActorAccess();
   const canManage = hasResourcePermission(access, `app.${kind}.tokens.manage`, "APP", familyID);
   // Permission loss destroys the panel and its one-time secret; another app starts with a closed launcher.
-  return canManage ? <TokenPanelLauncher key={`${access?.subject_id}:${kind}:${familyID}`} familyID={familyID} /> : <p className="text-xs text-slate-500">{loading ? "Checking token permissions…" : failed ? "Could not check token permissions. Refresh to try again." : "You need permission to manage execution tokens for this app."}</p>;
+  return canManage ? <TokenPanelLauncher key={`${access?.subject_id}:${kind}:${familyID}`} familyID={familyID} appID={appID} publicExports={publicExports} /> : <p className="text-xs text-slate-500">{loading ? "Checking token permissions…" : failed ? "Could not check token permissions. Refresh to try again." : "You need permission to manage execution tokens for this app."}</p>;
 }
 
 /** Uses a concise token launcher and loads credential metadata only when its panel opens. */
-function TokenPanelLauncher({ familyID }: { familyID: string }) {
+function TokenPanelLauncher({ familyID, appID, publicExports }: { familyID: string; appID?: string; publicExports?: string[] }) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
@@ -44,12 +45,12 @@ function TokenPanelLauncher({ familyID }: { familyID: string }) {
   return <div className="flex justify-end">
     <button ref={trigger} type="button" onClick={() => setOpen(true)} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined} className={secondary}><KeyRound className="h-4 w-4" aria-hidden="true" />Tokens</button>
     {/* Portaling keeps the fixed panel outside any transformed or clipped overview container. */}
-    {open && createPortal(<TokenPanel familyID={familyID} id={id} onClose={close} />, document.body)}
+    {open && createPortal(<TokenPanel familyID={familyID} appID={appID} publicExports={publicExports} id={id} onClose={close} />, document.body)}
   </div>;
 }
 
 /** Matches Fused detail sidebars, including full-width mobile and assistant popout detection. */
-function TokenPanel({ familyID, id, onClose }: { familyID: string; id: string; onClose: () => void }) {
+function TokenPanel({ familyID, appID, publicExports, id, onClose }: { familyID: string; appID?: string; publicExports?: string[]; id: string; onClose: () => void }) {
   const agent = useFusedAgent();
   const [busy, setBusy] = useState(false);
   const [promptOpen, setPromptOpen] = useState(false);
@@ -71,19 +72,21 @@ function TokenPanel({ familyID, id, onClose }: { familyID: string; id: string; o
         <div ref={setHeaderActions} className="shrink-0" />
         <button type="button" onClick={close} disabled={busy || promptOpen} aria-label="Close execution tokens" className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-50 hover:text-slate-700 disabled:opacity-40"><X className="h-5 w-5" aria-hidden="true" /></button>
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-5"><TokenGenerator familyID={familyID} onBusyChange={setBusy} onPromptChange={setPromptOpen} headerActions={headerActions} /></div>
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-5"><TokenGenerator familyID={familyID} appID={appID} publicExports={publicExports} onBusyChange={setBusy} onPromptChange={setPromptOpen} headerActions={headerActions} /></div>
     </aside>
   </>;
 }
 
 /** Creates tokens only on submission and retains the returned secret in this mounted form's memory. */
-function TokenGenerator({ familyID, onBusyChange, onPromptChange, headerActions }: { familyID: string; onBusyChange: (busy: boolean) => void; onPromptChange: (open: boolean) => void; headerActions: HTMLDivElement | null }) {
+function TokenGenerator({ familyID, appID, publicExports, onBusyChange, onPromptChange, headerActions }: { familyID: string; appID?: string; publicExports?: string[]; onBusyChange: (busy: boolean) => void; onPromptChange: (open: boolean) => void; headerActions: HTMLDivElement | null }) {
   const id = useId();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
   const [expiry, setExpiry] = useState("2592000");
   const [customDuration, setCustomDuration] = useState("1");
   const [customUnit, setCustomUnit] = useState("3600");
+  const [scopeMode, setScopeMode] = useState<"all" | "selected">("all");
+  const [selectedOps, setSelectedOps] = useState<string[]>([]);
   const customSeconds = customTokenExpirySeconds(customDuration, customUnit);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -97,6 +100,12 @@ function TokenGenerator({ familyID, onBusyChange, onPromptChange, headerActions 
   // Panel dismissal follows issuance state so a response cannot arrive after its only display was closed.
   useEffect(() => { onBusyChange(busy); }, [busy, onBusyChange]);
 
+  /** Toggles one public operation inside the restricted token allowlist. */
+  function toggleOperation(operation: string) {
+    // Keep selected operations deduplicated and sorted so allowlist diffs and payloads stay deterministic.
+    setSelectedOps((current) => current.includes(operation) ? current.filter((item) => item !== operation) : [...current, operation].sort());
+  }
+
   /** Prevents duplicate issuance and displays authoritative Engine failures without automatic retries. */
   async function generate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -107,12 +116,19 @@ function TokenGenerator({ familyID, onBusyChange, onPromptChange, headerActions 
       setError("Enter a valid custom duration before generating a token.");
       return;
     }
+    // Fail closed if the caller chose scoped access without picking at least one public operation.
+    if (scopeMode === "selected" && selectedOps.length === 0) {
+      setError("Select at least one public operation, or switch back to all public operations.");
+      return;
+    }
     pending.current = true; setBusy(true); setError("");
     try {
+      // Narrow token access to the explicit public allowlist only when requested; otherwise issue wildcard access across public exports.
+      const allow = scopeMode === "selected" ? selectedOps : ["*"];
       // Never is the only choice that omits expiry; custom values are converted to exact seconds above.
-      const result = await api.appTokens.generate(familyID, { name: name.trim(), allow: ["*"], ...(expiry === "never" ? {} : { expires_in: expiry === "custom" ? customSeconds! : Number(expiry) }) });
+      const result = await api.appTokens.generate(familyID, { name: name.trim(), allow, ...(expiry === "never" ? {} : { expires_in: expiry === "custom" ? customSeconds! : Number(expiry) }) });
       // Only this still-visible authorized form may receive its one-time value.
-      if (mounted.current) { setIssued(result); setOpen(false); setName(""); setTokenRevision(revision => revision + 1); }
+      if (mounted.current) { setIssued(result); setOpen(false); setName(""); setScopeMode("all"); setSelectedOps([]); setTokenRevision(revision => revision + 1); }
     } catch (cause) {
       // Keep the draft editable on failure without guessing whether a retry is safe.
       if (mounted.current) setError(cause instanceof Error ? cause.message : "Could not generate an execution token.");
@@ -155,9 +171,22 @@ function TokenGenerator({ familyID, onBusyChange, onPromptChange, headerActions 
           {/* Explain invalid input without adding permanent help text to an otherwise simple form. */}
           {expiry === "custom" && customSeconds === null && <p role="status" className="mt-1.5 text-xs text-red-700">Enter a whole number from 1 to {Math.floor(maxExpirySeconds / Number(customUnit)).toLocaleString()}.</p>}
         </div>
-        <p className="text-xs text-slate-500">All app operations, including future versions.</p>
+        {/* Optional scope picker sources strictly from public exports (OpenAPI x-fused-public-operations), never raw selections. */}
+        {appID ? (
+          <PublicTokenScopePicker
+            appID={appID}
+            publicExports={publicExports}
+            scopeMode={scopeMode}
+            selectedOps={selectedOps}
+            disabled={busy}
+            onModeChange={setScopeMode}
+            onToggle={toggleOperation}
+          />
+        ) : (
+          <p className="text-xs text-slate-500">All public app operations, including future versions.</p>
+        )}
         {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-        <div className="flex items-center justify-end gap-2 pt-1"><button type="button" disabled={busy} onClick={() => setOpen(false)} className="h-9 rounded-lg px-3 text-sm text-slate-500 hover:bg-slate-50 hover:text-slate-700 disabled:opacity-50">Cancel</button><button type="submit" disabled={busy || !name.trim() || (expiry === "custom" && customSeconds === null)} className="inline-flex h-9 items-center gap-2 rounded-lg bg-slate-950 px-3 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50">{busy && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}{busy ? "Generating…" : "Generate token"}</button></div>
+        <div className="flex items-center justify-end gap-2 pt-1"><button type="button" disabled={busy} onClick={() => setOpen(false)} className="h-9 rounded-lg px-3 text-sm text-slate-500 hover:bg-slate-50 hover:text-slate-700 disabled:opacity-50">Cancel</button><button type="submit" disabled={busy || !name.trim() || (expiry === "custom" && customSeconds === null) || (scopeMode === "selected" && selectedOps.length === 0)} className="inline-flex h-9 items-center gap-2 rounded-lg bg-slate-950 px-3 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50">{busy && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}{busy ? "Generating…" : "Generate token"}</button></div>
       </div>
     </form>}
     {/* One-time credentials and their controls are excluded from assistant page snapshots. */}
@@ -169,4 +198,70 @@ function TokenGenerator({ familyID, onBusyChange, onPromptChange, headerActions 
     </div>}
     <AppExecutionTokenList familyID={familyID} revision={tokenRevision} onRevoked={tokenRevoked} onPromptChange={onPromptChange} separated={open || !!issued} />
   </>;
+}
+
+/** Presents an optional allowlist restricted exclusively to publicly exported operations from OpenAPI. */
+function PublicTokenScopePicker({
+  appID,
+  publicExports,
+  scopeMode,
+  selectedOps,
+  disabled,
+  onModeChange,
+  onToggle,
+}: {
+  appID: string;
+  publicExports?: string[];
+  scopeMode: "all" | "selected";
+  selectedOps: string[];
+  disabled: boolean;
+  onModeChange: (mode: "all" | "selected") => void;
+  onToggle: (operation: string) => void;
+}) {
+  const scopeGroupName = `${useId()}-tokenScopeMode`;
+  const { contracts, loading, error } = usePublicOperations({
+    appID,
+    publicExports,
+    fallbackErrorMessage: "Could not load public operations.",
+  });
+  return (
+    <fieldset className="space-y-2 rounded-lg border border-slate-200 p-3">
+      <legend className="px-1 text-xs font-medium text-slate-600">Operation scope</legend>
+      <div className="flex flex-wrap gap-3 text-xs text-slate-700">
+        <label className="inline-flex items-center gap-1.5">
+          <input type="radio" name={scopeGroupName} checked={scopeMode === "all"} disabled={disabled} onChange={() => onModeChange("all")} />
+          All public operations
+        </label>
+        <label className="inline-flex items-center gap-1.5">
+          <input type="radio" name={scopeGroupName} checked={scopeMode === "selected"} disabled={disabled} onChange={() => onModeChange("selected")} />
+          Selected public operations
+        </label>
+      </div>
+      {/* Render checkboxes only when the user opts into a narrowed public allowlist. */}
+      {scopeMode === "selected" && (
+        <div className="space-y-1.5 pt-1">
+          {/* Show loading feedback until the version's public OpenAPI contract resolves. */}
+          {loading && <p className="text-xs text-slate-500">Loading public operations…</p>}
+          {/* Surface contract fetch errors explicitly rather than falling through to an empty-list message. */}
+          {!loading && error && <p role="alert" className="text-xs text-red-700">{error}</p>}
+          {/* Inform operators when a version declares zero public exports so they know why no checkboxes appear. */}
+          {!loading && !error && contracts.length === 0 && (
+            <p className="text-xs text-slate-500">No public operations are declared for this version.</p>
+          )}
+          {/* Render selectable checkboxes only after the authoritative public contract list has loaded cleanly. */}
+          {!loading && !error && contracts.map((contract) => (
+            <label key={contract.operation} className="flex items-center gap-2 text-xs text-slate-800">
+              <input
+                type="checkbox"
+                checked={selectedOps.includes(contract.operation)}
+                disabled={disabled}
+                onChange={() => onToggle(contract.operation)}
+              />
+              <span className="font-mono">{contract.operation}</span>
+            </label>
+          ))}
+        </div>
+      )}
+    </fieldset>
+  );
 }

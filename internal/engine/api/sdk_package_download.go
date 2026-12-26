@@ -28,7 +28,19 @@ type SDKPackageClient interface {
 	DownloadSDKPackage(context.Context, uuid.UUID) (*http.Response, error)
 }
 
-func SDKPackageDownloadHandler(s store.Store, proxy Forwarder, packages SDKPackageClient) http.HandlerFunc {
+// AppSDKArtifactDownloadClient downloads one per-language v2 app SDK archive from Registry.
+type AppSDKArtifactDownloadClient interface {
+	DownloadAppSDKArtifact(context.Context, uuid.UUID, string) (*http.Response, error)
+}
+
+// SDKPackageDownloadHandler serves generated SDK archives and v2 Unified App per-language artifacts.
+// The optional defaultEngineURLs entry propagates the configured public Engine URL into cache-miss regeneration.
+func SDKPackageDownloadHandler(s store.Store, proxy Forwarder, packages SDKPackageClient, defaultEngineURLs ...string) http.HandlerFunc {
+	defaultEngineURL := ""
+	// Read the optional public Engine URL supplied by router wiring without breaking minimal callers.
+	if len(defaultEngineURLs) > 0 {
+		defaultEngineURL = strings.TrimSpace(defaultEngineURLs[0])
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, span := otel.Tracer("engine").Start(r.Context(), "engine.sdk_package.download")
 		defer span.End()
@@ -48,7 +60,7 @@ func SDKPackageDownloadHandler(s store.Store, proxy Forwarder, packages SDKPacka
 			attribute.String("account_id", actor.AccountID.String()),
 			attribute.String("app.id", appID.String()),
 		)
-		if err := serveSDKPackage(ctx, w, r.Header.Get("X-API-Key"), actor, appID, s, proxy, packages); err != nil {
+		if err := serveSDKPackage(ctx, w, r.Header.Get("X-API-Key"), actor, appID, r.URL.Query().Get("language"), defaultEngineURL, s, proxy, packages); err != nil {
 			recordSDKPackageDownloadFailure(span, err)
 			if errors.Is(err, errSDKPackageStreamInterrupted) {
 				return
@@ -79,13 +91,193 @@ func recordSDKPackageDownloadFailure(span trace.Span, err error) {
 }
 
 // serveSDKPackage checks Engine-owned delivery authority before any Registry cache or recovery request.
-func serveSDKPackage(ctx context.Context, w http.ResponseWriter, apiKey string, actor accesscontrol.Actor, appID uuid.UUID, s store.Store, proxy Forwarder, packages SDKPackageClient) error {
+func serveSDKPackage(ctx context.Context, w http.ResponseWriter, apiKey string, actor accesscontrol.Actor, appID uuid.UUID, requestedLanguage, defaultEngineURL string, s store.Store, proxy Forwarder, packages SDKPackageClient) error {
+	// Route kind: unified_app downloads through per-language v2 artifact storage only when the store supports it,
+	// keeping kind: sdk and minimal SDKPackageBuildStore-only callers untouched.
+	if _, hasArtifacts := s.(store.AppSDKArtifactStore); hasArtifacts {
+		if app, err := s.GetApp(ctx, appID); err == nil && app != nil && app.AccountID == actor.AccountID {
+			if app.ExpectedFamilyKind == store.AppKindUnifiedApp {
+				return serveUnifiedAppSDKArtifact(ctx, w, apiKey, actor, app, requestedLanguage, defaultEngineURL, s, proxy, packages)
+			}
+			if family, famErr := s.GetAppFamily(ctx, app.AppFamilyID); famErr == nil && family != nil && family.Kind == store.AppKindUnifiedApp {
+				return serveUnifiedAppSDKArtifact(ctx, w, apiKey, actor, app, requestedLanguage, defaultEngineURL, s, proxy, packages)
+			}
+		}
+	}
 	request, err := admittedSDKPackageRequest(ctx, s, actor.AccountID, appID)
 	// Delivery eligibility is authoritative before any dependency lookup.
 	if err != nil {
 		return err
 	}
 	return serveAdmittedSDKPackage(ctx, w, apiKey, actor, appID, request, proxy, packages)
+}
+
+// serveUnifiedAppSDKArtifact resolves the target language for a unified_app version,
+// streams from Registry, and performs one bounded cache-miss regen with checksum verification on 404.
+func serveUnifiedAppSDKArtifact(
+	ctx context.Context,
+	w http.ResponseWriter,
+	apiKey string,
+	actor accesscontrol.Actor,
+	app *store.App,
+	requestedLanguage string,
+	defaultEngineURL string,
+	s store.Store,
+	proxy Forwarder,
+	packages SDKPackageClient,
+) error {
+	artStore, ok := s.(store.AppSDKArtifactStore)
+	// Fail cleanly if the configured store cannot read per-language artifact metadata.
+	if !ok {
+		return sdkPackageDependencyError("App SDK artifact storage is unavailable")
+	}
+	artifacts, err := artStore.ListAppSDKArtifacts(ctx, app.AppID)
+	if err != nil {
+		return workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to load app SDK artifacts"}
+	}
+	// Reject unified apps that have no generated SDK artifacts.
+	if len(artifacts) == 0 {
+		return workspaceConfigHTTPError{status: http.StatusNotFound, code: "app_sdk_artifact_not_found", message: "No generated SDK artifacts exist for this app version."}
+	}
+	selected, err := selectAppSDKArtifactLanguage(artifacts, requestedLanguage)
+	if err != nil {
+		return err
+	}
+	// Refuse downloads and regeneration for staged, pending, or failed artifact rows.
+	if selected.Status != store.AppSDKArtifactRowStatusReady {
+		return workspaceConfigHTTPError{
+			status:      http.StatusConflict,
+			code:        "app_sdk_artifact_not_ready",
+			category:    "conflict",
+			message:     fmt.Sprintf("The %s SDK artifact is not ready for download (status: %s).", selected.TargetLanguage, selected.Status),
+			remediation: "Wait for artifact staging to finish or re-run apply before downloading.",
+		}
+	}
+	// Download via typed Registry client when available, otherwise via the shared proxy forwarder.
+	resp, err := fetchAppSDKArtifactResponse(ctx, apiKey, app.AppID, selected.TargetLanguage, proxy, packages)
+	if err != nil {
+		return sdkPackageDependencyError("The Registry could not load this app SDK artifact")
+	}
+	// Only an authoritative 404 miss triggers one bounded exact-version regeneration.
+	if resp.StatusCode != http.StatusNotFound {
+		return streamSDKPackageResponse(w, resp)
+	}
+	_ = resp.Body.Close()
+	if err := regenerateUnifiedAppSDKArtifact(ctx, apiKey, actor, app, selected, defaultEngineURL, s, proxy); err != nil {
+		return err
+	}
+	retry, err := fetchAppSDKArtifactResponse(ctx, apiKey, app.AppID, selected.TargetLanguage, proxy, packages)
+	if err != nil {
+		return sdkPackageDependencyError("The regenerated app SDK artifact could not be loaded")
+	}
+	// One regeneration attempt is the upper bound; missing bytes fail closed instead of looping.
+	if retry.StatusCode == http.StatusNotFound {
+		_ = retry.Body.Close()
+		return sdkPackageDependencyError("App SDK artifact regeneration completed without a downloadable package")
+	}
+	return streamSDKPackageResponse(w, retry)
+}
+
+// selectAppSDKArtifactLanguage picks the requested artifact language, defaulting only when exactly one exists.
+func selectAppSDKArtifactLanguage(artifacts []store.AppSDKArtifact, rawRequested string) (store.AppSDKArtifact, error) {
+	trimmed := strings.TrimSpace(rawRequested)
+	available := make([]string, 0, len(artifacts))
+	for _, a := range artifacts {
+		available = append(available, a.TargetLanguage)
+	}
+	if trimmed == "" {
+		// Default silently only when there is a single unambiguous artifact for this version.
+		if len(artifacts) == 1 {
+			return artifacts[0], nil
+		}
+		return store.AppSDKArtifact{}, workspaceConfigHTTPError{
+			status:  http.StatusBadRequest,
+			code:    "app_sdk_artifact_language_required",
+			message: fmt.Sprintf("Multiple SDK languages exist; specify ?language= with one of: %s.", strings.Join(available, ", ")),
+		}
+	}
+	lang, ok := models.NormalizeAppSDKArtifactLanguage(trimmed)
+	if !ok {
+		return store.AppSDKArtifact{}, workspaceConfigHTTPError{
+			status:  http.StatusBadRequest,
+			code:    "invalid_app_sdk_artifact_language",
+			message: fmt.Sprintf("Unsupported SDK language %q; available languages: %s.", trimmed, strings.Join(available, ", ")),
+		}
+	}
+	for _, a := range artifacts {
+		if a.TargetLanguage == lang {
+			return a, nil
+		}
+	}
+	return store.AppSDKArtifact{}, workspaceConfigHTTPError{
+		status:  http.StatusNotFound,
+		code:    "app_sdk_artifact_not_found",
+		message: fmt.Sprintf("No %s SDK artifact exists for this app version; available languages: %s.", lang, strings.Join(available, ", ")),
+	}
+}
+
+// fetchAppSDKArtifactResponse retrieves a per-language zip via the typed client or shared proxy forwarder.
+func fetchAppSDKArtifactResponse(ctx context.Context, apiKey string, appID uuid.UUID, language string, proxy Forwarder, packages SDKPackageClient) (*http.Response, error) {
+	// Prefer the typed Registry client so Hybrid mode applies its Local-first fallback semantics.
+	if client, ok := packages.(AppSDKArtifactDownloadClient); ok && client != nil {
+		return client.DownloadAppSDKArtifact(ctx, appID, language)
+	}
+	return forwardAppSDKArtifactDownload(ctx, proxy, apiKey, appID, language)
+}
+
+// regenerateUnifiedAppSDKArtifact performs one bounded cache-miss regen from the stored v2 manifest and verifies checksum.
+func regenerateUnifiedAppSDKArtifact(ctx context.Context, apiKey string, actor accesscontrol.Actor, app *store.App, existing store.AppSDKArtifact, defaultEngineURL string, s store.Store, proxy Forwarder) error {
+	bundleStore, ok := s.(store.UnifiedAppBundleStore)
+	// Require both the stored compiled bundle and a Registry proxy before attempting regeneration.
+	if !ok || proxy == nil {
+		return sdkPackageDependencyError("App SDK artifact regeneration is unavailable")
+	}
+	bundle, err := bundleStore.GetUnifiedAppBundle(ctx, app.AppID)
+	// Missing or unreadable bundles cannot reproduce the sealed public contract.
+	if err != nil || bundle == nil {
+		return sdkPackageDependencyError("App bundle is unavailable for SDK artifact regeneration")
+	}
+	manifest, err := ParseUnifiedAppManifestV2(bundle.Manifest)
+	// Reject corrupted manifests instead of forwarding an incomplete contract.
+	if err != nil {
+		return workspaceConfigHTTPError{status: http.StatusConflict, message: "invalid manifest for SDK artifact regeneration"}
+	}
+	ops, err := buildPublicAppSDKArtifactOperations(manifest)
+	// Reject manifests whose exports cannot be projected into public SDK operations.
+	if err != nil {
+		return workspaceConfigHTTPError{status: http.StatusConflict, message: err.Error()}
+	}
+	// ManifestV2AppMetadata carries no top-level description (and persistProjectPlan leaves it empty for v2 apps);
+	// pass DefaultEngineURL from Engine wiring so cache-miss builds match the configured runtime endpoint.
+	genReq := models.AppSDKArtifactGenerationRequest{
+		Name:                 manifest.App.Name,
+		Version:              manifest.App.Version,
+		AppFamilyID:          app.AppFamilyID,
+		AppID:                app.AppID,
+		PublicContractDigest: existing.PublicContractDigest,
+		GeneratorVersion:     existing.GeneratorVersion,
+		TargetLanguage:       existing.TargetLanguage,
+		DefaultEngineURL:     strings.TrimSpace(defaultEngineURL),
+		IdempotencyKey:       fmt.Sprintf("regen:%s:%s", app.AppID, existing.TargetLanguage),
+		WebhooksEnabled:      len(manifest.Triggers) > 0,
+		Operations:           ops,
+	}
+	regenerated, err := stageOneAppSDKArtifact(ctx, proxy, apiKey, genReq)
+	if err != nil {
+		return err
+	}
+	// Fail closed when the regenerated archive does not match the recorded immutable build checksum.
+	if existing.ChecksumSHA256 != nil && (regenerated.ChecksumSHA256 == nil || *existing.ChecksumSHA256 != *regenerated.ChecksumSHA256) {
+		slog.ErrorContext(ctx, "regenerated app SDK artifact checksum differed from prior cached build",
+			slog.String("app_id", app.AppID.String()), slog.String("language", existing.TargetLanguage),
+			slog.String("account_id", actor.AccountID.String()))
+		return workspaceConfigHTTPError{
+			status:  http.StatusBadGateway,
+			code:    "app_sdk_artifact_checksum_mismatch",
+			message: fmt.Sprintf("Regenerated %s SDK artifact checksum does not match the recorded build.", existing.TargetLanguage),
+		}
+	}
+	return nil
 }
 
 // admittedSDKPackageRequest keeps store identity and delivery-mode failures separate from Registry recovery.

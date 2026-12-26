@@ -313,6 +313,8 @@ type ApplyAppConfigPlanParams struct {
 	// OperationGrantCheck re-runs live CheckOperationGrantsTx inside the apply transaction
 	// and atomically persists fused_app_entry_grants alongside bundle promotion.
 	OperationGrantCheck *OperationGrantApplyInput
+	// AppSDKArtifacts carries verified per-language v2 artifact rows staged before entering this transaction.
+	AppSDKArtifacts []AppSDKArtifact
 }
 
 type ApplyAppConfigPlanResult struct {
@@ -753,6 +755,23 @@ func applyAppConfigPlanTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfig
 	// A source-authored Unified App becomes a traffic target only with its exact compiled artifact.
 	if params.ExecutionBundle != nil {
 		if err := createUnifiedAppBundleTx(ctx, tx, *params.ExecutionBundle); err != nil {
+			return nil, err
+		}
+		// Persist verified per-language v2 SDK artifacts atomically before promoting traffic.
+		if len(params.AppSDKArtifacts) > 0 {
+			stamped := make([]AppSDKArtifact, len(params.AppSDKArtifacts))
+			for i, artifact := range params.AppSDKArtifacts {
+				artifact.AppID = appID
+				artifact.AppFamilyID = familyID
+				artifact.AccountID = params.Scope.AccountID
+				stamped[i] = artifact
+			}
+			if err := upsertAppSDKArtifactsTx(ctx, tx, stamped); err != nil {
+				return nil, err
+			}
+		}
+		// Verify declared SDK artifacts match publicContractDigest before switching the active pointer.
+		if err := verifyPromotionSDKArtifactsTx(ctx, tx, familyID, appID, params.ExecutionBundle.Manifest); err != nil {
 			return nil, err
 		}
 		if err := promoteUnifiedAppVersionTx(ctx, tx, familyID, appID); err != nil {

@@ -117,16 +117,13 @@ func buildAppOpenAPIWithAgents(ctx context.Context, contracts appOpenAPIContract
 	if err != nil {
 		return nil, err
 	}
+	// Unified Apps project strictly from verified Manifest v2 exports and never expose private app.Selections.
+	if family.Kind == store.AppKindUnifiedApp {
+		return buildUnifiedAppOpenAPIDocument(ctx, contracts, bundles, app, family, filter)
+	}
 	export, err := loadAppOpenAPIOperations(ctx, contracts, app, filter, bridges, agents...)
 	// Every selected capability must have a usable immutable descriptor.
 	if err != nil {
-		return nil, err
-	}
-	authored, err := unifiedAppOpenAPIOperationsForFamily(ctx, bundles, app, family)
-	if err != nil {
-		return nil, err
-	}
-	if err := appendAuthoredOpenAPIOperations(export, authored, filter); err != nil {
 		return nil, err
 	}
 	if len(export.operations) == 0 {
@@ -137,89 +134,283 @@ func buildAppOpenAPIWithAgents(ctx context.Context, contracts appOpenAPIContract
 		return nil, err
 	}
 	document := composeAppOpenAPIDocument(app, family, export)
+	return marshalAppOpenAPIDocument(document)
+}
+
+// buildUnifiedAppOpenAPIDocument exports strictly the verified Manifest v2 public
+// exports (never raw app.Selections or private entries) using the v2 response envelope.
+func buildUnifiedAppOpenAPIDocument(ctx context.Context, contracts appOpenAPIContractStore, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily, filter string) ([]byte, error) {
+	export := &appOpenAPIExport{components: make(map[string]any)}
+	authored, err := hostedUnifiedAppOpenAPIOperations(ctx, contracts, bundles, app, export, filter)
+	// Abort schema export if any public operation failed to load or verify.
+	if err != nil {
+		return nil, err
+	}
+	// Enforce deterministic sorted order and reject duplicate export names.
+	export.operations, err = rejectAmbiguousAppOpenAPIOperations(authored)
+	if err != nil {
+		return nil, err
+	}
+	// Propagate any deferred component-schema error collected while expanding refs.
+	if export.err != nil {
+		return nil, export.err
+	}
+	// Return 404/empty error when the filter or manifest yields zero exportable operations.
+	if len(export.operations) == 0 {
+		return nil, missingAppOpenAPIOperationError(filter)
+	}
+	document := composeAppOpenAPIDocument(app, family, export)
+	return marshalAppOpenAPIDocument(document)
+}
+
+// marshalAppOpenAPIDocument encodes an assembled OpenAPI document and enforces the shared byte cap.
+func marshalAppOpenAPIDocument(document map[string]any) ([]byte, error) {
 	encoded, err := json.Marshal(document)
+	// Surface encoding failures as internal server errors without exposing partial output.
 	if err != nil {
 		return nil, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to encode app schema"}
 	}
+	// Cap exported document size so clients can narrow large apps via the operation filter.
 	if len(encoded) > maxAppOpenAPIBytes {
 		return nil, workspaceConfigHTTPError{status: http.StatusRequestEntityTooLarge, message: "app schema exceeds the export limit; use the operation filter"}
 	}
 	return encoded, nil
 }
 
-// unifiedAppOpenAPIOperationsForFamily keeps SDK export limited to raw operations and projects all v2 public exports for Unified Apps.
-func unifiedAppOpenAPIOperationsForFamily(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily) ([]appOpenAPIOperation, error) {
-	// Only the distinct Unified App kind can publish typed authored export branches.
-	if family.Kind != store.AppKindUnifiedApp {
-		return nil, nil
+// combineSuccessResultSchemas merges documented 2xx schemas into one inline schema or oneOf union.
+func combineSuccessResultSchemas(resultSchemas []map[string]any, fallback map[string]any) map[string]any {
+	// Single documented 2xx response maps directly without a redundant oneOf wrapper.
+	if len(resultSchemas) == 1 {
+		return resultSchemas[0]
 	}
-	return hostedUnifiedAppOpenAPIOperations(ctx, bundles, app)
-}
-
-// appendAuthoredOpenAPIOperations applies exact filter and collision rules across all v2 public exports.
-func appendAuthoredOpenAPIOperations(export *appOpenAPIExport, authored []appOpenAPIOperation, filter string) error {
-	if len(authored) == 0 {
-		return nil
-	}
-	filtered := make([]appOpenAPIOperation, 0, len(authored))
-	for _, op := range authored {
-		// Filtered exports contain only the requested public operation name.
-		if filter != "" && filter != op.name {
-			continue
+	// Multiple 2xx representations combine into a oneOf union preserving every variant.
+	if len(resultSchemas) > 1 {
+		variants := make([]any, len(resultSchemas))
+		for i := range resultSchemas {
+			variants[i] = resultSchemas[i]
 		}
-		filtered = append(filtered, op)
+		return map[string]any{"oneOf": variants}
 	}
-	if len(filtered) == 0 {
-		return nil
-	}
-	var err error
-	export.operations, err = rejectAmbiguousAppOpenAPIOperations(append(export.operations, filtered...))
-	return err
+	return fallback
 }
 
-// hostedUnifiedAppOpenAPIOperations projects every Manifest v2 public export while omitting private entries.
-func hostedUnifiedAppOpenAPIOperations(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App) ([]appOpenAPIOperation, error) {
-	// An app without approved hosted code retains its ordinary raw operation catalogue.
+// hostedUnifiedAppOpenAPIOperations projects strictly Manifest v2 public exports
+// (resolving only pinned endpoints for native exports) and omits all private operations.
+func hostedUnifiedAppOpenAPIOperations(
+	ctx context.Context,
+	contracts appOpenAPIContractStore,
+	bundles store.UnifiedAppBundleStore,
+	app *store.App,
+	export *appOpenAPIExport,
+	filter string,
+) ([]appOpenAPIOperation, error) {
+	// Unified Apps require an immutable verified bundle; never fall back to app.Selections.
 	if app == nil || app.BundleDigest == "" {
-		return nil, nil
+		return nil, unavailableAppOpenAPISchemaError()
 	}
 	manifest, err := verifiedUnifiedAppOpenAPIManifest(ctx, bundles, app)
 	if err != nil {
 		return nil, err
 	}
 	entriesByID := indexEntriesByID(manifest.Entries)
+	opsByID := indexOperationsByID(manifest.Operations)
 	exportPaths := sortedMapKeys(manifest.Exports)
-	ops := make([]appOpenAPIOperation, 0, len(exportPaths))
+	// Pre-filter export paths so filtered OpenAPI exports only resolve the requested public op.
+	selectedPaths := make([]string, 0, len(exportPaths))
 	for _, exportPath := range exportPaths {
-		entryID := manifest.Exports[exportPath]
-		entry, ok := entriesByID[entryID]
+		if filter != "" && filter != exportPath {
+			continue
+		}
+		selectedPaths = append(selectedPaths, exportPath)
+	}
+	nativeMatches, nativeSelections, nativeMeta, err := loadNativeExportContracts(ctx, contracts, selectedPaths, manifest, entriesByID, opsByID)
+	if err != nil {
+		return nil, err
+	}
+	scopes := make(map[store.ServiceContractMetadataRef]*appOpenAPISchemaScope)
+	ops := make([]appOpenAPIOperation, 0, len(selectedPaths))
+	for idx, exportPath := range selectedPaths {
+		entry, ok := entriesByID[manifest.Exports[exportPath]]
 		// Validated manifests guarantee targets exist; fail closed if inconsistent.
 		if !ok {
 			return nil, unavailableAppOpenAPISchemaError()
 		}
-		input := entry.InputSchema
-		if input == nil {
-			input = map[string]any{"type": "object"}
+		var op appOpenAPIOperation
+		if entry.Kind == "native" {
+			sel, hasSel := nativeSelections[idx]
+			match, hasMatch := nativeMatches[idx]
+			if !hasSel || !hasMatch {
+				return nil, unavailableAppOpenAPISchemaError()
+			}
+			ref := store.ServiceContractMetadataRef{ServiceID: sel.ServiceID, ServiceVersionID: sel.ServiceVersionID}
+			scope := scopes[ref]
+			if scope == nil {
+				scope = &appOpenAPISchemaScope{export: export, namespace: "Version_" + strings.ReplaceAll(ref.ServiceVersionID.String(), "-", "") + "_"}
+				if owner := nativeMeta[ref]; owner != nil {
+					scope.index = owner.DefinitionIndex
+				}
+				scopes[ref] = scope
+			}
+			op, err = buildNativeExportOpenAPIOperation(ctx, bundles, app, exportPath, entry, match.Endpoint, nativeMeta[ref], scope)
+		} else {
+			op, err = buildFunctionExportOpenAPIOperation(ctx, bundles, app, exportPath, entry)
 		}
-		output := entry.OutputSchema
-		if output == nil {
-			output = map[string]any{"type": "object"}
-		}
-		properties, err := unifiedAppRequestProperties(ctx, bundles, app, exportPath, input)
-		// Scope lookup must not conceal runtime routing from the exported contract.
 		if err != nil {
 			return nil, err
 		}
-		ops = append(ops, appOpenAPIOperation{
-			name: exportPath,
-			requestSchema: map[string]any{
-				"type": "object", "additionalProperties": false, "required": []string{"operation", "input"},
-				"properties": properties,
-			},
-			responseSchema: unifiedAppOpenAPIResponseSchema(output),
-		})
+		ops = append(ops, op)
 	}
 	return ops, nil
+}
+
+// loadNativeExportContracts queries strictly the single pinned endpoint for each
+// exported native entry so unselected private operations never leave storage.
+func loadNativeExportContracts(
+	ctx context.Context,
+	contracts appOpenAPIContractStore,
+	selectedPaths []string,
+	manifest *UnifiedAppManifestV2,
+	entriesByID map[string]ManifestV2EntryDefinition,
+	opsByID map[string]ManifestV2OperationPin,
+) (map[int]store.ServiceContractEndpointMatch, map[int]models.SDKSelection, map[store.ServiceContractMetadataRef]*fusedobject.ServiceMetadata, error) {
+	requests := make([]store.ServiceContractEndpointSelection, 0)
+	selList := make([]models.SDKSelection, 0)
+	denseToPathIdx := make([]int, 0)
+	expectedEndpoints := make(map[int]uuid.UUID)
+	for pathIdx, exportPath := range selectedPaths {
+		entry, ok := entriesByID[manifest.Exports[exportPath]]
+		if !ok || entry.Kind != "native" {
+			continue
+		}
+		pin, ok := opsByID[entry.NativeOperationID]
+		// Reject dangling nativeOperationId references before issuing store queries.
+		if !ok {
+			return nil, nil, nil, unavailableAppOpenAPISchemaError()
+		}
+		binding, err := parseManifestV2OperationPin(pin)
+		// Fail closed if any immutable UUID on the pin is malformed.
+		if err != nil {
+			return nil, nil, nil, unavailableAppOpenAPISchemaError()
+		}
+		// Use a dense index so store matches stay aligned with selList even when function exports sort earlier.
+		denseIdx := len(selList)
+		requests = append(requests, store.ServiceContractEndpointSelection{
+			SelectionIndex:   denseIdx,
+			ServiceID:        binding.ServiceID,
+			ServiceVersionID: binding.ServiceVersionID,
+			EndpointIDs:      []uuid.UUID{binding.EndpointID},
+			OperationNames:   []string{binding.EndpointName},
+		})
+		selList = append(selList, models.SDKSelection{
+			SchemaVersion:    models.AppSelectionSchemaVersion,
+			ServiceID:        binding.ServiceID,
+			ServiceVersionID: binding.ServiceVersionID,
+			EndpointIDs:      []uuid.UUID{binding.EndpointID},
+			OperationNames:   []string{binding.EndpointName},
+		})
+		denseToPathIdx = append(denseToPathIdx, pathIdx)
+		expectedEndpoints[denseIdx] = binding.EndpointID
+	}
+	if len(requests) == 0 {
+		return nil, nil, nil, nil
+	}
+	if contracts == nil {
+		return nil, nil, nil, unavailableAppOpenAPISchemaError()
+	}
+	matches, err := contracts.ListServiceContractEndpointsForSelections(ctx, requests, nil)
+	if err != nil {
+		return nil, nil, nil, unavailableAppOpenAPISchemaError()
+	}
+	matchedByIdx := make(map[int]store.ServiceContractEndpointMatch, len(matches))
+	selectionsByIdx := make(map[int]models.SDKSelection, len(selList))
+	for _, match := range matches {
+		expectedID, wanted := expectedEndpoints[match.SelectionIndex]
+		// Reject any row outside the single pinned endpoint requested; wanted also bounds-checks selList and denseToPathIdx.
+		if !wanted || match.Endpoint.ID != expectedID {
+			return nil, nil, nil, unavailableAppOpenAPISchemaError()
+		}
+		// Remap the dense store index back to the caller's selectedPaths position.
+		pathIdx := denseToPathIdx[match.SelectionIndex]
+		matchedByIdx[pathIdx] = match
+		selectionsByIdx[pathIdx] = selList[match.SelectionIndex]
+	}
+	if len(matchedByIdx) != len(expectedEndpoints) {
+		return nil, nil, nil, unavailableAppOpenAPISchemaError()
+	}
+	meta, err := loadAppOpenAPIMetadata(ctx, contracts, selList, matches)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return matchedByIdx, selectionsByIdx, meta, nil
+}
+
+// buildFunctionExportOpenAPIOperation builds a closed request/response contract for
+// an authored function export without exposing selector or pagination controls.
+func buildFunctionExportOpenAPIOperation(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App, exportPath string, entry ManifestV2EntryDefinition) (appOpenAPIOperation, error) {
+	input := entry.InputSchema
+	if input == nil {
+		input = map[string]any{"type": "object"}
+	}
+	output := entry.OutputSchema
+	if output == nil {
+		output = map[string]any{"type": "object"}
+	}
+	properties, err := unifiedAppRequestProperties(ctx, bundles, app, exportPath, input)
+	if err != nil {
+		return appOpenAPIOperation{}, err
+	}
+	return appOpenAPIOperation{
+		name: exportPath,
+		requestSchema: map[string]any{
+			"type": "object", "additionalProperties": false, "required": []string{"operation", "input"},
+			"properties": properties,
+		},
+		responseSchema: unifiedAppOpenAPIResponseSchema(exportPath, output),
+	}, nil
+}
+
+// buildNativeExportOpenAPIOperation builds a native export contract from its single
+// pinned endpoint, exposing pagination only on eligible read methods with pagination policy.
+func buildNativeExportOpenAPIOperation(
+	ctx context.Context,
+	bundles store.UnifiedAppBundleStore,
+	app *store.App,
+	exportPath string,
+	entry ManifestV2EntryDefinition,
+	endpoint fusedobject.Endpoint,
+	serviceMeta *fusedobject.ServiceMetadata,
+	scope *appOpenAPISchemaScope,
+) (appOpenAPIOperation, error) {
+	input, err := physicalOpenAPIInputSchema(endpoint, scope)
+	if err != nil {
+		return appOpenAPIOperation{}, err
+	}
+	properties, err := unifiedAppRequestProperties(ctx, bundles, app, exportPath, input)
+	if err != nil {
+		return appOpenAPIOperation{}, err
+	}
+	properties["selector"] = map[string]any{"$ref": "#/components/schemas/ExecutionSelector"}
+	// Advertise pagination only on read-only endpoints backed by an effective pagination policy.
+	hasPagination := endpoint.Pagination != nil || (serviceMeta != nil && serviceMeta.Pagination != nil)
+	isRead := strings.EqualFold(strings.TrimSpace(endpoint.Method), "GET") || strings.EqualFold(strings.TrimSpace(endpoint.Method), "HEAD")
+	if isRead && hasPagination {
+		properties["pagination"] = map[string]any{"$ref": "#/components/schemas/PaginationIntent"}
+	}
+	resultSchemas := physicalSuccessSchemas(endpoint, scope)
+	fallback := map[string]any{"type": "object"}
+	// Prefer the manifest's authored outputSchema when the endpoint defines no 2xx response schema.
+	if entry.OutputSchema != nil {
+		fallback = entry.OutputSchema
+	}
+	output := combineSuccessResultSchemas(resultSchemas, fallback)
+	return appOpenAPIOperation{
+		name: exportPath,
+		requestSchema: map[string]any{
+			"type": "object", "additionalProperties": false, "required": []string{"operation", "input"},
+			"properties": properties,
+		},
+		responseSchema: unifiedAppOpenAPIResponseSchema(exportPath, output),
+	}, nil
 }
 
 // verifiedUnifiedAppOpenAPIManifest reads only Manifest v2 code pinned to the immutable app source and digest.
@@ -239,16 +430,18 @@ func verifiedUnifiedAppOpenAPIManifest(ctx context.Context, bundles store.Unifie
 	return manifest, nil
 }
 
-// unifiedAppOpenAPIResponseSchema describes the durable execution metadata and typed authored output.
-func unifiedAppOpenAPIResponseSchema(output map[string]any) map[string]any {
+// unifiedAppOpenAPIResponseSchema describes the v2 execution envelope keyed by public
+// operation name and appFamilyId (never leaking internal exact appId).
+func unifiedAppOpenAPIResponseSchema(exportPath string, output map[string]any) map[string]any {
 	return map[string]any{
-		"type": "object", "required": []string{"executionId", "appId", "version", "status", "mode", "createdAt"},
+		"type": "object", "required": []string{"operation", "executionId", "appFamilyId", "version", "status", "mode", "createdAt"},
 		"properties": map[string]any{
+			"operation":   map[string]any{"type": "string", "const": exportPath},
 			"bucketId":    map[string]any{"type": "string", "format": "uuid", "description": "Explicit runtime bucket selected for this execution, when present."},
 			"executionId": map[string]any{"type": "string", "format": "uuid"},
 			"runId":       map[string]any{"type": "string", "format": "uuid", "description": "Logical run shared by recovery attempts."},
 			"attempt":     map[string]any{"type": "integer", "minimum": 1, "maximum": 10},
-			"appId":       map[string]any{"type": "string", "format": "uuid"},
+			"appFamilyId": map[string]any{"type": "string", "format": "uuid"},
 			"version":     map[string]any{"type": "string"}, "status": map[string]any{"type": "string"},
 			"mode": map[string]any{"type": "string"}, "output": output,
 			"readHandle":        map[string]any{"type": "string"},
@@ -821,16 +1014,7 @@ func projectionOpenAPISchema(schema fusedobject.Schema) map[string]any {
 // by successful physical REST execution.
 func physicalOpenAPIResponseSchema(endpoint fusedobject.Endpoint, scope *appOpenAPISchemaScope) map[string]any {
 	resultSchemas := physicalSuccessSchemas(endpoint, scope)
-	itemSchema := map[string]any{}
-	if len(resultSchemas) == 1 {
-		itemSchema = resultSchemas[0]
-	} else if len(resultSchemas) > 1 {
-		variants := make([]any, len(resultSchemas))
-		for index := range resultSchemas {
-			variants[index] = resultSchemas[index]
-		}
-		itemSchema = map[string]any{"oneOf": variants}
-	}
+	itemSchema := combineSuccessResultSchemas(resultSchemas, map[string]any{})
 	return map[string]any{
 		"type": "object", "additionalProperties": false,
 		"required": []string{"app_id", "operation", "kind", "status_code", "results"},
@@ -897,6 +1081,14 @@ func composeAppOpenAPIDocument(app *store.App, family *store.AppFamily, export *
 		"x-fused-app-id": app.AppID.String(), "x-fused-app-family-id": app.AppFamilyID.String(),
 		"x-fused-app-name": family.DisplayName, "x-fused-app-version": app.Version,
 		"x-fused-operation-count": len(export.operations),
+	}
+	// Emit the public operation list extension for Unified Apps so callers discover the closed surface.
+	if family.Kind == store.AppKindUnifiedApp {
+		publicOps := make([]string, 0, len(export.operations))
+		for _, op := range export.operations {
+			publicOps = append(publicOps, op.name)
+		}
+		doc["x-fused-public-operations"] = publicOps
 	}
 	if len(export.webhooks) > 0 {
 		doc["webhooks"] = openAPIWebhooksMap(export.webhooks)

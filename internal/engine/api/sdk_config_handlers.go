@@ -86,6 +86,8 @@ type sdkConfigDocument struct {
 	BundleDigest string `json:"bundle_digest,omitempty"`
 	// Source is compiled by Engine during plan; authored code never runs in the CLI.
 	Source string `json:"source,omitempty"`
+	// SDKLanguages lists normalized v2 app SDK target languages declared by delivery.sdk.languages.
+	SDKLanguages []string `json:"sdk_languages,omitempty"`
 	// MCP exposes this same immutable SDK/REST app version through the hosted agent transport.
 	MCP *sdkMCPDeliveryDocument `json:"mcp,omitempty"`
 	// WebhookAttachment names one kind: webhook config this SDK/MCP wants
@@ -248,6 +250,10 @@ type appResolvedPayload struct {
 	HostedMCP                  bool                               `json:"hosted_mcp,omitempty"`
 	TargetType                 string                             `json:"target_type,omitempty"`
 	TargetLanguage             string                             `json:"target_language,omitempty"`
+	// SDKLanguages declares requested per-language v2 app SDK artifacts for kind: unified_app.
+	SDKLanguages []string `json:"sdk_languages,omitempty"`
+	// PublicContractDigest pins the canonical Manifest v2 public contract hash shared across all v2 artifacts.
+	PublicContractDigest       string                             `json:"public_contract_digest,omitempty"`
 	DefaultEngineURL           string                             `json:"default_engine_url,omitempty"`
 	SkipSandbox                bool                               `json:"skip_sandbox,omitempty"`
 	SkipPackaging              bool                               `json:"skip_packaging,omitempty"`
@@ -351,9 +357,14 @@ func SDKConfigPlanHandler(configStore store.ConfigRepository, s store.Store, reg
 }
 
 // UnifiedAppConfigPlanHandler plans a v2 multi-file Unified App project via the 3-pass compiler.
-func UnifiedAppConfigPlanHandler(configStore store.ConfigRepository, s store.Store, _ sandbox.RegistryClient) http.HandlerFunc {
+func UnifiedAppConfigPlanHandler(configStore store.ConfigRepository, s store.Store, registryClient sandbox.RegistryClient, defaultEngineURLs ...string) http.HandlerFunc {
+	defaultEngineURL := ""
+	// Forward optional Engine public URL so v2 generated SDK artifacts receive the configured default endpoint.
+	if len(defaultEngineURLs) > 0 {
+		defaultEngineURL = strings.TrimSpace(defaultEngineURLs[0])
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		handleUnifiedAppProjectPlan(w, r, configStore, s)
+		handleUnifiedAppProjectPlan(w, r, configStore, s, registryClient, defaultEngineURL)
 	}
 }
 
@@ -465,9 +476,9 @@ func SDKConfigApplyHandler(configStore store.ConfigRepository, s store.Store, pr
 	return appConfigApplyHandler(store.ConfigTypeSDK, configStore, s, proxy, clients...)
 }
 
-// UnifiedAppConfigApplyHandler publishes a hosted execute without creating a Registry SDK package.
-func UnifiedAppConfigApplyHandler(configStore store.ConfigRepository, s store.Store, registryClient sandbox.RegistryClient) http.HandlerFunc {
-	return appConfigApplyHandler(store.ConfigTypeUnifiedApp, configStore, s, nil, registryClient)
+// UnifiedAppConfigApplyHandler publishes a hosted execute and stages optional per-language v2 SDK artifacts via proxy.
+func UnifiedAppConfigApplyHandler(configStore store.ConfigRepository, s store.Store, proxy Forwarder, registryClient sandbox.RegistryClient) http.HandlerFunc {
+	return appConfigApplyHandler(store.ConfigTypeUnifiedApp, configStore, s, proxy, registryClient)
 }
 
 // appConfigApplyHandler retains the same plan lease and token lifecycle for both distinct App kinds.
@@ -1231,9 +1242,9 @@ func admitAppPlanFamily(ctx context.Context, s store.Store, accountID uuid.UUID,
 
 // sdkConfigGeneratesPackage preserves the historical absent-means-generate policy at the snapshot-authority boundary.
 func sdkConfigGeneratesPackage(doc sdkConfigDocument) bool {
-	// Unified Apps have no SDK package regardless of omitted legacy generate metadata.
+	// v2 Unified Apps generate packages only when delivery.sdk.languages is explicitly populated.
 	if doc.Kind == store.AppKindUnifiedApp.String() {
-		return false
+		return len(doc.SDKLanguages) > 0
 	}
 	// Only an explicit false selects the direct API path that executes from the admitted local runtime snapshot.
 	return doc.Generate == nil || *doc.Generate
@@ -2970,11 +2981,38 @@ func executeSDKConfigApply(
 		leaseGuard.releasable = compensateNewRegistryPackage(applyCtx, proxy, result)
 		return sdkGenerationResult{}, withWorkspaceConfigErrorMetadata(err, "contract_revalidation", call.planID.String(), "unknown")
 	}
-	token, familyID, appID, _, err := applyGeneratedAppRuntime(applyCtx, configStore, s, call, plan, result)
+	// Stage per-language v2 app SDK artifacts outside any Postgres transaction before promoting traffic.
+	var stagedArtifacts []store.AppSDKArtifact
+	if call.kind == store.ConfigTypeUnifiedApp && len(plannedDelivery.SDKLanguages) > 0 {
+		var applyDoc sdkConfigDocument
+		_ = json.Unmarshal(plan.DesiredState, &applyDoc)
+		bundle, bundleErr := executionPlanBundleForApply(applyDoc, plannedDelivery.ExecutionBundle, plan.SourceHash, result.AppID)
+		if bundleErr != nil {
+			leaseGuard.releasable = true
+			return sdkGenerationResult{}, withWorkspaceConfigErrorMetadata(bundleErr, "generation_validation", call.planID.String(), "not_committed")
+		}
+		artifacts, stageErr := stageAppSDKArtifactsForApply(applyCtx, proxy, call.apiKey, call.planID, result.AppFamilyID, result.AppID, plannedDelivery, bundle)
+		if stageErr != nil {
+			// Best-effort compensation already ran; leave the prior active version untouched and release the lease.
+			leaseGuard.releasable = true
+			return sdkGenerationResult{}, withWorkspaceConfigErrorMetadata(stageErr, "registry_generation", call.planID.String(), "not_committed")
+		}
+		stagedArtifacts = artifacts
+	}
+	token, familyID, appID, _, err := applyGeneratedAppRuntime(applyCtx, configStore, s, call, plan, result, stagedArtifacts...)
 	// Failed local publication compensates only the package owned by this attempted plan.
 	if err != nil {
 		scopeSpan.SetStatus(codes.Error, "sdk_scope_persist_failed")
 		scopeSpan.SetAttributes(attribute.String("outcome", "scope_persist_failed"), attribute.String("error.code", "sdk_scope_persist_failed"))
+		// Check config state before compensating staged artifacts so a concurrent commit or ambiguous read never wipes live bytes.
+		if len(stagedArtifacts) > 0 {
+			state, stateErr := configStore.GetConfigState(applyCtx, plan.ConfigKey)
+			committed := stateErr == nil && state != nil && state.LatestResourceID != nil && *state.LatestResourceID == result.AppID
+			// Delete staged artifacts only when state is readable and proves this exact version did not commit.
+			if stateErr == nil && !committed {
+				compensateAppSDKArtifacts(applyCtx, proxy, result.AppID)
+			}
+		}
 		leaseGuard.releasable = compensateRejectedSDKPackage(applyCtx, configStore, plan.ConfigKey, proxy, result)
 		return sdkGenerationResult{}, withWorkspaceConfigErrorMetadata(err, "workspace_commit", call.planID.String(), "unknown")
 	}
@@ -3136,8 +3174,9 @@ func executeSDKGenerationForApply(ctx context.Context, resolver store.Generation
 	if err := json.Unmarshal(payload, &request); err != nil {
 		return sdkGenerationResult{}, workspaceConfigHTTPError{status: http.StatusConflict, message: "invalid sdk generation payload"}
 	}
-	// Direct API publishes the Engine-owned runtime scope without asking Registry to resolve or cache a package it will never build.
-	if request.SkipPackaging {
+	// Direct API and v2 Unified Apps publish the Engine-owned runtime scope without calling legacy /sdks/generate.
+	// Multi-language v2 artifacts are staged separately via /app-sdk-artifacts/generate outside any Postgres tx.
+	if request.SkipPackaging || applyConfigKind(call) == store.ConfigTypeUnifiedApp {
 		return localSkippedSDKGenerationResult(ctx, resolver, call, request)
 	}
 	return runTrackedSDKGeneration(ctx, proxy, call.apiKey, payload)
@@ -3742,7 +3781,28 @@ func ensureAppPayloadContractsCurrent(ctx context.Context, registryClient sandbo
 	}
 	// Apply reconstructs generated-target pin requirements from the immutable plan rather than treating auth sources as generator input.
 	if local, ok := registryClient.(*generationPlanningClient); ok {
-		local.setGenerationTargetBindings(resolved.ContractBindings)
+		// For v2 Unified Apps, pin generation contracts ONLY for exported native passthrough entries, never private service calls.
+		if resolved.TargetType == store.AppKindUnifiedApp.String() && resolved.ExecutionBundle != nil && len(resolved.ExecutionBundle.Manifest) > 0 {
+			manifest, parseErr := ParseUnifiedAppManifestV2(resolved.ExecutionBundle.Manifest)
+			// Fail closed on corrupt stored manifests so contract pins are never silently skipped.
+			if parseErr != nil {
+				return workspaceConfigHTTPError{
+					status:  http.StatusConflict,
+					code:    "invalid_unified_app_manifest",
+					message: "Stored Unified App manifest is invalid and cannot be verified for apply.",
+				}
+			}
+			nativeBindings := exportedNativeOperationBindings(manifest, resolved.ContractBindings)
+			if len(nativeBindings) == 0 {
+				local.requireGenerationPin = false
+			} else {
+				// v2 Unified App plans store full RuntimeContractHash alongside generation pins, so keep both in the apply fence.
+				local.preserveRuntimeHash = true
+				local.setGenerationTargetBindings(nativeBindings)
+			}
+		} else {
+			local.setGenerationTargetBindings(resolved.ContractBindings)
+		}
 	}
 	bindings := allAppContractBindings(resolved)
 	// Bridge-only, agent-only, or pure-compute v2 Unified App scopes have no provider revisions to revalidate.
@@ -4358,10 +4418,11 @@ type persistAppRuntimeParams struct {
 	generatorVersion           string
 	// Generation identity is mutable lifecycle state for SDK building recovery,
 	// not part of the immutable runtime selection contract.
-	generationJobID  string
-	generationStatus string
+	generationJobID     string
+	generationStatus    string
 	executionBundle     *store.UnifiedAppBundle
 	operationGrantCheck *store.OperationGrantApplyInput
+	appSDKArtifacts     []store.AppSDKArtifact
 }
 
 // appRuntimeForApply copies admitted provider and Bridge scope into the immutable runtime record.
@@ -4451,6 +4512,7 @@ func applyGeneratedAppRuntime(
 	call sdkApplyCall,
 	plan *store.ConfigPlan,
 	result sdkGenerationResult,
+	stagedArtifacts ...store.AppSDKArtifact,
 ) (string, uuid.UUID, uuid.UUID, bool, error) {
 	// DesiredState is an sdkConfigDocument, not the Registry generation payload.
 	// sdkConfigDocument (stateDoc, built in resolveSDKSelections), not the
@@ -4510,6 +4572,7 @@ func applyGeneratedAppRuntime(
 		generationStatus:           appGenerationStatusForApply(doc, result),
 		executionBundle:            executionBundle,
 		operationGrantCheck:        operationGrantCheck,
+		appSDKArtifacts:            stagedArtifacts,
 	})
 }
 
@@ -4520,7 +4583,7 @@ func applyAppConfigPlan(ctx context.Context, configStore store.ConfigRepository,
 		return "", uuid.Nil, uuid.Nil, false, err
 	}
 	return applyAppConfigRuntime(ctx, configStore, s, call, plan, scope, params.bucketName, params.serviceBuckets, params.targetLanguage, params.generatorVersion, sdkApplyGenerationState{
-		jobID: params.generationJobID, status: params.generationStatus, executionBundle: params.executionBundle, operationGrantCheck: params.operationGrantCheck,
+		jobID: params.generationJobID, status: params.generationStatus, executionBundle: params.executionBundle, operationGrantCheck: params.operationGrantCheck, appSDKArtifacts: params.appSDKArtifacts,
 	})
 }
 
@@ -4529,6 +4592,7 @@ type sdkApplyGenerationState struct {
 	status              string
 	executionBundle     *store.UnifiedAppBundle
 	operationGrantCheck *store.OperationGrantApplyInput
+	appSDKArtifacts     []store.AppSDKArtifact
 }
 
 // buildOperationGrantApplyInput prepares transactional grant re-verification and approval sealing
@@ -4650,6 +4714,7 @@ func applyAppConfigRuntime(ctx context.Context, configStore store.ConfigReposito
 		SDKGenerationStatus: generation.status,
 		ExecutionBundle:     generation.executionBundle,
 		OperationGrantCheck: generation.operationGrantCheck,
+		AppSDKArtifacts:     generation.appSDKArtifacts,
 	})
 	if err != nil {
 		return "", uuid.Nil, uuid.Nil, false, appApplyPersistenceError(ctx, err, scope.AppID)
@@ -4738,6 +4803,16 @@ func appApplyPersistenceError(ctx context.Context, err error, appID uuid.UUID) e
 	if errors.Is(err, store.ErrConfigPlanNotFound) {
 		return workspaceConfigHTTPError{status: http.StatusConflict, message: "plan_stale_or_mismatched"}
 	}
+	// Promotion requires every declared SDK artifact language to be staged and ready for the exact contract digest.
+	if errors.Is(err, store.ErrAppSDKArtifactsNotReady) {
+		return workspaceConfigHTTPError{
+			status:      http.StatusConflict,
+			code:        "app_sdk_artifacts_not_ready",
+			category:    "conflict",
+			message:     "One or more declared SDK artifacts are not ready for promotion.",
+			remediation: "Re-run apply to regenerate missing or mismatched SDK artifacts before promoting this version.",
+		}
+	}
 	return workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to apply app config"}
 }
 
@@ -4772,9 +4847,8 @@ func validateSDKGenerationResult(payload json.RawMessage, call sdkApplyCall, res
 		return workspaceConfigHTTPError{status: http.StatusConflict, message: "invalid sdk generation payload"}
 	}
 	// A skipped result is only trustworthy when this Engine actually asked for
-	// one. Registry silently dropping packaging for a request that wanted a
-	// package would otherwise publish a version with nothing to download.
-	if result.Status == models.SDKGenerationStatusSkipped && !request.SkipPackaging {
+	// one, or for v2 Unified Apps whose multi-language artifacts stage separately via /app-sdk-artifacts/generate.
+	if result.Status == models.SDKGenerationStatusSkipped && !request.SkipPackaging && applyConfigKind(call) != store.ConfigTypeUnifiedApp {
 		return workspaceConfigHTTPError{status: http.StatusConflict, message: "sdk_generation_unexpectedly_skipped"}
 	}
 	if err := validateGeneratedScopeSelections(request.Selections, result.Selections); err != nil {
