@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,22 +22,10 @@ import (
 
 const maxUnifiedAppSelectedOperations = 64
 
+// unifiedAppManifest carries only the durable snapshot/recovery policy extracted from a verified Manifest v2 entry.
 type unifiedAppManifest struct {
-	Snapshot           bool                           `json:"snapshot,omitempty"`
-	Recovery           *store.ExecutionRecoveryPolicy `json:"recovery,omitempty"`
-	SchemaVersion      int                            `json:"schemaVersion"`
-	InputSchema        json.RawMessage                `json:"inputSchema"`
-	OutputSchema       json.RawMessage                `json:"outputSchema"`
-	Searchable         []string                       `json:"searchable"`
-	SelectedOperations []unifiedAppManifestOperation  `json:"selectedOperations"`
-}
-
-type unifiedAppManifestOperation struct {
-	Service          string    `json:"service"`
-	Operation        string    `json:"operation"`
-	ServiceID        uuid.UUID `json:"serviceId"`
-	ServiceVersionID uuid.UUID `json:"serviceVersionId"`
-	EndpointID       uuid.UUID `json:"endpointId"`
+	Snapshot bool                           `json:"snapshot,omitempty"`
+	Recovery *store.ExecutionRecoveryPolicy `json:"recovery,omitempty"`
 }
 
 type capabilityHostFetchRequest struct {
@@ -124,84 +111,31 @@ func parseUnifiedAppManifestVersionHeader(raw []byte) (int, error) {
 	return parseRawSchemaVersion(raw)
 }
 
-// validateUnifiedAppManifestAnyVersion dispatches manifest validation strictly by schemaVersion while keeping v1 intact for Phase 0.
+// validateUnifiedAppManifestV2Only validates strictly Manifest v2 documents and rejects legacy schemaVersion 1.
 func validateUnifiedAppManifestAnyVersion(raw []byte) (int, error) {
 	version, err := parseUnifiedAppManifestVersionHeader(raw)
 	// Abort dispatch on invalid JSON, duplicate keys, or oversized manifests.
 	if err != nil {
 		return 0, err
 	}
-	// Dispatch only known closed schema versions; everything else fails with unsupported_schema_version.
-	switch version {
-	case 1:
-		if _, err := parseUnifiedAppManifest(raw); err != nil {
-			return 0, err
-		}
-		return 1, nil
-	case UnifiedAppManifestV2SchemaVersion:
-		// Skip repeating canonicalization and schemaVersion header parsing already completed above.
-		if _, err := parseUnifiedAppManifestV2AfterHeader(raw); err != nil {
-			return 0, err
-		}
-		return UnifiedAppManifestV2SchemaVersion, nil
-	default:
-		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", fmt.Sprintf("unsupported manifest schemaVersion %d", version))
+	// Only Manifest v2 is admitted after removal of v1 Unified Apps.
+	if version != UnifiedAppManifestV2SchemaVersion {
+		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", fmt.Sprintf("unsupported manifest schemaVersion %d; Manifest v2 is required", version))
 	}
+	// Skip repeating canonicalization and schemaVersion header parsing already completed above.
+	if _, err := parseUnifiedAppManifestV2AfterHeader(raw); err != nil {
+		return 0, err
+	}
+	return UnifiedAppManifestV2SchemaVersion, nil
 }
 
-// validateRecoveryPolicy shares bounded retry policy validation between Manifest v1 and v2.
+// validateRecoveryPolicy validates bounded retry policy metadata on Manifest v2 entries.
 func validateRecoveryPolicy(policy *store.ExecutionRecoveryPolicy) error {
 	// Absent recovery policies are valid when snapshot durability is not enabled.
 	if policy == nil {
 		return nil
 	}
 	return policy.Validate()
-}
-
-// parseUnifiedAppManifest admits one bounded app-level execute descriptor shared by deployment and execution.
-func parseUnifiedAppManifest(raw json.RawMessage) (*unifiedAppManifest, error) {
-	// Oversized manifests cannot establish a bounded public execute contract.
-	if len(raw) == 0 || len(raw) > 1<<20 {
-		return nil, errors.New("unified app manifest is invalid")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	var manifest unifiedAppManifest
-	// Reject malformed JSON and any manifest schema version other than the pinned contract.
-	if err := decoder.Decode(&manifest); err != nil || manifest.SchemaVersion != 1 {
-		return nil, errors.New("unified app manifest is invalid")
-	}
-	// A trailing document cannot add undeclared authority after the admitted manifest.
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return nil, errors.New("unified app manifest has trailing data")
-	}
-	if err := validateUnifiedAppManifest(&manifest); err != nil {
-		return nil, err
-	}
-	return &manifest, nil
-}
-
-// validateUnifiedAppManifest requires one typed execute contract and a bounded physical method set.
-func validateUnifiedAppManifest(manifest *unifiedAppManifest) error {
-	// Automatic provider checkpoints require a durable logical run.
-	if manifest.Snapshot && manifest.Recovery == nil {
-		return errors.New("snapshot requires recovery")
-	}
-	// Authored retry policy must be finite before an immutable bundle can be accepted.
-	if err := validateRecoveryPolicy(manifest.Recovery); err != nil {
-		return err
-	} // Invalid recovery cannot acquire execution authority.
-	// Event-only apps have no physical methods; app config validation separately requires an inbound selection.
-	if !json.Valid(manifest.InputSchema) || !json.Valid(manifest.OutputSchema) || len(manifest.SelectedOperations) > maxUnifiedAppSelectedOperations {
-		return errors.New("unified app manifest is invalid")
-	}
-	// Search only accepts bounded scalar paths approved when the compiled bundle is admitted.
-	if err := validateUnifiedAppSearchable(manifest.Searchable); err != nil {
-		return err
-	}
-	_, err := unifiedAppBindings(manifest)
-	return err
 }
 
 // unifiedAppBundleInspectionError separates unavailable worker isolation from invalid authored code.
@@ -241,27 +175,6 @@ func validateUnifiedAppSearchable(paths []string) error {
 // executionOperationKey keeps the author-facing service and operation pair exact and collision-free.
 func executionOperationKey(service, operation string) string {
 	return service + "\x00" + operation
-}
-
-// unifiedAppBindings converts only pinned manifest entries into Engine-owned physical identities.
-func unifiedAppBindings(manifest *unifiedAppManifest) (map[string]sandbox.ExactOperationBinding, error) {
-	bindings := make(map[string]sandbox.ExactOperationBinding, len(manifest.SelectedOperations))
-	for _, selected := range manifest.SelectedOperations {
-		// An incomplete identity cannot be repaired from worker-supplied names or URLs.
-		if selected.Service == "" || selected.Operation == "" || selected.ServiceID == uuid.Nil || selected.ServiceVersionID == uuid.Nil || selected.EndpointID == uuid.Nil {
-			return nil, errors.New("unified app selected operation is invalid")
-		}
-		key := executionOperationKey(selected.Service, selected.Operation)
-		// Each author-facing pair must select exactly one physical endpoint.
-		if _, exists := bindings[key]; exists {
-			return nil, errors.New("unified app selected operation is duplicated")
-		}
-		bindings[key] = sandbox.ExactOperationBinding{
-			ServiceID: selected.ServiceID, ServiceVersionID: selected.ServiceVersionID,
-			EndpointID: selected.EndpointID, EndpointName: selected.Operation,
-		}
-	}
-	return bindings, nil
 }
 
 // Fetch routes recorded effects through either the selected app or physical operation boundary.

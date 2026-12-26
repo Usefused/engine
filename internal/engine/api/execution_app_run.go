@@ -117,7 +117,7 @@ func (s *EngineGRPCServer) runAdmittedCapability(ctx context.Context, spec capab
 	if setErr != nil {
 		runErr = setErr
 	} else {
-		output, runErr = s.runUnifiedAppWorker(ctx, spec.identity, []byte(spec.bundle.BundleJS), spec.input, recorder, controls)
+		output, runErr = s.runUnifiedAppWorker(ctx, spec.identity, []byte(spec.bundle.BundleJS), admitted.entryID, spec.input, recorder, controls)
 	}
 	history, historyErr := recorder.History()
 	// Cancellation and incomplete history cannot become success even if authored code caught a host error.
@@ -211,39 +211,24 @@ func (s *EngineGRPCServer) prepareCapabilityRun(ctx context.Context, spec capabi
 	}, nil
 }
 
-// defaultExecuteName maps empty legacy v1 entry or public export names to "execute".
-func defaultExecuteName(name string) string {
-	// Legacy v1 single-execute bundles omit explicit entry and export identifiers.
-	if name == "" {
-		return "execute"
-	}
-	return name
-}
-
-// newInternalEntryInvocation constructs a verified Go-only entry invocation with
-// canonical legacy "execute" defaults applied to blank identifiers.
+// newInternalEntryInvocation constructs a verified Go-only entry invocation without legacy defaults.
 func newInternalEntryInvocation(entryID, publicPath, callerAttribution string, pins map[string]sandbox.ExactOperationBinding) internalEntryInvocation {
 	return internalEntryInvocation{
-		EntryID:              defaultExecuteName(entryID),
-		PublicPath:           defaultExecuteName(publicPath),
+		EntryID:              entryID,
+		PublicPath:           publicPath,
 		CallerAttribution:    callerAttribution,
 		AllowedOperationPins: pins,
 	}
 }
 
-// resolveCapabilityRunBindings isolates per-entry pins for Manifest v2 and defaults
-// legacy v1 single-execute bundles cleanly to entry "execute".
+// resolveCapabilityRunBindings strictly requires a resolved Manifest v2 entry so no v1 execute fallback can run.
 func resolveCapabilityRunBindings(spec capabilityRunSpec) (map[string]sandbox.ExactOperationBinding, string, string, error) {
-	// Manifest v2 executions must strictly use the single resolved entry's approved pins.
-	if spec.resolvedEntry != nil {
-		return sandbox.CloneExactOperationBindings(spec.resolvedEntry.AllowedOperationPins), spec.resolvedEntry.EntryID, spec.resolvedEntry.PublicPath, nil
+	// Require a verified Manifest v2 entry carrying exact per-entry pins and an entry ID.
+	// PublicPath may be empty for Engine-owned non-exported webhook, schedule, or replay entries.
+	if spec.resolvedEntry == nil || spec.resolvedEntry.EntryID == "" {
+		return nil, "", "", errors.New("resolved Manifest v2 entry is required")
 	}
-	bindings, err := unifiedAppBindings(spec.manifest)
-	// Reject manifests whose physical operation bindings cannot be constructed cleanly.
-	if err != nil {
-		return nil, "", "", err
-	}
-	return bindings, defaultExecuteName(spec.EntryID), defaultExecuteName(spec.PublicOperation), nil
+	return sandbox.CloneExactOperationBindings(spec.resolvedEntry.AllowedOperationPins), spec.resolvedEntry.EntryID, spec.resolvedEntry.PublicPath, nil
 }
 
 // failCapabilityRuntimeStart preserves the accepted ID when no worker cache can be acquired.
@@ -272,6 +257,7 @@ func reserveCapabilityRun(ctx context.Context, results store.ExecutionResultStor
 		BucketID: spec.bucketID,
 		ID:       id, AccountID: spec.identity.AccountID, AppFamilyID: spec.identity.AppFamilyID,
 		AppID: spec.identity.AppID, AppVersion: spec.version,
+		EntryID: spec.EntryID, PublicOperation: spec.PublicOperation,
 		AppTokenID: spec.identity.TokenID, ReadHandleHash: readHash, RecoveryOrigin: spec.identity.RecoveryOrigin,
 		IdempotencyKeyHash: spec.idempotencyKeyHash, Status: "queued", Input: spec.input,
 		Mode: spec.mode, SourceExecutionID: spec.sourceExecutionID,

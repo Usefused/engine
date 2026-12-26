@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -340,6 +339,7 @@ func (e *Engine) Compile(ctx context.Context, bundle []byte) (*Program, error) {
 	if readErr != nil {
 		return nil, readErr
 	}
+	// Guest-reported compile failures leave linear memory clean, so recycle the instance.
 	if int32(rc[0]) != wasmStatusDone {
 		reusable = true
 		return nil, decodeDiagnostic(raw, "compilation", consumer)
@@ -350,6 +350,7 @@ func (e *Engine) Compile(ctx context.Context, bundle []byte) (*Program, error) {
 
 // Inspect evaluates a compiled program with no host bridge and validates its published JSON manifest.
 func (e *Engine) Inspect(ctx context.Context, program *Program) (json.RawMessage, error) {
+	// Reject nil or empty bytecode before acquiring a pooled WASM instance.
 	if program == nil || len(program.bytecode) == 0 {
 		return nil, errors.New("capability bundle is invalid")
 	}
@@ -376,6 +377,7 @@ func (e *Engine) Inspect(ctx context.Context, program *Program) (json.RawMessage
 	if readErr != nil {
 		return nil, readErr
 	}
+	// Declaration rejection tears down the QuickJS runtime inside the guest, keeping the instance reusable.
 	if int32(rc[0]) != wasmStatusDone {
 		reusable = true
 		return nil, errors.New("capability declaration evaluation failed")
@@ -398,14 +400,14 @@ func (e *Engine) InspectSource(ctx context.Context, bundle []byte) (json.RawMess
 	return e.Inspect(ctx, program)
 }
 
-// RunSource compiles and executes raw bundle source with deterministic controls.
-func (e *Engine) RunSource(ctx context.Context, bundle []byte, input json.RawMessage, host executionappvm.Host, control executionappvm.Determinism) (json.RawMessage, error) {
-	return e.run(ctx, bundle, nil, input, host, control)
+// RunSource compiles and executes raw bundle source for the verified entry ID with deterministic controls.
+func (e *Engine) RunSource(ctx context.Context, bundle []byte, entryID string, input json.RawMessage, host executionappvm.Host, control executionappvm.Determinism) (json.RawMessage, error) {
+	return e.run(ctx, bundle, nil, entryID, input, host, control)
 }
 
-// Run executes a precompiled immutable Program in a fresh JS realm with deterministic controls.
-func (e *Engine) Run(ctx context.Context, program *Program, input json.RawMessage, host executionappvm.Host, control executionappvm.Determinism) (json.RawMessage, error) {
-	return e.run(ctx, nil, program, input, host, control)
+// Run executes a precompiled immutable Program for the verified entry ID in a fresh JS realm with deterministic controls.
+func (e *Engine) Run(ctx context.Context, program *Program, entryID string, input json.RawMessage, host executionappvm.Host, control executionappvm.Determinism) (json.RawMessage, error) {
+	return e.run(ctx, nil, program, entryID, input, host, control)
 }
 
 type guestHostCall struct {
@@ -422,9 +424,9 @@ type guestHostReply struct {
 }
 
 // run orchestrates compilation (when uncached), WASM execution, and the concurrent yield/resume host loop.
-func (e *Engine) run(ctx context.Context, bundle []byte, program *Program, input json.RawMessage, host executionappvm.Host, control executionappvm.Determinism) (output json.RawMessage, runErr error) {
-	// Validate request inputs and authority before touching a WASM instance.
-	if host == nil || len(input) > executionappvm.MaxInputBytes || !json.Valid(input) {
+func (e *Engine) run(ctx context.Context, bundle []byte, program *Program, entryID string, input json.RawMessage, host executionappvm.Host, control executionappvm.Determinism) (output json.RawMessage, runErr error) {
+	// Validate request inputs, entry ID, and authority before touching a WASM instance.
+	if host == nil || !executionappvm.ValidEntryID(entryID) || len(input) > executionappvm.MaxInputBytes || !json.Valid(input) {
 		return nil, errors.New("capability invocation is invalid")
 	}
 	// Invalid deterministic controls must fail before execution starts.
@@ -472,15 +474,23 @@ func (e *Engine) run(ctx context.Context, bundle []byte, program *Program, input
 	if err != nil {
 		return nil, err
 	}
-	inPtr, inLen, freeIn, err := inst.writeGuestBytes(wasmCtx, input)
+	entryPtr, entryLen, freeEntry, err := inst.writeGuestBytes(wasmCtx, []byte(entryID))
+	// Release the bytecode staging buffer if allocating the entry ID buffer fails.
 	if err != nil {
 		freeBC()
 		return nil, err
 	}
+	inPtr, inLen, freeIn, err := inst.writeGuestBytes(wasmCtx, input)
+	if err != nil {
+		freeEntry()
+		freeBC()
+		return nil, err
+	}
 
-	rc, err := inst.startFn.Call(wasmCtx, uint64(bcPtr), uint64(bcLen), uint64(inPtr), uint64(inLen), control.RandomSeed)
-	// Guest has already copied bytecode and input into QuickJS memory; release both staging buffers immediately.
+	rc, err := inst.startFn.Call(wasmCtx, uint64(bcPtr), uint64(bcLen), uint64(entryPtr), uint64(entryLen), uint64(inPtr), uint64(inLen), control.RandomSeed)
+	// Guest has already copied bytecode, entry ID, and input into QuickJS memory; release staging buffers immediately.
 	freeIn()
+	freeEntry()
 	freeBC()
 	if err != nil {
 		return nil, mapWasmCallError(wasmCtx, err, "execute")
@@ -500,6 +510,7 @@ func (e *Engine) run(ctx context.Context, bundle []byte, program *Program, input
 				return nil, readErr
 			}
 			reusable = true
+			// Enforce output presence, byte limit, and JSON validity before trusting guest results.
 			if len(raw) == 0 || len(raw) > executionappvm.MaxOutputBytes || !json.Valid(raw) {
 				return nil, errors.New("capability output is invalid")
 			}
@@ -510,6 +521,7 @@ func (e *Engine) run(ctx context.Context, bundle []byte, program *Program, input
 			if readErr != nil {
 				return nil, readErr
 			}
+			// Guest-handled JS errors leave the WASM module healthy for reset and reuse.
 			reusable = true
 			return nil, decodeDiagnostic(raw, "execute", program.sourceMap)
 
@@ -519,6 +531,7 @@ func (e *Engine) run(ctx context.Context, bundle []byte, program *Program, input
 				return nil, readErr
 			}
 			var calls []guestHostCall
+			// Reject malformed yield batches before spawning any host effect goroutines.
 			if err := json.Unmarshal(raw, &calls); err != nil {
 				return nil, errors.New("capability worker protocol failed")
 			}
@@ -578,6 +591,7 @@ func (e *Engine) run(ctx context.Context, bundle []byte, program *Program, input
 			status = int32(rc[0])
 
 		default:
+			// Treat unexpected status codes as a protocol violation and discard the instance.
 			return nil, errors.New("capability worker protocol failed")
 		}
 	}
@@ -598,55 +612,32 @@ func dispatchHostCall(ctx context.Context, host executionappvm.Host, call guestH
 	// Route only the three declared capability host effects.
 	switch call.Method {
 	case "fetch":
-		// Validate JSON payload before dispatching to Engine's provider boundary.
-		if len(call.Payload) > executionappvm.MaxInputBytes || !json.Valid([]byte(call.Payload)) {
-			out <- guestHostReply{Ordinal: call.Ordinal, Error: "workspace operation input is invalid"}
-			return
-		}
-		val, err := host.Fetch(callCtx, json.RawMessage(call.Payload))
+		val, err := executionappvm.ExecuteHostFetch(callCtx, host, call.Payload)
 		// Typed OperationErrors cross as real JS Error instances without revealing raw provider bodies.
 		if msg := executionappvm.OperationErrorMessage(err); msg != "" {
 			out <- guestHostReply{Ordinal: call.Ordinal, ErrorMessage: msg}
 			return
 		}
-		// Missing bucket credential guidance stays visible so authored apps can surface actionable recovery hints.
-		if err != nil && strings.HasPrefix(err.Error(), "bucket_credentials_missing:") {
-			out <- guestHostReply{Ordinal: call.Ordinal, Error: executionappvm.BoundDiagnostic(err.Error())}
+		// Surface projected validation, credential, and provider failures as plain rejections.
+		if err != nil {
+			out <- guestHostReply{Ordinal: call.Ordinal, Error: err.Error()}
 			return
 		}
-		// Reject untrusted or oversized provider responses before returning them into the sandbox.
-		if err != nil || len(val) > executionappvm.MaxOutputBytes || !json.Valid(val) {
-			out <- guestHostReply{Ordinal: call.Ordinal, Error: "workspace operation failed"}
-			return
-		}
-		str := string(val)
-		out <- guestHostReply{Ordinal: call.Ordinal, Value: &str}
+		out <- guestHostReply{Ordinal: call.Ordinal, Value: &val}
 
 	case "dbGet":
-		val, err := host.DBGet(callCtx)
-		// Represent unset execution documents as JSON null rather than an empty string.
-		if len(val) == 0 && err == nil {
-			nullStr := "null"
-			out <- guestHostReply{Ordinal: call.Ordinal, Value: &nullStr}
+		val, err := executionappvm.ExecuteHostDBGet(callCtx, host)
+		// Surface read failures as generic rejections without leaking internal storage errors.
+		if err != nil {
+			out <- guestHostReply{Ordinal: call.Ordinal, Error: err.Error()}
 			return
 		}
-		// Enforce the 512 KiB document cap and JSON validity on reads.
-		if err != nil || len(val) > 512<<10 || !json.Valid(val) {
-			out <- guestHostReply{Ordinal: call.Ordinal, Error: "execution data read failed"}
-			return
-		}
-		str := string(val)
-		out <- guestHostReply{Ordinal: call.Ordinal, Value: &str}
+		out <- guestHostReply{Ordinal: call.Ordinal, Value: &val}
 
 	case "dbSet":
-		// Enforce the 512 KiB document cap before persisting execution state.
-		if len(call.Payload) > 512<<10 || !json.Valid([]byte(call.Payload)) {
-			out <- guestHostReply{Ordinal: call.Ordinal, Error: "execution data exceeds its limit or is invalid"}
-			return
-		}
-		// Surface storage failures as generic rejections without leaking internal DB errors.
-		if err := host.DBSet(callCtx, json.RawMessage(call.Payload)); err != nil {
-			out <- guestHostReply{Ordinal: call.Ordinal, Error: "execution data write failed"}
+		// Surface validation or write failures as generic rejections without leaking internal storage errors.
+		if err := executionappvm.ExecuteHostDBSet(callCtx, host, call.Payload); err != nil {
+			out <- guestHostReply{Ordinal: call.Ordinal, Error: err.Error()}
 			return
 		}
 		out <- guestHostReply{Ordinal: call.Ordinal}

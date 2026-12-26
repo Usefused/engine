@@ -13,18 +13,23 @@ import (
 )
 
 const isolatedProgramBundle = `
-globalThis.FusedExecutionManifest = {schemaVersion:1};
+globalThis.FusedExecutionManifest = {schemaVersion:2,entries:[],exports:{}};
 let calls = 0;
 globalThis.FusedUnifiedApp = {
-  input: {parse(v) { return v; }}, output: {parse(v) { return v; }},
-  execute: async ({input}) => {
-    // A reused runtime would leak both module state and prototype mutations.
-    if (++calls !== 1 || Object.prototype.previousCaller) throw new Error("state leaked");
-    Object.prototype.previousCaller = input.name;
-    // Cancellation must not poison the shared program or a subsequent runtime.
-    if (input.spin) { while (true) {} }
-    return {name: input.name, now: Date.now(), random: Math.random()};
-  }
+  entries: {
+    execute: {
+      input: {parse(v) { return v; }}, output: {parse(v) { return v; }},
+      execute: async ({input}) => {
+        // A reused runtime would leak both module state and prototype mutations.
+        if (++calls !== 1 || Object.prototype.previousCaller) throw new Error("state leaked");
+        Object.prototype.previousCaller = input.name;
+        // Cancellation must not poison the shared program or a subsequent runtime.
+        if (input.spin) { while (true) {} }
+        return {name: input.name, now: Date.now(), random: Math.random()};
+      }
+    }
+  },
+  exports: {execute: "execute"}
 };`
 
 // loadTestCapabilityProgram compiles and inspects a bundle to mirror cached resident loading.
@@ -54,7 +59,7 @@ func TestCachedProgramKeepsRuntimeStateIsolated(t *testing.T) {
 			var previous string
 			for attempt := range 2 {
 				host := &phaseTestHost{}
-				output, err := runInProcessWithProgram(context.Background(), nil, program, input, host, control)
+				output, err := runInProcessWithProgram(context.Background(), nil, program, "execute", input, host, control)
 				// A nil source proves execution uses the cache, while every runtime must start with clean state.
 				if err != nil || !strings.Contains(string(output), fmt.Sprintf(`"name":"caller-%d"`, index)) {
 					t.Fatalf("output=%s error=%v", output, err)
@@ -80,12 +85,12 @@ func TestCachedProgramSurvivesCancellation(t *testing.T) {
 	control := Determinism{StartedAtUnixMs: 1700000000123, RandomSeed: 42}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	_, err = runInProcessWithProgram(ctx, nil, program, json.RawMessage(`{"spin":true}`), diagnosticTestHost{}, control)
+	_, err = runInProcessWithProgram(ctx, nil, program, "execute", json.RawMessage(`{"spin":true}`), diagnosticTestHost{}, control)
 	// An infinite loop must terminate at the invocation deadline.
 	if err == nil || ctx.Err() == nil {
 		t.Fatalf("loop escaped cancellation: %v", err)
 	}
-	output, err := runInProcessWithProgram(context.Background(), nil, program, json.RawMessage(`{"name":"next"}`), diagnosticTestHost{}, control)
+	output, err := runInProcessWithProgram(context.Background(), nil, program, "execute", json.RawMessage(`{"name":"next"}`), diagnosticTestHost{}, control)
 	// The next request must receive neither the interrupt nor the previous prototype mutation.
 	if err != nil || !strings.Contains(string(output), `"name":"next"`) {
 		t.Fatalf("cached program poisoned: output=%s error=%v", output, err)
@@ -95,14 +100,14 @@ func TestCachedProgramSurvivesCancellation(t *testing.T) {
 // TestCachedProgramRetainsMappedDiagnostics keeps source maps with bytecode after original bytes are released.
 func TestCachedProgramRetainsMappedDiagnostics(t *testing.T) {
 	sourceMap := base64.StdEncoding.EncodeToString([]byte(`{"version":3,"sources":["unified-app.ts"],"names":[],"mappings":"AAiBA;AAAA"}`))
-	source := `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{throw new Error("private mapped error")}};`
+	source := `globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{throw new Error("private mapped error")}}},exports:{execute:"execute"}};`
 	program, err := compileCapabilityBundle([]byte(source + "\n//# sourceMappingURL=data:application/json;base64," + sourceMap))
 	// The mapping fixture must compile under the same inline-only policy as resident workers.
 	if err != nil {
 		t.Fatal(err)
 	}
 	control := Determinism{StartedAtUnixMs: 1700000000123, RandomSeed: 42}
-	_, err = runInProcessWithProgram(context.Background(), nil, program, json.RawMessage(`{}`), diagnosticTestHost{}, control)
+	_, err = runInProcessWithProgram(context.Background(), nil, program, "execute", json.RawMessage(`{}`), diagnosticTestHost{}, control)
 	detail := PrivateDiagnostic(err)
 	// Private mapped frames remain available without leaking authored exception text into the public error.
 	if detail == nil || !strings.Contains(detail.Stack, "unified-app.ts:18") || strings.Contains(err.Error(), "private") {
@@ -143,7 +148,7 @@ func TestCachedProgramValidatesEveryInvocation(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := runInProcessWithProgram(context.Background(), nil, program, tc.input, tc.host, tc.control)
+			_, err := runInProcessWithProgram(context.Background(), nil, program, "execute", tc.input, tc.host, tc.control)
 			// Reject at the request boundary, before authored schema parsing or execution can run.
 			if err == nil || err.Error() != tc.message {
 				t.Fatalf("expected %q, got %v", tc.message, err)

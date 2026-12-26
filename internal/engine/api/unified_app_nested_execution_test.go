@@ -12,16 +12,21 @@ import (
 	"github.com/google/uuid"
 )
 
-// nestedAppArtifact pins the built test compiler and exercises the production Zod boundary without dummy physical selections.
+// nestedAppArtifact pins the built test compiler and exercises v2 app(...) compilation.
 func nestedAppArtifact(t *testing.T, body string) *executionPlanArtifact {
 	t.Helper()
 	// Go tests run from this package directory, not the repository root used by the development compiler fallback.
 	t.Setenv("FUSED_EXECUTION_COMPILER", "../../../runtime/execution/dist/src/cli.js")
 	source := `import * as z from "zod/mini";
-import {buildUnifiedApp, fused} from "@fused/unified-app";
-export default buildUnifiedApp({input:z.object({value:z.string()}),output:z.object({value:z.string()}),
-// Each test body uses only the admitted Engine bridge.
-async execute({input}){` + body + `}});`
+import {app, useFunction, fused} from "@fused/unified-app";
+export default app("nested-test", {version:"1.0.0"}, () => {
+  const run = useFunction({
+    input: z.object({value: z.string()}),
+    output: z.object({value: z.string()}),
+    async execute({input}) { ` + body + ` }
+  });
+  return {main: {run}};
+});`
 	artifact, err := runExecutionCompiler(context.Background(), source, []executionCompilerSelection{})
 	// No worker should be started with unchecked or stale source.
 	if err != nil {
@@ -61,18 +66,20 @@ func TestUnifiedAppNestedCompiledExecution(t *testing.T) {
 // Failed children must not be presented as successful parent output.
 if(result.status!=="succeeded")throw Error("child failed");
 await fused.db.set({owner:"parent"});return z.object({value:z.string()}).parse(result.output);`)
-	manifest, err := parseUnifiedAppManifest(parent.Manifest)
-	// Compilation must produce the descriptor consumed by the durable executor.
+	resolvedEntry, err := resolveUnifiedAppEntry(parent.Manifest, "main.run")
+	// Compilation must produce the Manifest v2 descriptor consumed by the durable executor.
 	if err != nil {
 		t.Fatal(err)
 	}
 	result, requestErr := server.executeCapabilityRun(context.Background(), capabilityRunSpec{
-		identity: identity, version: "1.0.0", mode: "live", input: json.RawMessage(`{"value":"hello"}`), manifest: manifest,
+		identity: identity, version: "1.0.0", mode: "live", input: json.RawMessage(`{"value":"hello"}`),
+		manifest: synthesizeV2RunManifest(resolvedEntry), resolvedEntry: resolvedEntry,
+		EntryID: resolvedEntry.EntryID, PublicOperation: resolvedEntry.PublicPath,
 		bundle: &store.UnifiedAppBundle{AppID: identity.AppID, SourceHash: "sha256:parent", BundleJS: parent.BundleJS, Manifest: parent.Manifest},
 	})
 	// The compiled helper must return the child's validated output through the parent's own schema.
 	if requestErr != nil || result.Status != "succeeded" || string(result.Output) != `{"value":"hello child"}` {
-		t.Fatalf("result=%+v error=%v", result, requestErr)
+		t.Fatalf("result=%+v errBody=%+v error=%v", result, result.Error, requestErr)
 	}
 	// Both executions are durable and preserve the original caller's token attribution.
 	if len(fixture.records) != 2 {

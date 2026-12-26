@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/Usefused/engine/internal/engine/bridgehost"
-	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/authrouting"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
@@ -23,14 +22,19 @@ type snapshotRecoveryBridge struct {
 	offline atomic.Bool
 }
 
+// AuthorizeSnapshot permits snapshot replay checks in this recovery fixture.
 func (b *snapshotRecoveryBridge) AuthorizeSnapshot(context.Context, string, bridgehost.Pin, []byte) error {
 	return nil
 }
+
+// Invoke counts actual Bridge dispatches and simulates offline transport or missing call identity failures.
 func (b *snapshotRecoveryBridge) Invoke(ctx context.Context, _ string, _ bridgehost.Pin, _ []byte) ([]byte, error) {
 	b.calls.Add(1)
+	// Reject calls once offline mode is enabled so recovery must rely strictly on retained snapshot state.
 	if b.offline.Load() {
 		return nil, errors.New("Bridge deliberately offline")
 	}
+	// Fail if Engine omitted the durable call identity required for idempotent deduplication.
 	if bridgehost.CallIdentity(ctx) == "" {
 		return nil, errors.New("missing stable identity")
 	}
@@ -40,10 +44,10 @@ func (b *snapshotRecoveryBridge) Invoke(ctx context.Context, _ string, _ bridgeh
 // TestBridgeSnapshotCompiledRecovery exercises production PostgreSQL retention and a replacement isolated worker.
 func TestBridgeSnapshotCompiledRecovery(t *testing.T) {
 	f := openMCPAppOperationPostgresFixture(t)
-	t.Setenv("FUSED_EXECUTION_COMPILER", "../../../runtime/execution/dist/src/cli.js")
 	var reads atomic.Int32
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		// Force the first provider read to fail so manual recovery must replay the Bridge effect without repeating it.
 		if reads.Add(1) == 1 {
 			w.WriteHeader(503)
 			_, _ = w.Write([]byte(`{"error":"retry"}`))
@@ -52,12 +56,23 @@ func TestBridgeSnapshotCompiledRecovery(t *testing.T) {
 		_, _ = w.Write([]byte(`{"id":2}`))
 	}))
 	defer service.Close()
-	source := `import * as z from "zod/mini";import {buildUnifiedApp} from "@fused/unified-app";import {fused} from "@fused/operations";
- export default buildUnifiedApp({snapshot:true,recovery:{mode:"manual",maxAttempts:3,backoffSeconds:1},input:z.object({}),output:z.object({first:z.number(),second:z.number()}),async execute(){
- const first=z.object({id:z.number()}).parse(await fused.callBridge("device",{}));
- const second=z.object({id:z.number()}).parse(await fused.todos.second({}));return {first:first.id,second:second.id};}});`
-	pins := []executionCompilerSelection{{Service: "todos", Operation: "second", ServiceID: f.serviceID.String(), ServiceVersionID: f.serviceVersionID.String(), EndpointID: f.createEndpointID.String()}}
-	artifact, err := runExecutionCompiler(f.ctx, source, pins)
+	source := `import * as z from "zod/mini";import {app,useFunction} from "@fused/unified-app";import {useService} from "@fused/services";import {fused} from "@fused/operations";
+ export default app("bridge-snapshot-recovery",{version:"1.0.0"},()=>{
+  useService("todos");
+  const run=useFunction({snapshot:true,recovery:{mode:"manual",maxAttempts:3,backoffSeconds:1},input:z.object({}),output:z.object({first:z.number(),second:z.number()}),async execute(){
+   const first=z.object({id:z.number()}).parse(await fused.callBridge("device",{}));
+   const second=z.object({id:z.number()}).parse(await fused.todos.second({}));return {first:first.id,second:second.id};}});
+  return {main:{run}};
+ });`
+	services := []resolvedServiceContract{{
+		LocalID: "svc_todos", ServiceKey: "todos",
+		ServiceID: f.serviceID.String(), ServiceVersionID: f.serviceVersionID.String(),
+		ContractDigest: "sha256:todos",
+		Operations: []resolvedOperationContract{
+			{ID: "op_second", Operation: "second", StableKey: "rest:GET:/", EndpointID: f.createEndpointID.String(), Protocol: "rest", ContractDigest: "sha256:second"},
+		},
+	}}
+	artifact, err := compileV2TestProject(t, f.ctx, source, services)
 	require.NoError(t, err)
 	seedRecoveryApp(t, f, artifact)
 	seedRecoveryLiveService(t, f)
@@ -67,22 +82,13 @@ func TestBridgeSnapshotCompiledRecovery(t *testing.T) {
 	snapshot := store.ServiceContractSnapshot{ExecutionContractEnvelope: fusedobject.EngineExecutionContractSupport(), ServiceID: f.serviceID, ServiceVersionID: f.serviceVersionID, Version: "live-test", ServiceMetadata: fusedobject.ServiceMetadata{ID: f.serviceID, ServiceVersionID: f.serviceVersionID, Name: "Retry fixture", BaseURL: service.URL}, Endpoints: []fusedobject.Endpoint{{ID: f.createEndpointID, Name: "second", Method: "GET", Path: "/", NormalizedPath: "/", SecurityRequirements: authrouting.Requirements{{Schemes: []authrouting.Requirement{}}}}}}
 	_, err = f.snapshotStore.UpsertServiceContractSnapshot(f.ctx, snapshot)
 	require.NoError(t, err)
-	binding := models.BridgeBinding{Alias: "device", Kind: "command", BridgeReference: models.BridgeReference{PairingID: "test", ProfileID: "home", ConnectionID: "speaker", OperationID: "read", ManifestHash: "manifest"}, ContractHash: "contract"}
-	payload, _ := json.Marshal(map[string]any{"bridges": []models.BridgeBinding{binding}})
-	_, err = f.pool.Exec(f.ctx, `INSERT INTO fused_config_plans(config_key,source_hash,config_type,status,owner_team_id,resolved_payload,required_permissions) SELECT config_key,source_hash,'unified_app','applied',$2,$3,'[]' FROM fused_apps WHERE app_id=$1`, f.appID, f.teamID, payload)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_, _ = f.pool.Exec(context.Background(), `DELETE FROM fused_config_plans WHERE owner_team_id=$1`, f.teamID)
-	})
-	_, err = f.pool.Exec(f.ctx, `INSERT INTO fused_app_capabilities(app_id,capability_key) VALUES($1,'bridge:device')`, f.appID)
-	require.NoError(t, err)
-	sandbox.SetIdempotencyStore(f.repository)
-	t.Cleanup(func() { sandbox.SetIdempotencyStore(nil) })
+	seedTestBridgeBinding(t, f, "device", "command")
 	bridge := &snapshotRecoveryBridge{}
 	firstServer := newRecoveryLiveServiceServer(t, f)
 	firstServer.bridgeHost = bridge
 	first := initialRecoveryLiveServiceRun(t, f, firstServer, "webhook")
 	require.Contains(t, []string{"failed", "indeterminate"}, first.Status)
+	// Include execution diagnostics on unexpected Bridge call counts so failures identify the root cause quickly.
 	if bridge.calls.Load() != 1 {
 		detail, _ := f.repository.(store.ExecutionDiagnosticsStore).GetExecutionDiagnostics(f.ctx, f.accountID, f.appID, first.ExecutionID, firstServer.masterKey)
 		t.Fatalf("first=%+v diagnostic=%s", first, detail)
@@ -112,7 +118,13 @@ func TestBridgeSnapshotCompiledRecovery(t *testing.T) {
 // Snapshot reuse still checks installation consent even when the network lease has expired.
 func TestBridgeSnapshotPostgresAuthorization(t *testing.T) {
 	f := openMCPAppOperationPostgresFixture(t)
-	actor := seedBridgePostgresActor(t, f.ctx, f.repository)
+	ownerAccount := f.accountID
+	var existing uuid.UUID
+	// Reuse the singleton workspace owner account when prior tests already bootstrapped this DB.
+	if err := f.pool.QueryRow(f.ctx, `SELECT account_id FROM fused_workspaces WHERE singleton_key=1`).Scan(&existing); err == nil {
+		ownerAccount = existing
+	}
+	actor := seedBridgePostgresActor(t, f.ctx, f.repository, ownerAccount)
 	ref := seedBridgePostgresManifest(t, f.ctx, f.pool, actor)
 	var hash string
 	require.NoError(t, f.pool.QueryRow(f.ctx, `SELECT convert_from(document,'UTF8')::jsonb->'operations'->0->>'contract_hash' FROM fused_bridge_manifests WHERE pairing_id=$1`, ref.PairingID).Scan(&hash))

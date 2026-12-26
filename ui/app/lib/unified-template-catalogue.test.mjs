@@ -25,7 +25,7 @@ function loadUI(file, dependencies) {
 
 /** Uses mixed visibility releases to exercise inspection without changing public discoverability. */
 function release(id, isPublic) {
-  return { id, public: isPublic, is_owner: true, publisher: "preview", template: { name: id, version: "1.0.0", category: "", description: "A reusable app", requirements: [], services: {}, source: "export default buildUnifiedApp({});" } };
+  return { id, public: isPublic, is_owner: true, publisher: "preview", template: { name: id, version: "1.0.0", category: "", description: "A reusable app", requirements: [], services: {}, source: "export default app({});" } };
 }
 
 // Real navigation and inspection must keep both visibility states together across search and keep code out of the catalogue.

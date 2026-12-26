@@ -20,34 +20,39 @@ test("compiled app calls preserve the child envelope and exact alias through the
   try {
     const entryFile = path.join(directory, "app.ts");
     fs.writeFileSync(entryFile, `import * as z from "zod/mini";
-import {buildUnifiedApp} from "@fused/unified-app";
-import {fused} from "@fused/operations";
-export default buildUnifiedApp({input:z.object({value:z.string()}),output:z.object({value:z.string()}),
-// The child owns its contract; the parent checks success before validating the returned output.
-async execute({input}) {
- const result=await fused.callApp("child", input);
- // A failed child must not be interpreted as a successful empty result.
- if(result.status!=="succeeded") throw Error("child failed");
- return z.object({value:z.string()}).parse(result.output);
-}});`);
+import { app, useFunction } from "@fused/unified-app";
+import { fused } from "@fused/operations";
+export default app("parent", { version: "1.0.0" }, () => ({
+  // The child owns its contract; the parent checks success before validating the returned output.
+  run: useFunction({
+    input: z.object({ value: z.string() }),
+    output: z.object({ value: z.string() }),
+    async execute({ input }) {
+      const result = await fused.callApp("child", input);
+      // A failed child must not be interpreted as a successful empty result.
+      if (result.status !== "succeeded") throw Error("child failed");
+      return z.object({ value: z.string() }).parse(result.output);
+    },
+  }),
+}));`);
     const bundle = await buildExecutionBundle({ entryFile, selectedOperations: [] });
     const requests: unknown[] = [];
     let status = "succeeded";
     const context = vm.createContext({ __fusedHost: {
       // Inspect the complete host payload so provider selectors or credentials cannot leak into delegation.
       async fetch(raw: string) {
-        // Admission restores empty progress before any child invocation.
         if (JSON.parse(raw).snapshot === "load") return "null";
         requests.push(JSON.parse(raw));
         return JSON.stringify({ status, executionId: "child-run", output: { value: "child output" } });
       },
     } });
     vm.runInContext(bundle.code, context);
-    const result = await context.FusedUnifiedApp.execute({ input: { value: "input" } });
+    const entry = context.FusedUnifiedApp.entries[context.FusedUnifiedApp.exports.run];
+    const result = await entry.execute({ input: { value: "input" } });
     assert.equal(result.value, "child output");
     assert.deepEqual(requests, [{ unifiedApp: "child", input: { value: "input" } }]);
     status = "failed";
-    await assert.rejects(context.FusedUnifiedApp.execute({ input: { value: "input" } }), /child failed/);
+    await assert.rejects(entry.execute({ input: { value: "input" } }), /child failed/);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

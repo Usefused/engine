@@ -78,11 +78,22 @@ func denyOperation(span trace.Span) error {
 }
 
 // authorizeUnifiedAppInvocation verifies that a Unified App execution carries an
-// Engine-issued entry invocation whose public export is allowed by the caller token.
+// Engine-issued entry invocation whose public export (or non-exported trigger entry ID)
+// is allowed by the caller token.
 func authorizeUnifiedAppInvocation(ctx context.Context, identity auth.RuntimeIdentity, span trace.Span) (InternalEntryInvocation, error) {
 	invocation, ok := InternalEntryInvocationFromContext(ctx)
-	// Reject direct calls, missing context, or disallowed public exports before inspecting provider operations.
-	if !ok || invocation.PublicPath == "" || !identity.AllowsOperation(invocation.PublicPath) {
+	// Reject direct calls or missing context before inspecting provider operations.
+	if !ok {
+		return InternalEntryInvocation{}, denyOperation(span)
+	}
+	// External callers authorize against PublicPath; Engine-owned non-exported triggers
+	// (webhooks, schedules, replays) leave PublicPath empty and authorize against EntryID.
+	target := invocation.PublicPath
+	if target == "" {
+		target = invocation.EntryID
+	}
+	// Deny any invocation lacking an authorized target operation on the identity policy.
+	if target == "" || !identity.AllowsOperation(target) {
 		return InternalEntryInvocation{}, denyOperation(span)
 	}
 	return invocation, nil

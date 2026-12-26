@@ -43,13 +43,13 @@ func TestUnifiedAppSnapshotRecoveryProcess(t *testing.T) {
 			seedRecoveryApp(t, fixture, artifact)
 			server := &EngineGRPCServer{store: fixture.repository, masterKey: bytes.Repeat([]byte{7}, 32)}
 			t.Cleanup(server.capabilityWorkerManager().Close)
-			bundle, manifest, _, requestErr := server.findUnifiedAppBundle(fixture.ctx, fixture.appID)
+			bundle, resolvedEntry, _, requestErr := server.findUnifiedAppBundleForOperation(fixture.ctx, auth.RuntimeIdentity{AccountID: fixture.accountID, AppFamilyID: fixture.familyID, AppID: fixture.appID, AppVersion: "1.0.0", Kind: store.AppKindUnifiedApp, TokenPolicy: store.AppTokenPolicy{AllowAll: true}}, "1.0.0", "main.run")
 			// Bundle identity and manifest validation must pass before testing authored execution.
 			if requestErr != nil {
 				t.Fatal(requestErr)
 			}
 			identity := auth.RuntimeIdentity{AccountID: fixture.accountID, AppFamilyID: fixture.familyID, AppID: fixture.appID, AppVersion: "1.0.0", Kind: store.AppKindUnifiedApp}
-			first, requestErr := server.executeCapabilityRun(fixture.ctx, capabilityRunSpec{identity: identity, version: "1.0.0", bundle: bundle, manifest: manifest, input: json.RawMessage(`{}`), mode: "live", transport: "webhook", webhookEventID: uuid.NewString()})
+			first, requestErr := server.executeCapabilityRun(fixture.ctx, capabilityRunSpec{identity: identity, version: "1.0.0", bundle: bundle, manifest: synthesizeV2RunManifest(resolvedEntry), resolvedEntry: resolvedEntry, EntryID: resolvedEntry.EntryID, PublicOperation: resolvedEntry.PublicPath, input: json.RawMessage(`{}`), mode: "live", transport: "webhook", webhookEventID: uuid.NewString()})
 			// The first process must fail only after committing its authored continuation.
 			if requestErr != nil || first.Status != "failed" || first.Attempt != 1 {
 				t.Fatalf("first=%+v err=%v", first, requestErr)
@@ -72,17 +72,22 @@ func TestUnifiedAppSnapshotRecoveryProcess(t *testing.T) {
 // recoveryTestSource proves a replacement receives saved progress without an authored load call.
 func recoveryTestSource(mode string) string {
 	return fmt.Sprintf(`import * as z from "zod/mini";
-import {buildUnifiedApp,snapshot} from "@fused/unified-app";
-export default buildUnifiedApp({input:z.object({}),output:z.object({sum:z.number()}),
-recovery:{mode:%q,maxAttempts:3,backoffSeconds:1},
-// Engine supplies restored progress before a replacement enters authored execution.
-async execute({snapshot:restored}){const state=z.nullable(z.object({next:z.number(),sum:z.number()})).parse(restored);
-// A fresh run deliberately fails only after Engine acknowledges the durable save.
-if(state===null){await snapshot.save({next:2,sum:1});throw new Error("deliberate failure after snapshot");}
-let sum=state.sum;
-// Resumed work skips the committed prefix and saves each completed unit.
-for(let i=state.next;i<=5;i++){sum+=i;await snapshot.save({next:i+1,sum});}
-return {sum};}});`, mode)
+import {app,useFunction,snapshot} from "@fused/unified-app";
+export default app("recovery-test",{version:"1.0.0"},()=>{
+  const run=useFunction({
+    input:z.object({}),output:z.object({sum:z.number()}),
+    recovery:{mode:%q,maxAttempts:3,backoffSeconds:1},
+    // Engine supplies restored progress before a replacement enters authored execution.
+    async execute({snapshot:restored}){const state=z.nullable(z.object({next:z.number(),sum:z.number()})).parse(restored);
+    // A fresh run deliberately fails only after Engine acknowledges the durable save.
+    if(state===null){await snapshot.save({next:2,sum:1});throw new Error("deliberate failure after snapshot");}
+    let sum=state.sum;
+    // Resumed work skips the committed prefix and saves each completed unit.
+    for(let i=state.next;i<=5;i++){sum+=i;await snapshot.save({next:i+1,sum});}
+    return {sum};}
+  });
+  return {main:{run}};
+});`, mode)
 }
 
 // seedRecoveryApp installs only fixture-owned immutable identities through the real bundle persistence boundary.

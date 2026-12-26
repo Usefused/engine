@@ -33,7 +33,7 @@ func TestPrivateExceptionDiagnostics(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			bundle := `globalThis.FusedUnifiedApp={input:{parse(value){` + tc.input + `}},output:{parse(value){` + tc.output + `}},execute:async(value)=>{` + tc.execute + `}};`
+			bundle := `globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(value){` + tc.input + `}},output:{parse(value){` + tc.output + `}},execute:async(value)=>{` + tc.execute + `}}},exports:{execute:"execute"}};`
 			_, err := RunInProcess(context.Background(), []byte(bundle), json.RawMessage(`{}`), diagnosticTestHost{})
 			detail := PrivateDiagnostic(err)
 			// Raw exceptions belong only to the explicit private projection, including non-Error throws.
@@ -50,7 +50,7 @@ func TestPrivateExceptionDiagnostics(t *testing.T) {
 
 // TestDiagnosticThrowingGetterCannotHidePhase ensures hostile exception objects remain safe to inspect.
 func TestDiagnosticThrowingGetterCannotHidePhase(t *testing.T) {
-	bundle := `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{throw {toString(){return "private getter"},get stack(){throw new Error("no")}}}};`
+	bundle := `globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{throw {toString(){return "private getter"},get stack(){throw new Error("no")}}}}},exports:{execute:"execute"}};`
 	_, err := RunInProcess(context.Background(), []byte(bundle), json.RawMessage(`{}`), diagnosticTestHost{})
 	detail := PrivateDiagnostic(err)
 	// A stack getter failure must preserve the already-captured phase and message.
@@ -62,7 +62,7 @@ func TestDiagnosticThrowingGetterCannotHidePhase(t *testing.T) {
 // TestDiagnosticStackUsesTypeScriptSourceMap proves minified frames resolve to authored source coordinates.
 func TestDiagnosticStackUsesTypeScriptSourceMap(t *testing.T) {
 	sourceMap := base64.StdEncoding.EncodeToString([]byte(`{"version":3,"sources":["unified-app.ts"],"names":[],"mappings":"AAiBA;AAAA"}`))
-	bundle := `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{throw new Error("private mapped error")}};` + "\n//# sourceMappingURL=data:application/json;base64," + sourceMap
+	bundle := `globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{throw new Error("private mapped error")}}},exports:{execute:"execute"}};` + "\n//# sourceMappingURL=data:application/json;base64," + sourceMap
 	_, err := RunInProcess(context.Background(), []byte(bundle), json.RawMessage(`{}`), diagnosticTestHost{})
 	detail := PrivateDiagnostic(err)
 	// The retained frame must name the TypeScript source line instead of the bundled JavaScript column.

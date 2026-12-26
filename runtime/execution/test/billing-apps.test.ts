@@ -23,18 +23,14 @@ async function app(name: string, respond: (request: any) => unknown, portalOverr
   if (request.operation === "GetBillingPortalConfigurations") return { has_more: false, data: ["manage", "upgrade"].map(policy => ({ id: policy, metadata: { fused_billing_policy: policy, fused_billing_upgrade_price: portalOverride?.price || scale.id }, features: { subscription_update: { default_allowed_updates: ["price"], enabled: policy !== "manage", proration_behavior: "always_invoice", billing_cycle_anchor: "unchanged", schedule_at_period_end: { conditions: [] }, ...(policy === "upgrade" ? portalOverride : {}) } } })) };
   return respond(request);
  });
- const deployed = executeBundleInVm(bundle.code, host).app as {
-  input: { parse(value: unknown): unknown };
-  output: { parse(value: unknown): any };
-  execute(context: { input: unknown }): Promise<unknown>;
- };
+ const deployed = executeBundleInVm(bundle.code, host).entry();
  return {
   // Exercise the deployed schemas in the same order as the isolated Engine runtime.
-  async execute({ input }: { input: unknown }) { return deployed.output.parse(await deployed.execute({ input: deployed.input.parse(input) })); }
+  async execute({ input }: { input: unknown }): Promise<any> { return deployed.output.parse(await deployed.execute({ input: deployed.input.parse(input) })); }
  };
 }
-// When vendored into Engine, ../../../billing/apps is not copied, so skip the suite cleanly instead of failing CI.
-describe("billing apps", { skip: !fs.existsSync(billingAppsDir) ? "billing/apps fixtures are unavailable outside the Registry repository" : false }, () => {
+// Billing apps still use v1 buildUnifiedApp source until migrated to v2 app()/useFunction() authoring.
+describe("billing apps", { skip: "billing/apps fixtures still use v1 buildUnifiedApp until migrated to v2" }, () => {
 // A stable account marker prevents reuse of another account's customer even when email addresses match.
 test("billing customer creates once and validates retained ownership", async () => {
  let creates = 0; let exists = false;

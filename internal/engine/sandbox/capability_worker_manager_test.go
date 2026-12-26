@@ -9,8 +9,8 @@ import (
 	"time"
 )
 
-const managerTestBundle = `globalThis.FusedExecutionManifest={schemaVersion:1,inputSchema:{},outputSchema:{},searchable:[],selectedOperations:[]};
-globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async({input})=>JSON.parse(await __fusedHost.fetch(JSON.stringify({input:{value:input.name}})))};`
+const managerTestBundle = `globalThis.FusedExecutionManifest={schemaVersion:2,entries:[],exports:{}};
+globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},execute:async({input})=>JSON.parse(await __fusedHost.fetch(JSON.stringify({input:{value:input.name}})))}},exports:{execute:"execute"}};`
 
 type managerBlockingHost struct {
 	entered chan struct{}
@@ -66,7 +66,7 @@ func managerTestRun(ctx context.Context, manager *CapabilityWorkerManager, famil
 	if err != nil {
 		return nil, err
 	}
-	return manager.Run(ctx, familyID, appID, []byte(managerTestBundle), input, host, control, true, nil)
+	return manager.Run(ctx, familyID, appID, []byte(managerTestBundle), "execute", input, host, control, true, nil)
 }
 
 // TestCapabilityWorkerManagerReusesProcessForConcurrentCalls verifies one family hosts overlapping requests.
@@ -276,7 +276,7 @@ func TestCapabilityWorkerQueueRejectsOverflow(t *testing.T) {
 	for range capabilityWorkerQueueLimit {
 		worker.queue <- struct{}{}
 	}
-	_, err := worker.run(context.Background(), json.RawMessage(`{}`), &capabilityScriptTestHost{}, CapabilityDeterminism{}, capabilityWorkerCapacity, func() { /* No global lease is held by this local overflow fixture. */ })
+	_, err := worker.run(context.Background(), "execute", json.RawMessage(`{}`), &capabilityScriptTestHost{}, CapabilityDeterminism{}, capabilityWorkerCapacity, func() { /* No global lease is held by this local overflow fixture. */ })
 	// Overflow must remain distinguishable from authored failures.
 	if !errors.Is(err, ErrCapabilityWorkerOverloaded) {
 		t.Fatalf("queue overflow = %v", err)
@@ -351,7 +351,7 @@ func TestCapabilityWorkerZeroPlanDoesNotStartProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	zero := 0
-	_, err = manager.Run(context.Background(), "family", "v1", []byte(managerTestBundle), json.RawMessage(`{}`), &capabilityScriptTestHost{}, control, false, &zero)
+	_, err = manager.Run(context.Background(), "family", "v1", []byte(managerTestBundle), "execute", json.RawMessage(`{}`), &capabilityScriptTestHost{}, control, false, &zero)
 	// A zero limit is a plan denial, not a reason to allocate a resident worker.
 	if !errors.Is(err, ErrCapabilityWorkerConcurrencyDisabled) || len(manager.entries) != 0 {
 		t.Fatalf("zero concurrency = %v, workers=%d", err, len(manager.entries))

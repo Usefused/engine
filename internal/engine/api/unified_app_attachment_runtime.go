@@ -42,16 +42,18 @@ func (s *EngineGRPCServer) AttachedUnifiedApps(ctx context.Context, identity aut
 	return allowed, nil
 }
 
-// ExecuteAttachedUnifiedApp delegates one explicitly selected alias through the durable Unified App executor.
+// ExecuteAttachedUnifiedApp delegates one explicitly selected alias and public export through the durable Unified App executor.
 func (s *EngineGRPCServer) ExecuteAttachedUnifiedApp(ctx context.Context, identity auth.RuntimeIdentity, alias string, input json.RawMessage) (json.RawMessage, error) {
 	ctx, span := otel.Tracer("engine").Start(ctx, "engine.unified_app.attached_execute")
 	defer span.End()
 	span.SetAttributes(attribute.String("app.consumer_id", identity.AppID.String()))
+	// Support optional "<alias>:<exportPath>" syntax while keeping permission checks keyed on the alias.
+	baseAlias, requestedExport := splitAttachedAppAlias(alias)
 	// An alias is a named capability, never a user-supplied app ID or credential.
-	if !unifiedAppAlias.MatchString(alias) || !identity.AllowsOperation(attachedAppOperationPrefix+alias) {
+	if !unifiedAppAlias.MatchString(baseAlias) || !identity.AllowsOperation(attachedAppOperationPrefix+baseAlias) {
 		return nil, sandbox.ErrMCPCapabilityUnavailable
 	}
-	selected, err := s.selectedUnifiedAppAttachment(ctx, identity, alias)
+	selected, err := s.selectedUnifiedAppAttachment(ctx, identity, baseAlias)
 	// Missing membership cannot fall back to a workspace-wide app lookup.
 	if err != nil {
 		return nil, err
@@ -69,14 +71,21 @@ func (s *EngineGRPCServer) ExecuteAttachedUnifiedApp(ctx context.Context, identi
 	if err != nil {
 		return nil, err
 	}
-	// Plan-time app.use delegates only the target's admitted export; the caller's token ID retains attribution.
-	origin := attachedRecoveryOrigin(identity, alias, scope.AppID)
-	targetExport := "execute"
-	pins, err := unifiedAppBindings(manifest)
-	// Refuse to delegate when target operation pins cannot be established.
-	if err != nil {
-		return nil, errors.New("attached Unified App execution unavailable")
+	// Resolve the target public export strictly through Manifest v2 exports (never private entries or "execute").
+	if requestedExport == "" {
+		if solePath, ok := soleManifestV2Export(manifest); ok {
+			requestedExport = solePath
+		}
 	}
+	resolvedEntry, err := resolveUnifiedAppEntry(bundle.Manifest, requestedExport)
+	if err != nil {
+		return nil, errors.New("attached Unified App export unavailable")
+	}
+	resolvedEntry.AppID = scope.AppID
+	resolvedEntry.AppFamilyID = scope.AppFamilyID
+	resolvedEntry.Version = scope.Version
+	// Plan-time app.use delegates only the target's admitted public export; the caller's token ID retains attribution.
+	origin := attachedRecoveryOrigin(identity, baseAlias, scope.AppID)
 	delegated := auth.RuntimeIdentity{
 		RecoveryOrigin: origin,
 		AccountID:      identity.AccountID,
@@ -86,12 +95,13 @@ func (s *EngineGRPCServer) ExecuteAttachedUnifiedApp(ctx context.Context, identi
 		AppVersion:     scope.Version,
 		Kind:           scope.Kind,
 		Status:         scope.Status,
-		TokenPolicy:    store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{targetExport}},
+		TokenPolicy:    store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{resolvedEntry.PublicPath}},
 	}
-	ctx = withInternalEntryInvocation(ctx, newInternalEntryInvocation(targetExport, targetExport, identity.TokenID.String(), pins))
+	ctx = withInternalEntryInvocation(ctx, newInternalEntryInvocation(resolvedEntry.EntryID, resolvedEntry.PublicPath, identity.TokenID.String(), resolvedEntry.AllowedOperationPins))
 	result, requestErr := s.executeCapabilityRun(ctx, capabilityRunSpec{
 		transport: string(identity.Kind), identity: delegated, version: scope.Version,
-		bundle: bundle, manifest: manifest, EntryID: targetExport, PublicOperation: targetExport,
+		bundle: bundle, manifest: synthesizeV2RunManifest(resolvedEntry), resolvedEntry: resolvedEntry,
+		EntryID: resolvedEntry.EntryID, PublicOperation: resolvedEntry.PublicPath,
 		input: input, mode: "live",
 	})
 	// Control-plane details stay private when durable child execution cannot start.
@@ -99,6 +109,14 @@ func (s *EngineGRPCServer) ExecuteAttachedUnifiedApp(ctx context.Context, identi
 		return nil, errors.New("attached Unified App execution unavailable")
 	}
 	return json.Marshal(result)
+}
+
+// splitAttachedAppAlias separates an optional "<alias>:<publicExport>" selector without altering alias validation.
+func splitAttachedAppAlias(raw string) (alias, exportPath string) {
+	if idx := strings.IndexByte(raw, ':'); idx > 0 {
+		return raw[:idx], raw[idx+1:]
+	}
+	return raw, ""
 }
 
 // selectedUnifiedAppAttachment reads only the authenticated consumer's admitted aliases.
@@ -118,7 +136,7 @@ func (s *EngineGRPCServer) selectedUnifiedAppAttachment(ctx context.Context, ide
 }
 
 // attachedUnifiedAppTarget rechecks account, immutable identity and promotion before starting the child.
-func (s *EngineGRPCServer) attachedUnifiedAppTarget(ctx context.Context, accountID uuid.UUID, selected models.UnifiedAppBinding) (*store.AppRuntime, *store.UnifiedAppBundle, *unifiedAppManifest, error) {
+func (s *EngineGRPCServer) attachedUnifiedAppTarget(ctx context.Context, accountID uuid.UUID, selected models.UnifiedAppBinding) (*store.AppRuntime, *store.UnifiedAppBundle, *UnifiedAppManifestV2, error) {
 	scope, err := s.store.GetAppRuntime(ctx, selected.AppID)
 	// Deleted or cross-account runtime state cannot inherit the plan's earlier authority.
 	if err != nil || !matchesAttachedUnifiedApp(scope, accountID, selected) {

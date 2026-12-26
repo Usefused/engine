@@ -148,9 +148,9 @@ func validateUnifiedAppExpectedVersion(expected *uuid.UUID, actual uuid.UUID) *r
 	return nil
 }
 
-// isAuthoredUnifiedAppExecution separates the hosted command from raw operations sharing its route.
-func isAuthoredUnifiedAppExecution(scope *store.AppRuntime, request restExecutionRequest) bool {
-	return scope.Kind == store.AppKindUnifiedApp && request.Operation == "execute"
+// isAuthoredUnifiedAppExecution separates hosted Unified App invocations from raw SDK operations.
+func isAuthoredUnifiedAppExecution(scope *store.AppRuntime, _ restExecutionRequest) bool {
+	return scope != nil && scope.Kind == store.AppKindUnifiedApp
 }
 
 // hasUnifiedAppRoutingControls prevents unsupported operations from silently ignoring invocation authority.

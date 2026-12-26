@@ -14,7 +14,7 @@ const require = createRequire(import.meta.url);
 
 /** Supplies exact private source with deployment fields that must never be published. */
 function source(id) {
-  return { app_id: id, owner_team: "private-team", config: { kind: "unified_app", name: id, version: "1.0.0", bucket: "private-bucket", source: `export default buildUnifiedApp({}); // ${id}`, services: { "@test/crm": { version: "v1", operations: ["lookup"], bucket: "private-provider-bucket" } } }, service_pins: [{ key: "@test/crm", service_id: "service", service_version_id: "version" }] };
+  return { app_id: id, owner_team: "private-team", config: { kind: "unified_app", name: id, version: "1.0.0", bucket: "private-bucket", source: `export default app({}); // ${id}`, services: { "@test/crm": { version: "v1", operations: ["lookup"], bucket: "private-provider-bucket" } } }, service_pins: [{ key: "@test/crm", service_id: "service", service_version_id: "version" }] };
 }
 
 /** Mounts the real publisher while replacing only remote transports and surrounding access context. */

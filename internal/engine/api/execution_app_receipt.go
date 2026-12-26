@@ -84,9 +84,12 @@ func unifiedAppReceipt(ctx context.Context, record *store.ExecutionResult, spec 
 		transport = models.EngineExecutionTransportSchedule
 	}
 	endpointName := spec.PublicOperation
-	// Preserve legacy v1 receipt endpoint naming when no explicit public export path was supplied.
+	// Attribute receipts from the durable v2 result row when recovered asynchronously without an in-memory spec.
 	if endpointName == "" {
-		endpointName = "execute"
+		endpointName = record.PublicOperation
+	}
+	if endpointName == "" {
+		endpointName = record.EntryID
 	}
 	event := models.EngineExecutionEvent{ID: record.ID, AccountID: record.AccountID, AppFamilyID: record.AppFamilyID, AppID: record.AppID, AppTokenID: record.AppTokenID, AppVersion: record.AppVersion, ExecutionKind: "unified", EndpointName: endpointName, Transport: transport, Direction: models.EngineExecutionDirectionOutbound, Status: status, FailureCode: record.ErrorCode, StartedAt: record.CreatedAt, EndedAt: *record.CompletedAt, LatencyMs: record.CompletedAt.Sub(record.CreatedAt).Milliseconds()}
 	spanContext := trace.SpanContextFromContext(ctx)

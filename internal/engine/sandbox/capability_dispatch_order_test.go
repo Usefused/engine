@@ -31,7 +31,7 @@ func TestCapabilityWorkerDispatchPreservesConcurrentIsolation(t *testing.T) {
 			for req := range requests {
 				name := fmt.Sprintf("caller-%d-req-%d", id, req)
 				input, _ := json.Marshal(map[string]string{"name": name})
-				output, runErr := worker.run(context.Background(), input, &capabilityScriptTestHost{}, control, callers, func() { /* No global scheduler permit is held by this fixture. */ })
+				output, runErr := worker.run(context.Background(), "execute", input, &capabilityScriptTestHost{}, control, callers, func() { /* No global scheduler permit is held by this fixture. */ })
 				want := fmt.Sprintf(`{"id":%q}`, name)
 				if runErr != nil || string(output) != want {
 					t.Errorf("caller %d req %d: output=%s want=%s err=%v", id, req, output, want, runErr)

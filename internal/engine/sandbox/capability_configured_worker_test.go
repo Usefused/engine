@@ -27,7 +27,7 @@ func TestCapabilityConfiguredWorkerRunsAboveFour(t *testing.T) {
 			// Failed control initialization must not silently reduce the number of attempted invocations.
 			if err == nil {
 				plan := 8
-				_, err = manager.Run(ctx, "configured-family", "v1", []byte(managerTestBundle), json.RawMessage(`{"name":"test"}`), host, control, true, &plan)
+				_, err = manager.Run(ctx, "configured-family", "v1", []byte(managerTestBundle), "execute", json.RawMessage(`{"name":"test"}`), host, control, true, &plan)
 			}
 			done <- err
 		}()

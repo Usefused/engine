@@ -21,7 +21,8 @@ func (*profileConstraintParentHost) Fetch(context.Context, json.RawMessage) (jso
 
 // TestProfileConstraintPublicProjection exercises JavaScript execution and the stored public receipt.
 func TestProfileConstraintPublicProjection(t *testing.T) {
-	bundle := `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>JSON.parse(await __fusedHost.fetch(JSON.stringify({bridge:"mac",input:{app:"Notes"}}))) };`
+	manifest := makeTestManifestV2(t, testManifestV2Options{ExportPath: "execute", EntryID: "execute"})
+	bundle := makeTestBundleV2(manifest, "test-app", "1.0.0", "execute", "execute", `return JSON.parse(await __fusedHost.fetch(JSON.stringify({bridge:"mac",input:{app:"Notes"}})));`)
 	host := newReplayTestRecorder(t, &profileConstraintParentHost{})
 	_, runErr := executionappvm.RunInProcess(context.Background(), []byte(bundle), json.RawMessage(`{}`), host)
 	require.Error(t, runErr)

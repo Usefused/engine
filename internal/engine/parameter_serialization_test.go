@@ -271,3 +271,29 @@ func TestPrepareProviderRequestRecordsOnlyBoundedOpenAPIAttributes(t *testing.T)
 		}
 	}
 }
+
+// TestPrepareProviderRequestPreservesExplicitEmptyCallerHeader ensures an
+// explicit empty-string caller header is kept instead of being overwritten by
+// a non-empty service default header.
+func TestPrepareProviderRequestPreservesExplicitEmptyCallerHeader(t *testing.T) {
+	obj := &models.IntegrationObject{
+		Method: "GET", Path: "/items",
+		Parameters: models.Parameters{{Name: "X-Custom", In: "header"}},
+	}
+	service := &models.Service{
+		BaseURL:        "https://api.example.com",
+		DefaultHeaders: models.DefaultHeaders{"X-Custom": "from-default", "X-Fallback": "applied"},
+	}
+	req, err := prepareProviderRequest(context.Background(), service, obj,
+		map[string]any{"X-Custom": ""}, nil, nil, nil, trace.SpanFromContext(context.Background()))
+	if err != nil {
+		t.Fatalf("prepareProviderRequest: %v", err)
+	}
+	// Verify the explicit empty header key survived and was not replaced by the default.
+	if vals := req.Header.Values("X-Custom"); len(vals) != 1 || vals[0] != "" {
+		t.Fatalf("X-Custom header values = %#v, want [\"\"]", vals)
+	}
+	if got := req.Header.Get("X-Fallback"); got != "applied" {
+		t.Fatalf("X-Fallback = %q, want applied", got)
+	}
+}

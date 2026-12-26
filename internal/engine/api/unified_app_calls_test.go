@@ -98,18 +98,13 @@ func TestUnifiedAppCallHostBoundary(t *testing.T) {
 	}
 }
 
-// TestUnifiedAppReferenceOnlyAdmission removes the need for a dummy provider while keeping empty apps invalid.
+// TestUnifiedAppReferenceOnlyAdmission verifies removed v1 inline configs are rejected cleanly.
 func TestUnifiedAppReferenceOnlyAdmission(t *testing.T) {
 	doc := sdkConfigDocument{APIVersion: "fused/v1", Kind: "unified_app", Name: "Parent", Version: "1.0.0", Bucket: "default", Source: "export default {};",
 		UnifiedApps: map[string]models.UnifiedAppReference{"child": {Name: "Child", Version: "1.0.0"}},
 	}
-	// The full Engine validator, not just attachment parsing, must admit reference-only scope.
-	if err := validateUnifiedAppConfigDocument(doc); err != nil {
-		t.Fatal(err)
-	}
-	doc.UnifiedApps = nil
-	// Authored source alone must not create undeclared runtime authority.
-	if validateUnifiedAppConfigDocument(doc) == nil {
-		t.Fatal("empty app accepted")
+	// Legacy inline unified_app config documents must fail with explicit v2 migration guidance.
+	if err := validateUnifiedAppConfigDocument(doc); err == nil || !strings.Contains(err.Error(), "export default app(...)") {
+		t.Fatalf("expected v1 migration error, got %v", err)
 	}
 }

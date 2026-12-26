@@ -72,18 +72,21 @@ func seedLiveSnapshotFamily(t *testing.T, ctx context.Context, mode, providerURL
 		seedLiveSnapshotSDK(t, fixture)
 	} else {
 		source := fmt.Sprintf(`import * as z from "zod/mini";
-import {buildUnifiedApp} from "@fused/unified-app";
+import {app,useFunction} from "@fused/unified-app";
 import {fused} from "@fused/operations";
-export default buildUnifiedApp({snapshot:%t,recovery:{mode:"manual",maxAttempts:3,backoffSeconds:1},
-input:z.object({case:z.string()}),output:z.object({first:z.number(),second:z.number()}),
-// Identical ordinary code makes provider counts reveal the effect of snapshot opt-in.
-async execute({input}){const first=z.object({id:z.number()}).parse(await fused.todos.first(input));
-const second=z.object({id:z.number()}).parse(await fused.todos.second(input));return {first:first.id,second:second.id};}});`, mode == "on")
+export default app("live-snapshot",{version:"1.0.0"},()=>{
+  const run=useFunction({snapshot:%t,recovery:{mode:"manual",maxAttempts:3,backoffSeconds:1},
+    input:z.object({case:z.string()}),output:z.object({first:z.number(),second:z.number()}),
+    // Identical ordinary code makes provider counts reveal the effect of snapshot opt-in.
+    async execute({input}){const first=z.object({id:z.number()}).parse(await fused.todos.first(input));
+    const second=z.object({id:z.number()}).parse(await fused.todos.second(input));return {first:first.id,second:second.id};}});
+  return {main:{run}};
+});`, mode == "on")
 		pins := []executionCompilerSelection{
 			{Service: "todos", Operation: "first", ServiceID: fixture.serviceID.String(), ServiceVersionID: fixture.serviceVersionID.String(), EndpointID: fixture.listEndpointID.String()},
 			{Service: "todos", Operation: "second", ServiceID: fixture.serviceID.String(), ServiceVersionID: fixture.serviceVersionID.String(), EndpointID: fixture.createEndpointID.String()},
 		}
-		artifact, err := runExecutionCompiler(ctx, source, pins)
+		artifact, err := compileV2TestSource(t, ctx, source, pins)
 		recoveryAPIMust(t, err)
 		seedRecoveryApp(t, fixture, artifact)
 	}

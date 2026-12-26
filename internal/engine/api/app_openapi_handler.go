@@ -122,11 +122,11 @@ func buildAppOpenAPIWithAgents(ctx context.Context, contracts appOpenAPIContract
 	if err != nil {
 		return nil, err
 	}
-	authored, err := unifiedAppOpenAPIOperationForFamily(ctx, bundles, app, family)
+	authored, err := unifiedAppOpenAPIOperationsForFamily(ctx, bundles, app, family)
 	if err != nil {
 		return nil, err
 	}
-	if err := appendAuthoredOpenAPIOperation(export, authored, filter); err != nil {
+	if err := appendAuthoredOpenAPIOperations(export, authored, filter); err != nil {
 		return nil, err
 	}
 	if len(export.operations) == 0 {
@@ -147,28 +147,38 @@ func buildAppOpenAPIWithAgents(ctx context.Context, contracts appOpenAPIContract
 	return encoded, nil
 }
 
-// unifiedAppOpenAPIOperationForFamily keeps SDK export limited to its existing raw operation contract.
-func unifiedAppOpenAPIOperationForFamily(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily) (*appOpenAPIOperation, error) {
-	// Only the distinct Unified App kind can publish a typed authored execute branch.
+// unifiedAppOpenAPIOperationsForFamily keeps SDK export limited to raw operations and projects all v2 public exports for Unified Apps.
+func unifiedAppOpenAPIOperationsForFamily(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App, family *store.AppFamily) ([]appOpenAPIOperation, error) {
+	// Only the distinct Unified App kind can publish typed authored export branches.
 	if family.Kind != store.AppKindUnifiedApp {
 		return nil, nil
 	}
-	return hostedUnifiedAppOpenAPIOperation(ctx, bundles, app)
+	return hostedUnifiedAppOpenAPIOperations(ctx, bundles, app)
 }
 
-// appendAuthoredOpenAPIOperation applies the same exact filter and collision rule as raw operations.
-func appendAuthoredOpenAPIOperation(export *appOpenAPIExport, authored *appOpenAPIOperation, filter string) error {
-	// A filtered export contains only the requested operation, including execute.
-	if authored == nil || filter != "" && filter != authored.name {
+// appendAuthoredOpenAPIOperations applies exact filter and collision rules across all v2 public exports.
+func appendAuthoredOpenAPIOperations(export *appOpenAPIExport, authored []appOpenAPIOperation, filter string) error {
+	if len(authored) == 0 {
+		return nil
+	}
+	filtered := make([]appOpenAPIOperation, 0, len(authored))
+	for _, op := range authored {
+		// Filtered exports contain only the requested public operation name.
+		if filter != "" && filter != op.name {
+			continue
+		}
+		filtered = append(filtered, op)
+	}
+	if len(filtered) == 0 {
 		return nil
 	}
 	var err error
-	export.operations, err = rejectAmbiguousAppOpenAPIOperations(append(export.operations, *authored))
+	export.operations, err = rejectAmbiguousAppOpenAPIOperations(append(export.operations, filtered...))
 	return err
 }
 
-// hostedUnifiedAppOpenAPIOperation projects the persisted descriptor only when its bytes match the planned app version.
-func hostedUnifiedAppOpenAPIOperation(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App) (*appOpenAPIOperation, error) {
+// hostedUnifiedAppOpenAPIOperations projects every Manifest v2 public export while omitting private entries.
+func hostedUnifiedAppOpenAPIOperations(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App) ([]appOpenAPIOperation, error) {
 	// An app without approved hosted code retains its ordinary raw operation catalogue.
 	if app == nil || app.BundleDigest == "" {
 		return nil, nil
@@ -177,26 +187,43 @@ func hostedUnifiedAppOpenAPIOperation(ctx context.Context, bundles store.Unified
 	if err != nil {
 		return nil, err
 	}
-	var input, output map[string]any
-	if json.Unmarshal(manifest.InputSchema, &input) != nil || json.Unmarshal(manifest.OutputSchema, &output) != nil || input == nil || output == nil {
-		return nil, unavailableAppOpenAPISchemaError()
+	entriesByID := indexEntriesByID(manifest.Entries)
+	exportPaths := sortedMapKeys(manifest.Exports)
+	ops := make([]appOpenAPIOperation, 0, len(exportPaths))
+	for _, exportPath := range exportPaths {
+		entryID := manifest.Exports[exportPath]
+		entry, ok := entriesByID[entryID]
+		// Validated manifests guarantee targets exist; fail closed if inconsistent.
+		if !ok {
+			return nil, unavailableAppOpenAPISchemaError()
+		}
+		input := entry.InputSchema
+		if input == nil {
+			input = map[string]any{"type": "object"}
+		}
+		output := entry.OutputSchema
+		if output == nil {
+			output = map[string]any{"type": "object"}
+		}
+		properties, err := unifiedAppRequestProperties(ctx, bundles, app, exportPath, input)
+		// Scope lookup must not conceal runtime routing from the exported contract.
+		if err != nil {
+			return nil, err
+		}
+		ops = append(ops, appOpenAPIOperation{
+			name: exportPath,
+			requestSchema: map[string]any{
+				"type": "object", "additionalProperties": false, "required": []string{"operation", "input"},
+				"properties": properties,
+			},
+			responseSchema: unifiedAppOpenAPIResponseSchema(output),
+		})
 	}
-	properties, err := unifiedAppRequestProperties(ctx, bundles, app, input)
-	// Scope lookup must not conceal runtime routing from the exported contract.
-	if err != nil {
-		return nil, err
-	}
-	return &appOpenAPIOperation{
-		name: "execute", requestSchema: map[string]any{
-			"type": "object", "additionalProperties": false, "required": []string{"operation", "input"},
-			"properties": properties,
-		},
-		responseSchema: unifiedAppOpenAPIResponseSchema(output),
-	}, nil
+	return ops, nil
 }
 
-// verifiedUnifiedAppOpenAPIManifest reads only code pinned to the immutable app source and digest.
-func verifiedUnifiedAppOpenAPIManifest(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App) (*unifiedAppManifest, error) {
+// verifiedUnifiedAppOpenAPIManifest reads only Manifest v2 code pinned to the immutable app source and digest.
+func verifiedUnifiedAppOpenAPIManifest(ctx context.Context, bundles store.UnifiedAppBundleStore, app *store.App) (*UnifiedAppManifestV2, error) {
 	// Missing immutable storage must not publish an unverified authored contract.
 	if bundles == nil {
 		return nil, unavailableAppOpenAPISchemaError()
@@ -205,7 +232,7 @@ func verifiedUnifiedAppOpenAPIManifest(ctx context.Context, bundles store.Unifie
 	if err != nil || bundle == nil || bundle.SourceHash != app.SourceHash || store.UnifiedAppBundleDigest([]byte(bundle.BundleJS)) != app.BundleDigest {
 		return nil, unavailableAppOpenAPISchemaError()
 	}
-	manifest, err := parseUnifiedAppManifest(bundle.Manifest)
+	manifest, err := ParseUnifiedAppManifestV2(bundle.Manifest)
 	if err != nil {
 		return nil, unavailableAppOpenAPISchemaError()
 	}

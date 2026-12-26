@@ -3,7 +3,37 @@ const path = require("node:path");
 const ts = require("typescript");
 
 const MAX_COMPLEXITY = 10;
-const FILES = ["src/manifest_v2.ts", "test/manifest_v2.test.ts", "src/bridge-bindings.ts", "test/bridge-calls.test.ts", "test/bridge-groups.test.ts", "test/snapshot.test.ts", "test/helpers.ts", "src/verify-operations.ts", "src/typecheck.ts", "src/source-config.ts", "test/source-config.test.ts", "test/typecheck.test.ts", "src/aliases.ts", "test/bindings.test.ts", "src/index.ts", "src/bundle.ts", "src/bindings.ts", "src/cli.ts", "src/client_generator.ts", "src/client_schema.ts", "test/fixture.ts", "test/execution.test.ts", "examples/live-greeting.ts"];
+const FILES = [
+  "src/aliases.ts",
+  "src/analyze.ts",
+  "src/auth_headers.ts",
+  "src/bindings.ts",
+  "src/bridge-bindings.ts",
+  "src/bundle.ts",
+  "src/cli.ts",
+  "src/client_generator.ts",
+  "src/client_schema.ts",
+  "src/graphql_ast.ts",
+  "src/index.ts",
+  "src/manifest_v2.ts",
+  "src/project.ts",
+  "src/services.ts",
+  "src/typecheck.ts",
+  "src/verify-operations.ts",
+  "src/virtual_fs.ts",
+  "test/app-calls.test.ts",
+  "test/bindings.test.ts",
+  "test/bridge-calls.test.ts",
+  "test/bridge-groups.test.ts",
+  "test/compiler_v2.test.ts",
+  "test/execution.test.ts",
+  "test/fixture.ts",
+  "test/helpers.ts",
+  "test/manifest_v2.test.ts",
+  "test/snapshot.test.ts",
+  "test/typecheck.test.ts",
+  "examples/live-greeting.ts",
+];
 const FUNCTION_KINDS = new Set([
   ts.SyntaxKind.FunctionDeclaration, ts.SyntaxKind.FunctionExpression,
   ts.SyntaxKind.ArrowFunction, ts.SyntaxKind.MethodDeclaration,

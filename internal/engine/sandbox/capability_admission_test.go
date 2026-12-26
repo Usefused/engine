@@ -173,7 +173,7 @@ func TestCapabilityAdmissionCancellationWaitsForWorker(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		_, runErr := worker.run(ctx, json.RawMessage(`{"name":"Ada"}`), host, control, 1, release)
+		_, runErr := worker.run(ctx, "execute", json.RawMessage(`{"name":"Ada"}`), host, control, 1, release)
 		done <- runErr
 	}()
 	<-host.entered

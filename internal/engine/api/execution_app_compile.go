@@ -12,42 +12,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
 )
-
-const maxUnifiedAppSourceBytes = 256 << 10
-
-// compileExecutionSource defaults to the Engine-owned compiler and can be swapped only by package tests.
-var compileExecutionSource = runExecutionCompiler
-
-// requireInlineSource rejects empty inline source before planning, compilation, or bundle promotion.
-func requireInlineSource(source string) error {
-	// Unified Apps must supply inline source so Engine owns compilation and bundle identity.
-	if strings.TrimSpace(source) == "" {
-		return errors.New("Unified App config requires inline source")
-	}
-	return nil
-}
-
-// validateExecutionSourceMode requires inline source because precompiled bundle attachment is no longer supported.
-func validateExecutionSourceMode(doc sdkConfigDocument) error {
-	// Reject missing inline source before size or digest checks because Engine compiles every Unified App version.
-	if err := requireInlineSource(doc.Source); err != nil {
-		return err
-	}
-	// Inline source must be finite and may not smuggle a caller-chosen compiled digest.
-	if doc.BundleDigest != "" || len(doc.Source) > maxUnifiedAppSourceBytes {
-		return errors.New("execution source must be at most 256 KiB and omit bundle_digest")
-	}
-	return nil
-}
 
 type executionPlanArtifact struct {
 	ResolvedBridges []models.BridgeBinding `json:"-"`
@@ -64,87 +33,26 @@ type executionCompilerSelection struct {
 	EndpointID       string `json:"endpointId"`
 }
 
-// compileExecutionPlanAndPinDigest records only an Engine-produced digest in the desired app state.
-func compileExecutionPlanAndPinDigest(ctx context.Context, s store.Store, doc sdkConfigDocument, selections []models.SDKSelection, services []sdkResolvedService, stateDoc *sdkConfigDocument) (*executionPlanArtifact, error) {
-	artifact, err := compileExecutionPlanSource(ctx, s, doc, selections, services)
-	if err != nil {
-		return nil, err
-	}
-	// Only Unified Apps produce a compiled artifact whose digest must pin desired state.
-	if artifact != nil {
-		stateDoc.BundleDigest = artifact.Digest
-	}
-	return artifact, nil
-}
-
-// compileExecutionPlanSource freezes authored code and exact local operation IDs before an apply can publish it.
-func compileExecutionPlanSource(ctx context.Context, s store.Store, doc sdkConfigDocument, selections []models.SDKSelection, services []sdkResolvedService) (*executionPlanArtifact, error) {
-	// Non-Unified-App kinds never compile hosted execution bundles.
-	if doc.Kind != store.AppKindUnifiedApp.String() {
-		return nil, nil
-	}
-	// Unified Apps must provide inline source rather than relying on a separate bundle upload.
-	if err := requireInlineSource(doc.Source); err != nil {
-		return nil, workspaceConfigHTTPError{status: 400, message: err.Error()}
-	}
-	repository, ok := s.(store.ServiceContractEndpointSelectionBatchStore)
-	// Compilation cannot infer endpoint IDs from names or a remote catalogue.
-	if !ok {
-		return nil, workspaceConfigHTTPError{status: 503, message: "unified app contract lookup is unavailable"}
-	}
-	pins, err := executionCompilerSelections(ctx, repository, selections, services)
-	if err != nil {
-		return nil, err
-	}
-	ctx, span := otel.Tracer("engine").Start(ctx, "engine.unified_app.compile")
-	defer span.End()
-	span.SetAttributes(attribute.Int("execution.operation_count", len(pins)))
-	var bridges []models.BridgeBinding
-	// Resolve bridge attachments only when declared so apps without bridges avoid unnecessary actor lookups.
-	if len(doc.Bridges) > 0 {
-		actor, ok := accesscontrol.ActorFromContext(ctx)
-		// Bridge resolution enforces account ownership and cannot proceed without an authenticated actor.
-		if !ok {
-			return nil, errors.New("Bridge authorization unavailable")
-		}
-		bridges, err = resolveBridgeAttachments(ctx, s, actor.AccountID, doc)
-		// Abort compilation if any declared bridge cannot be resolved or authorized for this account.
-		if err != nil {
-			return nil, err
-		}
-	}
-	artifact, err := compileExecutionSource(ctx, doc.Source, pins, bridges)
-	// Authored source and compiler diagnostics are deliberately absent from telemetry.
-	if err != nil {
-		span.SetStatus(codes.Error, "compile_failed")
-		return nil, err
-	}
-	// Reject compiled output whose manifest diverges from the Engine-pinned operation identities.
-	if err := validateCompiledExecutionPins(artifact.Manifest, pins); err != nil {
-		span.SetStatus(codes.Error, "compile_scope_mismatch")
-		return nil, err
-	}
-	artifact.ResolvedBridges = bridges
-	span.SetAttributes(attribute.String("outcome", "compiled"), attribute.Int("execution.bundle_bytes", len(artifact.BundleJS)))
-	return artifact, nil
-}
-
 // validateCompiledExecutionPins requires the compiler declaration to preserve every Engine-selected physical identity.
 func validateCompiledExecutionPins(raw json.RawMessage, pins []executionCompilerSelection) error {
-	manifest, err := parseUnifiedAppManifest(raw)
-	// A malformed descriptor cannot be admitted even when the emitted JavaScript has a valid hash.
-	if err != nil || len(manifest.SelectedOperations) != len(pins) {
-		return workspaceConfigHTTPError{status: 503, message: "unified app compiler changed selected operations"}
+	manifest, err := ParseUnifiedAppManifestV2(raw)
+	// A malformed or non-v2 descriptor cannot be admitted even when the emitted JavaScript has a valid hash.
+	if err != nil {
+		return workspaceConfigHTTPError{status: 503, message: "unified app compiler produced invalid manifest v2"}
 	}
 	expected := make(map[string]executionCompilerSelection, len(pins))
 	for _, pin := range pins {
 		expected[executionOperationKey(pin.Service, pin.Operation)] = pin
 	}
-	for _, actual := range manifest.SelectedOperations {
+	// Verify the union of all operations pinned in the manifest matches Engine's approved selection.
+	if len(manifest.Operations) != len(expected) {
+		return workspaceConfigHTTPError{status: 503, message: "unified app compiler changed selected operations"}
+	}
+	for _, actual := range manifest.Operations {
 		key := executionOperationKey(actual.Service, actual.Operation)
 		pin, found := expected[key]
 		// A compiler mismatch must fail before the plan can grant provider calls.
-		if !found || pin.ServiceID != actual.ServiceID.String() || pin.ServiceVersionID != actual.ServiceVersionID.String() || pin.EndpointID != actual.EndpointID.String() {
+		if !found || pin.ServiceID != actual.ServiceID || pin.ServiceVersionID != actual.ServiceVersionID || pin.EndpointID != actual.EndpointID {
 			return workspaceConfigHTTPError{status: 503, message: "unified app compiler changed selected operations"}
 		}
 		delete(expected, key)
@@ -156,22 +64,126 @@ func validateCompiledExecutionPins(raw json.RawMessage, pins []executionCompiler
 	return nil
 }
 
+// validateCompiledExecutionPinsV2 verifies the operation union, exact op.ID-to-pin mapping,
+// every entry's metadata/edges/calls, public exports, triggers, and lifecycle bindings between
+// the QuickJS-inspected manifest and the Pass 2 analyzed manifest.
+func validateCompiledExecutionPinsV2(inspectedRaw json.RawMessage, admitted []compilerBundleSelection, analyzed *UnifiedAppManifestV2) error {
+	// Refuse verification when Pass 2 analysis did not produce an authoritative baseline manifest.
+	if analyzed == nil {
+		return workspaceConfigHTTPError{status: 503, message: "unified app analyzed manifest v2 is missing"}
+	}
+	inspected, err := ParseUnifiedAppManifestV2(inspectedRaw)
+	// Reject malformed or non-v2 manifests returned by the QuickJS WASM inspector.
+	if err != nil {
+		return workspaceConfigHTTPError{status: 503, message: "unified app bundle inspection produced invalid manifest v2"}
+	}
+	pins := make([]executionCompilerSelection, 0, len(admitted))
+	for _, sel := range admitted {
+		pins = append(pins, sel.executionCompilerSelection)
+	}
+	// First verify the overall operation union matches Engine-admitted endpoints.
+	if err := validateCompiledExecutionPins(inspectedRaw, pins); err != nil {
+		return err
+	}
+	// Verify exact op.ID -> (service, operation, serviceId, serviceVersionId, endpointId) mapping
+	// so swapping two IDs (e.g. op_1 <-> op_2) cannot reassign entry authority silently.
+	if len(inspected.Operations) != len(analyzed.Operations) {
+		return workspaceConfigHTTPError{status: 503, message: "unified app bundle altered manifest operations"}
+	}
+	inspectedOps := make(map[string]ManifestV2OperationPin, len(inspected.Operations))
+	for _, op := range inspected.Operations {
+		inspectedOps[op.ID] = op
+	}
+	for _, wantOp := range analyzed.Operations {
+		gotOp, ok := inspectedOps[wantOp.ID]
+		// Reject any renamed op ID or rebound physical identity across analyzed and inspected manifests.
+		if !ok || gotOp.Service != wantOp.Service || gotOp.Operation != wantOp.Operation ||
+			gotOp.ServiceID != wantOp.ServiceID || gotOp.ServiceVersionID != wantOp.ServiceVersionID ||
+			gotOp.EndpointID != wantOp.EndpointID {
+			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app bundle altered operation pin %q", wantOp.ID)}
+		}
+	}
+	// Verify every entry's edges, kind, native operation, durability flags, and call allowlists match Pass 2 analysis.
+	if len(inspected.Entries) != len(analyzed.Entries) {
+		return workspaceConfigHTTPError{status: 503, message: "unified app bundle altered manifest entries"}
+	}
+	inspectedByID := indexEntriesByID(inspected.Entries)
+	for _, wantEntry := range analyzed.Entries {
+		gotEntry, ok := inspectedByID[wantEntry.ID]
+		// Missing entry or divergent direct/transitive edge sets fail closed before plan persistence.
+		if !ok || !sameSortedStrings(gotEntry.DirectOperationIds, wantEntry.DirectOperationIds) || !sameSortedStrings(gotEntry.TransitiveOperationIds, wantEntry.TransitiveOperationIds) {
+			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app bundle altered entry %q operation edges", wantEntry.ID)}
+		}
+		// Prevent tampering with entry kind, native operation binding, or cross-app/entry call allowlists.
+		if gotEntry.Kind != wantEntry.Kind || gotEntry.NativeOperationID != wantEntry.NativeOperationID ||
+			!sameSortedStrings(gotEntry.CalledAppExports, wantEntry.CalledAppExports) ||
+			!sameSortedStrings(gotEntry.ApprovedEntryCalls, wantEntry.ApprovedEntryCalls) {
+			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app bundle altered entry %q metadata or calls", wantEntry.ID)}
+		}
+		// Preserve snapshot mode and recovery policy exactly so durability guarantees cannot be downgraded.
+		if gotEntry.Snapshot != wantEntry.Snapshot || !sameRecoveryPolicy(gotEntry.Recovery, wantEntry.Recovery) {
+			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app bundle altered entry %q durability policy", wantEntry.ID)}
+		}
+	}
+	// Verify public exports map matches Pass 2 analysis identically.
+	if len(inspected.Exports) != len(analyzed.Exports) {
+		return workspaceConfigHTTPError{status: 503, message: "unified app bundle altered public exports"}
+	}
+	for k, wantID := range analyzed.Exports {
+		if inspected.Exports[k] != wantID {
+			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app bundle altered export %q", k)}
+		}
+	}
+	// Verify background triggers match Pass 2 analysis so bundling cannot inject or drop trigger handlers.
+	if !sameJSONValue(inspected.Triggers, analyzed.Triggers) {
+		return workspaceConfigHTTPError{status: 503, message: "unified app bundle altered manifest triggers"}
+	}
+	// Verify lifecycle bindings match Pass 2 analysis so bundling cannot alter hook wiring.
+	if !sameJSONValue(inspected.Lifecycle, analyzed.Lifecycle) {
+		return workspaceConfigHTTPError{status: 503, message: "unified app bundle altered manifest lifecycle"}
+	}
+	return nil
+}
+
+// sameRecoveryPolicy compares optional recovery policies field-by-field.
+func sameRecoveryPolicy(a, b *ManifestV2RecoveryPolicy) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Mode == b.Mode && a.MaxAttempts == b.MaxAttempts && a.BackoffSeconds == b.BackoffSeconds
+}
+
+// sameSortedStrings reports whether two string slices contain the exact same multiset regardless of order.
+func sameSortedStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ac := append([]string(nil), a...)
+	bc := append([]string(nil), b...)
+	sort.Strings(ac)
+	sort.Strings(bc)
+	for i := range ac {
+		if ac[i] != bc[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // executionPlanBundleForApply promotes only the compiler output pinned inside the reviewed immutable plan.
 func executionPlanBundleForApply(doc sdkConfigDocument, artifact *executionPlanArtifact, sourceHash string, appID uuid.UUID) (*store.UnifiedAppBundle, error) {
 	// Only Unified Apps carry a compiled execution bundle.
 	if doc.Kind != store.AppKindUnifiedApp.String() {
 		return nil, nil
 	}
-	// Unified Apps cannot publish without inline source and its plan-pinned compiled artifact.
-	if err := requireInlineSource(doc.Source); err != nil {
-		return nil, workspaceConfigHTTPError{status: 400, message: err.Error()}
-	}
 	// Apply rejects missing or modified artifacts so persisted bytes always match the reviewed plan digest.
 	if artifact == nil || artifact.Digest != doc.BundleDigest || store.UnifiedAppBundleDigest([]byte(artifact.BundleJS)) != doc.BundleDigest {
 		return nil, workspaceConfigHTTPError{status: 409, message: "unified app compiled plan artifact is missing or changed"}
 	}
-	// The Engine compiler inspected declarations in its bounded child before the plan was persisted;
-	// re-evaluating top-level author code during apply would add a second execution boundary.
+	// Reject non-v2 manifests even if a stored plan payload somehow bypassed v2 planning.
+	if _, err := ParseUnifiedAppManifestV2(artifact.Manifest); err != nil {
+		return nil, workspaceConfigHTTPError{status: 409, message: "unified app compiled plan manifest must be v2"}
+	}
 	return &store.UnifiedAppBundle{AppID: appID, SourceHash: sourceHash, BundleJS: artifact.BundleJS, Manifest: artifact.Manifest}, nil
 }
 
@@ -268,21 +280,14 @@ func runExecutionCompiler(ctx context.Context, source string, pins []executionCo
 		return nil, err
 	}
 	defer release()
-	compiler := os.Getenv("FUSED_EXECUTION_COMPILER")
-	// Packaged Engine images pin one compiler; local development can use the same repository package.
-	if compiler == "" {
-		compiler = "/app/runtime/execution/dist/src/cli.js"
-		if _, err := os.Stat(compiler); errors.Is(err, os.ErrNotExist) {
-			compiler = "runtime/execution/dist/src/cli.js"
-		}
-	}
+	compiler := resolveCompilerBinaryPath()
 	dir, err := os.MkdirTemp("", "fused-execution-compile-")
 	// Compilation cannot isolate temporary inputs without a writable scratch directory.
 	if err != nil {
 		return nil, workspaceConfigHTTPError{status: 503, message: "unified app compiler storage is unavailable"}
 	}
 	defer os.RemoveAll(dir)
-	paths := []string{filepath.Join(dir, "app.ts"), filepath.Join(dir, "spec.json"), filepath.Join(dir, "bundle.js"), filepath.Join(dir, "manifest.json"), filepath.Join(dir, "digest.json")}
+	paths := []string{filepath.Join(dir, "app.ts"), filepath.Join(dir, "spec.json"), filepath.Join(dir, "bundle.js"), filepath.Join(dir, "digest.json")}
 	var bridges []models.BridgeBinding
 	// Accept an optional single bridge binding slice so callers without bridges keep the signature concise.
 	if len(bridgeGroups) > 0 {
@@ -299,7 +304,7 @@ func runExecutionCompiler(ctx context.Context, source string, pins []executionCo
 	// One deadline covers trusted compilation and the subsequent confined declaration inspection.
 	compileCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	command := exec.CommandContext(compileCtx, "node", "--max-old-space-size=256", compiler, "--config", paths[1], "--out", paths[2], "--bundle-only", "true", "--digest", paths[4])
+	command := exec.CommandContext(compileCtx, "node", "--max-old-space-size=256", compiler, "--config", paths[1], "--out", paths[2], "--bundle-only", "true", "--digest", paths[3])
 	command.Env = []string{"PATH=" + os.Getenv("PATH")}
 	output := &executionCompilerOutput{}
 	command.Stdout, command.Stderr = output, output
@@ -308,7 +313,7 @@ func runExecutionCompiler(ctx context.Context, source string, pins []executionCo
 	if err != nil {
 		return nil, executionCompilerFailure(compileCtx, err, output.bytes)
 	}
-	return readExecutionCompilerArtifacts(compileCtx, paths[2], paths[4])
+	return readExecutionCompilerArtifacts(compileCtx, paths[2], paths[3])
 }
 
 // executionCompilerFailure distinguishes authoring errors from missing or stalled Engine compiler infrastructure.
@@ -344,8 +349,8 @@ func readExecutionCompilerArtifacts(ctx context.Context, bundlePath, digestPath 
 	if err != nil {
 		return nil, unifiedAppBundleInspectionError(err)
 	}
-	// Reject malformed manifests before returning executable bundle bytes to the planner.
-	if _, err := parseUnifiedAppManifest(manifest); err != nil {
+	// Reject malformed or non-v2 manifests before returning executable bundle bytes to the planner.
+	if _, err := ParseUnifiedAppManifestV2(manifest); err != nil {
 		return nil, workspaceConfigHTTPError{status: 400, message: "unified app manifest is invalid"}
 	}
 	return &executionPlanArtifact{Digest: identity.BundleDigest, BundleJS: string(bundle), Manifest: manifest}, nil

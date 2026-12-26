@@ -1,11 +1,16 @@
 import { createHash } from "node:crypto";
 import {
-  PROTOTYPE_SEGMENTS,
-  RESERVED_EXPORT_CONTROLS,
+  EXPORT_PATH_PATTERN,
+  IDEMPOTENCY_MODES,
+  MAX_SEARCHABLE_PATHS,
+  PROTECTED_HEADERS,
   UUID_PATTERN,
   compareUtf8,
   hasDottedPrefixCollision,
+  isNonEmptyString,
   isPlainObject,
+  isValidHeaderNameValue,
+  validateExportSegmentWith,
   validateRecoveryFields,
   validateSearchablePathsWith,
 } from "./aliases";
@@ -13,23 +18,16 @@ import {
 export const MANIFEST_V2_SCHEMA_VERSION = 2;
 export const MANIFEST_V2_MAX_BYTES = 1 << 20;
 export const MANIFEST_V2_MAX_OPERATIONS = 64;
-export const MANIFEST_V2_MAX_SEARCHABLE_PATHS = 32;
+export const MANIFEST_V2_MAX_SEARCHABLE_PATHS = MAX_SEARCHABLE_PATHS;
 
 const CANONICAL_MAX_DEPTH = 64;
 const CANONICAL_MAX_VALUES = 65536;
 const CANONICAL_MAX_EXP = 16383;
 
-const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const EXPORT_PATH_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 const JSON_WS_RE = /[ \t\n\r]*/y;
 const JSON_LITERAL_RE = /(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/y;
 
-const PROTECTED_HEADERS = new Set([
-  "authorization", "proxy-authorization", "host", "cookie", "set-cookie", "content-length",
-  "connection", "keep-alive", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade",
-]);
 const ENTRY_KINDS = new Set(["function", "native", "trigger", "lifecycle"]);
-const IDEMPOTENCY_MODES = new Set(["on", "off", "required"]);
 const TRIGGER_KINDS = new Set(["event", "schedule"]);
 const LIFECYCLE_PHASES = new Set(["connect", "webhook_register", "webhook_remove"]);
 
@@ -192,11 +190,6 @@ function fail(code: string, field: string, message: string): never {
   throw new ManifestV2ValidationError(code, field, message);
 }
 
-// Check that a value is a non-empty, non-whitespace string.
-function isNonEmpty(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
 // Return whether an own property is explicitly present on an object (even when its value is undefined).
 function hasOwn(obj: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -241,7 +234,7 @@ function requireArray(value: unknown, field: string): unknown[] {
 // Require a non-empty trimmed string identifier.
 function requireNonEmpty(value: unknown, field: string): string {
   // Blank identifiers break canonical linking across sections.
-  if (!isNonEmpty(value)) fail("invalid_field", field, "expected a non-empty string");
+  if (!isNonEmptyString(value)) fail("invalid_field", field, "expected a non-empty string");
   return value;
 }
 
@@ -255,7 +248,7 @@ function requireUuid(value: unknown, field: string): string {
 // Require an optional field to be either absent or a non-empty string.
 function checkOptionalString(obj: Record<string, unknown>, key: string, field: string): void {
   // Omitted fields are valid; present fields (including explicit null/undefined/whitespace) must be non-empty strings.
-  if (hasOwn(obj, key) && !isNonEmpty(obj[key])) fail("invalid_field", field, "expected a non-empty string");
+  if (hasOwn(obj, key) && !isNonEmptyString(obj[key])) fail("invalid_field", field, "expected a non-empty string");
 }
 
 // Require an optional prose field to be either absent or any string (empty string allowed by schema).
@@ -633,8 +626,8 @@ function validateDefaultHeaders(raw: unknown, field: string): void {
     if (PROTECTED_HEADERS.has(name.trim().toLowerCase())) {
       fail("protected_default_header", `${field}.${name}`, "protected transport header is not allowed");
     }
-    // Validate RFC header name grammar and absence of CRLF characters.
-    if (!HEADER_NAME_PATTERN.test(name) || /[\r\n]/.test(name) || /[\r\n]/.test(val)) {
+    // Validate RFC header name grammar and absence of CRLF characters via shared helper.
+    if (!isValidHeaderNameValue(name, val)) {
       fail("invalid_default_header", `${field}.${name}`, "invalid header name or value");
     }
   }
@@ -858,10 +851,12 @@ function validateExportKey(key: string): void {
   // Require identifier-safe dotted segments so generated SDK/MCP surfaces stay portable and injection-free.
   if (!EXPORT_PATH_PATTERN.test(key)) fail("invalid_export_key", `exports.${key}`, "invalid export path");
   for (const seg of key.split(".")) {
-    // Prototype segments enable pollution when mapped onto JS objects or proxies.
-    if (PROTOTYPE_SEGMENTS.has(seg)) fail("prototype_export_key", `exports.${key}`, "prototype export key rejected");
-    // Reserved JS control names break Promise resolution and Object introspection on generated clients.
-    if (RESERVED_EXPORT_CONTROLS.has(seg)) fail("invalid_export_key", `exports.${key}`, "reserved control export key rejected");
+    // Reuse shared segment validation so prototype and reserved-control checks stay aligned across passes.
+    validateExportSegmentWith(seg, key, (kind, message) => {
+      // Preserve the dedicated prototype_export_key error code expected by Engine and clients.
+      const code = kind === "prototype" ? "prototype_export_key" : "invalid_export_key";
+      fail(code, `exports.${key}`, message);
+    });
   }
 }
 

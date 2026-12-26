@@ -25,40 +25,29 @@ func inspectCapabilityProgram(ctx context.Context, program *goja.Program) (json.
 	defer cancel()
 	vm, stopInterrupt := newBoundedRuntime(ctx, "capability declaration timed out")
 	defer stopInterrupt()
+	// Capture pristine JS intrinsics before untrusted bundle top-level code executes.
+	inspectFn, _, err := captureCapabilityBootstrap(vm)
+	if err != nil {
+		return nil, errors.New("capability declaration evaluation failed")
+	}
 	// No __fusedHost or Node objects exist here, so top-level code cannot reach provider or DB effects.
 	if _, err := vm.RunProgram(program); err != nil {
 		return nil, errors.New("capability declaration evaluation failed")
 	}
-	// Only a complete typed export may publish a manifest.
-	if err := validateUnifiedAppDeclaration(vm); err != nil {
-		return nil, err
-	}
-	return readUnifiedAppManifest(vm)
+	// Invoke the pre-captured v2 inspector so bundle overrides cannot bypass validation or manifest serialization.
+	return validateAndReadUnifiedAppManifest(inspectFn)
 }
 
-// validateUnifiedAppDeclaration requires the manifest to accompany one runnable typed execute export.
-func validateUnifiedAppDeclaration(vm *goja.Runtime) error {
-	value, err := vm.RunString(`Boolean(globalThis.FusedUnifiedApp &&
-      typeof globalThis.FusedUnifiedApp.input?.parse === "function" &&
-      typeof globalThis.FusedUnifiedApp.output?.parse === "function" &&
-      typeof globalThis.FusedUnifiedApp.execute === "function")`)
-	// A manifest without matching executable code cannot be attached to an app version.
-	if err != nil || !value.ToBoolean() {
-		return errors.New("unified app declaration is invalid")
-	}
-	return nil
-}
-
-// readUnifiedAppManifest accepts only bounded JSON published by the evaluated bundle.
-func readUnifiedAppManifest(vm *goja.Runtime) (json.RawMessage, error) {
-	value, err := vm.RunString("JSON.stringify(globalThis.FusedExecutionManifest)")
-	// Every bundle must publish one JSON manifest derived from its actual exports.
+// validateAndReadUnifiedAppManifest executes the pre-captured v2 inspector and bounds the returned JSON manifest.
+func validateAndReadUnifiedAppManifest(inspectFn goja.Callable) (json.RawMessage, error) {
+	value, err := inspectFn(goja.Undefined())
+	// A manifest without matching v2 entry declarations and valid exports cannot be attached to an app version.
 	if err != nil || goja.IsUndefined(value) || goja.IsNull(value) {
-		return nil, errors.New("capability manifest is unavailable")
+		return nil, errors.New("unified app declaration is invalid")
 	}
 	manifest := []byte(value.String())
-	// Manifest bytes are bounded independently of the compiled source size.
-	if len(manifest) == 0 || len(manifest) > 1<<20 || !json.Valid(manifest) {
+	// Manifest bytes are bounded by MaxOutputBytes independently of the compiled source size.
+	if len(manifest) == 0 || len(manifest) > MaxOutputBytes || !json.Valid(manifest) {
 		return nil, errors.New("capability manifest is invalid")
 	}
 	return manifest, nil

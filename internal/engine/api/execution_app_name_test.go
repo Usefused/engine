@@ -33,7 +33,7 @@ func (s *namedCapabilityStore) ResolveUnifiedAppName(_ context.Context, name, ha
 
 // namedExecutionRequest exercises real path escaping and routing rather than injecting a pre-decoded route parameter.
 func namedExecutionRequest(router http.Handler, name, token string) *httptest.ResponseRecorder {
-	request := httptest.NewRequest(http.MethodPost, "/v1/apps/"+url.PathEscape(name)+"/executions", strings.NewReader(`{"operation":"issues.get","input":{"id":7}}`))
+	request := httptest.NewRequest(http.MethodPost, "/v1/apps/"+url.PathEscape(name)+"/executions", strings.NewReader(`{"operation":"execute","input":{"value":"ok"}}`))
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()

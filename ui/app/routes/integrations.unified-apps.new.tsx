@@ -7,7 +7,7 @@ import { AppExecutionEndpoint } from "~/components/apps/AppExecutionEndpoint";
 import type { ChooseDescribeService, DescribeProgress, AppDescription } from "~/lib/app-describe-contract";
 import { AppCredentialWarning } from "~/components/apps/AppCredentialWarning";
 import { useAppCredentialReview } from "~/components/apps/useAppCredentialReview";
-import { UnifiedAppCodeEditor } from "~/components/apps/UnifiedAppCodeEditor";
+import { UnifiedAppMultiFileSourceView, UnifiedAppPlanDiffView } from "~/components/apps/UnifiedAppFeaturesInspector";
 import { UnifiedAppBuilderLayout, type UnifiedAppBuilderTab } from "~/components/apps/UnifiedAppBuilderLayout";
 import { useFusedAgent } from "~/components/agent/FusedAgentContext";
 import { AppServiceAuthFields, type AppAuthSelection } from "~/components/apps/AppServiceAuthFields";
@@ -26,10 +26,8 @@ import { ExecutionTokenField } from "~/components/apps/ExecutionTokenField";
 import { ExecutionTokenOption } from "~/components/apps/ExecutionTokenOption";
 import { AppDetailBackLink } from "~/components/apps/AppDetailChrome";
 import { describeUnifiedApp, reviseUnifiedApp, listUnifiedTemplates, planUnifiedApp } from "~/lib/unified-app-api";
-import { UnifiedSourceClarificationError, unifiedConfig, unifiedMetadata, unifiedDraftHasEvents, unifiedServiceSettings, type UnifiedDraft } from "~/lib/unified-app-contract";
-import { readUnifiedAppSourceConfig, unifiedAppSourceView } from "~/lib/unified-app-source-config";
-import { unifiedAppDraftFromSource } from "~/lib/unified-app-source-draft";
-import { resolveUnifiedSourceService } from "~/lib/unified-app-source-services";
+import { UnifiedSourceClarificationError, unifiedConfig, unifiedDraftHasEvents, unifiedServiceSettings, type UnifiedDraft } from "~/lib/unified-app-contract";
+import { diffManifestV2, manifestFromPayload, parseManifestV2, repositoryUrlFromConfig, sourceFilesFromConfig, type ManifestV2, type ManifestV2SourceFile } from "~/lib/unified-app-manifest-inspector";
 import { buildWebhookAttachmentCoverage, mergeWebhookFocusServices, serviceWebhookCoverageNotice, uncoveredWebhookEventServices, webhookCoverageMismatchMessage, type WebhookAttachmentCoverage, type WebhookFocusService } from "~/lib/unified-app-webhook-coverage";
 import { webhookAttachmentRegistrations } from "~/lib/webhook-discovery-api";
 import type { WebhookCatalogueItem } from "~/lib/webhook-discovery-contract";
@@ -45,24 +43,48 @@ const buttonClass = "inline-flex items-center justify-center gap-2 rounded-lg bg
 /** Retains a reviewed registration across source regeneration without inventing one for a new draft. */
 function draftAttachment(draft: UnifiedDraft | null): string { return draft?.webhookAttachment ?? ""; }
 
-/** Detects whether the selected capability scope needs inbound registration coverage. */
-function draftHasWebhookEvents(draft: UnifiedDraft): boolean {
-  return unifiedDraftHasEvents(draft);
+/** Extracts an optional repository link from a v2 draft or saved source payload. */
+function resolveRepositoryUrl(draft: UnifiedDraft | null, saved: UnifiedAppSource | null): string | undefined {
+  const fromDraft = draft?.repositoryUrl?.trim();
+  // Prefer an explicit draft link over the saved baseline.
+  if (fromDraft) return fromDraft;
+  return repositoryUrlFromConfig(saved);
+}
+
+/** Builds the read-only multi-file list displayed in the Code tab without rewriting inline config. */
+function readOnlySourceFiles(draft: UnifiedDraft | null, saved: UnifiedAppSource | null): ManifestV2SourceFile[] {
+  // Prefer explicit multi-file entries carried on the v2 draft.
+  if (draft?.files?.length) return draft.files;
+  const fromDraft = sourceFilesFromConfig(draft ? { source: draft.source } : undefined);
+  // Fall back to single-file inline draft source before reading persisted repository files.
+  if (fromDraft.length > 0) return fromDraft;
+  return sourceFilesFromConfig(saved?.config);
+}
+
+/** Extracts a Manifest v2 baseline or candidate object from plan summaries or saved payloads. */
+function extractPlanManifest(plan: AppPlanResponse | null, saved: UnifiedAppSource | null): { baseline: ManifestV2 | null; candidate: ManifestV2 | null } {
+  const summary = plan?.summary ?? {};
+  const candidate = parseManifestV2(summary.manifest ?? summary.candidate_manifest);
+  // Prefer an explicit baseline from the plan summary before falling back to the saved app envelope.
+  const baseline = summary.promoted_manifest !== undefined || summary.previous_manifest !== undefined
+    ? parseManifestV2(summary.promoted_manifest ?? summary.previous_manifest)
+    : manifestFromPayload(saved);
+  return { baseline, candidate };
 }
 
 /** Gates validation on selected provider or hosted capabilities and any required ingress registration. */
 function canValidateUnifiedDraft(draft: UnifiedDraft, name: string, version: string, bucket: string, savedVersion?: string): boolean {
   // Immutable successors require a new version before source can be compiled.
-  if (version.trim() === savedVersion || !canCompile(name, version, bucket, draft.source)) return false;
+  if (version.trim() === savedVersion || !canCompile(name, version, bucket, draft.source, draft.files)) return false;
   // Named hosted dependencies can supply the app scope without a provider selection.
   const attached = draft.configSettings?.unified_apps;
   const hasAttachedApps = attached !== null && typeof attached === "object" && !Array.isArray(attached) && Object.keys(attached).length > 0;
-  if (!Object.values(draft.services).some((pin) => Boolean(pin.operations.length)) && !draftHasWebhookEvents(draft) && !hasAttachedApps) return false;
+  if (!Object.values(draft.services).some((pin) => Boolean(pin.operations.length)) && !unifiedDraftHasEvents(draft) && !hasAttachedApps) return false;
   // Event-only and mixed scopes both need an applied registration name.
-  return !draftHasWebhookEvents(draft) || Boolean(draft.webhookAttachment?.trim());
+  return !unifiedDraftHasEvents(draft) || Boolean(draft.webhookAttachment?.trim());
 }
 
-/** Keeps code and form edits on one reviewed draft with flat capabilities and preserved incomplete metadata. */
+/** Presents configuration controls with read-only multi-file v2 source and structured plan diffs. */
 export default function CreateUnifiedApp() {
   const { access } = useCurrentActorAccess();
   const credentialReview = useAppCredentialReview();
@@ -102,9 +124,6 @@ export default function CreateUnifiedApp() {
   const [draftingSource, setDraftingSource] = useState(false);
   const pendingDescription = useRef<{ goal: string; proposal: AppDescription } | null>(null);
   const [draft, setDraft] = useState<UnifiedDraft | null>(null);
-  const [sourceEdit, setSourceEdit] = useState<{ source: string; error: string } | null>(null);
-  const [sourceSyncing, setSourceSyncing] = useState(false);
-  const sourceRevision = useRef(0);
   const currentDraft = useRef(draft);
   currentDraft.current = draft;
   const [name, setName] = useState("");
@@ -123,10 +142,10 @@ export default function CreateUnifiedApp() {
   const [progress, setProgress] = useState("");
   const [error, setError] = useState("");
   const [result, setResult] = useState<{ app_id: string; app_family_id: string; execution_token?: string } | null>(null);
-  // Portable source uses bucket names, while the creation selector stores authorized resource IDs.
-  const sourceBucket = editSource?.config.bucket ?? buckets.find((item) => item.resource_id === bucket)?.display_name ?? "";
-  // Raw code owns its editing buffer; form changes project only after the author has finished valid metadata.
-  const sourceView = sourceEdit ?? (draft ? unifiedAppSourceView(draft.source, unifiedMetadata(draft, name, version, sourceBucket)) : { source: "", error: "" });
+  const sourceFiles = readOnlySourceFiles(draft, editSource);
+  const repositoryUrl = resolveRepositoryUrl(draft, editSource);
+  const { baseline: promotedManifest, candidate: candidateManifest } = extractPlanManifest(plan, editSource);
+  const planDiff = candidateManifest ? diffManifestV2(promotedManifest, candidateManifest) : null;
   const currentAttachment = draftAttachment(draft).trim();
   // Only apply coverage metadata that matches the currently selected attachment label.
   const activeCoverage = attachmentCoverage?.attachment === currentAttachment ? attachmentCoverage : null;
@@ -173,7 +192,6 @@ export default function CreateUnifiedApp() {
     let current = true;
     // A source read enforces family manage permission; a new app still requires workspace create permission.
     if (!editID && !canCreate) return;
-    sourceRevision.current++; setSourceEdit(null); setSourceSyncing(false);
     setDraft(null); setEditSource(null); setPickerSeed({}); setPlan(null); setResult(null); setError("");
     setLoadingSource(Boolean(editID)); setBusy(true);
     pendingDescription.current = null;
@@ -188,7 +206,11 @@ export default function CreateUnifiedApp() {
         // Editing preserves the family's credential binding, even when it is not in the first selector page.
         if (saved) {
           const baseline = unifiedEditDraft(saved, requestedAttachment);
-          setEditSource(saved); setDraft(baseline); setPickerSeed(baseline.services);
+          const files = sourceFilesFromConfig(saved.config);
+          const repoUrl = resolveRepositoryUrl(null, saved);
+          setEditSource(saved);
+          setDraft({ ...baseline, files: files.length > 0 ? files : undefined, repositoryUrl: repoUrl });
+          setPickerSeed(baseline.services);
           setName(baseline.name); setVersion(nextUnifiedVersion(saved.config.version)); setBucket(saved.config.bucket);
         } else {
           setName(""); setVersion("1.0.0"); setBucket(preferredAppBucket(page.items, ""));
@@ -210,18 +232,15 @@ export default function CreateUnifiedApp() {
       }
     }
     void load();
-    return () => { current = false; sourceRevision.current++; };
+    return () => { current = false; };
   }, [canCreate, templateID, editID, requestedAttachment]);
 
-  /** Invalidates old plans and pending source hydration whenever a newer edit takes ownership. */
-  function invalidatePlan(preserveSource = false) {
-    sourceRevision.current++; setSourceSyncing(false);
-    // Form edits update metadata in the last authored file; code edits retain their exact current buffer.
-    if (!preserveSource) setSourceEdit(null);
+  /** Invalidates old plans whenever a newer edit takes ownership. */
+  function invalidatePlan() {
     compiledInput.current = null; setPlan(null); setError("");
   }
 
-  /** Revises the same source shown in Code while preserving the original draft and exact capabilities on failure. */
+  /** Revises the draft source while preserving the original draft and exact capabilities on failure. */
   async function revise(goal: string, signal: AbortSignal) {
     // Saved-source authorization and form readiness apply equally to conversation-driven edits.
     if (!draft?.source || busy || describing || selecting || (editID && editSource?.app_id !== editID)) throw new Error("Open a ready TypeScript draft before revising the app.");
@@ -239,7 +258,7 @@ export default function CreateUnifiedApp() {
       const choosePublisher: ChooseDescribeService = async (reference, candidates) => {
         throw new Error(`Choose the publisher for ${reference}: ${candidates.map(item => `@${item.provider?.handle}/${item.slug}`).join(", ")}`);
       };
-      const revised = await reviseUnifiedApp(goal, { ...baseline, source: sourceView.source, name }, report, choosePublisher);
+      const revised = await reviseUnifiedApp(goal, { ...baseline, name }, report, choosePublisher);
       combined.throwIfAborted();
       // Navigation or intervening edits invalidate the proposal instead of overwriting newer user work.
       if (route !== draftRoute.current || currentDraft.current !== baseline) throw new Error("The app changed while drafting. Read the current app and retry.");
@@ -282,7 +301,6 @@ export default function CreateUnifiedApp() {
       }
       // Cancellation cannot replace the user's current draft with a late model result.
       signal?.throwIfAborted();
-      // Re-describing capabilities retains the explicitly chosen registration for review.
       // Retain saved aliases and auth after regeneration just as manual operation edits do.
       const services = editSource ? unifiedEditSelections(editSource, proposal.services) : proposal.services;
       setDraft({ ...proposal, services, serviceSettings: previous.draft?.serviceSettings, configSettings: previous.draft?.configSettings, webhookAttachment: draftAttachment(previous.draft) });
@@ -304,36 +322,12 @@ export default function CreateUnifiedApp() {
 
   /** Manual operation changes retain authored aliases and source while invalidating earlier compilation receipts. */
   function selectOperations(services: Record<string, AppServicePin>) {
-    // Existing source can refer to authored aliases (including keys renamed in Code) that differ from picker references.
+    // Existing source can refer to authored aliases that differ from picker references.
     if (editSource) services = unifiedEditSelections(editSource, services, currentDraft.current?.services);
     // Genuine manual edits invalidate a cached source retry; hydration of the same pins does not.
     if (pendingDescription.current && describeSelectionKey(services) !== describeSelectionKey(pendingDescription.current.proposal.services)) pendingDescription.current = null;
     setDraft((previous) => ({ name: "", description: "", source: "", ...previous, services }));
     invalidatePlan();
-  }
-
-  /** Preserves every keystroke and hydrates valid metadata back into the form without accepting stale resolutions. */
-  async function updateSource(source: string) {
-    // Source editing is only available after a grounded draft exists.
-    if (!draft) return;
-    invalidatePlan(true);
-    const revision = sourceRevision.current;
-    setDraft({ ...draft, source }); setSourceEdit({ source, error: "" }); setSourceSyncing(true);
-    try {
-      const metadata = readUnifiedAppSourceConfig(source);
-      const next = await unifiedAppDraftFromSource(draft, source, metadata, buckets, resolveUnifiedSourceService, editSource?.config);
-      // A newer keystroke, form edit or navigation supersedes this read-only catalogue lookup.
-      if (revision !== sourceRevision.current) return;
-      setDraft(next.draft); setName(next.name); setVersion(next.version); setBucket(next.bucket);
-      // Body-only edits do not rehydrate the picker or interrupt its focus and disclosure state.
-      if (describeSelectionKey(next.draft.services) !== describeSelectionKey(draft.services)) setPickerSeed(next.draft.services);
-    } catch (cause) {
-      // Invalid code stays visible, while the form retains its last valid configuration for recovery.
-      if (revision === sourceRevision.current) setSourceEdit({ source, error: `Config could not be synchronized: ${String(cause)}` });
-    } finally {
-      // An older response cannot unlock validation for a newer unresolved source edit.
-      if (revision === sourceRevision.current) setSourceSyncing(false);
-    }
   }
 
   /** Description edits belong to the new version and invalidate the same reviewed plan as source edits. */
@@ -365,20 +359,20 @@ export default function CreateUnifiedApp() {
     invalidatePlan();
   }
 
-  /** Compiles exactly the visible source and current form after rejecting unsynchronized metadata. */
+  /** Compiles the current v2 configuration and source set without mutating active traffic. */
   async function compile(allowDependencyChanges = true) {
     // Pending work and incomplete drafts cannot start a second compilation request.
     if (busy || !draft || selecting || describing || (editID && !editSource)) return { ok: false, error: "The draft is not ready to compile." };
     setCompiling(true); setBusy(true); setError(""); setProgress("Checking selected services…");
     try {
-      // Malformed inline metadata must be corrected before planning can activate any provider dependencies.
-      if (sourceView.error || sourceSyncing) throw new Error(sourceView.error || "Wait for source settings to finish synchronizing.");
       const selectedBucket = buckets.find((item) => item.resource_id === bucket);
       // Selectors use IDs for UI identity, while portable app configuration resolves buckets by name.
       if (!editSource && !selectedBucket) throw new Error("Choose an available bucket before compiling.");
       const config = editSource ? unifiedEditConfig(editSource, draft, version) : unifiedConfig(draft, name, version, selectedBucket!.display_name);
-      // The reviewed file must contain the same bucket, runtime scope, version, and services as the plan envelope.
-      config.source = sourceView.source;
+      // Retain read-only multi-file payloads intact when planning a successor.
+      if (draft.files?.length) config.files = draft.files;
+      // Preserve the repository link on successor plans so the read-only viewer keeps its edit target.
+      if (repositoryUrl) config.repository_url = repositoryUrl;
       setPlan(await planUnifiedApp(config, draft.services, setProgress, editSource?.owner_team, allowDependencyChanges));
       compiledInput.current = { config, services: draft.services, ownerTeam: editSource?.owner_team };
       return { ok: true, compiled: true, deployed: false };
@@ -432,7 +426,7 @@ export default function CreateUnifiedApp() {
           throw new Error(`Choose the publisher for ${reference}, then describe using its qualified name: ${candidates.map(item => `@${item.provider?.handle}/${item.slug}`).join(", ")}`);
         };
         await describe(goal, setProgress, choosePublisher, combined);
-        return { drafted: true, saved: false, next: "Read the page, review the TypeScript and validate/compile. Do not deploy." };
+        return { drafted: true, saved: false, next: "Read the page, review the read-only source and validate/compile. Do not deploy." };
       } finally {
         // A newer route owns its own request state after navigation.
         if (draftRequest.current === controller) { draftRequest.current = null; setDescribing(false); }
@@ -447,17 +441,16 @@ export default function CreateUnifiedApp() {
     if (!agent || !draft) return;
     /** Keeps agent editor requests on the only user-visible source view. */
     const setEditorView = (view: "typescript" | "yaml") => {
-      // Generated deployment metadata has no editable YAML view in the Unified App editor.
-      if (view !== "typescript") throw new Error("Edit this Unified App in TypeScript.");
+      // Generated deployment metadata has no editable YAML view in the Unified App viewer.
+      if (view !== "typescript") throw new Error("Inspect this Unified App in the read-only source viewer.");
       setBuilderTab("code");
     };
-    // Agent edits stay on the TypeScript source; deployment metadata comes from the reviewed setup controls.
-    return agent.registerEditor({ services: draft.services, fieldID: "unified-app-source", view: "typescript", configError: sourceView.error, setView: setEditorView, compile: () => compile(false), revise, available: !busy && !selecting && !describing });
+    return agent.registerEditor({ services: draft.services, fieldID: "unified-app-source", view: "typescript", configError: "", setView: setEditorView, compile: () => compile(false), revise, available: !busy && !selecting && !describing });
   });
 
-  /** Opens source review before attaching the assistant so its existing editor bridge sees the visible TypeScript. */
+  /** Opens source review before attaching the assistant so its existing editor bridge sees the visible source. */
   function openAssistant() {
-    // Existing drafts use source revision; an empty builder keeps the creation conversation on configuration.
+    // Existing drafts use source review; an empty builder keeps the creation conversation on configuration.
     if (draft) setBuilderTab("code");
     agent?.open(draft ? "Help me review and improve this Unified App." : "Help me build a Unified App.");
   }
@@ -472,12 +465,12 @@ export default function CreateUnifiedApp() {
     {/* Returning from creation keeps the template-publishing intent visible. */}
     <PageBackLink to={editID ? `/integrations/unified-apps/${editID}` : returnToPublisher ? templatePublishPath() : "/integrations/sdks?type=unified_app"}>{returnToPublisher ? "Back to template publishing" : "Back to apps"}</PageBackLink>
     {returnToPublisher && <p className="rounded-lg bg-violet-50 p-4 text-sm text-violet-900">Create and deploy your Unified App, then continue to review and publish its template.</p>}
-    <header className="flex flex-wrap items-start justify-between gap-3"><div><h1 className="text-xl font-semibold text-slate-900">{editID ? "Edit Unified App" : "Create a Unified App"}</h1><p className="mt-1 text-xs text-slate-500">{editSource ? `Version ${editSource.config.version} · Changes deploy as a new version.` : "Configure your app, edit its code, then validate and deploy."}</p></div>{/* Templates start a separate app rather than replacing a saved editor baseline. */}{!editID && <Link to="/integrations/unified-apps/templates" className="text-xs font-medium text-[var(--brand-violet)] hover:underline">Browse templates</Link>}</header>
+    <header className="flex flex-wrap items-start justify-between gap-3"><div><h1 className="text-xl font-semibold text-slate-900">{editID ? "Review Unified App" : "Create a Unified App"}</h1><p className="mt-1 text-xs text-slate-500">{editSource ? `Version ${editSource.config.version} · Source is managed in your repository and reviewed read-only here.` : "Configure deployment settings, inspect read-only v2 source, then validate and deploy."}</p></div>{/* Templates start a separate app rather than replacing a saved editor baseline. */}{!editID && <Link to="/integrations/unified-apps/templates" className="text-xs font-medium text-[var(--brand-violet)] hover:underline">Browse templates</Link>}</header>
     {/* Describe shares the same draft state, so its progress remains visible outside the conversation. */}
     {describing && <p role="status" className="flex items-center gap-2 text-sm text-slate-600"><Loader2 className="h-4 w-4 animate-spin" />{progress || "Drafting your Unified App…"}</p>}
     <UnifiedAppBuilderLayout tab={builderTab} onTabChange={setBuilderTab}
       tools={agent && <button type="button" disabled={busy || describing || selecting} onClick={openAssistant} className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50"><Sparkles className="h-3.5 w-3.5" aria-hidden="true" />Ask Fused</button>}
-      config={<fieldset disabled={Boolean(sourceView.error) || sourceSyncing} className="min-w-0 space-y-4">
+      config={<fieldset className="min-w-0 space-y-4">
         {/* Metadata stays concise; native required controls retain validation without oversized badges. */}
         {draft && <fieldset aria-label="App settings" disabled={busy || describing || selecting} className="min-w-0 space-y-3">
           <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,2fr)_7rem_minmax(0,1fr)]">
@@ -510,7 +503,7 @@ export default function CreateUnifiedApp() {
           <fieldset id="app-service-selection" disabled={busy || describing} className="min-w-0 scroll-mt-6"><AppOperationPicker seed={pickerSeed} onChange={selectOperations} onPendingChange={setSelecting} allowWebhooks webhookFocusServices={webhookFocusServices} webhookFocusVersion={webhookFocusVersion} eventCoverageNotice={eventCoverageNotice} /></fieldset>
         </section>
         {/* Registration selection can precede event selection, while compilation still requires an explicit event scope. */}
-        {draft && (draftHasWebhookEvents(draft) || draftAttachment(draft)) && <details className="group rounded-lg border border-slate-200" open={!draftAttachment(draft) || uncoveredServices.length > 0}>
+        {draft && (unifiedDraftHasEvents(draft) || draftAttachment(draft)) && <details className="group rounded-lg border border-slate-200" open={!draftAttachment(draft) || uncoveredServices.length > 0}>
           <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-3 py-2.5 text-sm font-medium text-slate-800"><span>Webhook<span className="ml-2 break-all text-xs font-normal text-slate-500">{draftAttachment(draft)}{activeCoverage?.serviceNames.length ? ` · ${activeCoverage.serviceNames.join(", ")}` : ""}</span></span><ChevronDown className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-open:rotate-180" /></summary>
           <fieldset disabled={busy || describing || selecting} className="max-h-80 space-y-3 overflow-y-auto border-t border-slate-100 p-3">
             {/* Explain mismatched service coverage next to the picker and let authors refresh after registering in another tab. */}
@@ -528,27 +521,33 @@ export default function CreateUnifiedApp() {
           </fieldset>
         </details>}
       </fieldset>}
-      code={<fieldset disabled={busy || describing || selecting} className="min-w-0">
-        {/* Source is mounted once per draft so tab changes preserve its change-review baseline and editor state. */}
-        {draft ? <><p className="mb-2 text-xs text-slate-500">Edit <code>config</code> here or in the Config tab. Changes update both views.</p><UnifiedAppCodeEditor source={sourceView.source} disabled={busy || describing || selecting} onSource={updateSource} /></> : <p className="px-3 py-12 text-center text-sm text-slate-500">Choose services in Config or ask Fused to draft your app.</p>}
+      code={<div className="min-w-0 space-y-4">
+        {/* Source is displayed read-only; repository commits remain the sole authoring authority for v2 apps. */}
+        {draft ? (
+          <UnifiedAppMultiFileSourceView files={sourceFiles} repositoryUrl={repositoryUrl} label="v2 source files (read-only)" />
+        ) : (
+          <p className="px-3 py-12 text-center text-sm text-slate-500">Choose services in Config or push a v2 app repository via <code>fused-cli</code>.</p>
+        )}
+        {/* Show structured plan diff against the promoted version whenever compilation returns a v2 manifest. */}
+        {planDiff && <UnifiedAppPlanDiffView diff={planDiff} />}
         {/* Source generation remains explicit while the shared draft is temporarily incomplete. */}
         {draftingSource && !draft?.source && <p role="status" className="mt-2 text-xs text-slate-500">Generating TypeScript…</p>}
-      </fieldset>}
+      </div>}
       footer={<fieldset disabled={busy || describing || selecting} className="space-y-3">
         {/* Read failures and compilation errors remain visible regardless of the selected authoring tab. */}
         {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-        {/* Surface attachment/service mismatches in the footer so Code-tab authors also see why validation will reject it. */}
+        {/* Surface attachment/service mismatches in the footer so authors see why validation will reject it. */}
         {coverageWarning && <p role="alert" className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">{coverageWarning}</p>}
-        {/* Incomplete inline JSON remains editable, but cannot silently diverge from the configuration being deployed. */}
-        {sourceView.error && <p role="alert" className="text-sm text-red-700">{sourceView.error}</p>}
         {/* Compilation owns its own live status; other loading states stay in the shared footer. */}
         {busy && !compiling && <p role="status" className="flex items-center gap-2 text-xs text-slate-500"><Loader2 className="h-3.5 w-3.5 animate-spin" />{progress || "Loading app…"}</p>}
         {/* Only a grounded draft can be compiled, and every content edit invalidates this deployment receipt. */}
         {draft && (plan ? <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3"><p className="inline-flex items-center gap-1.5 text-sm font-medium text-emerald-700"><Check className="h-4 w-4" />Ready to deploy</p><button type="button" className={buttonClass} onClick={deploy}>{editID ? "Deploy new version" : "Deploy Unified App"}<ArrowRight className="h-4 w-4" /></button></div>
           <AppCredentialWarning readiness={plan.credential_readiness} canManageBucket={credentialReview.canManageBucket} />
+          {/* Avoid duplicating the diff when the Code tab already renders it prominently. */}
+          {planDiff && builderTab !== "code" && <UnifiedAppPlanDiffView diff={planDiff} />}
           <details><summary className="cursor-pointer text-xs text-slate-500">Review deployment details</summary><pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-md bg-slate-50 p-3 text-xs text-slate-600">{JSON.stringify(plan.summary, null, 2)}</pre></details>
-        </section> : <div className="flex flex-wrap items-start justify-between gap-3"><p className="max-w-sm pt-2 text-xs text-slate-500">Validate without running provider calls. Review before deploying.</p><UnifiedAppCompileAction className={buttonClass} compiling={compiling} progress={progress} disabled={sourceSyncing || Boolean(sourceView.error) || !canValidateUnifiedDraft(draft, name, version, bucket, editSource?.config.version)} onCompile={/** Both tabs compile the same current draft through the existing reviewed workflow. */ () => compile()} /></div>)}
+        </section> : <div className="flex flex-wrap items-start justify-between gap-3"><p className="max-w-sm pt-2 text-xs text-slate-500">Validate without running provider calls. Review before deploying.</p><UnifiedAppCompileAction className={buttonClass} compiling={compiling} progress={progress} disabled={!canValidateUnifiedDraft(draft, name, version, bucket, editSource?.config.version)} onCompile={/** Both tabs compile the same current draft through the existing reviewed workflow. */ () => compile()} /></div>)}
         {/* Empty drafts have no deployment action but still explain how to begin. */}
         {!draft && <p className="text-xs text-slate-500">Choose services or ask Fused to get started.</p>}
       </fieldset>}
@@ -593,5 +592,8 @@ function CreatedUnifiedApp({ result, name, version, credentialWarning, returnToP
   </div>;
 }
 
-/** All reviewed inputs must be present before dependency activation and compilation. */
-function canCompile(name: string, version: string, bucket: string, source: string): boolean { return [name, version, bucket, source].every((value) => Boolean(value.trim())); }
+/** All reviewed inputs and source files must be present before dependency activation and compilation. */
+function canCompile(name: string, version: string, bucket: string, source: string, files?: ManifestV2SourceFile[]): boolean {
+  const hasSource = Boolean(source.trim()) || Boolean(files && files.length > 0);
+  return [name, version, bucket].every((value) => Boolean(value.trim())) && hasSource;
+}

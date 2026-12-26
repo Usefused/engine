@@ -10,14 +10,14 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const scheduleColumns = `id,account_id,app_family_id,name,cron,timezone,run_at,enabled,revision,next_run_at,
+const scheduleColumns = `id,account_id,app_family_id,name,COALESCE(entry_id,''),cron,timezone,run_at,enabled,revision,next_run_at,
 	last_execution_id,last_app_id,last_status,last_started_at,created_by,created_at,encrypted_dek,encrypted_input`
 
 // scanSchedule decrypts only explicitly authorized management or internal worker reads.
 func scanSchedule(row pgx.Row, key []byte) (UnifiedAppSchedule, error) {
 	var item UnifiedAppSchedule
 	var wrapped, encrypted string
-	err := row.Scan(&item.ID, &item.AccountID, &item.FamilyID, &item.Name, &item.Cron, &item.Timezone, &item.RunAt,
+	err := row.Scan(&item.ID, &item.AccountID, &item.FamilyID, &item.Name, &item.EntryID, &item.Cron, &item.Timezone, &item.RunAt,
 		&item.Enabled, &item.Revision, &item.NextRunAt, &item.LastExecutionID, &item.LastAppID, &item.LastStatus,
 		&item.LastStartedAt, &item.CreatedBy, &item.CreatedAt, &wrapped, &encrypted)
 	// Partial records cannot establish execution authority.
@@ -93,8 +93,8 @@ func writeScheduleConfiguration(ctx context.Context, tx pgx.Tx, item UnifiedAppS
 		if count >= 100 {
 			return errors.New("a Unified App can have at most 100 schedules")
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO fused_unified_app_schedules (id,account_id,app_family_id,name,cron,timezone,run_at,enabled,next_run_at,encrypted_dek,encrypted_input,created_by)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO NOTHING`, item.ID, item.AccountID, item.FamilyID, item.Name, item.Cron, item.Timezone, item.RunAt, item.Enabled, item.NextRunAt, wrapped, encrypted, item.CreatedBy)
+		tag, err := tx.Exec(ctx, `INSERT INTO fused_unified_app_schedules (id,account_id,app_family_id,name,entry_id,cron,timezone,run_at,enabled,next_run_at,encrypted_dek,encrypted_input,created_by)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (id) DO NOTHING`, item.ID, item.AccountID, item.FamilyID, item.Name, item.EntryID, item.Cron, item.Timezone, item.RunAt, item.Enabled, item.NextRunAt, wrapped, encrypted, item.CreatedBy)
 		// A repeated ID is reviewable instead of producing another scheduled effect.
 		if err != nil {
 			return err
@@ -103,8 +103,8 @@ func writeScheduleConfiguration(ctx context.Context, tx pgx.Tx, item UnifiedAppS
 			return ErrScheduleConflict
 		}
 	} else {
-		tag, err := tx.Exec(ctx, `UPDATE fused_unified_app_schedules SET name=$4,cron=$5,timezone=$6,run_at=$7,enabled=$8,next_run_at=$9,encrypted_dek=$10,encrypted_input=$11,revision=revision+1
-			WHERE id=$1 AND account_id=$2 AND app_family_id=$3 AND revision=$12 AND last_status<>'running'`, item.ID, item.AccountID, item.FamilyID, item.Name, item.Cron, item.Timezone, item.RunAt, item.Enabled, item.NextRunAt, wrapped, encrypted, item.Revision)
+		tag, err := tx.Exec(ctx, `UPDATE fused_unified_app_schedules SET name=$4,entry_id=$5,cron=$6,timezone=$7,run_at=$8,enabled=$9,next_run_at=$10,encrypted_dek=$11,encrypted_input=$12,revision=revision+1
+			WHERE id=$1 AND account_id=$2 AND app_family_id=$3 AND revision=$13 AND last_status<>'running'`, item.ID, item.AccountID, item.FamilyID, item.Name, item.EntryID, item.Cron, item.Timezone, item.RunAt, item.Enabled, item.NextRunAt, wrapped, encrypted, item.Revision)
 		// A concurrent dispatch or edit requires a fresh reviewed snapshot.
 		if err != nil {
 			return err

@@ -185,7 +185,7 @@ func TestUnifiedAppSyntheticTriggersDoNotUseAllowAll(t *testing.T) {
 	if schedSpec.identity.TokenPolicy.AllowAll || !reflect.DeepEqual(schedSpec.identity.TokenPolicy.AllowedOperations, []string{"execute"}) {
 		t.Fatalf("schedule token policy = %+v, want AllowAll=false [execute]", schedSpec.identity.TokenPolicy)
 	}
-	// Webhook spec must scope strictly to "execute" with AllowAll: false.
+	// Webhook spec must scope strictly to the resolved v2 entry ID with AllowAll: false.
 	msg := nats.NewMsg("webhooks.test")
 	msg.Header.Set("X-Webhook-Msg-ID", "evt_1")
 	msg.Data = []byte(`{"value":"w"}`)
@@ -197,6 +197,54 @@ func TestUnifiedAppSyntheticTriggersDoNotUseAllowAll(t *testing.T) {
 	}
 	if hookSpec.identity.TokenPolicy.AllowAll || !reflect.DeepEqual(hookSpec.identity.TokenPolicy.AllowedOperations, []string{"execute"}) {
 		t.Fatalf("webhook token policy = %+v, want AllowAll=false [execute]", hookSpec.identity.TokenPolicy)
+	}
+	// Non-exported webhook trigger entries must leave PublicOperation empty and scope TokenPolicy to entry.ID.
+	privateManifest := makeTestManifestV2(t, testManifestV2Options{
+		ExportPath: "public.run",
+		EntryID:    "entry_public",
+	})
+	var parsedPriv UnifiedAppManifestV2
+	if err := json.Unmarshal(privateManifest, &parsedPriv); err != nil {
+		t.Fatal(err)
+	}
+	parsedPriv.Services = []ManifestV2ServiceBinding{{
+		LocalID: "svc", ServiceKey: "svc",
+		ServiceID: uuid.NewString(), ServiceVersionID: uuid.NewString(),
+		ContractDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}}
+	parsedPriv.Triggers = []ManifestV2TriggerBinding{{ID: "trig_priv", Kind: "event", SourceRef: "svc", EventName: "item.created", HandlerEntryID: "entry_private", OperationIDs: []string{}}}
+	parsedPriv.Entries = append(parsedPriv.Entries, ManifestV2EntryDefinition{
+		ID: "entry_private", Kind: "trigger", HandlerID: "entry_private", Idempotency: "off",
+		InputSchema: map[string]any{"type": "object"}, OutputSchema: map[string]any{"type": "object"},
+		DirectOperationIds: []string{}, TransitiveOperationIds: []string{}, CalledAppExports: []string{}, ApprovedEntryCalls: []string{},
+		SourceSpan: ManifestV2SourceSpan{File: "app.ts", Line: 1, Column: 1},
+	})
+	privRaw, _ := json.Marshal(parsedPriv)
+	if _, err := ParseUnifiedAppManifestV2(privRaw); err != nil {
+		t.Fatalf("private test manifest invalid: %v", err)
+	}
+	privStore := &syntheticTriggerStore{
+		capabilityRouteStore: &capabilityRouteStore{
+			activeAppID: fixture.bundle.AppID,
+			bundle:      store.UnifiedAppBundle{AppID: fixture.bundle.AppID, SourceHash: "sha256:fixture", Manifest: privRaw},
+		},
+		runtime: store.AppRuntime{AppID: fixture.bundle.AppID, AccountID: base.accountID, AppFamilyID: familyID, Kind: store.AppKindUnifiedApp, Status: store.AppStatusActive, Version: "1.0.0"},
+	}
+	privServer := &EngineGRPCServer{store: privStore}
+	privMsg := nats.NewMsg("webhooks." + base.accountID.String() + "." + uuid.NewString() + ".reg.item.created")
+	privMsg.Header.Set("X-Webhook-Msg-ID", "evt_priv")
+	privMsg.Data = []byte(`{}`)
+	privSpec, err := privServer.unifiedWebhookRunSpec(context.Background(), store.UnifiedAppWebhookTarget{
+		AccountID: base.accountID, FamilyID: familyID, AppID: fixture.bundle.AppID, Version: "1.0.0",
+	}, privMsg)
+	if err != nil {
+		t.Fatalf("private webhook spec err = %v", err)
+	}
+	if privSpec.PublicOperation != "" || privSpec.resolvedEntry.PublicPath != "" || privSpec.EntryID != "entry_private" {
+		t.Fatalf("private webhook attribution leaked entry ID: publicOp=%q publicPath=%q entryID=%q", privSpec.PublicOperation, privSpec.resolvedEntry.PublicPath, privSpec.EntryID)
+	}
+	if privSpec.identity.TokenPolicy.AllowAll || !reflect.DeepEqual(privSpec.identity.TokenPolicy.AllowedOperations, []string{"entry_private"}) {
+		t.Fatalf("private webhook token policy = %+v, want AllowAll=false [entry_private]", privSpec.identity.TokenPolicy)
 	}
 }
 
@@ -218,18 +266,18 @@ func (s *syntheticTriggerStore) GetAppRuntime(context.Context, uuid.UUID) (*stor
 }
 
 // TestUnifiedAppReceiptUsesPublicOperation verifies receipts carry the resolved public export
-// name for Manifest v2 and preserve "execute" for legacy v1 bundles.
+// name (or durable record PublicOperation) without any legacy "execute" default.
 func TestUnifiedAppReceiptUsesPublicOperation(t *testing.T) {
 	now := time.Now().UTC()
 	record := &store.ExecutionResult{
 		ID: uuid.New(), AccountID: uuid.New(), AppFamilyID: uuid.New(), AppID: uuid.New(),
-		AppVersion: "1.0.0", Status: "succeeded", CreatedAt: now, CompletedAt: &now,
+		AppVersion: "1.0.0", PublicOperation: "orders.list", Status: "succeeded", CreatedAt: now, CompletedAt: &now,
 	}
 	if got := unifiedAppReceipt(context.Background(), record, capabilityRunSpec{PublicOperation: "orders.get"}).EndpointName; got != "orders.get" {
 		t.Fatalf("v2 receipt EndpointName = %q, want orders.get", got)
 	}
-	if got := unifiedAppReceipt(context.Background(), record, capabilityRunSpec{}).EndpointName; got != "execute" {
-		t.Fatalf("v1 default receipt EndpointName = %q, want execute", got)
+	if got := unifiedAppReceipt(context.Background(), record, capabilityRunSpec{}).EndpointName; got != "orders.list" {
+		t.Fatalf("record fallback receipt EndpointName = %q, want orders.list", got)
 	}
 }
 

@@ -45,6 +45,8 @@ type ExecutionResult struct {
 	AppFamilyID          uuid.UUID                `json:"-"`
 	AppID                uuid.UUID                `json:"appId"`
 	AppVersion           string                   `json:"version"`
+	EntryID              string                   `json:"entryId,omitempty"`
+	PublicOperation      string                   `json:"publicOperation,omitempty"`
 	AppTokenID           uuid.UUID                `json:"-"`
 	ReadHandleHash       string                   `json:"-"`
 	IdempotencyKeyHash   string                   `json:"-"`
@@ -231,9 +233,10 @@ func (s *postgresStore) CreateExecutionResult(ctx context.Context, record Execut
 	}
 	// Each attempt owns a fresh terminal document; durable snapshots use separate recovery storage.
 	_, err = s.db.Exec(ctx, `INSERT INTO fused_unified_app_results
-		(id, account_id, app_family_id, app_id, app_version, app_token_id, read_handle_hash, idempotency_key_hash, status, input, data, source_execution_id, mode, source_webhook_event_id, source_schedule_id, runtime_bucket_id, recovery_origin)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,''),'queued',$9,'null'::jsonb,$10,$11,NULLIF($12,''),$13,$14,$15)`,
+		(id, account_id, app_family_id, app_id, app_version, entry_id, public_operation, app_token_id, read_handle_hash, idempotency_key_hash, status, input, data, source_execution_id, mode, source_webhook_event_id, source_schedule_id, runtime_bucket_id, recovery_origin)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),'queued',$11,'null'::jsonb,$12,$13,NULLIF($14,''),$15,$16,$17)`,
 		record.ID, record.AccountID, record.AppFamilyID, record.AppID, record.AppVersion,
+		record.EntryID, record.PublicOperation,
 		record.AppTokenID, record.ReadHandleHash, record.IdempotencyKeyHash, input, record.SourceExecutionID, record.Mode, record.SourceWebhookEventID, record.SourceScheduleID, record.BucketID, record.RecoveryOrigin)
 	return err
 }
@@ -348,6 +351,7 @@ func scanExecutionResult(row pgx.Row) (*ExecutionResult, error) {
 	var record ExecutionResult
 	var input, output, data []byte
 	err := row.Scan(&record.ID, &record.AccountID, &record.AppFamilyID, &record.AppID, &record.AppVersion,
+		&record.EntryID, &record.PublicOperation,
 		&record.AppTokenID, &record.ReadHandleHash, &record.Status,
 		&input, &output, &data, &record.ErrorCode, &record.ErrorMessage,
 		&record.SourceExecutionID, &record.Mode, &record.CreatedAt, &record.UpdatedAt, &record.CompletedAt, &record.ExpiresAt, &record.SourceWebhookEventID, &record.SourceScheduleID, &record.BucketID, &record.RecoveryOrigin)
@@ -360,17 +364,18 @@ func scanExecutionResult(row pgx.Row) (*ExecutionResult, error) {
 }
 
 const executionResultColumns = `id, account_id, app_family_id, app_id, app_version,
+	COALESCE(entry_id,''), COALESCE(public_operation,''),
 	app_token_id, read_handle_hash, status, input, output, data, error_code, error_message,
 	source_execution_id, mode, created_at, updated_at, completed_at, expires_at, COALESCE(source_webhook_event_id,''), source_schedule_id, runtime_bucket_id, recovery_origin`
 
-const executionSearchColumns = `id, app_id, app_version, status, output, data,
+const executionSearchColumns = `id, app_id, app_version, COALESCE(entry_id,''), COALESCE(public_operation,''), status, output, data,
 	error_code, error_message, source_execution_id, mode, created_at, completed_at, COALESCE(source_webhook_event_id,''), source_schedule_id, runtime_bucket_id`
 
 // scanExecutionSearchResult omits retained input and handle hashes from multi-row reads.
 func scanExecutionSearchResult(row pgx.Row) (*ExecutionResult, error) {
 	var record ExecutionResult
 	var output, data []byte
-	err := row.Scan(&record.ID, &record.AppID, &record.AppVersion, &record.Status,
+	err := row.Scan(&record.ID, &record.AppID, &record.AppVersion, &record.EntryID, &record.PublicOperation, &record.Status,
 		&output, &data, &record.ErrorCode, &record.ErrorMessage, &record.SourceExecutionID,
 		&record.Mode, &record.CreatedAt, &record.CompletedAt, &record.SourceWebhookEventID, &record.SourceScheduleID, &record.BucketID)
 	// Incomplete search rows must not drop provenance while appearing to be valid execution results.

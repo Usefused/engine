@@ -53,17 +53,22 @@ func (host *capabilityScriptTestHost) DBSet(_ context.Context, value json.RawMes
 // TestRunCapabilityScriptExecutesAndStoresData covers the child interpreter independently of host OS isolation availability.
 func TestRunCapabilityScriptExecutesAndStoresData(t *testing.T) {
 	const bundle = `globalThis.FusedUnifiedApp = {
-			input: { parse(value) { if (typeof value.name !== "string") throw Error("invalid"); return value; } },
-			output: { parse(value) { if (typeof value.id !== "string") throw Error("invalid"); return value; } },
-			async execute({input}) {
-				const [first, second] = await Promise.all([
-					__fusedHost.fetch(JSON.stringify({input:{value:input.name}})),
-					__fusedHost.fetch(JSON.stringify({input:{value:input.name + "-2"}}))
-				]);
-				const id = JSON.parse(first).id;
-				await __fusedHost.dbSet(JSON.stringify({id, second:JSON.parse(second).id}));
-				return {id};
+		entries: {
+			execute: {
+				input: { parse(value) { if (typeof value.name !== "string") throw Error("invalid"); return value; } },
+				output: { parse(value) { if (typeof value.id !== "string") throw Error("invalid"); return value; } },
+				async execute({input}) {
+					const [first, second] = await Promise.all([
+						__fusedHost.fetch(JSON.stringify({input:{value:input.name}})),
+						__fusedHost.fetch(JSON.stringify({input:{value:input.name + "-2"}}))
+					]);
+					const id = JSON.parse(first).id;
+					await __fusedHost.dbSet(JSON.stringify({id, second:JSON.parse(second).id}));
+					return {id};
+				}
 			}
+		},
+		exports: {execute:"execute"}
 	};`
 	host := &capabilityScriptTestHost{}
 	output, err := runCapabilityScriptInProcess(context.Background(), []byte(bundle), json.RawMessage(`{"name":"Jane"}`), host)
@@ -81,7 +86,7 @@ func TestRunCapabilityScriptExecutesAndStoresData(t *testing.T) {
 
 // TestRunCapabilityScriptRejectsInvalidOutput keeps a child-side Zod rejection out of public output.
 func TestRunCapabilityScriptRejectsInvalidOutput(t *testing.T) {
-	const bundle = `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(){throw Error("secret value")}},async execute(){return {secret:"hidden"}}};`
+	const bundle = `globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(){throw Error("secret value")}},async execute(){return {secret:"hidden"}}}},exports:{execute:"execute"}};`
 	_, err := runCapabilityScriptInProcess(context.Background(), []byte(bundle), json.RawMessage(`{}`), &capabilityScriptTestHost{})
 	// Validation detail may contain private authored values and must stay bounded.
 	if err == nil || err.Error() != "capability execution failed" {
@@ -91,7 +96,7 @@ func TestRunCapabilityScriptRejectsInvalidOutput(t *testing.T) {
 
 // TestRunCapabilityScriptBoundsData verifies the child interpreter rejects an oversized write before storage.
 func TestRunCapabilityScriptBoundsData(t *testing.T) {
-	const bundle = `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},async execute(){await __fusedHost.dbSet(JSON.stringify({value:"x".repeat(524288)}));return {ok:true}}};`
+	const bundle = `globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},async execute(){await __fusedHost.dbSet(JSON.stringify({value:"x".repeat(524288)}));return {ok:true}}}},exports:{execute:"execute"}};`
 	host := &capabilityScriptTestHost{}
 	_, err := runCapabilityScriptInProcess(context.Background(), []byte(bundle), json.RawMessage(`{}`), host)
 	// Runtime rejects the payload before delegating to the durable store.
@@ -108,7 +113,7 @@ func TestRunCapabilityScriptBoundsData(t *testing.T) {
 
 // TestCapabilityDeterminismPinsTimeAndRandom proves replay controls produce identical JavaScript output.
 func TestCapabilityDeterminismPinsTimeAndRandom(t *testing.T) {
-	const bundle = `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},async execute(){return {now:Date.now(),constructed:new Date().getTime(),random:[Math.random(),Math.random()]}}};`
+	const bundle = `globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},async execute(){return {now:Date.now(),constructed:new Date().getTime(),random:[Math.random(),Math.random()]}}}},exports:{execute:"execute"}};`
 	control := CapabilityDeterminism{StartedAtUnixMs: 1700000000123, RandomSeed: 42}
 	host := &capabilityScriptTestHost{}
 	first, err := runCapabilityScriptInProcessWithDeterminism(context.Background(), []byte(bundle), json.RawMessage(`{}`), host, control)
@@ -145,7 +150,7 @@ func assertDeterministicCapabilityOutput(t *testing.T, raw json.RawMessage, cont
 
 // TestCapabilityDeterminismRejectsMissingControls fails before an unaudited worker can run.
 func TestCapabilityDeterminismRejectsMissingControls(t *testing.T) {
-	_, err := RunCapabilityScriptWithDeterminism(context.Background(), []byte(`x`), json.RawMessage(`{}`), &capabilityScriptTestHost{}, CapabilityDeterminism{})
+	_, err := RunCapabilityScriptWithDeterminism(context.Background(), []byte(`x`), "execute", json.RawMessage(`{}`), &capabilityScriptTestHost{}, CapabilityDeterminism{})
 	if err == nil || err.Error() != "capability deterministic controls are invalid" {
 		t.Fatalf("invalid controls error = %v", err)
 	}

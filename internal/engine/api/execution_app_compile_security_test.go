@@ -73,20 +73,19 @@ func TestExecutionCompilerOutputAndFileBounds(t *testing.T) {
 // TestExecutionCompilerTopLevelIsolation exercises the complete compiler and confined inspection path.
 func TestExecutionCompilerTopLevelIsolation(t *testing.T) {
 	requireCompileIsolation(t)
-	t.Setenv("FUSED_EXECUTION_COMPILER", "../../../runtime/execution/dist/src/cli.js")
 	pins := []executionCompilerSelection{{Service: "greeting", Operation: "greet", ServiceID: uuid.NewString(), ServiceVersionID: uuid.NewString(), EndpointID: uuid.NewString()}}
-	base := `import {z} from "zod"; import {buildUnifiedApp} from "@fused/unified-app";
-export default buildUnifiedApp({input:z.object({}),output:z.object({}),async execute(){return {}}});`
+	base := `import {z} from "zod"; import {app,useFunction} from "@fused/unified-app";
+export default app("isolation-test",{version:"1.0.0"},()=>{const run=useFunction({input:z.object({}),output:z.object({}),async execute(){return {}}});return {main:{run}};});`
 	probe := `const world = globalThis as any;
 if (typeof world.process !== "undefined" || typeof world.require !== "undefined" || typeof world.__fusedHost !== "undefined") throw new Error("ambient authority leaked");
 if (world.constructor.constructor("return typeof process")() !== "undefined") throw new Error("Node escape");
 `
-	artifact, err := runExecutionCompiler(context.Background(), probe+base, pins)
+	artifact, err := compileV2TestSource(t, context.Background(), probe+base, pins)
 	// Top-level code may declare an app but must have neither Engine effects nor Node ambient authority.
 	if err != nil || artifact == nil {
 		t.Fatalf("confined declaration failed: %v", err)
 	}
-	artifact, err = runExecutionCompiler(context.Background(), `throw new Error("private authored failure");`+base, pins)
+	artifact, err = compileV2TestSource(t, context.Background(), `throw new Error("private authored failure");`+base, pins)
 	// Invalid declarations must not produce deployable artifacts or leak authored exception text.
 	if err == nil || artifact != nil || strings.Contains(err.Error(), "private authored failure") {
 		t.Fatalf("invalid declaration result: %v", err)

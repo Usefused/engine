@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Usefused/engine/internal/engine/entitlement"
+	"github.com/Usefused/engine/internal/engine/executionappvm"
 	"github.com/Usefused/engine/internal/shared/config"
 	"github.com/Usefused/engine/internal/shared/workerlimits"
 	"go.opentelemetry.io/otel"
@@ -77,10 +78,10 @@ func newCapabilityWorkerManager(gate *capabilityAdmission, err error) *Capabilit
 	return manager
 }
 
-// Run executes one request in the loaded family worker with request-local authority and a fresh JavaScript realm.
-func (manager *CapabilityWorkerManager) Run(ctx context.Context, familyID, appID string, bundle []byte, input json.RawMessage, host CapabilityScriptHost, control CapabilityDeterminism, keepWarm bool, planConcurrency *int) (json.RawMessage, error) {
-	// Invalid authority or replay inputs never start or reuse a resident sandbox.
-	if !validCapabilityInvocation(familyID, appID, input, host, control) {
+// Run executes one request for the verified entry ID in the loaded family worker with request-local authority and a fresh JavaScript realm.
+func (manager *CapabilityWorkerManager) Run(ctx context.Context, familyID, appID string, bundle []byte, entryID string, input json.RawMessage, host CapabilityScriptHost, control CapabilityDeterminism, keepWarm bool, planConcurrency *int) (json.RawMessage, error) {
+	// Invalid authority, entry ID, or replay inputs never start or reuse a resident sandbox.
+	if !validCapabilityInvocation(familyID, appID, entryID, input, host, control) {
 		return nil, errors.New("capability invocation is invalid")
 	}
 	// Configuration failure must be reported before dereferencing the unavailable admission policy.
@@ -110,12 +111,12 @@ func (manager *CapabilityWorkerManager) Run(ctx context.Context, familyID, appID
 		attribute.Int("worker.concurrency_limit", limit),
 	))
 	defer span.End()
-	return entry.worker.run(ctx, input, host, control, limit, release)
+	return entry.worker.run(ctx, entryID, input, host, control, limit, release)
 }
 
-// validCapabilityInvocation keeps request authority and replay validation independent of admission accounting.
-func validCapabilityInvocation(familyID, appID string, input json.RawMessage, host CapabilityScriptHost, control CapabilityDeterminism) bool {
-	return familyID != "" && appID != "" && host != nil && len(input) <= maxCapabilityInputBytes && json.Valid(input) && control.Valid()
+// validCapabilityInvocation keeps request authority, entry ID, and replay validation independent of admission accounting.
+func validCapabilityInvocation(familyID, appID, entryID string, input json.RawMessage, host CapabilityScriptHost, control CapabilityDeterminism) bool {
+	return familyID != "" && appID != "" && executionappvm.ValidEntryID(entryID) && host != nil && len(input) <= maxCapabilityInputBytes && json.Valid(input) && control.Valid()
 }
 
 // effectiveCapabilityWorkerConcurrency applies plan changes within the operator's configured process ceiling.

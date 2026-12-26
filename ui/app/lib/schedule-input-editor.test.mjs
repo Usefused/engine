@@ -1,4 +1,5 @@
 import * as requiredLabels from "../components/forms/FieldLabel.ts";
+import { Select } from "../components/forms/Select.ts";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -27,9 +28,10 @@ test('JSON editor follows active traffic, preserves drafts and blocks invalid da
  Highlighter.registerLanguage=()=>{};
  const dependencies={
     "~/components/forms/FieldLabel": requiredLabels,
+    "~/components/forms/Select": { Select },
   '~/lib/schedule-input-validation':helpers, '~/lib/schema-example':examples,
   '~/lib/code-indentation':indentation, '~/lib/code-diff':differences, '~/lib/code-history':codeHistory,
-  '~/lib/unified-app-io':{unifiedAppContract:document=>({input:document})},
+  '~/lib/unified-app-io':{unifiedAppOperations:document=>[{operation:'billing.notify',input:document,output:true}]},
   // An older retained version must still validate against current traffic.
   '~/lib/api':{api:{appConfig:{traffic:async()=>({active_app_id:'active-version'}),openAPI:async(id)=>{targets.push(id);return schema;}}}},
   'react-syntax-highlighter/dist/esm/prism-light.js':{default:Highlighter},
@@ -44,6 +46,7 @@ test('JSON editor follows active traffic, preserves drafts and blocks invalid da
   return exports;
  }
  dependencies['~/components/code/TypeScriptEditor']=component('../components/code/TypeScriptEditor.tsx');
+ dependencies['./usePublicOperations']=component('../components/apps/usePublicOperations.ts');
  const {ScheduleInputEditor}=component('../components/apps/ScheduleInputEditor.tsx');
  /** Retains the exact document emitted to the outer schedule form, including malformed drafts. */
  function Harness(){const [value,setValue]=useState(text);return createElement('form',null,createElement(ScheduleInputEditor,{appID:'retained-version',text:value,onChange:next=>{text=next;setValue(next);}}));}

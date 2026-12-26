@@ -42,12 +42,45 @@ func (s *EngineGRPCServer) handleCapabilityReplay(writer http.ResponseWriter, re
 		writeCapabilityError(writer, span, newRESTExecutionError(http.StatusConflict, "replay_unavailable", "execution cannot be replayed"))
 		return
 	}
-	result, requestErr := s.executeCapabilityReplay(ctx, source.identity, source.scope.Version, bundle, manifest, source.result)
+	resolvedEntry, resolveErr := resolveReplayEntry(bundle.Manifest, manifest, source.result)
+	if resolveErr != nil {
+		writeCapabilityError(writer, span, newRESTExecutionError(http.StatusConflict, "replay_unavailable", "execution entry cannot be resolved for replay"))
+		return
+	}
+	result, requestErr := s.executeCapabilityReplay(ctx, source.identity, source.scope.Version, bundle, resolvedEntry, source.result)
 	writeCapabilityRun(writer, span, result, requestErr)
 }
 
+// resolveReplayEntry resolves the exact Manifest v2 entry that originally produced source.
+func resolveReplayEntry(rawManifest []byte, manifest *UnifiedAppManifestV2, source *store.ExecutionResult) (*resolvedUnifiedAppEntry, error) {
+	// Prefer exact recorded public export path when available.
+	if source.PublicOperation != "" {
+		return resolveUnifiedAppEntry(rawManifest, source.PublicOperation)
+	}
+	// Fall back to direct recorded entry ID (for trigger/lifecycle/schedule runs).
+	if source.EntryID != "" {
+		entry := findManifestV2Entry(manifest, source.EntryID)
+		// Never fall back to another export when an explicit recorded EntryID is absent from the manifest.
+		if entry == nil {
+			return nil, ErrUnifiedAppExportNotFound
+		}
+		pins, err := entryBindingsForID(manifest, entry.ID)
+		// Abort replay if the entry's operation pins cannot be reconstructed faithfully.
+		if err != nil {
+			return nil, err
+		}
+		// Preserve the entry's actual public export path when exported, or "" for non-exported entries.
+		return buildResolvedUnifiedAppEntry(manifest, entry, exportPathForEntry(manifest, entry.ID), pins), nil
+	}
+	// When a single public export exists and legacy rows omitted entry attribution, select it cleanly.
+	if exportPath, ok := soleManifestV2Export(manifest); ok {
+		return resolveUnifiedAppEntry(rawManifest, exportPath)
+	}
+	return nil, ErrUnifiedAppExportNotFound
+}
+
 // executeCapabilityReplay records a new result while the replay host serves all effects from memory.
-func (s *EngineGRPCServer) executeCapabilityReplay(ctx context.Context, identity auth.RuntimeIdentity, version string, bundle *store.UnifiedAppBundle, manifest *unifiedAppManifest, source *store.ExecutionResult) (capabilityExecutionEnvelope, *restExecutionError) {
+func (s *EngineGRPCServer) executeCapabilityReplay(ctx context.Context, identity auth.RuntimeIdentity, version string, bundle *store.UnifiedAppBundle, resolvedEntry *resolvedUnifiedAppEntry, source *store.ExecutionResult) (capabilityExecutionEnvelope, *restExecutionError) {
 	evidence, ok := s.store.(store.ExecutionReplayEvidenceStore)
 	// An installation without encrypted evidence cannot silently execute the provider again.
 	if !ok {
@@ -61,7 +94,12 @@ func (s *EngineGRPCServer) executeCapabilityReplay(ctx context.Context, identity
 	if err != nil {
 		return capabilityExecutionEnvelope{}, newRESTExecutionError(http.StatusConflict, "replay_unavailable", "execution cannot be replayed")
 	}
-	spec := capabilityRunSpec{identity: identity, version: version, bundle: bundle, manifest: manifest, input: source.Input, mode: "replay", bucketID: source.BucketID, sourceExecutionID: &source.ID}
+	spec := capabilityRunSpec{
+		identity: identity, version: version, bundle: bundle,
+		manifest: synthesizeV2RunManifest(resolvedEntry), resolvedEntry: resolvedEntry,
+		EntryID: resolvedEntry.EntryID, PublicOperation: resolvedEntry.PublicPath,
+		input: source.Input, mode: "replay", bucketID: source.BucketID, sourceExecutionID: &source.ID,
+	}
 	admitted, requestErr := s.admitCapabilityRun(ctx, spec)
 	if requestErr != nil {
 		return capabilityExecutionEnvelope{}, requestErr
@@ -70,7 +108,7 @@ func (s *EngineGRPCServer) executeCapabilityReplay(ctx context.Context, identity
 	if err := admitted.results.StartExecutionResult(ctx, identity.AccountID, identity.AppID, admitted.id); err != nil {
 		return capabilityExecutionEnvelope{}, newRESTExecutionError(http.StatusServiceUnavailable, "result_unavailable", "execution result is unavailable")
 	}
-	output, runErr := s.runUnifiedAppWorker(ctx, identity, []byte(bundle.BundleJS), source.Input, host, host.Determinism())
+	output, runErr := s.runUnifiedAppWorker(ctx, identity, []byte(bundle.BundleJS), admitted.entryID, source.Input, host, host.Determinism())
 	status, code := replayCompletion(source, output, host, runErr)
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()

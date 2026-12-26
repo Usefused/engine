@@ -8,7 +8,7 @@ function savedApp() {
     app_id: "app-v1", owner_team: "payments",
     config: {
       kind: "unified_app", name: "customer-app", version: "1.0.0", bucket: "production",
-      source: "export default buildUnifiedApp({});", description: "Original description",
+      source: "export default app({});", description: "Original description",
       bundle_digest: "sha256:old", source_path: "app.ts", timeout: 1000,
       webhook_attachment: "payment-events",
       services: { Stripe: { version: "v1", operations: ["GetCustomers"], webhooks: ["payment.succeeded"], auth: { name: "bearerAuth" }, bucket: "billing" } },

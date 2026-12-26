@@ -17,6 +17,7 @@
   "types": "dist/src/index.d.ts",
   "exports": {
     ".": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" },
+    "./services": { "types": "./dist/src/services.d.ts", "default": "./dist/src/services.js" },
     "./bundle": { "types": "./dist/src/bundle.d.ts", "default": "./dist/src/bundle.js" },
     "./client-generator": { "types": "./dist/src/client_generator.d.ts", "default": "./dist/src/client_generator.js" }
   },

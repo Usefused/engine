@@ -39,12 +39,11 @@ func TestUnifiedAppRecoveryLiveService(t *testing.T) {
 func runRecoveryLiveService(t *testing.T, mode, trigger string) {
 	t.Helper()
 	fixture := openMCPAppOperationPostgresFixture(t)
-	t.Setenv("FUSED_EXECUTION_COMPILER", "../../../runtime/execution/dist/src/cli.js")
 	pins := []executionCompilerSelection{
 		{Service: "todos", Operation: "first", ServiceID: fixture.serviceID.String(), ServiceVersionID: fixture.serviceVersionID.String(), EndpointID: fixture.listEndpointID.String()},
 		{Service: "todos", Operation: "second", ServiceID: fixture.serviceID.String(), ServiceVersionID: fixture.serviceVersionID.String(), EndpointID: fixture.createEndpointID.String()},
 	}
-	artifact, err := runExecutionCompiler(fixture.ctx, recoveryLiveServiceSource(mode), pins)
+	artifact, err := compileV2TestSource(t, fixture.ctx, recoveryLiveServiceSource(mode), pins)
 	recoveryAPIMust(t, err)
 	seedRecoveryApp(t, fixture, artifact)
 	seedRecoveryLiveService(t, fixture)
@@ -116,16 +115,19 @@ func scheduledRecoveryLiveServiceRun(t *testing.T, fixture mcpOperationPostgresF
 // recoveryLiveServiceSource uses automatically restored progress so recovery executes only remaining provider work.
 func recoveryLiveServiceSource(mode string) string {
 	return fmt.Sprintf(`import * as z from "zod/mini";
-import {buildUnifiedApp,snapshot} from "@fused/unified-app";
+import {app,useFunction,snapshot} from "@fused/unified-app";
 import {fused} from "@fused/operations";
 const todo=z.object({id:z.number(),title:z.string()});
-export default buildUnifiedApp({input:z.object({}),output:z.object({first:todo,second:todo}),
-recovery:{mode:%q,maxAttempts:3,backoffSeconds:1},
-// Engine supplies the saved provider response to each replacement interpreter automatically.
-async execute({snapshot:restored}){const saved=z.nullable(z.object({first:todo})).parse(restored);
-// A fresh attempt fails only after the first HTTPS response has been committed.
-if(saved===null){const first=todo.parse(await fused.todos.first({}));await snapshot.save({first});throw new Error("deliberate failure after service response snapshot");}
-const second=todo.parse(await fused.todos.second({}));return {first:saved.first,second};}});`, mode)
+export default app("recovery-live-service",{version:"1.0.0"},()=>{
+  const run=useFunction({input:z.object({}),output:z.object({first:todo,second:todo}),
+    recovery:{mode:%q,maxAttempts:3,backoffSeconds:1},
+    // Engine supplies the saved provider response to each replacement interpreter automatically.
+    async execute({snapshot:restored}){const saved=z.nullable(z.object({first:todo})).parse(restored);
+      // A fresh attempt fails only after the first HTTPS response has been committed.
+      if(saved===null){const first=todo.parse(await fused.todos.first({}));await snapshot.save({first});throw new Error("deliberate failure after service response snapshot");}
+      const second=todo.parse(await fused.todos.second({}));return {first:saved.first,second};}});
+  return {main:{run}};
+});`, mode)
 }
 
 // seedRecoveryLiveService persists exact anonymous GET contracts and app scope in the isolated PostgreSQL fixture.

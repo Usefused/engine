@@ -34,9 +34,26 @@ func (fixture *appOpenAPIBundleFixture) GetUnifiedAppBundle(_ context.Context, a
 func newAppOpenAPIBundleFixture(t *testing.T) *appOpenAPIBundleFixture {
 	t.Helper()
 	base, _ := newAppOpenAPIFixture(t)
+	manifest := makeTestManifestV2(t, testManifestV2Options{
+		Name:       "openapi-app",
+		Version:    "1.0.0",
+		ExportPath: "execute",
+		EntryID:    "entry_execute",
+		Input:      map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}, "required": []string{"name"}},
+		Output:     map[string]any{"type": "object", "properties": map[string]any{"greeting": map[string]any{"type": "string"}}, "required": []string{"greeting"}},
+		Operations: []ManifestV2OperationPin{{
+			ID:               "op_create_issue",
+			ServiceLocalID:   "svc_issues",
+			Service:          "issues",
+			Operation:        "createIssue",
+			ServiceID:        "11111111-1111-4111-8111-111111111111",
+			ServiceVersionID: "22222222-2222-4222-8222-222222222222",
+			EndpointID:       "33333333-3333-4333-8333-333333333333",
+		}},
+	})
 	bundle := &store.UnifiedAppBundle{
 		AppID: base.app.AppID, SourceHash: "sha256:authored-source", BundleJS: "compiled script",
-		Manifest: json.RawMessage(`{"schemaVersion":1,"inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]},"outputSchema":{"type":"object","properties":{"greeting":{"type":"string"}},"required":["greeting"]},"searchable":[],"selectedOperations":[{"service":"issues","operation":"createIssue","serviceId":"11111111-1111-4111-8111-111111111111","serviceVersionId":"22222222-2222-4222-8222-222222222222","endpointId":"33333333-3333-4333-8333-333333333333"}]}`),
+		Manifest: manifest,
 	}
 	base.app.SourceHash = bundle.SourceHash
 	base.app.BundleDigest = store.UnifiedAppBundleDigest([]byte(bundle.BundleJS))

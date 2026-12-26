@@ -142,22 +142,39 @@ func TestRuntimeBucketRESTDenialPrecedesAcceptance(t *testing.T) {
 	}
 	fixture.allowed = true
 	selected := uuid.New()
-	spec := capabilityRunSpec{identity: auth.RuntimeIdentity{AccountID: uuid.New(), AppID: base.bundle.AppID, TokenID: uuid.New()}, version: "1.0.0", bundle: &base.bundle, manifest: &unifiedAppManifest{}, input: []byte(`{}`), mode: "live", bucketID: &selected}
+	resolvedEntry, err := resolveUnifiedAppEntry(base.bundle.Manifest, "execute")
+	// Admission requires a resolved Manifest v2 entry rather than a bare v1 manifest shell.
+	if err != nil {
+		t.Fatalf("resolveUnifiedAppEntry() error = %v", err)
+	}
+	spec := capabilityRunSpec{
+		identity: auth.RuntimeIdentity{AccountID: uuid.New(), AppID: base.bundle.AppID, TokenID: uuid.New()},
+		version:  "1.0.0", bundle: &base.bundle, manifest: synthesizeV2RunManifest(resolvedEntry),
+		resolvedEntry: resolvedEntry, EntryID: resolvedEntry.EntryID, PublicOperation: resolvedEntry.PublicPath,
+		input: []byte(`{}`), mode: "live", bucketID: &selected,
+	}
 	admitted, requestErr := base.server.admitCapabilityRun(context.Background(), spec)
 	if requestErr != nil || !admitted.created || base.record.BucketID == nil || *base.record.BucketID != selected {
 		t.Fatalf("admission=%v error=%v", admitted.created, requestErr)
 	}
 }
 
-// TestRuntimeBucketRawRESTRejectsSelector prevents the new envelope field from silently falling through physical routing.
+// TestRuntimeBucketRawRESTRejectsSelector ensures raw physical names never fall through on Unified Apps
+// and that invalid bucket selectors fail cleanly on the public export path.
 func TestRuntimeBucketRawRESTRejectsSelector(t *testing.T) {
 	runtime := &restRuntimeTestDouble{physicalFound: true}
 	_, base, familyID := newCapabilityRouteFixture(runtime, nil)
 	body := `{"operation":"issues.get","input":{},"bucket_id":"` + uuid.NewString() + `"}`
 	response := performRESTExecution(t, base.server, familyID, "fsk_test", body, "")
-	// A caller must never believe a selected bucket was applied when the operation does not support it.
-	if response.Code != http.StatusBadRequest || runtime.connects != 0 {
-		t.Fatalf("status=%d connects=%d", response.Code, runtime.connects)
+	// Raw physical operations are rejected with 404 operation_not_found on Unified Apps without connecting.
+	if response.Code != http.StatusNotFound || !strings.Contains(response.Body.String(), "operation_not_found") || runtime.connects != 0 {
+		t.Fatalf("status=%d connects=%d body=%s", response.Code, runtime.connects, response.Body.String())
+	}
+	// On the actual public export path, malformed/zero bucket_id selectors are rejected with 400 invalid_request.
+	badBucketBody := `{"operation":"execute","input":{"value":"test"},"bucket_id":"` + uuid.Nil.String() + `"}`
+	badResp := performRESTExecution(t, base.server, familyID, "fsk_test", badBucketBody, "")
+	if badResp.Code != http.StatusBadRequest || !strings.Contains(badResp.Body.String(), "invalid_request") || runtime.connects != 0 {
+		t.Fatalf("bad bucket status=%d connects=%d body=%s", badResp.Code, runtime.connects, badResp.Body.String())
 	}
 }
 
@@ -175,7 +192,7 @@ func (f runtimeBucketSchemaFixture) ReadUnifiedAppRuntimeBuckets(context.Context
 func TestRuntimeBucketOpenAPIScope(t *testing.T) {
 	bucket := store.Bucket{ID: uuid.New(), Name: "tenant"}
 	fixture := runtimeBucketSchemaFixture{buckets: []store.Bucket{bucket}}
-	properties, err := unifiedAppRequestProperties(context.Background(), fixture, &store.App{AccountID: uuid.New(), AppID: uuid.New()}, map[string]any{"type": "object"})
+	properties, err := unifiedAppRequestProperties(context.Background(), fixture, &store.App{AccountID: uuid.New(), AppID: uuid.New()}, "main.run", map[string]any{"type": "object"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +202,7 @@ func TestRuntimeBucketOpenAPIScope(t *testing.T) {
 		t.Fatal("public bucket scope changed")
 	}
 	fixture.buckets = nil
-	properties, err = unifiedAppRequestProperties(context.Background(), fixture, &store.App{}, map[string]any{})
+	properties, err = unifiedAppRequestProperties(context.Background(), fixture, &store.App{}, "main.run", map[string]any{})
 	if err != nil || properties["bucket_id"] != nil {
 		t.Fatal("static app acquired runtime bucket field")
 	}

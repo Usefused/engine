@@ -95,7 +95,7 @@ func TestExecutionDiagnosticsPermissionBoundary(t *testing.T) {
 // TestUnifiedAppFailureReceiptIncludesRunsWithoutProviders keeps authored exceptions visible in canonical activity.
 func TestUnifiedAppFailureReceiptIncludesRunsWithoutProviders(t *testing.T) {
 	now := time.Now()
-	record := &store.ExecutionResult{ID: uuid.New(), AccountID: uuid.New(), AppFamilyID: uuid.New(), AppID: uuid.New(), AppTokenID: uuid.New(), AppVersion: "1.0.0", CreatedAt: now.Add(-time.Second), CompletedAt: &now, Status: "failed", ErrorCode: "input_validation_failed", Input: json.RawMessage(`{"private":"value"}`)}
+	record := &store.ExecutionResult{ID: uuid.New(), AccountID: uuid.New(), AppFamilyID: uuid.New(), AppID: uuid.New(), AppTokenID: uuid.New(), AppVersion: "1.0.0", PublicOperation: "orders.run", CreatedAt: now.Add(-time.Second), CompletedAt: &now, Status: "failed", ErrorCode: "input_validation_failed", Input: json.RawMessage(`{"private":"value"}`)}
 	event := unifiedAppReceipt(context.Background(), record, capabilityRunSpec{transport: "mcp"})
 	raw, _ := json.Marshal(event)
 	// A parent without physical attempts must still be admitted by the canonical event schema.

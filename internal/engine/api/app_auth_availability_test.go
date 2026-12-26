@@ -167,15 +167,21 @@ func TestCredentialAwareAppPlans(t *testing.T) {
 			} else {
 				config["description"] = "Test credentials"
 			}
-			// Unified Apps require inline source; stub compilation to test auth planning without a Node bundle binary.
+			// Unified Apps moved to v2 project authoring; verify v1 inline requests are rejected loudly with migration guidance.
 			if kind == "unified_app" {
-				stubExecutionCompiler(t)
 				config["source"] = "export default {};"
 			}
 
 			body, _ := json.Marshal(map[string]any{"source_hash": "fixture", "config_key": kind + ":auth-choice:1.0.0", "config": config})
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/"+strings.ReplaceAll(kind, "_", "-")+"-config/plan", strings.NewReader(string(body))))
+			// Legacy v1 inline Unified App configs must return 400 migration guidance without persisting a plan.
+			if kind == "unified_app" {
+				if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "export default app(...)") || configs.createdPlan != nil {
+					t.Fatalf("unified_app v1 response=%d %s", response.Code, response.Body.String())
+				}
+				return
+			}
 			// HTTP clients must receive a usable reviewed plan, not a missing-Basic warning.
 			if response.Code != http.StatusOK || configs.createdPlan == nil {
 				t.Fatalf("response=%d %s", response.Code, response.Body.String())

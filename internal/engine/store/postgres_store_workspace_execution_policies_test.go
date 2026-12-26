@@ -8,20 +8,16 @@ import (
 
 	"github.com/Usefused/engine/internal/shared/db"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
+	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/Usefused/engine/internal/shared/ratelimitpolicy"
 	"github.com/Usefused/engine/internal/shared/retrypolicy"
 	"github.com/google/uuid"
 )
 
-// TestPostgresStore_WorkspaceExecutionPolicyOverride verifies the resolution
-// precedence this feature exists for: a version-tier override wins over a
-// service-default override, a service-default override is the fallback for
-// any version without its own row, resetting one tier leaves the other
-// tier untouched, and upserting the same tier twice updates in place rather
-// than creating a duplicate row (enforced by the schema's partial unique
-// indexes -- this test is the behavioral proof those indexes, and the
-// ON CONFLICT branching in UpsertWorkspaceExecutionPolicyOverride, actually
-// work end to end against real Postgres).
+// TestPostgresStore_WorkspaceExecutionPolicyOverride verifies field-level tier
+// merging between service-default and version-override rows (including
+// case-insensitive DefaultHeaders merging and nil vs empty {} SQL semantics),
+// exact-batch separation, in-place upsert uniqueness, and independent resets.
 func TestPostgresStore_WorkspaceExecutionPolicyOverride(t *testing.T) {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
@@ -40,6 +36,10 @@ func TestPostgresStore_WorkspaceExecutionPolicyOverride(t *testing.T) {
 	if !ok {
 		t.Fatal("store does not implement workspace execution policy store")
 	}
+	batchStore, ok := base.(WorkspaceExecutionPolicyBatchStore)
+	if !ok {
+		t.Fatal("store does not implement effective workspace execution policy batch store")
+	}
 	serviceID := uuid.New()
 	versionID := uuid.New()
 	otherVersionID := uuid.New()
@@ -49,11 +49,12 @@ func TestPostgresStore_WorkspaceExecutionPolicyOverride(t *testing.T) {
 		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_workspace_execution_policies WHERE service_id = $1`, serviceID)
 	})
 
-	// Service-default tier: rate limit only.
+	// Service-default tier: rate limit, timeout, and default headers.
 	serviceDefault, err := s.UpsertWorkspaceExecutionPolicyOverride(ctx, WorkspaceExecutionPolicyOverride{
-		ServiceID: serviceID,
-		RateLimit: testWorkspaceRateLimit(5),
-		TimeoutMs: &serviceTimeoutMs,
+		ServiceID:      serviceID,
+		RateLimit:      testWorkspaceRateLimit(5),
+		TimeoutMs:      &serviceTimeoutMs,
+		DefaultHeaders: models.DefaultHeaders{"X-Tenant": "base-tenant", "X-Env": "prod"},
 	})
 	if err != nil {
 		t.Fatalf("upsert service-default override: %v", err)
@@ -63,6 +64,9 @@ func TestPostgresStore_WorkspaceExecutionPolicyOverride(t *testing.T) {
 	}
 	if serviceDefault.RetryConfig != nil {
 		t.Fatalf("unset RetryConfig should decode as nil, got %#v", serviceDefault.RetryConfig)
+	}
+	if serviceDefault.DefaultHeaders["X-Tenant"] != "base-tenant" {
+		t.Fatalf("service-default DefaultHeaders = %#v", serviceDefault.DefaultHeaders)
 	}
 
 	// A version with no override of its own falls back to the service default.
@@ -77,14 +81,15 @@ func TestPostgresStore_WorkspaceExecutionPolicyOverride(t *testing.T) {
 		t.Fatalf("expected service-default timeout fallback, got %v", effective.TimeoutMs)
 	}
 
-	// Version-tier override for versionID: retry config only, no rate limit --
-	// tiers are whole distinct rows, not merged field-by-field with each other
-	// (only override-vs-snapshot merges per field, at read time in cache.go).
+	// Version-tier override sets retry, timeout, and one header (different casing).
+	// Unset rate_limit and remaining default_headers stay inherited on effective reads,
+	// while the exact version row stores only what was written to that tier.
 	versionOverride, err := s.UpsertWorkspaceExecutionPolicyOverride(ctx, WorkspaceExecutionPolicyOverride{
 		ServiceID:        serviceID,
 		ServiceVersionID: &versionID,
 		RetryConfig:      testWorkspaceRetry(3),
 		TimeoutMs:        &versionTimeoutMs,
+		DefaultHeaders:   models.DefaultHeaders{"x-tenant": "version-tenant", "X-Version": "v2"},
 	})
 	if err != nil {
 		t.Fatalf("upsert version-tier override: %v", err)
@@ -109,21 +114,38 @@ func TestPostgresStore_WorkspaceExecutionPolicyOverride(t *testing.T) {
 	if exact[serviceRef] == nil || exact[versionRef] == nil || exact[missingRef] != nil {
 		t.Fatalf("exact override tiers = %#v", exact)
 	}
+	if exact[versionRef].RateLimit != nil {
+		t.Fatalf("exact version-tier row should not inherit rate_limit, got %#v", exact[versionRef].RateLimit)
+	}
 
-	// The version with its own row now resolves to the version-tier row, not
-	// the service default.
+	// Effective singular read field-merges version over service-default.
 	effective, err = s.GetEffectiveWorkspaceExecutionPolicyOverride(ctx, serviceID, versionID)
 	if err != nil {
-		t.Fatalf("get effective (version-tier wins): %v", err)
+		t.Fatalf("get effective (field-merged): %v", err)
 	}
 	if effective == nil || effective.RetryConfig == nil || effective.RetryConfig.Rules[0].Action.MaxAttempts != 3 {
-		t.Fatalf("expected version-tier override to win, got %#v", effective)
+		t.Fatalf("expected version-tier retry to win, got %#v", effective)
 	}
 	if effective.TimeoutMs == nil || *effective.TimeoutMs != versionTimeoutMs {
 		t.Fatalf("expected version-tier timeout to win, got %v", effective.TimeoutMs)
 	}
-	if effective.RateLimit != nil {
-		t.Fatalf("version-tier row should not carry the service-default's rate_limit, got %#v", effective.RateLimit)
+	if workspaceRateLimitValue(effective.RateLimit) != 5 {
+		t.Fatalf("expected service-default rate_limit to be inherited, got %#v", effective.RateLimit)
+	}
+	assertMergedDefaultHeaders(t, effective.DefaultHeaders)
+
+	// Effective batch read must apply the same field-level tier merge.
+	effectiveBatch, err := batchStore.GetEffectiveWorkspaceExecutionPolicyOverrides(ctx, []WorkspaceExecutionPolicyRef{versionRef, missingRef})
+	if err != nil {
+		t.Fatalf("get effective batch: %v", err)
+	}
+	mergedBatch := effectiveBatch[versionRef]
+	if mergedBatch == nil || workspaceRateLimitValue(mergedBatch.RateLimit) != 5 || mergedBatch.RetryConfig == nil || mergedBatch.RetryConfig.Rules[0].Action.MaxAttempts != 3 {
+		t.Fatalf("effective batch version merged = %#v", mergedBatch)
+	}
+	assertMergedDefaultHeaders(t, mergedBatch.DefaultHeaders)
+	if effectiveBatch[missingRef] == nil || workspaceRateLimitValue(effectiveBatch[missingRef].RateLimit) != 5 {
+		t.Fatalf("effective batch fallback = %#v", effectiveBatch[missingRef])
 	}
 
 	// The other version is unaffected and still falls back to service-default.
@@ -135,14 +157,28 @@ func TestPostgresStore_WorkspaceExecutionPolicyOverride(t *testing.T) {
 		t.Fatalf("expected unaffected version to still see service-default, got %#v", effective)
 	}
 
-	// Re-upserting the same tier updates in place (same row), not a duplicate.
+	// Re-upserting the version tier with only timeout_ms inherits service-default
+	// retry_config (added below) and verifies nil default_headers stores SQL NULL.
 	_, err = s.UpsertWorkspaceExecutionPolicyOverride(ctx, WorkspaceExecutionPolicyOverride{
-		ServiceID:        serviceID,
-		ServiceVersionID: &versionID,
-		RetryConfig:      testWorkspaceRetry(7),
+		ServiceID:      serviceID,
+		RetryConfig:    testWorkspaceRetry(4),
+		DefaultHeaders: models.DefaultHeaders{"X-Tenant": "base-tenant", "X-Env": "prod"},
 	})
 	if err != nil {
-		t.Fatalf("re-upsert version-tier override: %v", err)
+		t.Fatalf("update service-default with retry_config: %v", err)
+	}
+	onlyTimeoutMs := 9000
+	reUpserted, err := s.UpsertWorkspaceExecutionPolicyOverride(ctx, WorkspaceExecutionPolicyOverride{
+		ServiceID:        serviceID,
+		ServiceVersionID: &versionID,
+		TimeoutMs:        &onlyTimeoutMs,
+		DefaultHeaders:   nil,
+	})
+	if err != nil {
+		t.Fatalf("re-upsert version-tier timeout only: %v", err)
+	}
+	if reUpserted.DefaultHeaders != nil {
+		t.Fatalf("expected nil DefaultHeaders to round-trip as nil (SQL NULL), got %#v", reUpserted.DefaultHeaders)
 	}
 	var versionTierRowCount int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM fused_workspace_execution_policies WHERE service_version_id = $1`, versionID).Scan(&versionTierRowCount); err != nil {
@@ -153,10 +189,29 @@ func TestPostgresStore_WorkspaceExecutionPolicyOverride(t *testing.T) {
 	}
 	effective, err = s.GetEffectiveWorkspaceExecutionPolicyOverride(ctx, serviceID, versionID)
 	if err != nil {
-		t.Fatalf("get effective (after re-upsert): %v", err)
+		t.Fatalf("get effective (timeout-only version inherits retry): %v", err)
 	}
-	if effective.RetryConfig.Rules[0].Action.MaxAttempts != 7 {
-		t.Fatalf("re-upsert did not take effect, got max_attempts=%d", effective.RetryConfig.Rules[0].Action.MaxAttempts)
+	if effective.TimeoutMs == nil || *effective.TimeoutMs != onlyTimeoutMs {
+		t.Fatalf("expected version timeout_ms=%d, got %v", onlyTimeoutMs, effective.TimeoutMs)
+	}
+	if effective.RetryConfig == nil || effective.RetryConfig.Rules[0].Action.MaxAttempts != 4 {
+		t.Fatalf("expected service-default retry_config max_attempts=4 to be inherited, got %#v", effective.RetryConfig)
+	}
+	if effective.DefaultHeaders["X-Tenant"] != "base-tenant" || effective.DefaultHeaders["X-Env"] != "prod" {
+		t.Fatalf("expected service-default headers to be inherited, got %#v", effective.DefaultHeaders)
+	}
+
+	// Explicit empty {} default_headers must stay non-nil empty instead of SQL NULL.
+	emptyRow, err := s.UpsertWorkspaceExecutionPolicyOverride(ctx, WorkspaceExecutionPolicyOverride{
+		ServiceID:        serviceID,
+		ServiceVersionID: &versionID,
+		DefaultHeaders:   models.DefaultHeaders{},
+	})
+	if err != nil {
+		t.Fatalf("upsert empty default_headers: %v", err)
+	}
+	if emptyRow.DefaultHeaders == nil || len(emptyRow.DefaultHeaders) != 0 {
+		t.Fatalf("expected explicit empty DefaultHeaders {}, got %#v", emptyRow.DefaultHeaders)
 	}
 
 	// Resetting the version tier leaves the service-default tier untouched.
@@ -167,7 +222,7 @@ func TestPostgresStore_WorkspaceExecutionPolicyOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get effective (after version-tier reset): %v", err)
 	}
-	if effective == nil || workspaceRateLimitValue(effective.RateLimit) != 5 {
+	if effective == nil || effective.RetryConfig == nil || effective.RetryConfig.Rules[0].Action.MaxAttempts != 4 {
 		t.Fatalf("expected fallback to service-default after version-tier reset, got %#v", effective)
 	}
 
@@ -184,6 +239,23 @@ func TestPostgresStore_WorkspaceExecutionPolicyOverride(t *testing.T) {
 	}
 }
 
+// assertMergedDefaultHeaders verifies case-insensitive header override
+// semantics without duplicating differently cased keys.
+func assertMergedDefaultHeaders(t *testing.T, headers models.DefaultHeaders) {
+	t.Helper()
+	if len(headers) != 3 {
+		t.Fatalf("merged DefaultHeaders len = %d, got %#v", len(headers), headers)
+	}
+	if _, legacyPresent := headers["X-Tenant"]; legacyPresent {
+		t.Fatalf("expected base casing X-Tenant to be replaced by x-tenant, got %#v", headers)
+	}
+	if headers["x-tenant"] != "version-tenant" || headers["X-Env"] != "prod" || headers["X-Version"] != "v2" {
+		t.Fatalf("unexpected merged DefaultHeaders: %#v", headers)
+	}
+}
+
+// testWorkspaceRateLimit constructs a minimal valid fixed-window rate-limit
+// config fixture for workspace execution policy store tests.
 func testWorkspaceRateLimit(limit int64) *fusedobject.RateLimitConfig {
 	return &fusedobject.RateLimitConfig{Version: ratelimitpolicy.Version, Policies: []ratelimitpolicy.Policy{{
 		Name: "requests", Mode: ratelimitpolicy.ModeEnforce, Unit: ratelimitpolicy.UnitRequests,
@@ -192,6 +264,8 @@ func testWorkspaceRateLimit(limit int64) *fusedobject.RateLimitConfig {
 	}}}
 }
 
+// testWorkspaceRetry constructs a minimal valid retrypolicy v3 config fixture
+// for workspace execution policy store tests.
 func testWorkspaceRetry(maxAttempts int) *fusedobject.RetryConfig {
 	return &fusedobject.RetryConfig{Version: retrypolicy.Version, Rules: []retrypolicy.Rule{{
 		Predicates: retrypolicy.Predicates{
@@ -203,6 +277,8 @@ func testWorkspaceRetry(maxAttempts int) *fusedobject.RetryConfig {
 	}}}
 }
 
+// workspaceRateLimitValue extracts the first fixed-window limit from config,
+// returning 0 when unset so test assertions stay concise.
 func workspaceRateLimitValue(config *fusedobject.RateLimitConfig) int64 {
 	if config == nil || len(config.Policies) == 0 || config.Policies[0].FixedWindow == nil {
 		return 0

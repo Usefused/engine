@@ -146,6 +146,9 @@ var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 		// form; gate it the same as oauthClients so it's reachable wherever that
 		// page is, and never through a delegated OAuth token.
 		"oauthScopeCatalog": excludeDelegatedClients(permissions(accesscontrol.PermissionAccessRead)),
+		// Fused-as-code sync reads strictly enforce collection-level service.read and app.read scopes.
+		"projectServiceContracts": collectionPermissions(accesscontrol.ResourceService, accesscontrol.PermissionServiceRead),
+		"projectAppContracts":     collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
 	},
 	mutationRoots: map[string]graphQLFieldPolicy{
 		// User/team identity and access management, and credential issuance,

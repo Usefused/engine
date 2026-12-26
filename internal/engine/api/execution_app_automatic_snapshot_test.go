@@ -20,7 +20,6 @@ import (
 // TestAutomaticSnapshotProviderRecovery proves ordinary JS skips completed writes after replacing the worker and Engine runtime.
 func TestAutomaticSnapshotProviderRecovery(t *testing.T) {
 	fixture := openMCPAppOperationPostgresFixture(t)
-	t.Setenv("FUSED_EXECUTION_COMPILER", "../../../runtime/execution/dist/src/cli.js")
 	var writes, reads atomic.Int32
 	vendor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -44,19 +43,29 @@ func TestAutomaticSnapshotProviderRecovery(t *testing.T) {
 	}))
 	defer vendor.Close()
 	source := `import * as z from "zod/mini";
-import {buildUnifiedApp} from "@fused/unified-app";
+import {app,useFunction} from "@fused/unified-app";
+import {useService} from "@fused/services";
 import {fused} from "@fused/operations";
-export default buildUnifiedApp({snapshot:true,recovery:{mode:"manual",maxAttempts:3,backoffSeconds:1},
-input:z.object({}),output:z.object({first:z.number(),second:z.number(),stamp:z.number(),random:z.number()}),
-// Normal authored control flow needs neither manual saves nor a resume cursor.
-async execute(){const stamp=Date.now();const random=Math.random();
-const first=z.object({id:z.number()}).parse(await fused.todos.first({}, {idempotencyKey:"shared-order"}));const second=z.object({id:z.number()}).parse(await fused.todos.second({}));
-return {first:first.id,second:second.id,stamp,random};}});`
-	pins := []executionCompilerSelection{
-		{Service: "todos", Operation: "first", ServiceID: fixture.serviceID.String(), ServiceVersionID: fixture.serviceVersionID.String(), EndpointID: fixture.listEndpointID.String()},
-		{Service: "todos", Operation: "second", ServiceID: fixture.serviceID.String(), ServiceVersionID: fixture.serviceVersionID.String(), EndpointID: fixture.createEndpointID.String()},
-	}
-	artifact, err := runExecutionCompiler(fixture.ctx, source, pins)
+export default app("auto-snapshot-provider",{version:"1.0.0"},()=>{
+  useService("todos");
+  const run=useFunction({snapshot:true,recovery:{mode:"manual",maxAttempts:3,backoffSeconds:1},
+  input:z.object({}),output:z.object({first:z.number(),second:z.number(),stamp:z.number(),random:z.number()}),
+  // Normal authored control flow needs neither manual saves nor a resume cursor.
+  async execute(){const stamp=Date.now();const random=Math.random();
+  const first=z.object({id:z.number()}).parse(await fused.todos.first({}, {idempotencyKey:"shared-order"}));const second=z.object({id:z.number()}).parse(await fused.todos.second({}));
+  return {first:first.id,second:second.id,stamp,random};}});
+  return {main:{run}};
+});`
+	services := []resolvedServiceContract{{
+		LocalID: "svc_todos", ServiceKey: "todos",
+		ServiceID: fixture.serviceID.String(), ServiceVersionID: fixture.serviceVersionID.String(),
+		ContractDigest: "sha256:todos",
+		Operations: []resolvedOperationContract{
+			{ID: "op_first", Operation: "first", StableKey: "rest:POST:/write", EndpointID: fixture.listEndpointID.String(), Protocol: "rest", ContractDigest: "sha256:first"},
+			{ID: "op_second", Operation: "second", StableKey: "rest:GET:/read", EndpointID: fixture.createEndpointID.String(), Protocol: "rest", ContractDigest: "sha256:second"},
+		},
+	}}
+	artifact, err := compileV2TestProject(t, fixture.ctx, source, services)
 	recoveryAPIMust(t, err)
 	seedRecoveryApp(t, fixture, artifact)
 	seedRecoveryLiveService(t, fixture)

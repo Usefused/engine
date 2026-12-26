@@ -31,11 +31,16 @@ test("compilation rejects semantic errors before producing a bundle", async () =
   ];
   try {
     for (const [body, expected] of cases) {
-      fs.writeFileSync(entryFile, `import {z} from 'zod';\nimport {buildUnifiedApp} from '@fused/unified-app';\nimport {fused} from '@fused/operations';\nexport default buildUnifiedApp({input:z.object({email:z.string()}),output:z.object({count:z.number()}),async execute({input}) {${body}}});`);
-      await assert.rejects(buildExecutionBundle({entryFile, selectedOperations:[selected]}), expected as RegExp);
+      fs.writeFileSync(entryFile, `import { z } from "zod";
+import { app, useFunction } from "@fused/unified-app";
+import { fused } from "@fused/operations";
+export default app("tc", { version: "1.0.0" }, () => ({
+  run: useFunction({ input: z.object({ email: z.string() }), output: z.object({ count: z.number() }), async execute({ input }) { ${body} } }),
+}));`);
+      await assert.rejects(buildExecutionBundle({ entryFile, selectedOperations: [selected] }), expected as RegExp);
     }
   } finally {
-    fs.rmSync(directory, {recursive:true, force:true});
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 
@@ -44,11 +49,22 @@ test("compilation rejects TypeScript reference directives", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fused-reference-check-"));
   const entryFile = path.join(directory, "app.ts");
   try {
-    // Cover every reference kind that can expand the compiler filesystem or ambient-type graph.
     for (const directive of ['path="./private.d.ts"', 'types="node"', 'lib="dom"']) {
       fs.writeFileSync(entryFile, `/// <reference ${directive} />\nexport default {};`);
       await assert.rejects(buildExecutionBundle({ entryFile, selectedOperations: [selected] }), /cannot use TypeScript reference directives/);
     }
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// Retired fusedConfig exports must fail with a migration message.
+test("compilation rejects retired fusedConfig export", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fused-retired-config-"));
+  const entryFile = path.join(directory, "app.ts");
+  try {
+    fs.writeFileSync(entryFile, `export const fusedConfig = { name: "old" };\nexport default {};`);
+    await assert.rejects(buildExecutionBundle({ entryFile, selectedOperations: [] }), /fusedConfig is no longer supported/);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

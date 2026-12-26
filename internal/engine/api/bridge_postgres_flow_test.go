@@ -75,9 +75,14 @@ func TestBridgePostgresHTTPPlanApplyExport(t *testing.T) {
 }
 
 // seedBridgePostgresActor creates real ownership records while using the test's explicit owner permission snapshot.
-func seedBridgePostgresActor(t *testing.T, ctx context.Context, s store.Store) accesscontrol.Actor {
+// Callers sharing a pre-bootstrapped database may pass the existing workspace owning account ID.
+func seedBridgePostgresActor(t *testing.T, ctx context.Context, s store.Store, accountIDs ...uuid.UUID) accesscontrol.Actor {
 	t.Helper()
 	account := uuid.New()
+	// Reuse the caller's owning account when provided so singleton workspace bootstrap does not conflict.
+	if len(accountIDs) > 0 && accountIDs[0] != uuid.Nil {
+		account = accountIDs[0]
+	}
 	workspace, err := s.BootstrapWorkspace(ctx, account, "Bridge database test")
 	require.NoError(t, err)
 	repository, ok := s.(accesscontrol.BootstrapRepository)
@@ -106,8 +111,14 @@ func seedBridgePostgresManifest(t *testing.T, ctx context.Context, pool *pgxpool
 	_, err = bridgehost.ValidateManifest(&bridgev1.Manifest{ProfileId: "echo-live", Revision: "1", Hash: hash, ManifestJson: raw})
 	require.NoError(t, err)
 	// This fixture represents a direct control pairing with explicit authorization provenance.
-	_, err = pool.Exec(ctx, `INSERT INTO fused_bridge_pairings(id,account_id,workspace_id,subject_id,installation_id,destination_id,name,credential_hash,scope,credential_source) VALUES($1,$2,$3,$4,$5,$6,'test','test-credential','workspace','control')`, pairing, actor.AccountID, actor.WorkspaceID, actor.SubjectID, uuid.New(), uuid.New())
+	// Use a per-pairing credential hash and clean up inserted rows so repeated runs on a shared DB never collide.
+	_, err = pool.Exec(ctx, `INSERT INTO fused_bridge_pairings(id,account_id,workspace_id,subject_id,installation_id,destination_id,name,credential_hash,scope,credential_source) VALUES($1,$2,$3,$4,$5,$6,'test',$7,'workspace','control')`, pairing, actor.AccountID, actor.WorkspaceID, actor.SubjectID, uuid.New(), uuid.New(), "test-credential-"+pairing.String())
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_bridge_profiles WHERE pairing_id=$1`, pairing)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_bridge_manifests WHERE pairing_id=$1`, pairing)
+		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_bridge_pairings WHERE id=$1`, pairing)
+	})
 	_, err = pool.Exec(ctx, `INSERT INTO fused_bridge_manifests(pairing_id,profile_id,revision,hash,document) VALUES($1,'echo-live','1',$2,$3)`, pairing, hash, raw)
 	require.NoError(t, err)
 	_, err = pool.Exec(ctx, `INSERT INTO fused_bridge_profiles(pairing_id,profile_id,manifest_hash,state) VALUES($1,'echo-live',$2,'online')`, pairing, hash)

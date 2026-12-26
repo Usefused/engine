@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"sort"
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/store"
@@ -51,8 +50,24 @@ func AppConfigSourceHandler(s store.Store, configs store.ConfigRepository) http.
 			writeSDKConfigError(w, err)
 			return
 		}
+		resp := map[string]any{"app_id": app.AppID, "config": state.DesiredState, "owner_team": ownerTeam, "service_pins": pins}
+		// Expose Manifest v2 and multi-file project metadata when available for authorized editors.
+		if bundles, ok := s.(store.UnifiedAppBundleStore); ok && app.BundleDigest != "" {
+			if bundle, bErr := bundles.GetUnifiedAppBundle(r.Context(), app.AppID); bErr == nil && bundle != nil {
+				if v2, mErr := ParseUnifiedAppManifestV2(bundle.Manifest); mErr == nil {
+					resp["manifest"] = v2
+				}
+			}
+		}
+		var desired map[string]json.RawMessage
+		// Surface saved multi-file project metadata when desired state is valid JSON containing a project envelope.
+		if json.Unmarshal(state.DesiredState, &desired) == nil {
+			if rawProj, hasProj := desired["project"]; hasProj {
+				resp["project"] = rawProj
+			}
+		}
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, map[string]any{"app_id": app.AppID, "config": state.DesiredState, "owner_team": ownerTeam, "service_pins": pins})
+		writeJSON(w, resp)
 	}
 }
 
@@ -95,16 +110,7 @@ func workflowSourcePins(ctx context.Context, s store.Store, app *store.App, sour
 
 // workflowSourceKeys lists only services authored in the saved app declaration.
 func workflowSourceKeys(doc sdkConfigDocument) []string {
-	keys := make(map[string]bool, len(doc.Services))
-	for key := range doc.Services {
-		keys[key] = true
-	}
-	result := make([]string, 0, len(keys))
-	for key := range keys {
-		result = append(result, key)
-	}
-	sort.Strings(result)
-	return result
+	return sortedMapKeys(doc.Services)
 }
 
 // matchWorkflowSourcePins prevents a renamed or reused local alias from retargeting an existing app during composition.

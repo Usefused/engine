@@ -8,11 +8,13 @@ export interface TemplateDependency {
   serviceOperations: { name: string }[];
 }
 
-/** Builds a portable manifest using compiled source names without copying private deployment settings. */
+/** Builds a portable v2 manifest using compiled source names without copying private deployment settings. */
 export function templateFromApp(saved: UnifiedAppSource): UnifiedTemplate {
   const config = saved.config;
-  // Compiled bundles cannot be reconstructed into reviewable TypeScript.
-  if (config.kind !== "unified_app" || !config.source?.includes("buildUnifiedApp")) throw new Error("This app version has no saved TypeScript source. Choose a version with source.");
+  // Compiled bundles without v2 app(...) source cannot be reconstructed into reviewable TypeScript.
+  if (config.kind !== "unified_app" || typeof config.source !== "string" || !/\bapp\s*\(/.test(config.source)) {
+    throw new Error("This app version has no saved v2 app(...) TypeScript source. Choose a version with source.");
+  }
   // These capabilities have no representation in the current template schema; omitting them would break the installed app.
   if (hasUnsupportedDependencies(config)) {
     throw new Error("Templates do not yet support webhook triggers or calls to other Unified Apps. Choose an app without those dependencies.");
@@ -26,10 +28,10 @@ export function templateFromApp(saved: UnifiedAppSource): UnifiedTemplate {
   }));
   // Non-Latin names still get an editable valid release slug.
   const slug = config.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 100).replace(/-$/, "") || "unified-app";
-  return parseTemplate(JSON.stringify({ schema_version: 1, slug, version: config.version, name: config.name, description: config.description ?? "", category: "", requirements: [], services, source: config.source }));
+  return parseTemplate(JSON.stringify({ schema_version: 2, slug, version: config.version, name: config.name, description: config.description ?? "", category: "", requirements: [], services, source: config.source }));
 }
 
-/** Validates the generated publication envelope before source review and saving. */
+/** Validates the generated v2 publication envelope before source review and saving. */
 export function parseTemplate(raw: string): UnifiedTemplate {
   // Bound the generated manifest before parsing and mirror Registry's publication limit.
   if (new TextEncoder().encode(raw).length > 256 * 1024) throw new Error("Template exceeds the 256 KiB limit.");

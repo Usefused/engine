@@ -26,43 +26,67 @@ func TestUnifiedAppFetchRejectsInvalidPagination(t *testing.T) {
 	}
 }
 
-// TestUnifiedAppSelectedOperationBound permits event-only manifests while retaining the finite provider limit.
+// TestUnifiedAppSelectedOperationBound permits event-only Manifest v2 documents while retaining the finite provider limit.
 func TestUnifiedAppSelectedOperationBound(t *testing.T) {
 	for _, test := range []struct {
 		count   int
 		allowed bool
 	}{{0, true}, {maxUnifiedAppSelectedOperations, true}, {maxUnifiedAppSelectedOperations + 1, false}} {
-		manifest := unifiedAppManifest{
-			SchemaVersion: 1, InputSchema: json.RawMessage(`{"type":"object"}`),
-			OutputSchema: json.RawMessage(`{"type":"object"}`),
+		ops := make([]ManifestV2OperationPin, 0, test.count)
+		services := []ManifestV2ServiceBinding{}
+		opIDs := make([]string, 0, test.count)
+		if test.count > 0 {
+			services = append(services, ManifestV2ServiceBinding{
+				LocalID:          "svc_selected",
+				ServiceKey:       "selected",
+				ServiceID:        uuid.New().String(),
+				ServiceVersionID: uuid.New().String(),
+				ContractDigest:   "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+			})
 		}
 		for index := 0; index < test.count; index++ {
-			manifest.SelectedOperations = append(manifest.SelectedOperations, unifiedAppManifestOperation{
-				Service: "selected", Operation: fmt.Sprintf("op_%d", index),
-				ServiceID: uuid.New(), ServiceVersionID: uuid.New(), EndpointID: uuid.New(),
+			id := fmt.Sprintf("op_%d", index)
+			opIDs = append(opIDs, id)
+			ops = append(ops, ManifestV2OperationPin{
+				ID:               id,
+				ServiceLocalID:   "svc_selected",
+				Service:          "selected",
+				Operation:        id,
+				StableKey:        fmt.Sprintf("rest:GET:/%d", index),
+				ServiceID:        services[0].ServiceID,
+				ServiceVersionID: services[0].ServiceVersionID,
+				EndpointID:       uuid.New().String(),
+				Protocol:         "rest",
+				ContractDigest:   "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
 			})
+		}
+		manifest := UnifiedAppManifestV2{
+			SchemaVersion: UnifiedAppManifestV2SchemaVersion,
+			App:           ManifestV2AppMetadata{Name: "bound-test", Version: "1.0.0", SourceSetDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", CompilerRevision: "v2"},
+			Services:      services,
+			Operations:    ops,
+			Apps:          []ManifestV2AppDependency{},
+			Entries: []ManifestV2EntryDefinition{{
+				ID: "entry_main", Kind: "function", HandlerID: "entry_main",
+				InputSchema: map[string]any{"type": "object"}, OutputSchema: map[string]any{"type": "object"},
+				Idempotency: "on", DirectOperationIds: opIDs, TransitiveOperationIds: []string{},
+				CalledAppExports: []string{}, ApprovedEntryCalls: []string{},
+				SourceSpan: ManifestV2SourceSpan{File: "app.ts", Line: 1, Column: 1},
+			}},
+			Exports:   map[string]string{"main.run": "entry_main"},
+			Triggers:  []ManifestV2TriggerBinding{},
+			Lifecycle: []ManifestV2LifecycleBinding{},
+			Delivery:  ManifestV2DeliveryConfig{Rest: true, PublicContractDigest: "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
 		}
 		raw, err := json.Marshal(manifest)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = parseUnifiedAppManifest(raw)
+		_, err = ParseUnifiedAppManifestV2(raw)
 		// Empty physical scope is valid for an event-only app; excessive scope still fails admission.
 		if (err == nil) != test.allowed {
 			t.Fatalf("selected operations=%d admitted=%v error=%v", test.count, err == nil, err)
 		}
-	}
-}
-
-// TestUnifiedAppEventOnlyConfigScope requires an explicit trigger when physical operation scope is empty.
-func TestUnifiedAppEventOnlyConfigScope(t *testing.T) {
-	// An event-only app has an inbound capability despite having no provider method binding.
-	if err := validateExecutionOperationScope(map[string]sdkConfigServiceDoc{"issues": {Webhooks: []string{"issue.created"}}}, 0); err != nil {
-		t.Fatalf("event-only scope rejected: %v", err)
-	}
-	// An empty service pin cannot create a callable or triggered hosted app.
-	if err := validateExecutionOperationScope(map[string]sdkConfigServiceDoc{"issues": {}}, 0); err == nil {
-		t.Fatal("empty scope accepted")
 	}
 }
 
@@ -95,20 +119,33 @@ func TestUnifiedAppManifestValidatesSearchablePaths(t *testing.T) {
 	} {
 		// Each case asserts one invariant previously enforced only by the removed manual bundle-attach endpoint.
 		t.Run(testCase.name, func(t *testing.T) {
-			manifest := unifiedAppManifest{
-				SchemaVersion: 1,
-				InputSchema:   json.RawMessage(`{"type":"object"}`),
-				OutputSchema:  json.RawMessage(`{"type":"object"}`),
-				Searchable:    testCase.searchable,
+			manifest := UnifiedAppManifestV2{
+				SchemaVersion: UnifiedAppManifestV2SchemaVersion,
+				App:           ManifestV2AppMetadata{Name: "search-test", Version: "1.0.0", SourceSetDigest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", CompilerRevision: "v2"},
+				Services:      []ManifestV2ServiceBinding{},
+				Operations:    []ManifestV2OperationPin{},
+				Apps:          []ManifestV2AppDependency{},
+				Entries: []ManifestV2EntryDefinition{{
+					ID: "entry_main", Kind: "function", HandlerID: "entry_main",
+					InputSchema: map[string]any{"type": "object"}, OutputSchema: map[string]any{"type": "object"},
+					Searchable: testCase.searchable, Idempotency: "on",
+					DirectOperationIds: []string{}, TransitiveOperationIds: []string{},
+					CalledAppExports: []string{}, ApprovedEntryCalls: []string{},
+					SourceSpan: ManifestV2SourceSpan{File: "app.ts", Line: 1, Column: 1},
+				}},
+				Exports:   map[string]string{"main.run": "entry_main"},
+				Triggers:  []ManifestV2TriggerBinding{},
+				Lifecycle: []ManifestV2LifecycleBinding{},
+				Delivery:  ManifestV2DeliveryConfig{Rest: true, PublicContractDigest: "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
 			}
 			raw, err := json.Marshal(manifest)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = parseUnifiedAppManifest(raw)
+			_, err = ParseUnifiedAppManifestV2(raw)
 			// Each case must match its expected acceptance or rejection outcome against the manifest bounds.
 			if (err != nil) != testCase.wantErr {
-				t.Fatalf("parseUnifiedAppManifest() error = %v, wantErr = %t", err, testCase.wantErr)
+				t.Fatalf("ParseUnifiedAppManifestV2() error = %v, wantErr = %t", err, testCase.wantErr)
 			}
 		})
 	}

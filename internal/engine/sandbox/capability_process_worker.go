@@ -64,8 +64,8 @@ func startPersistentCapabilityWorker(ctx, lifetime context.Context, bundle []byt
 	return worker, nil
 }
 
-// run reserves one execution slot and evaluates the cached QuickJS bytecode in a fresh isolated WASM realm.
-func (worker *persistentCapabilityWorker) run(ctx context.Context, input json.RawMessage, host CapabilityScriptHost, control CapabilityDeterminism, limit int, releaseAdmission func()) (json.RawMessage, error) {
+// run reserves one execution slot and evaluates the cached QuickJS bytecode for the verified entry ID in a fresh isolated WASM realm.
+func (worker *persistentCapabilityWorker) run(ctx context.Context, entryID string, input json.RawMessage, host CapabilityScriptHost, control CapabilityDeterminism, limit int, releaseAdmission func()) (json.RawMessage, error) {
 	defer releaseAdmission()
 	start := time.Now()
 	// A closed or saturated family worker returns immediately without running authored code.
@@ -97,7 +97,7 @@ func (worker *persistentCapabilityWorker) run(ctx context.Context, input json.Ra
 		worker.mu.Unlock()
 	}()
 
-	output, err := worker.engine.Run(runCtx, worker.program, input, host, control)
+	output, err := worker.engine.Run(runCtx, worker.program, entryID, input, host, control)
 	// Distinguish worker shutdown from caller cancellation when stop() aborted this invocation.
 	if err != nil && worker.isClosed() && ctx.Err() == nil {
 		return nil, ErrCapabilityWorkerUnavailable

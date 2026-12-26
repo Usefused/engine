@@ -13,11 +13,16 @@ import (
 	"io"
 )
 
-// callBridge records one selected local effect in the ordinary worker fetch transcript.
+// callBridge records one selected local effect in the ordinary worker fetch transcript, requiring
+// both an Engine-issued entry invocation context and explicit token policy authorization for bridge:<alias>.
 func (host *executionCapabilityHost) callBridge(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	// Calls require the same Engine admission boundary in ordinary and recovery modes.
 	if host.apps == nil {
 		return nil, errors.New("Bridge calls unavailable in this execution mode")
+	}
+	// Fail closed before mutating call count or state when dispatch lacks an Engine-issued entry invocation context.
+	if _, hasInvocation := internalEntryInvocationFromContext(ctx); !hasInvocation {
+		return nil, errors.New("missing trusted entry invocation context")
 	}
 	// Snapshot effects require a stable logical run identity before any dispatch.
 	if host.automaticSnapshot && host.snapshotRunID == uuid.Nil {
@@ -56,6 +61,7 @@ func (host *executionCapabilityHost) callBridge(ctx context.Context, raw json.Ra
 		}
 		ctx = bridgehost.WithSnapshotCall(ctx, key, host.snapshotRunID)
 	}
+	// Always enforce token policy in ExecuteAttachedBridge so restricted tokens omitting bridge:<alias> are denied.
 	result, err := host.apps.ExecuteAttachedBridge(ctx, host.identity, request.Alias, request.Input)
 	// Unknown effects and unconfirmed commits still halt the attempt before later authored effects.
 	if host.cancelBridgeSnapshot(err) {

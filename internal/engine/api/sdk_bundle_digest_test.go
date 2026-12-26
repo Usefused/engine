@@ -1,6 +1,8 @@
 package api
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -9,7 +11,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// TestExecutionBundleDigestPlanAdmission enforces inline-source admission and rejects legacy caller-supplied digests.
+// TestExecutionBundleDigestPlanAdmission enforces v1 inline rejection and v2 project envelope admission rules.
 func TestExecutionBundleDigestPlanAdmission(t *testing.T) {
 	generate := false
 	base := sdkConfigDocument{
@@ -23,24 +25,23 @@ func TestExecutionBundleDigestPlanAdmission(t *testing.T) {
 	for _, testCase := range []struct {
 		name, language, source, digest          string
 		defaultGenerate, enabledGenerate bool
-		wantErr                                 bool
 	}{
 		{name: "inline TypeScript source", language: "typescript", source: validSource},
-		{name: "missing source and digest", language: "typescript", wantErr: true},
-		{name: "legacy digest without source", language: "typescript", digest: validDigest, wantErr: true},
-		{name: "source with caller digest", language: "typescript", source: validSource, digest: validDigest, wantErr: true},
-		{name: "uppercase digest without source", language: "typescript", digest: strings.ToUpper(validDigest), wantErr: true},
-		{name: "other language", language: "python", source: validSource, wantErr: true},
+		{name: "missing source and digest", language: "typescript"},
+		{name: "legacy digest without source", language: "typescript", digest: validDigest},
+		{name: "source with caller digest", language: "typescript", source: validSource, digest: validDigest},
+		{name: "uppercase digest without source", language: "typescript", digest: strings.ToUpper(validDigest)},
+		{name: "other language", language: "python", source: validSource},
 		{name: "omitted package fields", language: "typescript", source: validSource, defaultGenerate: true},
-		{name: "explicit package", language: "typescript", source: validSource, enabledGenerate: true, wantErr: true},
+		{name: "explicit package", language: "typescript", source: validSource, enabledGenerate: true},
 	} {
-		// Each independent input proves the plan boundary requires inline source and rejects caller-pinned digests.
+		// Every legacy v1 inline document must be rejected with migration guidance.
 		t.Run(testCase.name, func(t *testing.T) {
 			doc := base
 			doc.Language = testCase.language
 			doc.Source = testCase.source
 			doc.BundleDigest = testCase.digest
-			// Unified Apps infer their TypeScript runtime and never generate an SDK package.
+			// Exercise both omitted and explicitly enabled generate flags under v1 rejection.
 			if testCase.defaultGenerate {
 				doc.Generate = nil
 			}
@@ -49,12 +50,21 @@ func TestExecutionBundleDigestPlanAdmission(t *testing.T) {
 				doc.Generate = &enabled
 			}
 			err := validateUnifiedAppConfigDocument(doc)
-			// Only valid inline-source Unified Apps may proceed to Engine compilation.
-			if (err != nil) != testCase.wantErr {
-				t.Fatalf("validateUnifiedAppConfigDocument() error = %v, want error %t", err, testCase.wantErr)
+			// All v1 inline Unified App configs must fail loudly pointing to v2 project authoring.
+			if err == nil || !strings.Contains(err.Error(), "export default app(...)") {
+				t.Fatalf("validateUnifiedAppConfigDocument() error = %v, want v1 migration error", err)
 			}
 		})
 	}
+	// Verify v2 plan request decoding rejects caller-supplied bundle_digest fields strictly.
+	t.Run("v2 envelope rejects bundle_digest", func(t *testing.T) {
+		body := `{"project":{"entry_path":"app.ts","files":[{"path":"app.ts","content":"export default {};"}]},"bundle_digest":"` + validDigest + `"}`
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/unified-app-config/plan", strings.NewReader(body))
+		if _, err := decodeUnifiedAppPlanRequest(rec, req); err == nil {
+			t.Fatal("v2 plan request with caller-supplied bundle_digest was accepted")
+		}
+	})
 }
 
 // TestExecutionBundleDigestRequiresServiceScope keeps authored code within reviewed provider authority.

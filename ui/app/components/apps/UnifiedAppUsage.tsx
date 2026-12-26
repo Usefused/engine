@@ -13,7 +13,7 @@ type Destination = { app_family_id: string; name: string; latest_version: string
 type App = { app_id: string; app_family_id: string; name: string; version: string };
 
 /** Carries one hosted capability into the ordinary SDK/MCP create-or-update builder. */
-export function UnifiedAppUsage({ app, executionFamilyID }: { app: App; executionFamilyID?: string }) {
+export function UnifiedAppUsage({ app, executionFamilyID, publicExports }: { app: App; executionFamilyID?: string; publicExports?: string[] }) {
   const { access, canUse, canOpen } = useUsageAccess(app.app_family_id, Boolean(executionFamilyID));
   const navigate = useNavigate();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -49,7 +49,7 @@ export function UnifiedAppUsage({ app, executionFamilyID }: { app: App; executio
     if (!executionFamilyID) return;
     menu.current?.querySelector("button")?.focus();
     setMenuOpen(false);
-    setTryTarget({ versionID: app.app_id, executionID: executionFamilyID, familyID: app.app_family_id, name: app.name, unified: true });
+    setTryTarget({ versionID: app.app_id, executionID: executionFamilyID, familyID: app.app_family_id, name: app.name, unified: true, publicExports });
   }
 
   /** Existing destinations need a modal; new consumers can go directly to configuration. */

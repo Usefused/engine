@@ -511,45 +511,61 @@ func buildPhase1JiraSlackManifest(
 	return raw
 }
 
-// phase1TestBundleJS implements the minimal v2-compatible guest bundle dispatching
-// jira.getIssue, escalate, readOnly, and an attempted forgeSlack call through __fusedHost.fetch.
+// phase1TestBundleJS implements the v2 guest bundle exposing exact Manifest v2 entry IDs
+// (entry_escalate, entry_read_only, entry_jira_get_issue) calling __fusedHost.fetch.
 const phase1TestBundleJS = `globalThis.FusedExecutionManifest = { schemaVersion: 2 };
-globalThis.FusedUnifiedApp = {
-  input: { parse(v) { return v; } },
-  output: { parse(v) { return v; } },
-  execute: async ({ input }) => {
-    const mode = input && input.mode ? input.mode : "readOnly";
-    if (mode === "escalate") {
-      const issue = JSON.parse(await __fusedHost.fetch(JSON.stringify({
-        service: "jira",
-        operation: "getIssue",
-        input: { issueKey: input.issueKey || "OPS-1" },
-        selector: { environment: "", endUserRef: "", authType: "", authName: "", resourceId: "" }
-      })));
-      const posted = JSON.parse(await __fusedHost.fetch(JSON.stringify({
-        service: "slack",
-        operation: "postMessage",
-        input: { channel: input.channel || "alerts", text: "Escalated " + (issue.key || "OPS-1") },
-        selector: { environment: "", endUserRef: "", authType: "", authName: "", resourceId: "" }
-      })));
-      return { issue, posted };
-    }
-    if (mode === "forgeSlack") {
-      const posted = JSON.parse(await __fusedHost.fetch(JSON.stringify({
-        service: "slack",
-        operation: "postMessage",
-        input: { channel: "alerts", text: "Forged" },
-        selector: { environment: "", endUserRef: "", authType: "", authName: "", resourceId: "" }
-      })));
-      return { posted };
-    }
+async function phase1Dispatch(args) {
+  const input = args && args.input ? args.input : args;
+  const mode = input && input.mode ? input.mode : "readOnly";
+  if (mode === "escalate") {
     const issue = JSON.parse(await __fusedHost.fetch(JSON.stringify({
       service: "jira",
       operation: "getIssue",
       input: { issueKey: input.issueKey || "OPS-1" },
       selector: { environment: "", endUserRef: "", authType: "", authName: "", resourceId: "" }
     })));
-    return { issue };
+    const posted = JSON.parse(await __fusedHost.fetch(JSON.stringify({
+      service: "slack",
+      operation: "postMessage",
+      input: { channel: input.channel || "alerts", text: "Escalated " + (issue.key || "OPS-1") },
+      selector: { environment: "", endUserRef: "", authType: "", authName: "", resourceId: "" }
+    })));
+    return { issue, posted };
+  }
+  if (mode === "forgeSlack") {
+    const posted = JSON.parse(await __fusedHost.fetch(JSON.stringify({
+      service: "slack",
+      operation: "postMessage",
+      input: { channel: "alerts", text: "Forged" },
+      selector: { environment: "", endUserRef: "", authType: "", authName: "", resourceId: "" }
+    })));
+    return { posted };
+  }
+  const issue = JSON.parse(await __fusedHost.fetch(JSON.stringify({
+    service: "jira",
+    operation: "getIssue",
+    input: { issueKey: input.issueKey || "OPS-1" },
+    selector: { environment: "", endUserRef: "", authType: "", authName: "", resourceId: "" }
+  })));
+  return { issue };
+}
+const phase1Entry = {
+  input: { parse(v) { return v; } },
+  output: { parse(v) { return v; } },
+  execute: phase1Dispatch
+};
+globalThis.FusedUnifiedApp = {
+  name: "incident-router",
+  version: "1.0.0",
+  entries: {
+    entry_escalate: phase1Entry,
+    entry_read_only: phase1Entry,
+    entry_jira_get_issue: phase1Entry
+  },
+  exports: {
+    "escalate": "entry_escalate",
+    "readOnly": "entry_read_only",
+    "jira.getIssue": "entry_jira_get_issue"
   }
 };`
 
@@ -695,15 +711,16 @@ func preparePhase1ApplyParams(
 	}
 }
 
-// seedPhase1Service persists a workspace service row and an anonymous HTTP contract
-// snapshot backed by a local httptest provider URL.
-func seedPhase1Service(
+// seedTestServiceWithEndpoints persists a workspace service row and an immutable contract
+// snapshot with one or more endpoints, activating version 1.0.0 when actorSubjectID is non-nil.
+func seedTestServiceWithEndpoints(
 	t *testing.T,
 	ctx context.Context,
 	pool *pgxpool.Pool,
 	baseStore store.Store,
 	slug, name, baseURL string,
-	endpoint fusedobject.Endpoint,
+	actorSubjectID uuid.UUID,
+	endpoints []fusedobject.Endpoint,
 ) (uuid.UUID, uuid.UUID) {
 	t.Helper()
 	serviceID, versionID := uuid.New(), uuid.New()
@@ -733,13 +750,34 @@ func seedPhase1Service(
 			Name:             name,
 			BaseURL:          baseURL,
 		},
-		Endpoints: []fusedobject.Endpoint{endpoint},
+		Endpoints: endpoints,
 	})
 	// Abort setup if the immutable service snapshot cannot be persisted.
 	if err != nil {
 		t.Fatalf("upsert service contract snapshot %s: %v", slug, err)
 	}
+	// Activate version 1.0.0 immediately only when an actor subject ID is supplied; callers
+	// testing visibility transitions pass uuid.Nil and enable the version explicitly.
+	if actorSubjectID != uuid.Nil {
+		if err := baseStore.EnableWorkspaceServiceVersion(ctx, serviceID, "1.0.0", versionID, actorSubjectID); err != nil {
+			t.Fatalf("EnableWorkspaceServiceVersion %s: %v", slug, err)
+		}
+	}
 	return serviceID, versionID
+}
+
+// seedPhase1Service delegates single-endpoint anonymous service seeding to seedTestServiceWithEndpoints
+// without activating the version so Phase 1 tests keep explicit control over enablement timing.
+func seedPhase1Service(
+	t *testing.T,
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	baseStore store.Store,
+	slug, name, baseURL string,
+	endpoint fusedobject.Endpoint,
+) (uuid.UUID, uuid.UUID) {
+	t.Helper()
+	return seedTestServiceWithEndpoints(t, ctx, pool, baseStore, slug, name, baseURL, uuid.Nil, []fusedobject.Endpoint{endpoint})
 }
 
 // newPhase1DisposableDatabase creates a uniquely named Postgres database derived

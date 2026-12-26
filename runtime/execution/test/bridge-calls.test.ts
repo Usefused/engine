@@ -13,13 +13,19 @@ test("Bridge calls retain a reserved facade name and reject routing URLs", async
 // The real compiler must preserve scalar local payloads through the recorded host-effect channel.
 test("compiled Bridge calls use only the selected alias and JSON input", async () => {
   const bundle = await compileTempApp(`import * as z from "zod/mini";
-import {buildUnifiedApp} from "@fused/unified-app";
-import {fused} from "@fused/operations";
-export default buildUnifiedApp({input:z.object({volume:z.number()}),output:z.object({volume:z.number()}),
-// One local effect belongs to the existing host transcript.
-async execute({input}) {return {volume:z.number().parse(await fused.callBridge("volume",input.volume))};}});`, { selectedOperations: [] }, "fused-bridge-call-");
+import { app, useFunction } from "@fused/unified-app";
+import { fused } from "@fused/operations";
+export default app("bridge-call", { version: "1.0.0" }, () => ({
+  // One local effect belongs to the existing host transcript.
+  setVolume: useFunction({
+    input: z.object({ volume: z.number() }),
+    output: z.object({ volume: z.number() }),
+    async execute({ input }) {
+      return { volume: z.number().parse(await fused.callBridge("volume", input.volume)) };
+    },
+  }),
+}));`, { selectedOperations: [] }, "fused-bridge-call-");
   const requests: unknown[] = [];
-  // Record exactly what crosses the Engine boundary, without a network or local device.
   const host = createMockHost((request) => {
     requests.push(request);
     return 20;

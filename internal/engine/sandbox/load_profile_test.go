@@ -133,7 +133,7 @@ func TestLoadProfile(t *testing.T) {
 				family := random.IntN(families)
 				input := json.RawMessage(fmt.Sprintf(`{"name":"client-%d"}`, seed))
 				began := time.Now()
-				_, runErr := manager.Run(ctx, fmt.Sprintf("family-%d", family), "v1", bundle, input, host, control, true, nil)
+				_, runErr := manager.Run(ctx, fmt.Sprintf("family-%d", family), "v1", bundle, "execute", input, host, control, true, nil)
 				elapsed := time.Since(began)
 				// Failed requests are counted by class and excluded from latency so overload cannot hide as speed.
 				if runErr != nil {

@@ -3,16 +3,62 @@ import type { SelectedOperation } from "./bundle";
 import { renderPublicType } from "./client_schema";
 import { operationAliases } from "./aliases";
 
+export interface SelectedAppExport {
+  localId: string;
+  exportPath: string;
+  inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+}
+
+// Emit one input/output TypeScript type pair using broad fallbacks when schema hints are omitted.
+function renderIoTypes(
+  inputSchema: Record<string, unknown> | undefined,
+  outputSchema: Record<string, unknown> | undefined,
+  prefix: string,
+): string {
+  // Missing optional typing hints stay broad rather than inventing provider fields.
+  const input = inputSchema
+    ? renderPublicType(inputSchema, `${prefix}Input`)
+    : `export type ${prefix}Input = Record<string, unknown>;`;
+  const output = outputSchema
+    ? renderPublicType(outputSchema, `${prefix}Output`)
+    : `export type ${prefix}Output = unknown;`;
+  return `${input}\n${output}`;
+}
+
 // Keep one stable type pair per selected endpoint, including providers with punctuation in their names.
 function operationTypes(operation: SelectedOperation, index: number): string {
-  // Missing optional typing hints stay broad rather than inventing provider fields.
-  const input = operation.inputSchema
-    ? renderPublicType(operation.inputSchema, `Operation${index}Input`)
-    : `export type Operation${index}Input = Record<string, unknown>;`;
-  const output = operation.outputSchema
-    ? renderPublicType(operation.outputSchema, `Operation${index}Output`)
-    : `export type Operation${index}Output = unknown;`;
-  return `${input}\n${output}`;
+  return renderIoTypes(operation.inputSchema, operation.outputSchema, `Operation${index}`);
+}
+
+// Emit type pairs for admitted cross-app public exports so callers only invoke promoted surfaces.
+function appExportTypes(appExports: readonly SelectedAppExport[]): string {
+  return appExports.map((exp, index) => renderIoTypes(exp.inputSchema, exp.outputSchema, `AppExport${index}`)).join("\n");
+}
+
+// Emit callable runtime or declaration bindings strictly for Engine-admitted cross-app exports.
+function renderAppBindings(appExports: readonly SelectedAppExport[], declaration: boolean): string {
+  const byApp = new Map<string, Array<[SelectedAppExport, number]>>();
+  for (const [index, exp] of appExports.entries()) {
+    // Group exports under their dependency localId so unrelated app surfaces stay unreachable.
+    if (!byApp.has(exp.localId)) byApp.set(exp.localId, []);
+    byApp.get(exp.localId)!.push([exp, index]);
+  }
+  const entries = [...byApp].map(([localId, items]) => {
+    const methods = items.map(([exp, index]) => {
+      const key = JSON.stringify(exp.exportPath);
+      // Declarations emit callable signatures; runtime bindings forward directly through runtime.callApp.
+      if (declaration) return `readonly ${key}: (input: AppExport${index}Input) => Promise<AppExport${index}Output>;`;
+      return `[${key}]: (input: AppExport${index}Input): Promise<AppExport${index}Output> => runtime.callApp(${JSON.stringify(localId)}, input as JsonObject) as Promise<unknown> as Promise<AppExport${index}Output>`;
+    });
+    // Declaration surfaces remain readonly types while runtime namespaces are frozen objects.
+    return declaration
+      ? `readonly ${JSON.stringify(localId)}: { ${methods.join(" ")} };`
+      : `[${JSON.stringify(localId)}]: Object.freeze({ ${methods.join(", ")} })`;
+  });
+  return declaration
+    ? `export const apps: { ${entries.join(" ")} };`
+    : `export const apps = Object.freeze({ ${entries.join(", ")} });`;
 }
 
 // Group only selected author keys so absent operations never become callable methods.
@@ -49,12 +95,19 @@ function aliasedServices(operations: readonly SelectedOperation[], declaration: 
 }
 
 // Keep SDK-style calls on the same fetch bridge, including selectors, pagination and connected users.
-export function generateExecutionBindingsSource(operations: readonly SelectedOperation[], bridges: readonly SelectedBridge[] = []): string {
+export function generateExecutionBindingsSource(
+  operations: readonly SelectedOperation[],
+  bridges: readonly SelectedBridge[] = [],
+  appExports: readonly SelectedAppExport[] = [],
+): string {
   const types = operations.map(operationTypes).join("\n");
+  const appTypes = appExportTypes(appExports);
   const exact = [...serviceGroups(operations)].map(([service, entries]) => serviceSource(service, entries, false)).join(", ");
   return `import { fused as runtime, type JsonObject, type JsonValue, type WorkspaceOperationRequest } from "@fused/unified-app";
 ${types}
+${appTypes}
 ${generateBridgeBindings(bridges)}
+${renderAppBindings(appExports, false)}
 type OperationOptions = Pick<WorkspaceOperationRequest, "selector" | "pagination" | "idempotencyKey">;
 // Each facade binds exact selected operations to one existing Engine transport.
 function bindOperations(transport: Pick<typeof runtime, "fetch">) {
@@ -72,13 +125,20 @@ export const fused = Object.freeze({ ...runtime, ...bound.methods,
 }
 
 // Emit the same callable surface for local TypeScript checks without changing authorization manifests.
-export function generateExecutionBindingsDeclaration(operations: readonly SelectedOperation[], bridges: readonly SelectedBridge[] = []): string {
+export function generateExecutionBindingsDeclaration(
+  operations: readonly SelectedOperation[],
+  bridges: readonly SelectedBridge[] = [],
+  appExports: readonly SelectedAppExport[] = [],
+): string {
   const types = operations.map(operationTypes).join("\n");
+  const appTypes = appExportTypes(appExports);
   const exact = [...serviceGroups(operations)].map(([service, entries]) => serviceSource(service, entries, true)).join(" ");
   return `declare module "@fused/operations" {
 import { fused as runtime, type WorkspaceOperationRequest } from "@fused/unified-app";
 ${types}
+${appTypes}
 ${generateBridgeBindings(bridges, true)}
+${renderAppBindings(appExports, true)}
 export type OperationOptions = Pick<WorkspaceOperationRequest, "selector" | "pagination" | "idempotencyKey">;
 type ExactServices = { ${exact} };
 type SelectedServices = { ${aliasedServices(operations, true)} };

@@ -2,8 +2,8 @@ package engine
 
 import (
 	"context"
-	"net/http"
-	"strings"
+
+	"github.com/Usefused/engine/internal/shared/retrypolicy"
 )
 
 type idempotencyKeyPresentContextKey struct{}
@@ -27,19 +27,8 @@ func IdempotencyKeyPresentInContext(ctx context.Context) bool {
 	return v
 }
 
-// methodRequiresIdempotencyKeyForRetry reports whether method is not
-// guaranteed idempotent by HTTP semantics -- a retried POST can create a
-// second resource, a retried PATCH can double-apply a change. Retrying one
-// of these on a 5xx is only safe if an idempotency key lets the vendor
-// dedupe. GET/HEAD/PUT/DELETE/OPTIONS are idempotent by definition
-// (repeating them has the same end effect) and are always safe to retry.
+// methodRequiresIdempotencyKeyForRetry delegates to retrypolicy so Engine
+// replay guards and policy compilation share one HTTP idempotency table.
 func methodRequiresIdempotencyKeyForRetry(method string) bool {
-	switch strings.ToUpper(method) {
-	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodTrace, "QUERY":
-		return false
-	default:
-		// Extension methods have no standard idempotency guarantee. Requiring a
-		// provider key is safer than guessing their replay semantics.
-		return true
-	}
+	return retrypolicy.MethodRequiresIdempotencyKey(method)
 }

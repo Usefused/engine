@@ -20,14 +20,15 @@ import (
 
 const unifiedAppWarmRefresh = 10 * time.Second
 
-// runUnifiedAppWorker isolates one invocation in the resident process for its promoted family version.
-func (s *EngineGRPCServer) runUnifiedAppWorker(ctx context.Context, identity auth.RuntimeIdentity, bundle []byte, input json.RawMessage, host sandbox.CapabilityScriptHost, control sandbox.CapabilityDeterminism) (json.RawMessage, error) {
+// runUnifiedAppWorker isolates one invocation of a verified Manifest v2 entry ID in the resident process.
+func (s *EngineGRPCServer) runUnifiedAppWorker(ctx context.Context, identity auth.RuntimeIdentity, bundle []byte, entryID string, input json.RawMessage, host sandbox.CapabilityScriptHost, control sandbox.CapabilityDeterminism) (json.RawMessage, error) {
 	// One live entitlement snapshot controls both residency and interpreter slots for this invocation.
 	plan := entitlement.LiveEntitlement.Load()
 	ctx, span := otel.Tracer("engine").Start(ctx, "engine.unified_app.runtime")
 	defer span.End()
-	span.SetAttributes(attribute.String("app.family_id", identity.AppFamilyID.String()), attribute.String("app.id", identity.AppID.String()))
-	output, err := s.capabilityWorkerManager().Run(ctx, identity.AppFamilyID.String(), identity.AppID.String(), bundle, input, host, control,
+	span.SetAttributes(attribute.String("app.family_id", identity.AppFamilyID.String()), attribute.String("app.id", identity.AppID.String()), attribute.String("entry.id", entryID))
+	// Dispatch strictly to the Engine-verified Manifest v2 entry ID.
+	output, err := s.capabilityWorkerManager().Run(ctx, identity.AppFamilyID.String(), identity.AppID.String(), bundle, entryID, input, host, control,
 		plan.UnifiedAppAlwaysOnEnabled, plan.MaxUnifiedAppConcurrency)
 	// Worker exceptions can contain private values; only a closed phase vocabulary enters telemetry.
 	if err != nil {

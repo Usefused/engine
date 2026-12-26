@@ -6,7 +6,7 @@ import { templateFromApp, parseTemplate, canonicalTemplateServiceKey, checkTempl
 function savedApp() {
   return {
     app_id: "app-one", owner_team: "private-team",
-    config: { kind: "unified_app", name: "Customer lookup", version: "1.2.3", description: "Find a customer", source: "export default buildUnifiedApp({});", bucket: "private-bucket", token: "private-token", runtime_buckets: ["private-id"],
+    config: { kind: "unified_app", name: "Customer lookup", version: "1.2.3", description: "Find a customer", source: "export default app({});", bucket: "private-bucket", token: "private-token", runtime_buckets: ["private-id"],
       services: { "@crm/customer": { version: "v1", operations: ["getCustomer"], auth: { secret: "private-secret" }, bucket: "private-override" } } },
     service_pins: [{ key: "@crm/customer", service_id: "service-one", service_version_id: "version-one" }],
   };
@@ -40,7 +40,7 @@ test("extraction restores immutable authored keys without rewriting source", () 
 // Unsupported dependencies cannot disappear from a template that appears to be a working app.
 test("extraction rejects missing source, missing pins, webhook and child-app dependencies", () => {
   const saved = savedApp();
-  assert.throws(() => templateFromApp({ ...saved, config: { ...saved.config, source: undefined } }), /no saved TypeScript/);
+  assert.throws(() => templateFromApp({ ...saved, config: { ...saved.config, source: undefined } }), /no saved v2 app/);
   assert.throws(() => templateFromApp({ ...saved, service_pins: [] }), /identity/);
   assert.throws(() => templateFromApp({ ...saved, config: { ...saved.config, unified_apps: { child: { name: "child", version: "1" } } } }), /do not yet support/);
   assert.throws(() => templateFromApp({ ...saved, config: { ...saved.config, webhook_attachment: "events" } }), /do not yet support/);
@@ -63,7 +63,7 @@ test("publication validation rejects private fields, malformed metadata, and ove
   assert.throws(() => parseTemplate(JSON.stringify(nested)), /without credential settings/);
   assert.throws(() => parseTemplate(JSON.stringify({ ...draft, name: " " })), /Enter a name/);
   assert.throws(() => parseTemplate(JSON.stringify({ ...draft, requirements: [42] })), /requirements/);
-  assert.throws(() => parseTemplate(JSON.stringify({ ...draft, source: "buildUnifiedApp" + "x".repeat(262144) })), /256 KiB/);
+  assert.throws(() => parseTemplate(JSON.stringify({ ...draft, source: "app({})" + "x".repeat(262144) })), /256 KiB/);
 });
 
 // Public admission requires both service and exact version visibility; ordinary private publication does not.

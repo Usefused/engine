@@ -13,16 +13,95 @@ export const PROTOTYPE_SEGMENTS = new Set(["__proto__", "constructor", "prototyp
 // JavaScript thenable and Object.prototype control names cannot collide with generated proxies or exports.
 export const RESERVED_EXPORT_CONTROLS = new Set(["then", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"]);
 
-// Bounded recovery contract constants shared between v1 builder validation and Manifest v2 validation.
+// Single identifier segment allowed inside nested app export objects before joining with dots.
+export const SINGLE_SEGMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+// Maximum searchable data paths permitted per v2 entry across runtime, discovery, and Manifest v2.
+export const MAX_SEARCHABLE_PATHS = 32;
+
+// Closed idempotency mode vocabulary shared across runtime authoring, discovery, and Manifest v2.
+export const IDEMPOTENCY_MODES = new Set<string>(["on", "off", "required"]);
+
+// RFC 9110 token syntax for HTTP header names shared between Manifest v2 and AST lowering.
+export const HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+// Dotted identifier path grammar for public app export keys shared across compiler passes.
+export const EXPORT_PATH_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+
+// Transport and auth-smuggling headers forbidden in static defaultHeaders declarations.
+export const PROTECTED_HEADERS = new Set([
+  "authorization", "proxy-authorization", "host", "cookie", "set-cookie", "content-length",
+  "connection", "keep-alive", "proxy-authenticate", "te", "trailer", "transfer-encoding", "upgrade",
+]);
+
+// Bounded recovery contract constants shared between runtime validation and Manifest v2 validation.
 export const RECOVERY_MODES = new Set(["manual", "automatic"]);
 export const RECOVERY_MAX_ATTEMPTS = 10;
 export const RECOVERY_MAX_BACKOFF_SECONDS = 300;
 
 // Runtime facade member names reserved alongside prototype and JS control names for operation aliases.
-const RUNTIME_FACADE_NAMES = ["fetch", "callApp", "callBridge", "db", "forUserRef", "forServiceUserRefs"];
+export const RUNTIME_FACADE_NAMES = ["fetch", "callApp", "callBridge", "db", "forUserRef", "forServiceUserRefs"];
+
+// Names reserved in generated SDK namespaces so exported functions cannot shadow runtime members or app metadata.
+export const SDK_RESERVED_NAMES = new Set([...RUNTIME_FACADE_NAMES, "snapshot", "entries", "exports"]);
 
 // These names belong to the runtime facade or JavaScript object machinery, never provider aliases.
 const RESERVED = new Set([...RUNTIME_FACADE_NAMES, ...PROTOTYPE_SEGMENTS, ...RESERVED_EXPORT_CONTROLS]);
+
+// Check that a value is a non-empty, non-whitespace string without Node-specific helpers.
+export function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+// Validate a non-empty identifier string and throw a clear label-scoped error when blank or non-string.
+export function assertNonEmptyString(value: unknown, label: string): string {
+  // Blank names break deterministic binding, manifest identity, and export lookup.
+  if (!isNonEmptyString(value)) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  return value;
+}
+
+// Reject invalid RFC 9110 header name tokens and CR/LF header injection in either name or value.
+export function isValidHeaderNameValue(name: string, value: string): boolean {
+  return HEADER_NAME_PATTERN.test(name) && !/[\r\n]/.test(name) && !/[\r\n]/.test(value);
+}
+
+export type ExportSegmentErrorKind = "dots" | "invalid" | "prototype" | "reserved";
+
+// Derive the canonical compiled entry ID for a dotted public export path across runtime and discovery.
+export function exportEntryId(fullPath: string): string {
+  return `entry_${fullPath.replace(/\./g, "_")}`;
+}
+
+// Validate one nested export path segment against dots, identifier grammar, prototypes, and JS controls.
+export function validateExportSegmentWith(
+  segment: string,
+  fullPath: string,
+  onError: (kind: ExportSegmentErrorKind, message: string) => void,
+): boolean {
+  // Reject embedded dots so authors cannot smuggle ambiguous dotted keys into nested namespaces.
+  if (segment.includes(".")) {
+    onError("dots", `Export key "${segment}" cannot contain dots (use nested objects instead)`);
+    return false;
+  }
+  // Enforce safe identifier syntax for portable SDK and MCP tool names.
+  if (!SINGLE_SEGMENT_PATTERN.test(segment)) {
+    onError("invalid", `Invalid export key "${fullPath}"`);
+    return false;
+  }
+  // Prototype keys enable pollution when mapped onto generated client objects.
+  if (PROTOTYPE_SEGMENTS.has(segment)) {
+    onError("prototype", `Prototype export key "${segment}" is forbidden`);
+    return false;
+  }
+  // Reserved JS control names break Promise resolution and object introspection.
+  if (RESERVED_EXPORT_CONTROLS.has(segment)) {
+    onError("reserved", `Reserved control export key "${segment}" is forbidden`);
+    return false;
+  }
+  return true;
+}
 
 // Accept only non-null, non-array plain objects from either realm so class instances cannot slip through.
 export function isPlainObject(value: unknown): value is Record<string, unknown> {

@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/entitlement"
 	"github.com/Usefused/engine/internal/engine/executionevent"
 	"github.com/Usefused/engine/internal/engine/store"
@@ -121,22 +120,22 @@ func (s *EngineGRPCServer) scheduledRunSpec(ctx context.Context, item store.Unif
 	if requestErr != nil || !found {
 		return capabilityRunSpec{}, store.ErrUnifiedAppBundleNotFound
 	}
-	// Engine-owned schedule triggers scope synthetic identity strictly to the admitted export
-	// instead of granting AllowAll authority; runAdmittedCapability binds its Go-only entry context.
-	targetExport := "execute"
-	return capabilityRunSpec{
-		identity: auth.RuntimeIdentity{
-			AccountID:   item.AccountID,
-			AppFamilyID: item.FamilyID,
-			AppID:       id,
-			AppVersion:  app.Version,
-			Kind:        store.AppKindUnifiedApp,
-			TokenPolicy: store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{targetExport}},
-		},
-		version: app.Version, bundle: bundle, manifest: manifest,
-		EntryID: targetExport, PublicOperation: targetExport,
-		input: item.Input, mode: "live", transport: "schedule", schedule: &item,
-	}, nil
+	entry := resolveScheduleManifestEntry(manifest, item.EntryID)
+	// Abort dispatch when the saved schedule targets an entry absent from the promoted manifest.
+	if entry == nil {
+		return capabilityRunSpec{}, store.ErrUnifiedAppBundleNotFound
+	}
+	pins, err := entryBindingsForID(manifest, entry.ID)
+	// Refuse to run a scheduled entry whose exact operation pins cannot be resolved.
+	if err != nil {
+		return capabilityRunSpec{}, err
+	}
+	// Engine-owned schedule triggers scope synthetic identity strictly to the resolved v2 entry
+	// plus exact pinned bridge:<alias> capabilities (never bridge:* or AllowAll).
+	bridgeOps := s.syntheticTriggerBridgeOperations(ctx, item.AccountID, id)
+	spec := buildSyntheticTriggerRunSpec(item.AccountID, item.FamilyID, id, app.Version, bundle, manifest, entry, pins, item.Input, "schedule", bridgeOps...)
+	spec.schedule = &item
+	return spec, nil
 }
 
 // runScheduledApp reserves once and never automatically retries a potentially effectful execution.

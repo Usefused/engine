@@ -34,7 +34,7 @@ type capabilityRouteStore struct {
 
 // TestUnifiedAppRejectsUnboundOperation prevents provider names from granting access without immutable bindings.
 func TestUnifiedAppRejectsUnboundOperation(t *testing.T) {
-	_, err := parseUnifiedAppManifest(json.RawMessage(`{"schemaVersion":1,"inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"searchable":[],"selectedOperations":[{"service":"issues","operation":"createIssue"}]}`))
+	_, err := ParseUnifiedAppManifestV2(json.RawMessage(`{"schemaVersion":2,"app":{"name":"bad","version":"1.0.0","sourceSetDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","compilerRevision":"v2"},"services":[],"operations":[{"id":"op_1","serviceLocalId":"svc_1","service":"issues","operation":"createIssue"}],"apps":[],"entries":[],"exports":{},"triggers":[],"lifecycle":[],"delivery":{"rest":true,"publicContractDigest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}}`))
 	// Event-only apps may omit operations, but each declared operation still needs exact provider IDs.
 	if err == nil {
 		t.Fatal("unbound unified app operation was admitted")
@@ -84,11 +84,27 @@ func newCapabilityRouteFixture(baseRuntime *restRuntimeTestDouble, runtime restE
 		TokenPolicy: store.AppTokenPolicy{AllowAll: true},
 	}
 	server.tokenValidator = appTestValidator{identity: identity}
-	manifest := `{"schemaVersion":1,"inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"searchable":["value"],"selectedOperations":[{"service":"crm","operation":"createIssue","serviceId":"11111111-1111-4111-8111-111111111111","serviceVersionId":"22222222-2222-4222-8222-222222222222","endpointId":"33333333-3333-4333-8333-333333333333"}]}`
-	// Resident workers inspect the bundled manifest before execution, just as production compiler output requires.
-	bundle := `globalThis.FusedExecutionManifest=` + manifest + `;globalThis.FusedUnifiedApp={input:{parse(v){if(typeof v.value!=="string")throw Error("invalid");return v}},output:{parse(v){if(typeof v.value!=="string")throw Error("invalid");return v}},async execute({input}){await __fusedHost.dbSet(JSON.stringify({value:input.value}));return {value:input.value}}};`
+	manifest := makeTestManifestV2(&testing.T{}, testManifestV2Options{
+		Name:       "route-fixture",
+		Version:    "1.0.0",
+		ExportPath: "execute",
+		EntryID:    "entry_execute",
+		Searchable: []string{"value"},
+		Operations: []ManifestV2OperationPin{{
+			ID:               "op_create_issue",
+			ServiceLocalID:   "svc_crm",
+			Service:          "crm",
+			Operation:        "createIssue",
+			ServiceID:        "11111111-1111-4111-8111-111111111111",
+			ServiceVersionID: "22222222-2222-4222-8222-222222222222",
+			EndpointID:       "33333333-3333-4333-8333-333333333333",
+		}},
+	})
+	// Resident workers inspect the bundled Manifest v2 before execution, just as production compiler output requires.
+	bundle := makeTestBundleV2(manifest, "route-fixture", "1.0.0", "execute", "entry_execute",
+		`const {input}=args;if(typeof input.value!=="string")throw Error("invalid");await __fusedHost.dbSet(JSON.stringify({value:input.value}));return {value:input.value};`)
 	base.scope.AppFamilyID = identity.AppFamilyID
-	fixture := &capabilityRouteStore{Store: base, server: server, familyID: identity.AppFamilyID, activeAppID: appID, bundle: store.UnifiedAppBundle{AppID: appID, SourceHash: "sha256:test", BundleJS: bundle, Manifest: json.RawMessage(manifest)}}
+	fixture := &capabilityRouteStore{Store: base, server: server, familyID: identity.AppFamilyID, activeAppID: appID, bundle: store.UnifiedAppBundle{AppID: appID, SourceHash: "sha256:test", BundleJS: bundle, Manifest: manifest}}
 	server.store = fixture
 	router := chi.NewRouter()
 	MountAppExecutionRoute(router, server)

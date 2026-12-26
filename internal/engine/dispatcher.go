@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"net/textproto"
 	neturl "net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -454,6 +456,9 @@ func boundedProviderMethod(method string) string {
 	}
 }
 
+// prepareProviderRequest builds the outbound provider HTTP request with
+// serialized parameters, validated default headers, auth collision checks, and
+// selected authentication credentials.
 func prepareProviderRequest(
 	ctx context.Context,
 	srv *models.Service,
@@ -483,8 +488,19 @@ func prepareProviderRequest(
 	for key, value := range headers {
 		req.Header.Set(key, value)
 	}
-	for key, value := range srv.DefaultHeaders {
-		if req.Header.Get(key) == "" {
+	// Validate every default header in deterministic order before applying it so
+	// protected, CRLF, or malformed headers fail closed even if already set on req.
+	for _, key := range slices.Sorted(maps.Keys(srv.DefaultHeaders)) {
+		value := srv.DefaultHeaders[key]
+		if err := connectionprofile.ValidateResolvedHeader(key, value); err != nil {
+			closeProviderRequestBody(req)
+			span.SetAttributes(attribute.String("http.parameter_serialization.outcome", "rejected"))
+			return nil, fmt.Errorf("invalid default header %q: %w", key, err)
+		}
+		// Keep operation- or caller-supplied headers (including an explicit empty
+		// string) higher priority than defaults by checking header key presence
+		// rather than Get(key) == "".
+		if len(req.Header.Values(key)) == 0 {
 			req.Header.Set(key, value)
 		}
 	}

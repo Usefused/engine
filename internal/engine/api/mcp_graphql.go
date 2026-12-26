@@ -500,6 +500,9 @@ func newMCPGraphQLSchema(configStore store.ConfigRepository, s store.Store, veri
 			"connectionResources":         connectionResourcesGraphQLField(s),
 			"oauthClients":                oauthClientsGraphQLField(oauthProvider),
 			"oauthScopeCatalog":           oauthScopeCatalogGraphQLField(),
+			// Fused-as-code sync contract queries strictly obey service.read and app.read scopes.
+			"projectServiceContracts":     projectServiceContractsGraphQLField(s),
+			"projectAppContracts":         projectAppContractsGraphQLField(s),
 		},
 	})
 	mutation := graphql.NewObject(graphql.ObjectConfig{

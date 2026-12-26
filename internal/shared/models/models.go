@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/Usefused/engine/internal/shared/authrouting"
@@ -1504,6 +1506,75 @@ type DefaultHeaders map[string]string
 
 func (d DefaultHeaders) Value() (driver.Value, error)  { return json.Marshal(d) }
 func (d *DefaultHeaders) Scan(value interface{}) error { return scanJSONB(value, d) }
+
+// ApplyCanonicalHeaders inserts headers into dst in sorted key order,
+// replacing any prior entry whose name matches case-insensitively. When
+// validate is non-nil it runs before each entry is applied, and when onApplied
+// is non-nil it runs after each entry is recorded under its winning casing.
+// Passing canonicalKeys tracks lowercased-to-actual key mappings across layers;
+// a nil map is initialized from dst for single-call use.
+func ApplyCanonicalHeaders(
+	dst *map[string]string,
+	canonicalKeys map[string]string,
+	headers map[string]string,
+	validate func(key, value string) error,
+	onApplied func(lowerKey, actualKey, value string),
+) error {
+	// Skip nil maps so unset layers keep dst nil rather than allocating {}.
+	if headers == nil {
+		return nil
+	}
+	// Allocate dst on the first non-nil layer so explicit empty {} stays distinct from nil.
+	if *dst == nil {
+		*dst = make(map[string]string, len(headers))
+	}
+	// Build a local index when callers do not share one across multiple layers.
+	if canonicalKeys == nil {
+		canonicalKeys = make(map[string]string, len(*dst)+len(headers))
+		for existingKey := range *dst {
+			canonicalKeys[strings.ToLower(existingKey)] = existingKey
+		}
+	}
+	// Iterate sorted keys so duplicate casings within one layer resolve deterministically.
+	for _, key := range slices.Sorted(maps.Keys(headers)) {
+		value := headers[key]
+		// Validate before mutating dst so invalid entries fail closed with clear errors.
+		if validate != nil {
+			if err := validate(key, value); err != nil {
+				return err
+			}
+		}
+		lower := strings.ToLower(key)
+		// Drop any earlier layer's differently cased key so only one effective entry survives per header name.
+		if prev, exists := canonicalKeys[lower]; exists && prev != key {
+			delete(*dst, prev)
+		}
+		(*dst)[key] = value
+		canonicalKeys[lower] = key
+		// Notify the caller after the winning casing is stored so provenance hooks observe the final entry.
+		if onApplied != nil {
+			onApplied(lower, key, value)
+		}
+	}
+	return nil
+}
+
+// MergeDefaultHeaders merges base and override header maps case-insensitively
+// into a fresh map so callers never mutate shared cached snapshots, preserving
+// nil when both inputs are nil and empty non-nil when explicitly set to {}.
+func MergeDefaultHeaders(base, override map[string]string) map[string]string {
+	// Keep nil when neither layer supplied headers so unset remains distinct from {}.
+	if base == nil && override == nil {
+		return nil
+	}
+	merged := make(map[string]string, len(base)+len(override))
+	canonicalKey := make(map[string]string, len(base)+len(override))
+	// Apply base before override with no validator (so errors cannot occur);
+	// higher-tier entries replace matching names case-insensitively.
+	_ = ApplyCanonicalHeaders(&merged, canonicalKey, base, nil, nil)
+	_ = ApplyCanonicalHeaders(&merged, canonicalKey, override, nil, nil)
+	return merged
+}
 
 func (s Schema) Value() (driver.Value, error)  { return json.Marshal(s) }
 func (s *Schema) Scan(value interface{}) error { return scanJSONB(value, s) }

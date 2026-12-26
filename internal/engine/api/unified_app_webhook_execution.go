@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/executionevent"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/messaging"
@@ -153,22 +152,44 @@ func (s *EngineGRPCServer) unifiedWebhookRunSpec(ctx context.Context, target sto
 	if !found {
 		return capabilityRunSpec{}, store.ErrUnifiedAppBundleNotFound
 	}
-	// Verified Engine webhook delivery scopes synthetic identity strictly to the admitted export
-	// instead of granting AllowAll authority; runAdmittedCapability binds its Go-only entry context.
-	targetExport := "execute"
-	return capabilityRunSpec{
-		identity: auth.RuntimeIdentity{
-			AccountID:   target.AccountID,
-			AppFamilyID: target.FamilyID,
-			AppID:       target.AppID,
-			AppVersion:  target.Version,
-			Kind:        store.AppKindUnifiedApp,
-			TokenPolicy: store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{targetExport}},
-		},
-		version: target.Version, bundle: bundle, manifest: manifest,
-		EntryID: targetExport, PublicOperation: targetExport,
-		input: message.Data, mode: "live", transport: "webhook", webhookEventID: eventID,
-	}, nil
+	parsed, _ := messaging.ParseWebhookSubject(message.Subject)
+	entry := resolveWebhookTriggerEntry(manifest, parsed.EventName)
+	// Reject deliveries that match no trigger binding or unambiguous sole export.
+	if entry == nil {
+		return capabilityRunSpec{}, store.ErrUnifiedAppBundleNotFound
+	}
+	pins, err := entryBindingsForID(manifest, entry.ID)
+	// Abort webhook dispatch if the matched entry's exact pin allowlist cannot be materialized.
+	if err != nil {
+		return capabilityRunSpec{}, err
+	}
+	// Verified Engine webhook delivery scopes synthetic identity strictly to the matched trigger entry
+	// plus exact pinned bridge:<alias> capabilities (never bridge:* or AllowAll).
+	bridgeOps := s.syntheticTriggerBridgeOperations(ctx, target.AccountID, target.AppID)
+	spec := buildSyntheticTriggerRunSpec(target.AccountID, target.FamilyID, target.AppID, target.Version, bundle, manifest, entry, pins, message.Data, "webhook", bridgeOps...)
+	spec.webhookEventID = eventID
+	return spec, nil
+}
+
+// resolveWebhookTriggerEntry routes an incoming webhook event through manifest.Triggers to its exact handler entry.
+func resolveWebhookTriggerEntry(manifest *UnifiedAppManifestV2, eventName string) *ManifestV2EntryDefinition {
+	// Match declared event trigger bindings strictly by eventName first.
+	for _, trigger := range manifest.Triggers {
+		if trigger.EventName != "" && trigger.EventName == eventName {
+			return findManifestV2Entry(manifest, trigger.HandlerEntryID)
+		}
+	}
+	// Fall back to a single trigger with no eventName filter when declared unambiguously.
+	if len(manifest.Triggers) == 1 && manifest.Triggers[0].EventName == "" {
+		return findManifestV2Entry(manifest, manifest.Triggers[0].HandlerEntryID)
+	}
+	// Fall back to a sole exported entry only when the manifest defines no triggers at all.
+	if len(manifest.Triggers) == 0 {
+		if exportPath, ok := soleManifestV2Export(manifest); ok {
+			return findManifestV2Entry(manifest, manifest.Exports[exportPath])
+		}
+	}
+	return nil
 }
 
 // handleUnifiedWebhook uses existing broker retry limits while terminal authored failures remain inspectable results.

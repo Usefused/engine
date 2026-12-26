@@ -33,7 +33,7 @@ test("uncoveredWebhookEventServices reports only readable event-selecting servic
   const draft = {
     name: "margin-ai-generation",
     description: "",
-    source: "export default buildUnifiedApp({});",
+    source: "export default app({});",
     webhookAttachment: "margin-billing",
     services: {
       OpenAI: { service_id: "openai-id", service_version_id: "openai-v1", version: "2.3.0", operations: ["createResponse"], webhooks: ["agent.session.created"] },

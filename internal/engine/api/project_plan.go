@@ -1,0 +1,1806 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Usefused/engine/internal/engine/accesscontrol"
+	"github.com/Usefused/engine/internal/engine/sandbox"
+	"github.com/Usefused/engine/internal/engine/store"
+	"github.com/Usefused/engine/internal/shared/canonicaljson"
+	"github.com/Usefused/engine/internal/shared/fusedobject"
+	"github.com/Usefused/engine/internal/shared/models"
+	"github.com/Usefused/engine/internal/shared/strictjson"
+	"github.com/google/uuid"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+)
+
+const (
+	// ProjectEnvelopeVersion identifies the v2 multi-file non-executing project payload.
+	ProjectEnvelopeVersion = 2
+	// MaxProjectFiles matches CLI and compiler limits on reachable source modules.
+	MaxProjectFiles = 64
+	// MaxProjectPathBytes bounds each normalized POSIX project-relative file path.
+	MaxProjectPathBytes = 256
+	// MaxProjectGraphDepth bounds relative import nesting depth to prevent pathological graphs.
+	MaxProjectGraphDepth = 16
+	// MaxProjectTotalBytes matches Engine's 256 KiB aggregate source cap.
+	MaxProjectTotalBytes = 256 * 1024
+	// MaxUnifiedAppPlanRequestBytes bounds the incoming JSON envelope around a 256 KiB project.
+	MaxUnifiedAppPlanRequestBytes = 512 * 1024
+	// MigrationHintMessage guides callers off removed v1 inline buildUnifiedApp authoring.
+	v1MigrationHintMessage = "v1 inline buildUnifiedApp({ config }) authoring has been removed; migrate your app to fused/apps/*.ts using `export default app(...)` and submit a v2 project envelope"
+)
+
+// ProjectSourceFile carries one UTF-8 project-relative source file inside a v2 envelope.
+type ProjectSourceFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+// ProjectSourceEnvelope mirrors cli/internal/configfile.ProjectSourceEnvelope field-for-field.
+type ProjectSourceEnvelope struct {
+	Version    int                 `json:"version"`
+	EntryPath  string              `json:"entry_path"`
+	Files      []ProjectSourceFile `json:"files"`
+	LockDigest string              `json:"lock_digest,omitempty"`
+	SourceHash string              `json:"source_hash"`
+}
+
+// UnifiedAppPlanRequest accepts either a v2 project envelope or legacy inline config (which is rejected cleanly).
+type UnifiedAppPlanRequest struct {
+	ConfigKey        string                 `json:"config_key,omitempty"`
+	SourceHash       string                 `json:"source_hash,omitempty"`
+	OwnerTeamSlug    string                 `json:"owner_team,omitempty"`
+	Bucket           string                 `json:"bucket,omitempty"`
+	DisabledFeatures []string               `json:"disabled_features,omitempty"`
+	Project          *ProjectSourceEnvelope `json:"project,omitempty"`
+	Config           json.RawMessage        `json:"config,omitempty"`
+}
+
+// compilerDiagnostic mirrors runtime/execution/src/virtual_fs.ts CompilerDiagnostic.
+type compilerDiagnostic struct {
+	Code     string               `json:"code"`
+	Severity string               `json:"severity"`
+	Message  string               `json:"message"`
+	Span     ManifestV2SourceSpan `json:"span"`
+}
+
+type compilerDiscoverIdentity struct {
+	Name        string               `json:"name"`
+	Version     string               `json:"version"`
+	Team        string               `json:"team,omitempty"`
+	Idempotency string               `json:"idempotency,omitempty"`
+	Description string               `json:"description,omitempty"`
+	Span        ManifestV2SourceSpan `json:"span"`
+}
+
+type compilerPolicyDecl struct {
+	Category         string               `json:"category"`
+	TTLMs            *int                 `json:"ttlMs,omitempty"`
+	Attempts         *int                 `json:"attempts,omitempty"`
+	DurationMs       *int                 `json:"durationMs,omitempty"`
+	Scope            string               `json:"scope,omitempty"`
+	Key              []string             `json:"key,omitempty"`
+	InvalidationDeps []string             `json:"invalidationDeps,omitempty"`
+	Span             ManifestV2SourceSpan `json:"span"`
+}
+
+type compilerServiceRef struct {
+	LocalName      string               `json:"localName,omitempty"`
+	Ref            string               `json:"ref"`
+	ParentRef      string               `json:"parentRef,omitempty"`
+	Version        string               `json:"version,omitempty"`
+	Bucket         string               `json:"bucket,omitempty"`
+	AuthPolicy     map[string]any       `json:"authPolicy,omitempty"`
+	DefaultHeaders map[string]string    `json:"defaultHeaders,omitempty"`
+	DynamicHeaders map[string]string    `json:"dynamicHeaders,omitempty"`
+	Policies       []compilerPolicyDecl `json:"policies"`
+	Span           ManifestV2SourceSpan `json:"span"`
+}
+
+type compilerAppRef struct {
+	LocalID string               `json:"localId"`
+	Name    string               `json:"name"`
+	Version string               `json:"version,omitempty"`
+	Team    string               `json:"team,omitempty"`
+	Span    ManifestV2SourceSpan `json:"span"`
+}
+
+type compilerDiscoverResult struct {
+	EntryFile       string                    `json:"entryFile"`
+	Kind            string                    `json:"kind"`
+	Identity        *compilerDiscoverIdentity `json:"identity,omitempty"`
+	SourceSetDigest string                    `json:"sourceSetDigest"`
+	Imports         map[string][]string       `json:"imports"`
+	Services        []compilerServiceRef      `json:"services"`
+	Apps            []compilerAppRef          `json:"apps"`
+	Policies        []compilerPolicyDecl      `json:"policies"`
+	Diagnostics     []compilerDiagnostic      `json:"diagnostics"`
+}
+
+type resolvedOperationContract struct {
+	ID             string         `json:"id"`
+	Operation      string         `json:"operation"`
+	StableKey      string         `json:"stableKey"`
+	EndpointID     string         `json:"endpointId"`
+	Protocol       string         `json:"protocol"`
+	ContractDigest string         `json:"contractDigest"`
+	ProtocolMeta   map[string]any `json:"protocolMeta,omitempty"`
+	Selectors      map[string]any `json:"selectors,omitempty"`
+	Policy         map[string]any `json:"policy,omitempty"`
+	InputSchema    map[string]any `json:"inputSchema,omitempty"`
+	OutputSchema   map[string]any `json:"outputSchema,omitempty"`
+}
+
+type resolvedServiceContract struct {
+	LocalID          string                      `json:"localId"`
+	ServiceKey       string                      `json:"serviceKey"`
+	ServiceID        string                      `json:"serviceId"`
+	ServiceVersionID string                      `json:"serviceVersionId"`
+	ContractDigest   string                      `json:"contractDigest"`
+	ParentServiceRef string                      `json:"parentServiceRef,omitempty"`
+	ParentLineage    []string                    `json:"parentLineage,omitempty"`
+	AuthPolicy       map[string]any              `json:"authPolicy,omitempty"`
+	DefaultHeaders   map[string]string           `json:"defaultHeaders,omitempty"`
+	DynamicHeaders   map[string]string           `json:"dynamicHeaders,omitempty"`
+	BucketRef        string                      `json:"bucketRef,omitempty"`
+	CompiledPolicy   map[string]any              `json:"compiledPolicy,omitempty"`
+	Operations       []resolvedOperationContract `json:"operations"`
+}
+
+type resolvedAppExportContract struct {
+	InputSchema  map[string]any `json:"inputSchema,omitempty"`
+	OutputSchema map[string]any `json:"outputSchema,omitempty"`
+}
+
+type resolvedAppContract struct {
+	LocalID           string                               `json:"localId"`
+	Name              string                               `json:"name"`
+	TargetFamilyID    string                               `json:"targetFamilyId"`
+	VersionConstraint string                               `json:"versionConstraint"`
+	ContractDigest    string                               `json:"contractDigest"`
+	Exports           map[string]resolvedAppExportContract `json:"exports"`
+}
+
+type compilerAnalyzeResult struct {
+	Discovery          compilerDiscoverResult    `json:"discovery"`
+	Manifest           json.RawMessage           `json:"manifest"`
+	ManifestDigest     string                    `json:"manifestDigest"`
+	Diagnostics        []compilerDiagnostic      `json:"diagnostics"`
+	EntryTraces        map[string]any            `json:"entryTraces"`
+	AdmittedOperations []compilerBundleSelection `json:"admittedOperations"`
+	AdmittedAppExports []compilerAdmittedExport  `json:"admittedAppExports"`
+}
+
+type compilerBundleSelection struct {
+	executionCompilerSelection
+	InputSchema  map[string]any `json:"inputSchema,omitempty"`
+	OutputSchema map[string]any `json:"outputSchema,omitempty"`
+}
+
+type compilerAdmittedExport struct {
+	LocalID    string `json:"localId"`
+	ExportPath string `json:"exportPath"`
+}
+
+type compilerBundleResult struct {
+	Code         string `json:"code"`
+	BundleDigest string `json:"bundleDigest"`
+}
+
+// unifiedAppPlanDiff describes all review-time differences between the candidate
+// Manifest v2 and the family's currently promoted version.
+type unifiedAppPlanDiff struct {
+	BaseAppID               string              `json:"base_app_id,omitempty"`
+	BaseVersion             string              `json:"base_version,omitempty"`
+	CandidateVersion        string              `json:"candidate_version"`
+	PublicOperations        planListDiff        `json:"public_operations"`
+	InternalAccess          []planEntryAccess   `json:"internal_access"`
+	BackgroundAccess        planBackgroundDiff  `json:"background_access"`
+	Policy                  []planPolicyEntry   `json:"policy"`
+	HiddenFromDirectCallers []string            `json:"hidden_from_direct_callers"`
+	Removals                []string            `json:"removals"`
+	SchemaBreaks            []planSchemaBreak   `json:"schema_breaks"`
+	VersionPins             []planVersionPinRow `json:"version_pins"`
+}
+
+type planListDiff struct {
+	Added   []string `json:"added"`
+	Removed []string `json:"removed"`
+	Changed []string `json:"changed"`
+}
+
+type planEntryAccess struct {
+	EntryID     string   `json:"entry_id"`
+	Change      string   `json:"change"`
+	AddedOps    []string `json:"added_ops,omitempty"`
+	RemovedOps  []string `json:"removed_ops,omitempty"`
+	AddedApps   []string `json:"added_apps,omitempty"`
+	RemovedApps []string `json:"removed_apps,omitempty"`
+}
+
+type planBackgroundDiff struct {
+	AddedTriggers    []string `json:"added_triggers"`
+	RemovedTriggers  []string `json:"removed_triggers"`
+	AddedLifecycle   []string `json:"added_lifecycle"`
+	RemovedLifecycle []string `json:"removed_lifecycle"`
+}
+
+type planPolicyEntry struct {
+	Service string `json:"service"`
+	Field   string `json:"field"`
+	Value   any    `json:"value"`
+	Source  string `json:"source"`
+}
+
+type planSchemaBreak struct {
+	ExportPath string `json:"export_path"`
+	Field      string `json:"field"`
+}
+
+type planVersionPinRow struct {
+	Kind        string `json:"kind"`
+	Ref         string `json:"ref"`
+	PreviousPin string `json:"previous_pin,omitempty"`
+	NewPin      string `json:"new_pin,omitempty"`
+	Change      string `json:"change"`
+}
+
+// runProjectCompilerFunc invokes one pass (discover|analyze|bundle) of the vendored TS compiler.
+type runProjectCompilerFunc func(ctx context.Context, mode string, payload []byte) ([]byte, error)
+
+// runCompilerPass defaults to the vendored Node compiler and may be swapped only in package tests.
+var runCompilerPass runProjectCompilerFunc = execVendoredProjectCompiler
+
+var relativeImportPattern = regexp.MustCompile(`(?:import|export)\s+(?:[^"']*?\s+from\s+)?["'](\.[^"']+)["']`)
+
+// ComputeCanonicalProjectSourceHash mirrors runtime/execution/src/virtual_fs.ts
+// computeSourceSetDigest byte-for-byte using UTF-8 byte-length prefixes.
+func ComputeCanonicalProjectSourceHash(files []ProjectSourceFile) string {
+	sorted := make([]ProjectSourceFile, len(files))
+	copy(sorted, files)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	h := sha256.New()
+	for _, f := range sorted {
+		// Length-prefix UTF-8 bytes so multi-byte boundaries never collide across Go and Node.
+		fmt.Fprintf(h, "%d:%s\n%d:%s\n", len(f.Path), f.Path, len(f.Content), f.Content)
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// validateProjectEnvelope enforces canonical path safety, size/count/depth bounds,
+// hash integrity, and reachability with zero unused or unsafe files.
+func validateProjectEnvelope(env *ProjectSourceEnvelope) (map[string]string, error) {
+	// Only v2 multi-file envelopes are accepted by the 3-pass planner.
+	if env == nil || env.Version != ProjectEnvelopeVersion {
+		return nil, errors.New("project envelope requires version 2")
+	}
+	// Reject empty or oversized file counts before allocating maps.
+	if len(env.Files) == 0 || len(env.Files) > MaxProjectFiles {
+		return nil, fmt.Errorf("project envelope must contain between 1 and %d files", MaxProjectFiles)
+	}
+	fileMap := make(map[string]string, len(env.Files))
+	totalBytes := 0
+	prevPath := ""
+	for i, f := range env.Files {
+		// Enforce normalized, safe POSIX paths and valid UTF-8 content.
+		if err := validateProjectFilePath(f.Path); err != nil {
+			return nil, err
+		}
+		// Reject unsorted or duplicate paths so source hashing stays canonical.
+		if i > 0 && f.Path <= prevPath {
+			return nil, fmt.Errorf("project files must be strictly sorted and unique: %q", f.Path)
+		}
+		// Require valid UTF-8 content to match Node's byte-length digest calculation.
+		if !utf8.ValidString(f.Content) {
+			return nil, fmt.Errorf("project file %q must be valid UTF-8", f.Path)
+		}
+		totalBytes += len(f.Content)
+		// Enforce the 256 KiB aggregate source cap before invoking the compiler child process.
+		if totalBytes > MaxProjectTotalBytes {
+			return nil, fmt.Errorf("project aggregate source exceeds %d bytes", MaxProjectTotalBytes)
+		}
+		fileMap[f.Path] = f.Content
+		prevPath = f.Path
+	}
+	// Entry path must be explicitly present inside the validated file map.
+	if _, ok := fileMap[env.EntryPath]; !ok {
+		return nil, fmt.Errorf("entry_path %q is missing from project files", env.EntryPath)
+	}
+	// Require caller-supplied source_hash and verify it matches the canonical length-delimited SHA-256 digest.
+	computed := ComputeCanonicalProjectSourceHash(env.Files)
+	if strings.TrimSpace(env.SourceHash) == "" {
+		return nil, errors.New("project source_hash is required")
+	}
+	if env.SourceHash != computed {
+		return nil, errors.New("project source_hash does not match canonical file digest")
+	}
+	env.SourceHash = computed
+	// Enforce pre-compiler relative import reachability and maximum nesting depth.
+	if err := validateProjectImportGraph(env.EntryPath, fileMap); err != nil {
+		return nil, err
+	}
+	return fileMap, nil
+}
+
+// validateProjectFilePath rejects unsafe, absolute, traversal, Windows, or overlong paths.
+func validateProjectFilePath(raw string) error {
+	// Bound path length and reject empty, NUL, or backslash-bearing paths.
+	if raw == "" || len(raw) > MaxProjectPathBytes || strings.ContainsAny(raw, "\\\x00") || strings.HasPrefix(raw, "/") {
+		return fmt.Errorf("unsafe project file path %q", raw)
+	}
+	// Reject non-canonical spellings that could collide across filesystems or virtual roots.
+	if cleaned := path.Clean(raw); cleaned != raw {
+		return fmt.Errorf("project file path must be normalized: %q", raw)
+	}
+	// Disallow any parent traversal or empty segment.
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("project file path contains invalid segment: %q", raw)
+		}
+	}
+	return nil
+}
+
+// validateProjectImportGraph checks graph depth <= 16 and rejects unreachable unused files
+// before spawning the Node compiler child process.
+func validateProjectImportGraph(entry string, files map[string]string) error {
+	return checkImportGraphReachability(entry, files, func(current string) []string {
+		matches := relativeImportPattern.FindAllStringSubmatch(files[current], -1)
+		edges := make([]string, 0, len(matches))
+		for _, match := range matches {
+			edges = append(edges, match[1])
+		}
+		return edges
+	})
+}
+
+// validateDiscoveredImportGraph cross-checks reachability and depth using Pass 1 AST imports
+// so commented-out or string-literal relative imports cannot smuggle unreachable files.
+func validateDiscoveredImportGraph(entry string, files map[string]string, imports map[string][]string) error {
+	// Single-file projects have no relative import graph to cross-check.
+	if len(files) <= 1 {
+		return nil
+	}
+	// Multi-file projects must supply Pass 1 AST imports so reachability cannot fail open.
+	if imports == nil {
+		return errors.New("compiler discover pass omitted AST import graph for multi-file project")
+	}
+	return checkImportGraphReachability(entry, files, func(current string) []string {
+		return imports[current]
+	})
+}
+
+// checkImportGraphReachability performs a bounded BFS over resolved project-relative import edges.
+func checkImportGraphReachability(entry string, files map[string]string, edges func(current string) []string) error {
+	depths := map[string]int{entry: 0}
+	queue := []string{entry}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		currentDepth := depths[current]
+		// Reject excessively deep relative import chains before handing source to tsc.
+		if currentDepth > MaxProjectGraphDepth {
+			return fmt.Errorf("project import graph depth exceeds %d at %q", MaxProjectGraphDepth, current)
+		}
+		for _, spec := range edges(current) {
+			resolved := spec
+			// Resolve raw relative specifiers when edges come from source regex rather than normalized AST paths.
+			if _, direct := files[resolved]; !direct {
+				resolved = resolveVirtualRelativeFile(current, spec, files)
+			}
+			// Leave unresolved specifiers for the TS compiler pass to report exact source spans.
+			if resolved == "" {
+				continue
+			}
+			if _, seen := depths[resolved]; !seen {
+				depths[resolved] = currentDepth + 1
+				// Enforce depth cap immediately on newly discovered hops.
+				if depths[resolved] > MaxProjectGraphDepth {
+					return fmt.Errorf("project import graph depth exceeds %d at %q", MaxProjectGraphDepth, resolved)
+				}
+				queue = append(queue, resolved)
+			}
+		}
+	}
+	// Reject unreferenced files so envelopes carry only code reachable from the declared entry.
+	for p := range files {
+		if _, reached := depths[p]; !reached {
+			return fmt.Errorf("unused file %q is not reachable from entry_path %q", p, entry)
+		}
+	}
+	return nil
+}
+
+// resolveVirtualRelativeFile mirrors runtime/execution/src/virtual_fs.ts candidate lookup.
+func resolveVirtualRelativeFile(fromPath, specifier string, files map[string]string) string {
+	dir := path.Dir(fromPath)
+	base := path.Clean(specifier)
+	// Join against the containing directory unless the entry lives at root.
+	if dir != "." {
+		base = path.Clean(dir + "/" + specifier)
+	}
+	// Reject traversal outside the virtual project root.
+	if strings.HasPrefix(base, "..") || strings.HasPrefix(base, "/") {
+		return ""
+	}
+	for _, cand := range []string{base, base + ".ts", base + ".mts", base + ".tsx", base + "/index.ts"} {
+		if _, ok := files[cand]; ok {
+			return cand
+		}
+	}
+	return ""
+}
+
+// handleUnifiedAppProjectPlan executes the v2 3-pass compiler flow and persists an immutable review plan.
+func handleUnifiedAppProjectPlan(
+	w http.ResponseWriter,
+	r *http.Request,
+	configStore store.ConfigRepository,
+	s store.Store,
+) {
+	ctx, span := otel.Tracer("engine").Start(r.Context(), "engine.unified_app_project.plan")
+	defer span.End()
+
+	actor, ok := requireConfigActor(w, ctx, span, "plan_admission")
+	// Reject unauthenticated plan requests before decoding project source.
+	if !ok {
+		return
+	}
+	req, err := decodeUnifiedAppPlanRequest(w, r)
+	// Reject malformed, oversized, mutually ambiguous, or v1 inline requests loudly.
+	if err != nil {
+		writeSDKConfigError(w, withWorkspaceConfigErrorMetadata(err, "plan_admission", "", "not_committed"), ctx)
+		return
+	}
+	resp, err := planUnifiedAppProject(ctx, configStore, s, actor, req)
+	// Return structured errors (including 403 operation_grant_denied with zero plan persisted).
+	if err != nil {
+		span.SetStatus(codes.Error, "project_plan_failed")
+		writeSDKConfigError(w, withWorkspaceConfigErrorMetadata(err, "plan_admission", "", "not_committed"), ctx)
+		return
+	}
+	span.SetAttributes(attribute.String("outcome", "success"))
+	writeJSON(w, resp)
+}
+
+// decodeUnifiedAppPlanRequest enforces mutual exclusivity and emits explicit migration guidance for v1 configs.
+func decodeUnifiedAppPlanRequest(w http.ResponseWriter, r *http.Request) (UnifiedAppPlanRequest, error) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxUnifiedAppPlanRequestBytes))
+	// Reject empty or oversized envelopes before allocating JSON state.
+	if err != nil || len(raw) == 0 {
+		return UnifiedAppPlanRequest{}, workspaceConfigHTTPError{status: http.StatusBadRequest, message: "invalid request body"}
+	}
+	var req UnifiedAppPlanRequest
+	// Enforce strict JSON decoding so unknown control fields cannot slip through silently.
+	if err := strictjson.Decode(raw, &req, "unified app plan request"); err != nil {
+		return UnifiedAppPlanRequest{}, workspaceConfigHTTPError{status: http.StatusBadRequest, message: "invalid request body"}
+	}
+	hasProject := req.Project != nil
+	hasConfig := len(bytes.TrimSpace(req.Config)) > 0 && string(bytes.TrimSpace(req.Config)) != "null"
+	// Reject ambiguous requests providing both v2 project and inline config simultaneously.
+	if hasProject && hasConfig {
+		return UnifiedAppPlanRequest{}, workspaceConfigHTTPError{status: http.StatusBadRequest, message: "project and config are mutually exclusive"}
+	}
+	// Reject legacy inline config authoring with a clear migration error pointing to fused/apps/*.ts.
+	if hasConfig {
+		return UnifiedAppPlanRequest{}, workspaceConfigHTTPError{status: http.StatusBadRequest, message: v1MigrationHintMessage}
+	}
+	// Require a v2 project envelope when no inline config was supplied.
+	if !hasProject {
+		return UnifiedAppPlanRequest{}, workspaceConfigHTTPError{status: http.StatusBadRequest, message: "project envelope is required; " + v1MigrationHintMessage}
+	}
+	return req, nil
+}
+
+// planUnifiedAppProject orchestrates Pass 1 (discover), Engine contract/default resolution,
+// Pass 2 (analyze), grant checks, promoted-version diff, Pass 3 (bundle), and QuickJS WASM inspection.
+func planUnifiedAppProject(
+	ctx context.Context,
+	configStore store.ConfigRepository,
+	s store.Store,
+	actor accesscontrol.Actor,
+	req UnifiedAppPlanRequest,
+) (map[string]any, error) {
+	fileMap, err := validateProjectEnvelope(req.Project)
+	if err != nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	// Reject caller-supplied source_hash hints that disagree with Engine's recomputed digest.
+	if trimmedHash := strings.TrimSpace(req.SourceHash); trimmedHash != "" && trimmedHash != req.Project.SourceHash {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: "source_hash disagrees with recomputed project source digest"}
+	}
+
+	// Pass 1: Discover identity, service/app dependencies, and lowered policies without executing author code.
+	discovery, err := runDiscoverPass(ctx, fileMap, req.Project.EntryPath, req.DisabledFeatures)
+	if err != nil {
+		return nil, err
+	}
+	// Cross-check import reachability against Pass 1 AST edges rather than trusting regex preflight alone.
+	if err := validateDiscoveredImportGraph(req.Project.EntryPath, fileMap, discovery.Imports); err != nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	if err := validateDiscoverHints(req, discovery); err != nil {
+		return nil, err
+	}
+
+	configKey := resolveProjectConfigKey(req, discovery)
+	teamSlug := strings.TrimSpace(req.OwnerTeamSlug)
+	// Default owner team to the authored team literal when --owner-team was omitted.
+	if teamSlug == "" && discovery.Identity != nil {
+		teamSlug = strings.TrimSpace(discovery.Identity.Team)
+	}
+	currentState, err := loadOptionalConfigState(ctx, configStore, configKey)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := resolveConfigPlanOwner(ctx, s, currentState, actor, teamSlug)
+	if err != nil {
+		return nil, err
+	}
+
+	// Resolve activated services, published service(...) defaults, and promoted useApp(...) public exports.
+	resolvedServices, policyEntries, svcSelections, contractBindings, err := resolveProjectServices(ctx, s, discovery)
+	if err != nil {
+		return nil, err
+	}
+	resolvedApps, appBindings, err := resolveProjectApps(ctx, s, actor.AccountID, discovery)
+	if err != nil {
+		return nil, err
+	}
+
+	// Pass 2: Full AST call-graph analysis emitting Manifest v2 and source-span chains.
+	analysis, manifest, err := runAnalyzePass(ctx, fileMap, req.Project.EntryPath, req.DisabledFeatures, resolvedServices, resolvedApps)
+	if err != nil {
+		return nil, err
+	}
+	// Validate strict Manifest v2 rules on Engine before evaluating grants or bundling.
+	if _, err := ParseUnifiedAppManifestV2(analysis.Manifest); err != nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+	}
+
+	// Enforce live two-tier per-entry operation grants; denials return 403 with zero plan/receipt persisted.
+	_, opGrantReqs, _, err := extractManifestV2OperationGrantRequirements(analysis.Manifest)
+	if err != nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	approvalRev, err := preflightOperationGrants(ctx, s, actor, owner, opGrantReqs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Check same-version immutability and compute promoted-version comparison diff.
+	diff, err := computeProjectPlanDiff(ctx, s, actor.AccountID, manifest, policyEntries, req.Project.SourceHash)
+	if err != nil {
+		return nil, err
+	}
+
+	// Pass 3: Bundle v2 project without invoking author code, then inspect in QuickJS WASM.
+	bundle, err := runBundlePass(ctx, fileMap, req.Project.EntryPath, analysis, resolvedApps)
+	if err != nil {
+		return nil, err
+	}
+	inspectedManifest, err := sandbox.InspectCapabilityBundle(ctx, []byte(bundle.Code))
+	if err != nil {
+		return nil, unifiedAppBundleInspectionError(err)
+	}
+	// Verify every entry edge AND the union of all operations against Engine-resolved pins.
+	if err := validateCompiledExecutionPinsV2(inspectedManifest, analysis.AdmittedOperations, manifest); err != nil {
+		return nil, err
+	}
+
+	// Persist reviewed plan payload with project envelope and sealed compiler artifact.
+	plan, err := persistProjectPlan(ctx, configStore, s, actor, owner, configKey, currentState, req, manifest, analysis, bundle, inspectedManifest, svcSelections, contractBindings, appBindings, approvalRev)
+	if err != nil {
+		return nil, err
+	}
+
+	return map[string]any{
+		"plan_id":              plan.ID.String(),
+		"owner_type":           planOwnerType(plan),
+		"config_key":           plan.ConfigKey,
+		"source_hash":          plan.SourceHash,
+		"base_generation":      plan.BaseGeneration,
+		"required_permissions": plan.RequiredPermissions,
+		"manifest":             manifest,
+		"manifest_digest":      analysis.ManifestDigest,
+		"bundle_digest":        bundle.BundleDigest,
+		"diff":                 diff,
+		"diagnostics":          analysis.Diagnostics,
+		"summary": map[string]any{
+			"name":          manifest.App.Name,
+			"version":       manifest.App.Version,
+			"export_count":  len(manifest.Exports),
+			"entry_count":   len(manifest.Entries),
+			"service_count": len(manifest.Services),
+		},
+	}, nil
+}
+
+// runDiscoverPass executes compiler Pass 1 (--mode discover) and fails on error diagnostics.
+func runDiscoverPass(ctx context.Context, files map[string]string, entryFile string, disabled []string) (*compilerDiscoverResult, error) {
+	payload, err := json.Marshal(map[string]any{
+		"files":            files,
+		"entryFile":        entryFile,
+		"disabledFeatures": disabled,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out, passErr := runCompilerPass(ctx, "discover", payload)
+	var result compilerDiscoverResult
+	// Even when the compiler exits nonzero it writes structured JSON diagnostics to stdout;
+	// if stdout is empty or non-JSON, preserve the underlying pass error (503/504/context).
+	if len(out) == 0 || json.Unmarshal(out, &result) != nil {
+		if passErr != nil {
+			return nil, passErr
+		}
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: "unified app discover pass failed"}
+	}
+	// Reject any error-level diagnostic before resolving workspace contracts.
+	if hasErrorDiagnostics(result.Diagnostics) {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: formatCompilerDiagnostics(result.Diagnostics)}
+	}
+	// Preserve nonzero compiler infrastructure/exit errors when stdout parsed as JSON without error diagnostics.
+	if passErr != nil {
+		return nil, passErr
+	}
+	// Reject non-app top-level declarations (including legacy v1 bundles) with migration guidance.
+	if result.Kind != "app" || result.Identity == nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: v1MigrationHintMessage}
+	}
+	return &result, nil
+}
+
+// runAnalyzePass executes compiler Pass 2 (--mode analyze) returning Manifest v2 and span traces.
+func runAnalyzePass(
+	ctx context.Context,
+	files map[string]string,
+	entryFile string,
+	disabled []string,
+	resolvedServices []resolvedServiceContract,
+	resolvedApps []resolvedAppContract,
+) (*compilerAnalyzeResult, *UnifiedAppManifestV2, error) {
+	payload, err := json.Marshal(map[string]any{
+		"files":            files,
+		"entryFile":        entryFile,
+		"disabledFeatures": disabled,
+		"resolvedServices": resolvedServices,
+		"resolvedApps":     resolvedApps,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	out, passErr := runCompilerPass(ctx, "analyze", payload)
+	var result compilerAnalyzeResult
+	// Parse structured diagnostics even on nonzero compiler exits; preserve infrastructure/timeout errors
+	// when the compiler produced no parseable diagnostics on stdout.
+	if len(out) == 0 || json.Unmarshal(out, &result) != nil {
+		if passErr != nil {
+			return nil, nil, passErr
+		}
+		return nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: "unified app analyze pass failed"}
+	}
+	// Reject any error-level diagnostic before parsing the analyzed manifest.
+	if hasErrorDiagnostics(result.Diagnostics) {
+		return nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: formatCompilerDiagnostics(result.Diagnostics)}
+	}
+	// Preserve nonzero compiler infrastructure/exit errors when stdout parsed as JSON without error diagnostics.
+	if passErr != nil {
+		return nil, nil, passErr
+	}
+	manifest, err := ParseUnifiedAppManifestV2(result.Manifest)
+	if err != nil {
+		return nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	return &result, manifest, nil
+}
+
+// runBundlePass executes compiler Pass 3 (--mode bundle) without invoking authored code.
+func runBundlePass(
+	ctx context.Context,
+	files map[string]string,
+	entryFile string,
+	analysis *compilerAnalyzeResult,
+	resolvedApps []resolvedAppContract,
+) (*compilerBundleResult, error) {
+	appByLocal := make(map[string]resolvedAppContract, len(resolvedApps))
+	for _, appDep := range resolvedApps {
+		appByLocal[appDep.LocalID] = appDep
+	}
+	selectedExports := make([]map[string]any, 0, len(analysis.AdmittedAppExports))
+	for _, exp := range analysis.AdmittedAppExports {
+		entry := map[string]any{"localId": exp.LocalID, "exportPath": exp.ExportPath}
+		// Attach target public schemas when resolved so the bundler emits strict TS types.
+		if dep, ok := appByLocal[exp.LocalID]; ok {
+			if schemas, found := dep.Exports[exp.ExportPath]; found {
+				if schemas.InputSchema != nil {
+					entry["inputSchema"] = schemas.InputSchema
+				}
+				if schemas.OutputSchema != nil {
+					entry["outputSchema"] = schemas.OutputSchema
+				}
+			}
+		}
+		selectedExports = append(selectedExports, entry)
+	}
+	var manifestObj any
+	_ = json.Unmarshal(analysis.Manifest, &manifestObj)
+	payload, err := json.Marshal(map[string]any{
+		"files":              files,
+		"entryFile":          entryFile,
+		"selectedOperations": analysis.AdmittedOperations,
+		"selectedAppExports": selectedExports,
+		"manifest":           manifestObj,
+		"sourceSetDigest":    analysis.Discovery.SourceSetDigest,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out, passErr := runCompilerPass(ctx, "bundle", payload)
+	if passErr != nil {
+		return nil, passErr
+	}
+	var result compilerBundleResult
+	if err := json.Unmarshal(out, &result); err != nil || result.Code == "" || result.BundleDigest == "" {
+		return nil, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "unified app bundle pass returned invalid output"}
+	}
+	// Independently verify bundle digest matches emitted JavaScript bytes.
+	if result.BundleDigest != store.UnifiedAppBundleDigest([]byte(result.Code)) {
+		return nil, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "unified app bundle digest mismatch"}
+	}
+	return &result, nil
+}
+
+// execVendoredProjectCompiler executes runtime/execution/dist/src/cli.js in a bounded child process.
+func execVendoredProjectCompiler(ctx context.Context, mode string, payload []byte) ([]byte, error) {
+	release, err := admitExecutionCompile(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	compiler := resolveCompilerBinaryPath()
+	compileCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(compileCtx, "node", "--max-old-space-size=256", compiler, "--mode", mode, "--input", "-")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	cmd.Stdin = bytes.NewReader(payload)
+	var stdout bytes.Buffer
+	stderr := &executionCompilerOutput{}
+	cmd.Stdout = &stdout
+	cmd.Stderr = stderr
+	runErr := cmd.Run()
+	// Always return stdout when non-empty so callers can inspect structured compiler diagnostics.
+	if runErr != nil {
+		if stdout.Len() > 0 && json.Valid(stdout.Bytes()) {
+			return stdout.Bytes(), runErr
+		}
+		return nil, executionCompilerFailure(compileCtx, runErr, stderr.bytes)
+	}
+	return stdout.Bytes(), nil
+}
+
+// resolveCompilerBinaryPath finds the pinned compiler entrypoint for packaged and local development runs.
+func resolveCompilerBinaryPath() string {
+	if configured := strings.TrimSpace(os.Getenv("FUSED_EXECUTION_COMPILER")); configured != "" {
+		return configured
+	}
+	const packaged = "/app/runtime/execution/dist/src/cli.js"
+	if _, err := os.Stat(packaged); err == nil {
+		return packaged
+	}
+	return "runtime/execution/dist/src/cli.js"
+}
+
+// validateDiscoverHints rejects disagreements between CLI flags/hints and authored source identity.
+func validateDiscoverHints(req UnifiedAppPlanRequest, discovery *compilerDiscoverResult) error {
+	// Reject explicit --owner-team flags that disagree with authored app({ team }).
+	if reqTeam := strings.TrimSpace(req.OwnerTeamSlug); reqTeam != "" && discovery.Identity.Team != "" && reqTeam != discovery.Identity.Team {
+		return workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("owner_team %q disagrees with authored team %q", reqTeam, discovery.Identity.Team)}
+	}
+	// Require config_key to match the authored app name (optionally version-qualified) when callers supply an explicit key hint.
+	versionedKey := "unified_app:" + discovery.Identity.Name + ":" + discovery.Identity.Version
+	if reqKey := strings.TrimSpace(req.ConfigKey); reqKey != "" && reqKey != versionedKey && reqKey != "unified_app:"+discovery.Identity.Name && reqKey != discovery.Identity.Name {
+		return workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("config_key %q disagrees with authored app name %q", reqKey, discovery.Identity.Name)}
+	}
+	// Require valid SemVer app version tags matching immutable family versioning rules.
+	if !validAppVersion(discovery.Identity.Version) {
+		return workspaceConfigHTTPError{status: http.StatusBadRequest, message: "app version must be valid SemVer"}
+	}
+	return nil
+}
+
+// resolveProjectConfigKey derives the canonical versioned Engine config key for a v2 app project
+// so applying multiple immutable versions of the same app does not collide on fused_apps UNIQUE (account_id, config_key).
+func resolveProjectConfigKey(req UnifiedAppPlanRequest, discovery *compilerDiscoverResult) string {
+	if key := strings.TrimSpace(req.ConfigKey); key != "" {
+		return key
+	}
+	return "unified_app:" + discovery.Identity.Name + ":" + discovery.Identity.Version
+}
+
+// loadOptionalConfigState loads an existing config state; GetConfigState returns (nil, nil) on miss,
+// so any non-nil error represents a real storage failure.
+func loadOptionalConfigState(ctx context.Context, configStore store.ConfigRepository, configKey string) (*store.ConfigState, error) {
+	state, err := configStore.GetConfigState(ctx, configKey)
+	if err != nil {
+		return nil, err
+	}
+	return state, nil
+}
+
+// resolveProjectServices resolves visible activated services, published service(...) defaults,
+// merged execution policies with source-layer attribution, SDK selections, and apply-time contract bindings.
+func resolveProjectServices(
+	ctx context.Context,
+	s store.Store,
+	discovery *compilerDiscoverResult,
+) ([]resolvedServiceContract, []planPolicyEntry, []models.SDKSelection, []sdkContractBinding, error) {
+	if len(discovery.Services) == 0 {
+		return []resolvedServiceContract{}, nil, []models.SDKSelection{}, nil, nil
+	}
+	extRepo, _ := s.(store.ServiceExtensionStore)
+	endpointRepo, ok := s.(store.ServiceContractEndpointSelectionBatchStore)
+	// Refuse to plan service-referencing apps when immutable contract storage is unavailable.
+	if !ok {
+		return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "service contract lookup is unavailable"}
+	}
+	metaRepo, _ := s.(store.ServiceContractMetadataBatchStore)
+	contractRepo, _ := s.(store.GenerationContractStore)
+
+	out := make([]resolvedServiceContract, 0, len(discovery.Services))
+	policyEntries := make([]planPolicyEntry, 0)
+	selections := make([]models.SDKSelection, 0, len(discovery.Services))
+	contractRefs := make([]sandbox.ServiceVersionRef, 0, len(discovery.Services))
+	fallbackBindings := make([]sdkContractBinding, 0, len(discovery.Services))
+
+	for idx, svcRef := range discovery.Services {
+		localID := svcRef.LocalName
+		if localID == "" {
+			localID = fmt.Sprintf("svc_%d", idx)
+		}
+		var published *store.PublishedService
+		// Check fused_published_services first when an extension store is available;
+		// only ErrPublishedServiceNotFound falls through to activated workspace service lookup.
+		if extRepo != nil {
+			found, err := extRepo.ResolveLatestCompatiblePublishedService(ctx, svcRef.Ref, svcRef.Version)
+			if err != nil && !errors.Is(err, store.ErrPublishedServiceNotFound) {
+				// Surface malformed published service metadata as a client error; treat other store failures as transient outages.
+				if errors.Is(err, store.ErrInvalidPublishedService) {
+					return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+				}
+				return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to resolve published service %q", svcRef.Ref)}
+			}
+			published = found
+		}
+		var serviceID, serviceVersionID uuid.UUID
+		var serviceKey, serviceVersion string
+		// Anchor published extensions to their immutable parent service and version IDs.
+		if published != nil {
+			serviceID = published.ParentServiceID
+			serviceVersionID = published.ParentServiceVersionID
+			serviceKey = svcRef.Ref
+			// Resolve the human-readable version label for apply-time contract binding lookup.
+			ver, err := workspaceServiceVersionLabel(ctx, s, serviceID, serviceVersionID)
+			if err != nil {
+				// Map missing/inactive parent versions to 400 and storage outages to 503.
+				if errors.Is(err, errWorkspaceServiceVersionNotActive) {
+					return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("parent version for published service %q is not active in this workspace", svcRef.Ref)}
+				}
+				return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to resolve parent version for published service %q", svcRef.Ref)}
+			}
+			serviceVersion = ver
+		} else {
+			lookupKey := svcRef.Ref
+			// Resolve derived services through their declared parent service key in the workspace catalog.
+			if svcRef.ParentRef != "" {
+				lookupKey = svcRef.ParentRef
+			}
+			ids, err := s.ResolveWorkspaceServiceIDsByKeys(ctx, []string{lookupKey})
+			// Surface store errors as 503 instead of misreporting them as unavailable services.
+			if err != nil {
+				return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to resolve service %q in this workspace", svcRef.Ref)}
+			}
+			// Fail loudly when a referenced service is absent or not activated in the workspace.
+			if ids[lookupKey] == uuid.Nil {
+				return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("service %q is not available in this workspace", svcRef.Ref)}
+			}
+			serviceID = ids[lookupKey]
+			versionID, versionLabel, err := latestActivatedServiceVersion(ctx, s, serviceID)
+			if err != nil {
+				// Reserve 400 for services lacking an active version; propagate storage failures as 503.
+				if errors.Is(err, errNoActiveServiceVersion) {
+					return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("service %q has no active version", svcRef.Ref)}
+				}
+				return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to load active version for service %q", svcRef.Ref)}
+			}
+			serviceVersionID = versionID
+			serviceVersion = versionLabel
+			serviceKey = lookupKey
+		}
+
+		matches, err := endpointRepo.ListServiceContractEndpointsForSelections(ctx, []store.ServiceContractEndpointSelection{{
+			SelectionIndex:   0,
+			ServiceID:        serviceID,
+			ServiceVersionID: serviceVersionID,
+			SelectAll:        true,
+		}}, nil)
+		if err != nil {
+			return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to load contracts for service %q", svcRef.Ref)}
+		}
+
+		// Merge policy layers in precedence order: parent/published defaults -> global app -> service ref.
+		resolvedPol, layerEntries, err := mergeServicePolicyLayers(svcRef.Ref, published, discovery.Policies, svcRef)
+		if err != nil {
+			return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+		}
+		policyEntries = append(policyEntries, layerEntries...)
+
+		ops := make([]resolvedOperationContract, 0, len(matches))
+		opNames := make([]string, 0, len(matches))
+		endpointIDs := make([]uuid.UUID, 0, len(matches))
+		for _, m := range matches {
+			stableKey := endpointStableKey(m.Endpoint)
+			digest := hashJSONContract(m.Endpoint)
+			ops = append(ops, resolvedOperationContract{
+				ID:             fmt.Sprintf("op_%s_%s", sanitizeIdentifier(localID), sanitizeIdentifier(m.Endpoint.Name)),
+				Operation:      m.Endpoint.Name,
+				StableKey:      stableKey,
+				EndpointID:     m.Endpoint.ID.String(),
+				Protocol:       "rest",
+				ContractDigest: digest,
+			})
+			opNames = append(opNames, m.Endpoint.Name)
+			endpointIDs = append(endpointIDs, m.Endpoint.ID)
+		}
+		var contractDigest string
+		// Anchor service contract digest to the snapshot hash when metadata batching is supported.
+		if metaRepo != nil {
+			metas, err := metaRepo.ListServiceContractMetadata(ctx, []store.ServiceContractMetadataRef{{ServiceID: serviceID, ServiceVersionID: serviceVersionID}})
+			// Propagate metadata lookup failures as 503 instead of silently changing the contract digest source.
+			if err != nil {
+				return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to load contract metadata for service %q", svcRef.Ref)}
+			}
+			if meta := metas[store.ServiceContractMetadataRef{ServiceID: serviceID, ServiceVersionID: serviceVersionID}]; meta != nil {
+				contractDigest = hashJSONContract(meta)
+			}
+		}
+		// Fall back to hashing resolved operations when metadata rows are absent or produce an empty digest.
+		if contractDigest == "" {
+			contractDigest = hashJSONContract(ops)
+		}
+
+		binding := resolvedServiceContract{
+			LocalID:          localID,
+			ServiceKey:       serviceKey,
+			ServiceID:        serviceID.String(),
+			ServiceVersionID: serviceVersionID.String(),
+			ContractDigest:   contractDigest,
+			ParentServiceRef: svcRef.ParentRef,
+			AuthPolicy:       svcRef.AuthPolicy,
+			DefaultHeaders:   resolvedPol.DefaultHeaders,
+			DynamicHeaders:   svcRef.DynamicHeaders,
+			BucketRef:        svcRef.Bucket,
+			Operations:       ops,
+		}
+		// Record the published extension lineage so downstream plans and runtime audit traces preserve origin.
+		if published != nil {
+			binding.ParentLineage = []string{published.ServiceRef + "@" + published.Version}
+		}
+		// Surface compiled policy metadata when retry or timeout is configured.
+		if resolvedPol.TimeoutMs != nil || resolvedPol.RetryConfig != nil {
+			polMap := map[string]any{}
+			if resolvedPol.TimeoutMs != nil {
+				polMap["timeoutMs"] = *resolvedPol.TimeoutMs
+			}
+			if resolvedPol.RetryConfig != nil {
+				polMap["retryConfig"] = resolvedPol.RetryConfig
+			}
+			binding.CompiledPolicy = polMap
+		}
+		out = append(out, binding)
+		selections = append(selections, models.SDKSelection{
+			SchemaVersion:    models.AppSelectionSchemaVersion,
+			ServiceID:        serviceID,
+			ServiceVersionID: serviceVersionID,
+			OperationNames:   opNames,
+			EndpointIDs:      endpointIDs,
+		})
+		contractRefs = append(contractRefs, sandbox.ServiceVersionRef{ServiceID: serviceID, Version: serviceVersion})
+		fallbackBindings = append(fallbackBindings, sdkContractBinding{
+			ServiceID:        serviceID,
+			ServiceVersionID: serviceVersionID,
+			Version:          serviceVersion,
+		})
+	}
+	contractBindings := fallbackBindings
+	// Populate exact revision/hash contract bindings so apply rechecks optimistic concurrency
+	// and workspace admission through the same path as SDK/MCP plans.
+	if contractRepo != nil && len(contractRefs) > 0 {
+		loaded, err := contractRepo.ListGenerationContractBindings(ctx, contractRefs, false)
+		if err != nil {
+			return nil, nil, nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "failed to load service contract bindings"}
+		}
+		contractBindings = loaded
+	}
+	return out, policyEntries, selections, contractBindings, nil
+}
+
+var (
+	// Returned when a pinned parent service version ID is missing from activated workspace versions.
+	errWorkspaceServiceVersionNotActive = errors.New("service version not active in workspace")
+	// Returned when a service has no activated workspace version available for latest-version resolution.
+	errNoActiveServiceVersion           = errors.New("no active service version found")
+)
+
+// workspaceServiceVersionLabel returns the version string corresponding to an activated serviceVersionID.
+func workspaceServiceVersionLabel(ctx context.Context, s store.Store, serviceID, serviceVersionID uuid.UUID) (string, error) {
+	versionsBySvc, err := s.ListWorkspaceServiceVersionsForServices(ctx, []uuid.UUID{serviceID})
+	// Propagate store read failures so callers distinguish outages from inactive versions.
+	if err != nil {
+		return "", err
+	}
+	for _, v := range versionsBySvc[serviceID] {
+		// Match by immutable version ID rather than mutable label strings.
+		if v.ServiceVersionID == serviceVersionID {
+			return v.Version, nil
+		}
+	}
+	return "", errWorkspaceServiceVersionNotActive
+}
+
+// latestActivatedServiceVersion selects the newest enabled service version ID and label in the workspace.
+func latestActivatedServiceVersion(ctx context.Context, s store.Store, serviceID uuid.UUID) (uuid.UUID, string, error) {
+	services, err := s.ListWorkspaceServices(ctx, nil)
+	// Propagate store read failures so callers distinguish outages from missing activations.
+	if err != nil {
+		return uuid.Nil, "", err
+	}
+	for _, svc := range services {
+		// Require a concrete version ID so downstream contract pinning never receives uuid.Nil.
+		if svc.ServiceID == serviceID && svc.ServiceVersionID != uuid.Nil {
+			return svc.ServiceVersionID, svc.Version, nil
+		}
+	}
+	return uuid.Nil, "", errNoActiveServiceVersion
+}
+
+// mergeServicePolicyLayers merges published service defaults, global app policies, and
+// per-service overrides via CompileOperationPolicy while recording provenance for plan diffs.
+func mergeServicePolicyLayers(
+	serviceRef string,
+	published *store.PublishedService,
+	globalPolicies []compilerPolicyDecl,
+	svcRef compilerServiceRef,
+) (*ResolvedOperationPolicy, []planPolicyEntry, error) {
+	layers := make([]PolicyLayerInput, 0, 3)
+	// Layer 1: published cross-repo service defaults including retry_config.
+	if published != nil {
+		layers = append(layers, PolicyLayerInput{
+			Source:         "published_service:" + published.ServiceRef + "@" + published.Version,
+			DefaultHeaders: published.DefaultHeaders,
+			RetryConfig:    published.RetryConfig,
+			TimeoutMs:      published.TimeoutMs,
+		})
+	}
+	// Layer 2: app-level global policy declarations.
+	if globalLayer, ok := policyLayerFromDecls("app_global", nil, globalPolicies); ok {
+		layers = append(layers, globalLayer)
+	}
+	// Layer 3: explicit useService(...) headers and inline policies.
+	if svcLayer, ok := policyLayerFromDecls("use_service:"+serviceRef, svcRef.DefaultHeaders, svcRef.Policies); ok {
+		layers = append(layers, svcLayer)
+	}
+	// Use a safe GET method when compiling header/timeout/retry layer provenance.
+	resolved, err := CompileOperationPolicy("GET", "read", layers...)
+	if err != nil {
+		return nil, nil, err
+	}
+	entries := make([]planPolicyEntry, 0, len(resolved.Sources))
+	for field, src := range resolved.Sources {
+		var val any
+		switch {
+		case strings.HasPrefix(field, "headers."):
+			target := strings.TrimPrefix(field, "headers.")
+			for k, v := range resolved.DefaultHeaders {
+				if strings.ToLower(k) == target {
+					val = v
+					break
+				}
+			}
+		case field == "timeout" && resolved.TimeoutMs != nil:
+			val = *resolved.TimeoutMs
+		case field == "retry" && resolved.RetryConfig != nil:
+			val = resolved.RetryConfig
+		}
+		entries = append(entries, planPolicyEntry{Service: serviceRef, Field: field, Value: val, Source: src})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Service != entries[j].Service {
+			return entries[i].Service < entries[j].Service
+		}
+		return entries[i].Field < entries[j].Field
+	})
+	return resolved, entries, nil
+}
+
+// policyLayerFromDecls translates compiler policy declarations into a PolicyLayerInput.
+func policyLayerFromDecls(source string, headers map[string]string, decls []compilerPolicyDecl) (PolicyLayerInput, bool) {
+	if len(headers) == 0 && len(decls) == 0 {
+		return PolicyLayerInput{}, false
+	}
+	layer := PolicyLayerInput{Source: source, DefaultHeaders: headers}
+	for _, d := range decls {
+		switch d.Category {
+		case "retry":
+			if d.Attempts != nil {
+				v := *d.Attempts
+				layer.Retry = &v
+			}
+		case "timeout":
+			if d.DurationMs != nil {
+				v := *d.DurationMs
+				layer.TimeoutMs = &v
+			}
+		}
+	}
+	return layer, true
+}
+
+// resolveProjectApps resolves promoted useApp(...) dependencies exposing ONLY public exports,
+// preserving depth-8 cycle detection and target-app bucket isolation.
+func resolveProjectApps(
+	ctx context.Context,
+	s store.Store,
+	accountID uuid.UUID,
+	discovery *compilerDiscoverResult,
+) ([]resolvedAppContract, []models.UnifiedAppBinding, error) {
+	// Skip dependency store lookups when the app declares no useApp(...) dependencies.
+	if len(discovery.Apps) == 0 {
+		return []resolvedAppContract{}, nil, nil
+	}
+	promoRepo, okPromo := s.(store.UnifiedAppPromotionStore)
+	bundleRepo, okBundle := s.(store.UnifiedAppBundleStore)
+	// Fail closed when target promotion or bundle stores are unavailable.
+	if !okPromo || !okBundle {
+		return nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "unified app dependency resolution is unavailable"}
+	}
+	families, _, err := s.ListAppFamilies(ctx, accountID, store.AppKindUnifiedApp.String(), 200, 0)
+	// Propagate storage failures when enumerating candidate dependency app families.
+	if err != nil {
+		return nil, nil, err
+	}
+	familyByName := make(map[string]store.AppFamily, len(families))
+	for _, f := range families {
+		familyByName[f.CanonicalName] = f
+		familyByName[f.DisplayName] = f
+	}
+	rootName := discovery.Identity.Name
+	out := make([]resolvedAppContract, 0, len(discovery.Apps))
+	bindings := make([]models.UnifiedAppBinding, 0, len(discovery.Apps))
+	for _, appRef := range discovery.Apps {
+		// Prevent direct self-recursion at plan time.
+		if appRef.Name == rootName {
+			return nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("useApp %q creates a recursive self-dependency", appRef.Name)}
+		}
+		targetFamily, found := familyByName[appRef.Name]
+		// Reject references to apps absent from this workspace's unified app families.
+		if !found {
+			return nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("referenced app %q not found", appRef.Name)}
+		}
+		activeAppID, err := promoRepo.UnifiedAppTrafficTarget(ctx, targetFamily.AppFamilyID)
+		// Distinguish missing promotion pointers (400) from real storage failures (503).
+		if err != nil {
+			if errors.Is(err, store.ErrAppFamilyNotFound) {
+				return nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("referenced app %q has no promoted active version", appRef.Name)}
+			}
+			return nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to load promoted target for referenced app %q", appRef.Name)}
+		}
+		// Only promoted active versions expose cross-app public contracts.
+		if activeAppID == uuid.Nil {
+			return nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("referenced app %q has no promoted active version", appRef.Name)}
+		}
+		targetBundle, err := bundleRepo.GetUnifiedAppBundle(ctx, activeAppID)
+		// Distinguish missing bundle rows (400) from real storage failures (503).
+		if err != nil {
+			if errors.Is(err, store.ErrUnifiedAppBundleNotFound) {
+				return nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("referenced app %q bundle is unavailable", appRef.Name)}
+			}
+			return nil, nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: fmt.Sprintf("failed to load bundle for referenced app %q", appRef.Name)}
+		}
+		// Fail with 400 when the promoted version carries no stored bundle payload.
+		if targetBundle == nil {
+			return nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("referenced app %q bundle is unavailable", appRef.Name)}
+		}
+		targetManifest, err := ParseUnifiedAppManifestV2(targetBundle.Manifest)
+		// Only Manifest v2 bundles expose typed public-export contracts for useApp(...) bindings.
+		if err != nil {
+			return nil, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("referenced app %q does not use Manifest v2", appRef.Name)}
+		}
+		// Enforce compatible major version when caller pins a version constraint.
+		if appRef.Version != "" && !majorVersionCompatible(targetManifest.App.Version, appRef.Version) {
+			return nil, nil, workspaceConfigHTTPError{status: http.StatusConflict, message: fmt.Sprintf("referenced app %q version %q is incompatible with constraint %q", appRef.Name, targetManifest.App.Version, appRef.Version)}
+		}
+		// Enforce static cycle & max depth 8 check across transitive app dependencies.
+		if err := checkStaticAppDependencyCycle(ctx, promoRepo, bundleRepo, rootName, targetManifest, 1, map[uuid.UUID]bool{targetFamily.AppFamilyID: true}); err != nil {
+			return nil, nil, err
+		}
+		// Expose ONLY manifest.Exports (public-export-only contract); private entries stay hidden.
+		entriesByID := indexEntriesByID(targetManifest.Entries)
+		exports := make(map[string]resolvedAppExportContract, len(targetManifest.Exports))
+		for exportPath, entryID := range targetManifest.Exports {
+			entry := entriesByID[entryID]
+			exports[exportPath] = resolvedAppExportContract{
+				InputSchema:  entry.InputSchema,
+				OutputSchema: entry.OutputSchema,
+			}
+		}
+		versionConstraint := strings.TrimSpace(appRef.Version)
+		// Pin unversioned useApp("name") references to the resolved promoted version so Manifest v2 stays non-empty and immutable.
+		if versionConstraint == "" {
+			versionConstraint = targetManifest.App.Version
+		}
+		out = append(out, resolvedAppContract{
+			LocalID:           appRef.LocalID,
+			Name:              appRef.Name,
+			TargetFamilyID:    targetFamily.AppFamilyID.String(),
+			VersionConstraint: versionConstraint,
+			ContractDigest:    targetManifest.Delivery.PublicContractDigest,
+			Exports:           exports,
+		})
+		displayName := targetFamily.DisplayName
+		// Match ResolveUnifiedAppBindings SQL projection (family.display_name) with canonical fallback.
+		if displayName == "" {
+			displayName = targetFamily.CanonicalName
+		}
+		bindings = append(bindings, models.UnifiedAppBinding{
+			Alias:        appRef.LocalID,
+			Name:         displayName,
+			Version:      targetManifest.App.Version,
+			AppFamilyID:  targetFamily.AppFamilyID,
+			AppID:        activeAppID,
+			SourceHash:   targetBundle.SourceHash,
+			BundleDigest: store.UnifiedAppBundleDigest([]byte(targetBundle.BundleJS)),
+		})
+	}
+	sort.Slice(bindings, func(i, j int) bool { return bindings[i].Alias < bindings[j].Alias })
+	return out, bindings, nil
+}
+
+// checkStaticAppDependencyCycle detects cross-app cycles and enforces maxUnifiedAppCallDepth (8) at plan time.
+func checkStaticAppDependencyCycle(
+	ctx context.Context,
+	promoRepo store.UnifiedAppPromotionStore,
+	bundleRepo store.UnifiedAppBundleStore,
+	rootName string,
+	manifest *UnifiedAppManifestV2,
+	depth int,
+	stack map[uuid.UUID]bool,
+) error {
+	// Reject dependency graphs deeper than the runtime call-chain limit (8).
+	if depth >= maxUnifiedAppCallDepth {
+		return workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("useApp dependency depth exceeds %d", maxUnifiedAppCallDepth)}
+	}
+	for _, dep := range manifest.Apps {
+		if dep.Name == rootName {
+			return workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("useApp dependency cycle back to %q", rootName)}
+		}
+		depFamilyID, err := uuid.Parse(dep.TargetFamilyID)
+		if err != nil {
+			continue
+		}
+		if stack[depFamilyID] {
+			return workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf("useApp dependency cycle detected on %q", dep.Name)}
+		}
+		depAppID, err := promoRepo.UnifiedAppTrafficTarget(ctx, depFamilyID)
+		if err != nil || depAppID == uuid.Nil {
+			continue
+		}
+		depBundle, err := bundleRepo.GetUnifiedAppBundle(ctx, depAppID)
+		if err != nil || depBundle == nil {
+			continue
+		}
+		depManifest, err := ParseUnifiedAppManifestV2(depBundle.Manifest)
+		if err != nil {
+			continue
+		}
+		stack[depFamilyID] = true
+		if err := checkStaticAppDependencyCycle(ctx, promoRepo, bundleRepo, rootName, depManifest, depth+1, stack); err != nil {
+			return err
+		}
+		delete(stack, depFamilyID)
+	}
+	return nil
+}
+
+// majorVersionCompatible delegates strict SemVer constraint matching (including caret lower bounds)
+// to the shared store implementation so API planning and published service resolution stay aligned.
+func majorVersionCompatible(actual, constraint string) bool {
+	matched, err := store.MatchesSemverConstraint(actual, constraint)
+	return err == nil && matched
+}
+
+// endpointStableKey returns an endpoint's explicit stable key, falling back to a deterministic
+// rest:METHOD:path identifier for older snapshots omitting stable_key.
+func endpointStableKey(ep fusedobject.Endpoint) string {
+	// Prefer the persisted stable key so contract references stay stable across spec updates.
+	if strings.TrimSpace(ep.StableKey) != "" {
+		return ep.StableKey
+	}
+	return fmt.Sprintf("rest:%s:%s", strings.ToUpper(ep.Method), ep.Path)
+}
+
+// computeProjectPlanDiff enforces same-version immutability and computes the structured diff
+// against the family's currently promoted version.
+func computeProjectPlanDiff(
+	ctx context.Context,
+	s store.Store,
+	accountID uuid.UUID,
+	candidate *UnifiedAppManifestV2,
+	policyEntries []planPolicyEntry,
+	sourceHash string,
+) (unifiedAppPlanDiff, error) {
+	diff := unifiedAppPlanDiff{
+		CandidateVersion:        candidate.App.Version,
+		Policy:                  policyEntries,
+		HiddenFromDirectCallers: hiddenPrivateEntryIDs(candidate),
+		PublicOperations:        planListDiff{Added: []string{}, Removed: []string{}, Changed: []string{}},
+		InternalAccess:          []planEntryAccess{},
+		BackgroundAccess:        planBackgroundDiff{AddedTriggers: []string{}, RemovedTriggers: []string{}, AddedLifecycle: []string{}, RemovedLifecycle: []string{}},
+		Removals:                []string{},
+		SchemaBreaks:            []planSchemaBreak{},
+		VersionPins:             []planVersionPinRow{},
+	}
+	families, _, err := s.ListAppFamilies(ctx, accountID, store.AppKindUnifiedApp.String(), 200, 0)
+	// Propagate family listing failures so callers never receive an inaccurate fresh-family diff.
+	if err != nil {
+		return diff, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "failed to list app families for plan diff"}
+	}
+	var family *store.AppFamily
+	for i := range families {
+		if families[i].CanonicalName == candidate.App.Name {
+			family = &families[i]
+			break
+		}
+	}
+	// New families have no promoted baseline; list all exports, triggers, and pins as additions.
+	if family == nil {
+		diff.PublicOperations.Added = sortedMapKeys(candidate.Exports)
+		for _, t := range candidate.Triggers {
+			diff.BackgroundAccess.AddedTriggers = append(diff.BackgroundAccess.AddedTriggers, t.ID)
+		}
+		for _, l := range candidate.Lifecycle {
+			diff.BackgroundAccess.AddedLifecycle = append(diff.BackgroundAccess.AddedLifecycle, l.Phase+":"+l.ServiceLocalID)
+		}
+		for _, svc := range candidate.Services {
+			diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "service", Ref: svc.ServiceKey, NewPin: svc.ServiceVersionID, Change: "added"})
+		}
+		for _, dep := range candidate.Apps {
+			diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "app", Ref: dep.Name, NewPin: dep.ContractDigest, Change: "added"})
+		}
+		return diff, nil
+	}
+	// Same-version immutability check: reject changing source content for an already-published version.
+	existing, err := s.GetAppByFamilyAndVersion(ctx, family.AppFamilyID, candidate.App.Version)
+	// Only ErrAppNotFound confirms this version tag is unused; propagate real storage errors.
+	if err != nil && !errors.Is(err, store.ErrAppNotFound) {
+		return diff, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "failed to check existing app version"}
+	}
+	if existing != nil && existing.SourceHash != sourceHash {
+		return diff, workspaceConfigHTTPError{status: http.StatusConflict, message: fmt.Sprintf("version %q already exists with different source; bump the app version", candidate.App.Version)}
+	}
+	promoRepo, okPromo := s.(store.UnifiedAppPromotionStore)
+	bundleRepo, okBundle := s.(store.UnifiedAppBundleStore)
+	// Skip baseline diffing when the store does not implement promotion or bundle repositories.
+	if !okPromo || !okBundle {
+		return diff, nil
+	}
+	activeID, err := promoRepo.UnifiedAppTrafficTarget(ctx, family.AppFamilyID)
+	// Treat absent family promotion pointer as no baseline; propagate real DB errors.
+	if err != nil {
+		if errors.Is(err, store.ErrAppFamilyNotFound) {
+			return diff, nil
+		}
+		return diff, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "failed to load promoted app target for plan diff"}
+	}
+	if activeID == uuid.Nil {
+		return diff, nil
+	}
+	baseBundle, err := bundleRepo.GetUnifiedAppBundle(ctx, activeID)
+	// Treat an absent promoted bundle as no baseline; propagate storage failures.
+	if err != nil {
+		if errors.Is(err, store.ErrUnifiedAppBundleNotFound) {
+			return diff, nil
+		}
+		return diff, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "failed to load promoted app bundle for plan diff"}
+	}
+	if baseBundle == nil {
+		return diff, nil
+	}
+	baseManifest, err := ParseUnifiedAppManifestV2(baseBundle.Manifest)
+	// Fail explicitly if the promoted baseline manifest is unreadable rather than emitting a partial diff.
+	if err != nil {
+		return diff, workspaceConfigHTTPError{status: http.StatusConflict, message: "promoted app manifest is invalid"}
+	}
+	diff.BaseAppID = activeID.String()
+	diff.BaseVersion = baseManifest.App.Version
+	populateManifestComparisonDiff(&diff, baseManifest, candidate)
+	return diff, nil
+}
+
+// populateManifestComparisonDiff compares two validated Manifest v2 documents across exports,
+// entry access, background triggers/lifecycle, schema breaks, and pinned versions.
+func populateManifestComparisonDiff(diff *unifiedAppPlanDiff, base, cand *UnifiedAppManifestV2) {
+	baseEntries := indexEntriesByID(base.Entries)
+	candEntries := indexEntriesByID(cand.Entries)
+	// Compare public export surface and flag schema changes as schema_breaks.
+	for pathKey, candEntryID := range cand.Exports {
+		baseEntryID, existed := base.Exports[pathKey]
+		if !existed {
+			diff.PublicOperations.Added = append(diff.PublicOperations.Added, pathKey)
+			continue
+		}
+		be, ce := baseEntries[baseEntryID], candEntries[candEntryID]
+		inChanged := hashJSONContract(be.InputSchema) != hashJSONContract(ce.InputSchema)
+		outChanged := hashJSONContract(be.OutputSchema) != hashJSONContract(ce.OutputSchema)
+		if inChanged || outChanged {
+			diff.PublicOperations.Changed = append(diff.PublicOperations.Changed, pathKey)
+			if inChanged {
+				diff.SchemaBreaks = append(diff.SchemaBreaks, planSchemaBreak{ExportPath: pathKey, Field: "inputSchema"})
+			}
+			if outChanged {
+				diff.SchemaBreaks = append(diff.SchemaBreaks, planSchemaBreak{ExportPath: pathKey, Field: "outputSchema"})
+			}
+		}
+	}
+	for pathKey := range base.Exports {
+		if _, exists := cand.Exports[pathKey]; !exists {
+			diff.PublicOperations.Removed = append(diff.PublicOperations.Removed, pathKey)
+			diff.Removals = append(diff.Removals, "export:"+pathKey)
+		}
+	}
+	// Compare internal per-entry operation and app access.
+	for entryID, ce := range candEntries {
+		be, existed := baseEntries[entryID]
+		candOps := unionEntryOps(ce)
+		baseOps := unionEntryOps(be)
+		addedOps, removedOps := diffStrings(baseOps, candOps)
+		addedApps, removedApps := diffStrings(be.CalledAppExports, ce.CalledAppExports)
+		if !existed {
+			diff.InternalAccess = append(diff.InternalAccess, planEntryAccess{EntryID: entryID, Change: "added", AddedOps: addedOps, AddedApps: ce.CalledAppExports})
+			continue
+		}
+		if len(addedOps) > 0 || len(removedOps) > 0 || len(addedApps) > 0 || len(removedApps) > 0 {
+			diff.InternalAccess = append(diff.InternalAccess, planEntryAccess{EntryID: entryID, Change: "changed", AddedOps: addedOps, RemovedOps: removedOps, AddedApps: addedApps, RemovedApps: removedApps})
+		}
+	}
+	for entryID := range baseEntries {
+		if _, exists := candEntries[entryID]; !exists {
+			diff.InternalAccess = append(diff.InternalAccess, planEntryAccess{EntryID: entryID, Change: "removed"})
+			diff.Removals = append(diff.Removals, "entry:"+entryID)
+		}
+	}
+	// Compare background triggers and lifecycle hooks.
+	baseTrigs := triggerIDSet(base.Triggers)
+	candTrigs := triggerIDSet(cand.Triggers)
+	diff.BackgroundAccess.AddedTriggers, diff.BackgroundAccess.RemovedTriggers = diffStrings(baseTrigs, candTrigs)
+	baseLife := lifecycleSet(base.Lifecycle)
+	candLife := lifecycleSet(cand.Lifecycle)
+	diff.BackgroundAccess.AddedLifecycle, diff.BackgroundAccess.RemovedLifecycle = diffStrings(baseLife, candLife)
+	// Compare pinned service and app dependency versions.
+	baseSvcs := make(map[string]string, len(base.Services))
+	for _, s := range base.Services {
+		baseSvcs[s.ServiceKey] = s.ServiceVersionID
+	}
+	for _, s := range cand.Services {
+		prev, existed := baseSvcs[s.ServiceKey]
+		if !existed {
+			diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "service", Ref: s.ServiceKey, NewPin: s.ServiceVersionID, Change: "added"})
+		} else if prev != s.ServiceVersionID {
+			diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "service", Ref: s.ServiceKey, PreviousPin: prev, NewPin: s.ServiceVersionID, Change: "changed"})
+		}
+		delete(baseSvcs, s.ServiceKey)
+	}
+	for k, prev := range baseSvcs {
+		diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "service", Ref: k, PreviousPin: prev, Change: "removed"})
+	}
+	sort.Strings(diff.PublicOperations.Added)
+	sort.Strings(diff.PublicOperations.Removed)
+	sort.Strings(diff.PublicOperations.Changed)
+	sort.Strings(diff.Removals)
+}
+
+// hiddenPrivateEntryIDs lists entries not directly exported in manifest.Exports.
+func hiddenPrivateEntryIDs(m *UnifiedAppManifestV2) []string {
+	exported := make(map[string]struct{}, len(m.Exports))
+	for _, entryID := range m.Exports {
+		exported[entryID] = struct{}{}
+	}
+	hidden := []string{}
+	for _, entry := range m.Entries {
+		if _, ok := exported[entry.ID]; !ok {
+			hidden = append(hidden, entry.ID)
+		}
+	}
+	sort.Strings(hidden)
+	return hidden
+}
+
+// persistProjectPlan records the reviewed v2 project envelope, sealed compiler artifact,
+// and permission snapshot inside fused_config_plans.
+func persistProjectPlan(
+	ctx context.Context,
+	configStore store.ConfigRepository,
+	s store.Store,
+	actor accesscontrol.Actor,
+	owner configOwner,
+	configKey string,
+	currentState *store.ConfigState,
+	req UnifiedAppPlanRequest,
+	manifest *UnifiedAppManifestV2,
+	analysis *compilerAnalyzeResult,
+	bundle *compilerBundleResult,
+	inspectedManifest json.RawMessage,
+	selections []models.SDKSelection,
+	contractBindings []sdkContractBinding,
+	appBindings []models.UnifiedAppBinding,
+	approvalRev int64,
+) (*store.ConfigPlan, error) {
+	bucketName := strings.TrimSpace(req.Bucket)
+	var bucket store.Bucket
+	// Reject service-backed plans without a bucket so apply never fails later with missing bucket identity.
+	if bucketName == "" && len(selections) > 0 {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: "bucket is required when the app calls services"}
+	}
+	// Resolve the configured bucket via the shared helper so the persisted plan binds to an existing bucket ID.
+	if bucketName != "" {
+		foundBucket, err := resolveAppBucket(ctx, s, bucketName)
+		// Propagate missing or inaccessible buckets before persisting any plan artifact.
+		if err != nil {
+			return nil, err
+		}
+		bucket = *foundBucket
+	}
+	artifact := &executionPlanArtifact{
+		Digest:   bundle.BundleDigest,
+		BundleJS: bundle.Code,
+		Manifest: inspectedManifest,
+	}
+	payload := appResolvedPayload{
+		BucketID:         bucket.ID,
+		UnifiedApps:      appBindings,
+		Name:             manifest.App.Name,
+		Version:          manifest.App.Version,
+		Selections:       selections,
+		ContractBindings: contractBindings,
+		SkipPackaging:    true,
+		HostedMCP:        manifest.Delivery.MCP != nil && manifest.Delivery.MCP.Enabled,
+		TargetType:       store.AppKindUnifiedApp.String(),
+		TargetLanguage:   "typescript",
+		ExecutionBundle:  artifact,
+		ApprovalRevision: approvalRev,
+		Project:          req.Project,
+	}
+	desired := map[string]any{
+		"apiVersion":    "fused/v2",
+		"kind":          store.AppKindUnifiedApp.String(),
+		"name":          manifest.App.Name,
+		"version":       manifest.App.Version,
+		"language":      "typescript",
+		"bundle_digest": bundle.BundleDigest,
+		"project":       req.Project,
+		"manifest":      manifest,
+	}
+	// Persist bucket name in desired state so apply-time decodeAppApplyPlan matches payload.BucketID.
+	if bucketName != "" {
+		desired["bucket"] = bucketName
+	}
+	// Persist exact cross-app references in desired state so apply-time verifyUnifiedAppAttachments
+	// re-resolves and verifies provenance against payload.UnifiedApps.
+	if len(appBindings) > 0 {
+		refs := make(map[string]models.UnifiedAppReference, len(appBindings))
+		for _, binding := range appBindings {
+			refs[binding.Alias] = models.UnifiedAppReference{
+				Name:    binding.Name,
+				Version: binding.Version,
+			}
+		}
+		desired["unified_apps"] = refs
+	}
+	desiredBytes, err := json.Marshal(desired)
+	if err != nil {
+		return nil, err
+	}
+	// Detect unchanged re-plan of an already-applied immutable release so apply converges as a no-op
+	// without minting duplicate app rows or failing on UNIQUE (account_id, config_key).
+	if currentState != nil && currentState.LatestResourceID != nil && currentState.SourceHash == req.Project.SourceHash {
+		existingApp, getErr := s.GetApp(ctx, *currentState.LatestResourceID)
+		// Propagate real storage errors while leaving missing/deactivated targets on the normal apply path.
+		if getErr != nil && !errors.Is(getErr, store.ErrAppNotFound) {
+			return nil, workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "failed to load existing app version"}
+		}
+		// Require matching account, hosted MCP flag, source hash, bundle digest, version, canonical desired state
+		// (covering bucket, unified_apps, entry_path, lock_digest, services, and manifest), and runnable status
+		// so changing metadata without editing source files never triggers a false no-op.
+		if existingApp != nil &&
+			existingApp.Status.Runnable() &&
+			existingApp.AccountID == actor.AccountID &&
+			existingApp.HostedMCP == payload.HostedMCP &&
+			existingApp.Version == manifest.App.Version &&
+			existingApp.SourceHash == req.Project.SourceHash &&
+			existingApp.BundleDigest == bundle.BundleDigest &&
+			sameCanonicalJSON(desiredBytes, currentState.DesiredState) {
+			payload.AppID = existingApp.AppID
+			payload.Noop = true
+		}
+	}
+	resolvedBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	buckets := []store.Bucket{}
+	// Include the resolved bucket only when present so bucketless apps do not require bucket grants.
+	if bucket.ID != uuid.Nil {
+		buckets = append(buckets, bucket)
+	}
+	reqPerms, _, err := configPlanRequiredPermissionsWithoutServiceConsume(
+		ctx, s, currentState, buckets, manifest.App.Name, store.AppKindUnifiedApp.String(), payload.HostedMCP,
+	)
+	// Fail closed rather than persisting a plan without its computed authorization requirements.
+	if err != nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to compute required permissions"}
+	}
+	reqPerms, _, err = attachmentPermissions(reqPerms, appBindings)
+	// Surface invalid or missing app dependency permissions before ownership preflight runs.
+	if err != nil {
+		return nil, err
+	}
+	// Enforce actor ownership and required grants prior to creating the durable config plan.
+	if err := preflightConfigOwnership(ctx, s, actor, owner, existingConfigResourceID(currentState), reqPerms); err != nil {
+		return nil, err
+	}
+	return configStore.CreateConfigPlan(ctx, store.CreateConfigPlanParams{
+		ConfigKey:           configKey,
+		ConfigType:          store.ConfigTypeUnifiedApp,
+		OwnerSubjectID:      owner.subjectID,
+		OwnerTeamID:         owner.teamID,
+		SourceHash:          req.Project.SourceHash,
+		BaseGeneration:      currentGeneration(currentState),
+		Actions:             []byte("[]"),
+		DesiredState:        desiredBytes,
+		ResolvedPayload:     resolvedBytes,
+		Blockers:            []byte("[]"),
+		Warnings:            []byte("[]"),
+		RequiredPermissions: reqPerms,
+		CreatedBy:           actor.AccountID,
+		SupersedeExisting:   true,
+	})
+}
+
+// hasErrorDiagnostics reports whether any compiler diagnostic carries severity "error".
+func hasErrorDiagnostics(diags []compilerDiagnostic) bool {
+	for _, d := range diags {
+		if d.Severity == "error" {
+			return true
+		}
+	}
+	return false
+}
+
+// formatCompilerDiagnostics joins error diagnostics with source-span locations for API callers.
+func formatCompilerDiagnostics(diags []compilerDiagnostic) string {
+	parts := make([]string, 0, len(diags))
+	for _, d := range diags {
+		if d.Severity != "error" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s:%d:%d [%s] %s", d.Span.File, d.Span.Line, d.Span.Column, d.Code, d.Message))
+	}
+	return strings.Join(parts, "; ")
+}
+
+// hashJSONContract computes a canonical sha256 digest over a JSON-serializable contract object.
+func hashJSONContract(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	canon, err := canonicaljson.Canonicalize(raw)
+	if err != nil {
+		canon = raw
+	}
+	sum := sha256.Sum256(canon)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// sameCanonicalJSON reports whether two JSON documents normalize to identical canonical bytes,
+// failing closed (false) on empty or invalid inputs so no-op detection never skips real changes.
+func sameCanonicalJSON(expected, actual []byte) bool {
+	// Treat missing candidate or persisted state as changed to avoid false no-op convergence.
+	if len(expected) == 0 || len(actual) == 0 {
+		return false
+	}
+	// Use the 4 MiB schema profile so valid envelopes carrying a 256 KiB project plus 1 MiB manifest canonicalize cleanly.
+	canonExpected, err := canonicaljson.CanonicalizeSchema(expected)
+	// Fail closed if the candidate desired state cannot be canonicalized.
+	if err != nil {
+		return false
+	}
+	canonActual, err := canonicaljson.CanonicalizeSchema(actual)
+	// Fail closed if the persisted desired state cannot be canonicalized.
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(canonExpected, canonActual)
+}
+
+// sanitizeIdentifier replaces non-identifier characters with underscores for generated operation IDs.
+func sanitizeIdentifier(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	return b.String()
+}
+
+// unionEntryOps merges direct and transitive operation IDs for one entry in sorted order.
+func unionEntryOps(e ManifestV2EntryDefinition) []string {
+	seen := make(map[string]struct{}, len(e.DirectOperationIds)+len(e.TransitiveOperationIds))
+	out := make([]string, 0, len(e.DirectOperationIds)+len(e.TransitiveOperationIds))
+	for _, id := range e.DirectOperationIds {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	for _, id := range e.TransitiveOperationIds {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// triggerIDSet returns all declared trigger IDs for manifest diff comparison.
+func triggerIDSet(triggers []ManifestV2TriggerBinding) []string {
+	out := make([]string, 0, len(triggers))
+	for _, t := range triggers {
+		out = append(out, t.ID)
+	}
+	return out
+}
+
+// lifecycleSet returns canonical phase:service keys for manifest diff comparison.
+func lifecycleSet(hooks []ManifestV2LifecycleBinding) []string {
+	out := make([]string, 0, len(hooks))
+	for _, h := range hooks {
+		out = append(out, h.Phase+":"+h.ServiceLocalID)
+	}
+	return out
+}

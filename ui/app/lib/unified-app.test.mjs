@@ -30,7 +30,7 @@ function client(mock, module = "unified-app-api") {
   new Function("require", "exports", "crypto", code)(require, exports, webcrypto);
   return exports;
 }
-const source = 'export default buildUnifiedApp({ input: z.object({}), output: z.object({}), async execute() { return {}; } });';
+const source = 'export default app({ exports: { run: fn({ input: z.object({}), output: z.object({}), async handler() { return {}; } }) } });';
 const service = { service_id: "service-id", service_version_id: "version-id", version: "v1", operations: ["getCustomer"] };
 
 // Capability revisions must reuse Describe's APIs without replacing authored aliases, versions or unrelated configuration.
@@ -143,7 +143,7 @@ test("AI review accepts findings without changing valid Stripe array input", asy
 test("AI review distinguishes changes, questions, malformed replies, and initial creation", () => {
   assert.deepEqual(contract.decodeUnifiedSourceRevision(JSON.stringify({ source, explanation: "Validated provider response fields." })), { source, explanation: "Validated provider response fields." });
   assert.deepEqual(contract.decodeUnifiedSourceRevision(JSON.stringify({ source })), { source, explanation: "" });
-  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: "", explanation: "No change needed" })), /buildUnifiedApp/);
+  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: "", explanation: "No change needed" })), /app\(\.\.\.\)/);
   assert.throws(() => contract.decodeUnifiedSourceRevision(JSON.stringify({ source: "", clarification: "Which price?" })), contract.UnifiedSourceClarificationError);
   for (const result of [null, [], {}, { source: 3 }, { source: "" }, { source: " ", explanation: " " }, { source: "", explanation: 3 }, { source, explanation: "x".repeat(8193) }, { source: "not TypeScript", explanation: "Changed" }]) {
     assert.throws(() => contract.decodeUnifiedSourceRevision(JSON.stringify(result)));
@@ -315,8 +315,8 @@ test("plan activates exact dependencies and submits the unified-app receipt cont
 // Bad model output must never turn into a successful empty source draft.
 test("source validation mirrors CLI ambiguity and size checks", () => {
   assert.throws(() => contract.decodeUnifiedSource('{"clarification":"Specify the mapping"}'), /Specify the mapping/);
-  assert.throws(() => contract.decodeUnifiedSource('{"source":""}'), /buildUnifiedApp/);
-  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: "buildUnifiedApp" + "x".repeat(65536) })), /bounded/);
+  assert.throws(() => contract.decodeUnifiedSource('{"source":""}'), /app\(\.\.\.\)/);
+  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: "app({})" + "x".repeat(65536) })), /bounded/);
   assert.throws(() => contract.decodeUnifiedSource("not JSON"));
 });
 

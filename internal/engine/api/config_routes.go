@@ -35,6 +35,11 @@ func MountConfigRoutes(r chi.Router, configStore store.ConfigRepository, s store
 		r.Post("/plan", UnifiedAppConfigPlanHandler(configStore, s, registryClient))
 		r.Post("/apply", authorizationRevisionSyncHandler(revisionLoader, revisionSink, UnifiedAppConfigApplyHandler(configStore, s, registryClient)))
 	})
+	// Cross-repo published service extensions expose immutable versioned defaults for service(...) authoring.
+	r.Route("/services", func(r chi.Router) {
+		r.Post("/publish", PublishServiceHandler(s))
+		r.Get("/published", ListPublishedServicesHandler(s))
+	})
 	r.Get("/sdks/{app_id}/download", SDKPackageDownloadHandler(s, proxy, packageClient))
 	contractStore, _ := s.(appOpenAPIContractStore)
 	r.Get("/apps/{app_id}/openapi", AppOpenAPIHandler(s, contractStore, enginePublicGRPCURL))

@@ -47,21 +47,32 @@ func (s *EngineGRPCServer) AttachedBridges(ctx context.Context, identity auth.Ru
 	return allowed, nil
 }
 
-// ExecuteAttachedBridge dispatches one immutable alias through the shared capacity gate and receipt path.
+// ExecuteAttachedBridge dispatches one exact immutable bridge binding through the shared capacity gate
+// and receipt path, unconditionally enforcing the caller identity's token policy for bridge:<alias>.
 func (s *EngineGRPCServer) ExecuteAttachedBridge(ctx context.Context, identity auth.RuntimeIdentity, alias string, input json.RawMessage) (json.RawMessage, error) {
 	// Caller input never supplies a pairing, destination, connection, or contract override.
-	if s.bridgeHost == nil || !unifiedAppAlias.MatchString(alias) || !identity.AllowsOperation("bridge:"+alias) {
+	if s.bridgeHost == nil || !unifiedAppAlias.MatchString(alias) {
 		return nil, sandbox.ErrMCPCapabilityUnavailable
 	}
-	bindings, err := s.AttachedBridges(ctx, identity)
-	// Storage errors cannot fall through to a broader catalogue lookup.
+	// Every caller—including Unified App executions—must explicitly authorize bridge:<alias>.
+	if !identity.AllowsOperation("bridge:" + alias) {
+		return nil, sandbox.ErrMCPCapabilityUnavailable
+	}
+	repository, ok := s.store.(store.BridgeBindingStore)
+	// Unsupported storage and identities cannot turn discovery into runtime authority.
+	if !ok || (identity.Kind != store.AppKindSDK && identity.Kind != store.AppKindMCP && identity.Kind != store.AppKindUnifiedApp) {
+		return nil, sandbox.ErrMCPCapabilityUnavailable
+	}
+	bindings, err := repository.ReadBridgeBindings(ctx, identity.AccountID, identity.AppID)
+	// Immutable publication must remain readable before any contract is exposed.
 	if err != nil {
 		return nil, err
 	}
 	for _, b := range bindings {
-		// The alias must belong to this exact immutable app version.
-		if b.Alias == alias {
+		// Event subscriptions are not executable methods, and the alias must belong to this exact immutable app version.
+		if b.Kind != "event" && b.Alias == alias {
 			pin := bridgehost.Pin{PairingID: b.PairingID, ProfileID: b.ProfileID, ManifestHash: b.ManifestHash, ConnectionID: b.ConnectionID, OperationID: b.OperationID, ContractHash: b.ContractHash}
+			// Snapshot calls route through durable deduplication to preserve replay safety.
 			if _, run := bridgehost.SnapshotCall(ctx); run != uuid.Nil {
 				return s.executeBridgeSnapshot(ctx, identity, alias, pin, input)
 			}

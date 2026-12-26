@@ -58,9 +58,6 @@ const (
 	ManifestV2ErrAmbiguousExportPath     = "ambiguous_export_path"
 )
 
-// ErrUnifiedAppV2NotServable blocks live invocation of stored v2 manifests until Phase 1 enables per-entry enforcement.
-var ErrUnifiedAppV2NotServable = errors.New("unified app manifest v2 is not servable before phase 1 enforcement")
-
 var (
 	manifestV2ExportPathPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
 	manifestV2PrototypeSegments = map[string]struct{}{

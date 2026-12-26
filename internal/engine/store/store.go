@@ -567,6 +567,7 @@ type WorkspaceExecutionPolicyOverride struct {
 	// which is where this takes effect.
 	BaseURL         *string
 	ServerVariables map[string]string
+	DefaultHeaders  models.DefaultHeaders
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
 }
@@ -605,11 +606,11 @@ type WorkspaceExecutionPolicyStore interface {
 	// execution policy is always an upsert, same product rule as connection
 	// profile overrides.
 	UpsertWorkspaceExecutionPolicyOverride(ctx context.Context, override WorkspaceExecutionPolicyOverride) (*WorkspaceExecutionPolicyOverride, error)
-	// GetEffectiveWorkspaceExecutionPolicyOverride resolves the
-	// version-override-if-present-else-service-default precedence in one SQL
-	// query, mirroring GetEffectiveWorkspaceProfile. Returns (nil, nil) when no
-	// override exists at either tier -- the caller falls back to the runtime
-	// contract snapshot in that case.
+	// GetEffectiveWorkspaceExecutionPolicyOverride field-merges the
+	// service-default tier with the version-override tier (version winning per
+	// non-nil field and case-insensitively per DefaultHeaders entry). Returns
+	// (nil, nil) when no override exists at either tier -- the caller falls
+	// back to the runtime contract snapshot in that case.
 	GetEffectiveWorkspaceExecutionPolicyOverride(ctx context.Context, serviceID, serviceVersionID uuid.UUID) (*WorkspaceExecutionPolicyOverride, error)
 	// ResetWorkspaceExecutionPolicyOverride deletes the override row at the
 	// given tier (serviceVersionID nil targets the service-default row, set

@@ -1,8 +1,24 @@
 import { $ZodType, parseAsync, toJSONSchema, type $ZodTypeDef, type input, type output } from "zod/v4/core";
-import { isPlainObject, isValidAlias, validateRecoveryFields, validateSearchablePathsWith } from "./aliases";
+import {
+  EXPORT_PATH_PATTERN,
+  IDEMPOTENCY_MODES,
+  MAX_SEARCHABLE_PATHS,
+  SDK_RESERVED_NAMES,
+  assertNonEmptyString,
+  exportEntryId,
+  hasDottedPrefixCollision,
+  isPlainObject,
+  isValidAlias,
+  operationIdentifier,
+  validateExportSegmentWith,
+  validateRecoveryFields,
+  validateSearchablePathsWith,
+} from "./aliases";
+import { beginBuildContext, freezeBuildContext, requireBuildContext, type ServiceRef } from "./services";
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
+export type IdempotencyMode = "on" | "off" | "required";
 
 export interface WorkspaceOperationRequest {
   service: string;
@@ -51,77 +67,401 @@ export interface RecoveryPolicy {
   backoffSeconds: number;
 }
 
-export interface UnifiedApp<Input extends $ZodType, Output extends $ZodType> {
-  readonly snapshot: boolean;
-  readonly recovery: Readonly<RecoveryPolicy>;
-  readonly input: Input;
-  readonly output: Output;
-  readonly fetch: Readonly<{ searchable: readonly string[] }>;
-  readonly execute: (context: ExecutionContext<output<Input>>) => Promise<input<Output>> | input<Output>;
+export interface AppOptions {
+  team?: string;
+  /** Default bucket name declared as a static CLI/planner hint (not carried as runtime metadata on V2UnifiedApp). */
+  bucket?: string;
+  version: string;
+  idempotency?: IdempotencyMode;
 }
 
-export interface UnifiedAppConfig<Input extends $ZodType, Output extends $ZodType> {
-  /** Static deployment metadata read by the CLI and builder; never grants runtime authority. */
-  config?: JsonObject;
-  /** Automatically checkpoint finite provider calls in Engine; defaults to false. */
-  snapshot?: boolean;
-  recovery?: Partial<RecoveryPolicy>;
+export interface FunctionDefinition<Input extends $ZodType = $ZodType, Output extends $ZodType = $ZodType> {
   input: Input;
   output: Output;
-  fetch?: { searchable?: readonly string[] };
+  description?: string;
+  searchable?: readonly string[];
+  idempotency?: IdempotencyMode;
+  recovery?: Partial<RecoveryPolicy>;
+  snapshot?: boolean;
+  /** Hard upper bound on dynamic provider operations when AST analysis cannot narrow them. */
+  uses?: readonly string[];
   execute: (context: ExecutionContext<output<Input>>) => Promise<input<Output>> | input<Output>;
 }
 
-const MAX_SEARCHABLE = 16;
-const MAX_JSON_BYTES = 512 * 1024;
-
-// Accept only non-null, non-array plain objects as named JSON object roots.
-function isJsonObject(value: unknown): value is JsonObject {
-  return isPlainObject(value);
+export interface RegisteredFunction<Input extends $ZodType = $ZodType, Output extends $ZodType = $ZodType> {
+  readonly kind: "function";
+  readonly input: Input;
+  readonly output: Output;
+  readonly description?: string;
+  readonly searchable: readonly string[];
+  readonly idempotency?: IdempotencyMode;
+  readonly recovery?: Readonly<RecoveryPolicy>;
+  readonly snapshot: boolean;
+  readonly uses?: readonly string[];
+  readonly execute: (context: ExecutionContext<output<Input>>) => Promise<input<Output>> | input<Output>;
 }
+
+export interface AppRefOptions {
+  name: string;
+  version?: string;
+  team?: string;
+}
+
+export interface AppDependencyHandle {
+  readonly kind: "app_ref";
+  readonly name: string;
+  readonly version?: string;
+  readonly team?: string;
+  readonly [key: string]: unknown;
+}
+
+export interface BucketHandle {
+  readonly kind: "bucket_ref";
+  readonly name: string;
+  readonly values: Readonly<Record<string, string>>;
+  readonly secrets: Readonly<Record<string, string>>;
+}
+
+export interface AppDeliveryMetadata {
+  readonly rest: true;
+  readonly mcp?: Readonly<{ enabled: true; description: string }>;
+  readonly sdk?: Readonly<{ languages: readonly string[] }>;
+}
+
+export interface V2UnifiedApp {
+  readonly kind: "app";
+  readonly name: string;
+  readonly version: string;
+  readonly team?: string;
+  readonly idempotency: IdempotencyMode;
+  readonly entries: Readonly<Record<string, RegisteredFunction>>;
+  readonly exports: Readonly<Record<string, string>>;
+  readonly delivery: AppDeliveryMetadata;
+  readonly services: readonly ServiceRef[];
+  readonly triggers: readonly Readonly<{ service: string; eventName: string }>[];
+  readonly lifecycle: readonly Readonly<{ phase: string; service: string }>[];
+}
+
+export interface RunnableEntry {
+  readonly input: $ZodType;
+  readonly output: $ZodType;
+  readonly snapshot?: boolean;
+  readonly execute: (context: ExecutionContext<any>) => Promise<unknown> | unknown;
+}
+
+export interface RunnableApp {
+  readonly entries: Readonly<Record<string, RunnableEntry>>;
+  readonly exports?: Readonly<Record<string, string>>;
+}
+
+const MAX_JSON_BYTES = 512 * 1024;
+const DEFAULT_SUPPORTED_LANGUAGES = new Set(["typescript", "python", "go"]);
 
 // Identify values that need no recursive JSON validation.
 function isJsonScalar(value: unknown): value is null | string | boolean {
   return value === null || typeof value === "string" || typeof value === "boolean";
 }
 
-// Reject malformed or unsafe paths before an immutable app version is published.
-export function validateSearchablePaths(paths: readonly string[]): readonly string[] {
-  return validateSearchablePathsWith(paths, {
-    maxPaths: MAX_SEARCHABLE,
-    // Keep v1 searchable contracts backwards-compatible by allowing nested prefixes.
-    rejectPrefixCollisions: false,
-    onError: (kind, detail) => {
-      // Preserve v1 error phrasing so existing tooling and tests match deterministically.
-      if (kind === "too_many") throw new Error(`fetch.searchable supports at most ${detail} data paths`);
-      if (kind === "duplicate") throw new Error(`Duplicate fetch.searchable data path: ${detail}`);
-      throw new Error(`Invalid fetch.searchable data path: ${detail}`);
-    },
-  });
+// Validate an idempotency setting against the closed v2 contract modes.
+function assertIdempotency(value: unknown, label: string): IdempotencyMode {
+  // Reject unknown modes instead of weakening replay guarantees silently.
+  if (typeof value !== "string" || !IDEMPOTENCY_MODES.has(value)) {
+    throw new Error(`${label} must be "on", "off", or "required"`);
+  }
+  return value as IdempotencyMode;
 }
 
-// Preserve the authored contract while validating its public search declaration.
-export function buildUnifiedApp<Input extends $ZodType, Output extends $ZodType>(config: UnifiedAppConfig<Input, Output>): UnifiedApp<Input, Output> {
-  // The builder must have runtime schemas and executable code before it can be bundled.
-  if (!(config.input instanceof $ZodType) || !(config.output instanceof $ZodType) || typeof config.execute !== "function") {
-    throw new Error("Unified App requires Zod input/output schemas and execute()");
-  }
-  // An omitted fetch policy exposes only Engine-owned metadata search fields.
-  const searchable = validateSearchablePaths(config.fetch?.searchable ?? []);
-  // Automatic provider checkpoints are explicit; accidental truthy values must not enable them.
-  if (config.snapshot !== undefined && typeof config.snapshot !== "boolean") throw new Error("snapshot must be a boolean");
-  const recovery = validateRecoveryPolicy(config.recovery);
-  return Object.freeze({ input: config.input, output: config.output, fetch: Object.freeze({ searchable }), snapshot: config.snapshot === true, recovery, execute: config.execute });
+// Reject malformed, duplicate, prototype, or prefix-colliding searchable paths for v2 apps.
+export function validateSearchablePaths(paths: readonly string[]): readonly string[] {
+  return validateSearchablePathsWith(paths, {
+    maxPaths: MAX_SEARCHABLE_PATHS,
+    // Manifest v2 forbids ancestor prefix collisions such as "order" alongside "order.id".
+    rejectPrefixCollisions: true,
+    onError: (kind, detail) => {
+      // Preserve clear diagnostic phrasing for each searchable path violation.
+      if (kind === "too_many") throw new Error(`searchable supports at most ${detail} data paths`);
+      if (kind === "duplicate") throw new Error(`Duplicate searchable data path: ${detail}`);
+      if (kind === "prefix_collision") throw new Error(`Ambiguous searchable data path prefix: ${detail}`);
+      throw new Error(`Invalid searchable data path: ${detail}`);
+    },
+  });
 }
 
 // Validate immutable retry policy before an app can be published with automatic effects.
 export function validateRecoveryPolicy(policy?: Partial<RecoveryPolicy>): Readonly<RecoveryPolicy> {
   const value = { mode: "manual", maxAttempts: 3, backoffSeconds: 5, ...policy } as RecoveryPolicy;
-  // Share bounds and mode checks with Manifest v2 so v1 and v2 reject identical invalid policies.
+  // Share bounds and mode checks with Manifest v2 so runtime and manifest validation never drift.
   validateRecoveryFields(value as unknown as Record<string, unknown>, (_field, message) => {
     throw new Error(message);
   });
   return Object.freeze(value);
+}
+
+// Validate one export path segment against identifier syntax, dots, prototypes, and JS controls.
+function assertExportSegment(segment: string, fullPath: string): void {
+  // Reuse the shared segment validator so runtime and Pass 1 discovery reject identical keys.
+  validateExportSegmentWith(segment, fullPath, (_kind, message) => {
+    throw new Error(message);
+  });
+}
+
+// Check that a flattened export path is unique and does not collide with normalized SDK identifiers.
+function recordExportEntry(
+  fullPath: string,
+  leaf: RegisteredFunction,
+  entries: Record<string, RegisteredFunction>,
+  exportsMap: Record<string, string>,
+  sdkNames: Set<string>,
+): void {
+  // Dotted path grammar double-checks the assembled export key matches Manifest v2 rules.
+  if (!EXPORT_PATH_PATTERN.test(fullPath)) {
+    throw new Error(`Invalid export path "${fullPath}"`);
+  }
+  // Duplicate export paths would overwrite an earlier entry silently.
+  if (Object.prototype.hasOwnProperty.call(exportsMap, fullPath)) {
+    throw new Error(`Duplicate export path "${fullPath}"`);
+  }
+  const sdkName = operationIdentifier(fullPath, "op");
+  // Colliding normalized SDK names (e.g. foo_bar vs fooBar or reserved facade names) break client codegen.
+  if (SDK_RESERVED_NAMES.has(fullPath) || sdkNames.has(sdkName)) {
+    throw new Error(`Export path "${fullPath}" collides with reserved or sibling SDK name "${sdkName}"`);
+  }
+  sdkNames.add(sdkName);
+  const entryId = exportEntryId(fullPath);
+  entries[entryId] = leaf;
+  exportsMap[fullPath] = entryId;
+}
+
+// Recursively flatten the plain object returned by setup() into dotted export entries.
+function flattenNamespace(
+  node: Record<string, unknown>,
+  prefix: string,
+  entries: Record<string, RegisteredFunction>,
+  exportsMap: Record<string, string>,
+  sdkNames: Set<string>,
+): void {
+  for (const key of Object.keys(node)) {
+    const fullPath = prefix ? `${prefix}.${key}` : key;
+    assertExportSegment(key, fullPath);
+    const value = node[key];
+    // Leaf values must be registered functions created with useFunction().
+    if (isRegisteredFunction(value)) {
+      recordExportEntry(fullPath, value, entries, exportsMap, sdkNames);
+      continue;
+    }
+    // Nested plain objects establish sub-namespaces flattened with dots.
+    if (isPlainObject(value)) {
+      flattenNamespace(value, fullPath, entries, exportsMap, sdkNames);
+      continue;
+    }
+    throw new Error(`Export "${fullPath}" must be a useFunction() result or nested plain object`);
+  }
+}
+
+// Check whether an object value represents a registered useFunction() entry.
+function isRegisteredFunction(value: unknown): value is RegisteredFunction {
+  return isPlainObject(value) && value.kind === "function" && value.input instanceof $ZodType && value.output instanceof $ZodType && typeof value.execute === "function";
+}
+
+// Declare a typed, Engine-validated function entry exposed through the app's setup() return object.
+export function useFunction<Input extends $ZodType, Output extends $ZodType>(
+  def: FunctionDefinition<Input, Output>,
+): RegisteredFunction<Input, Output> {
+  // Every entry requires Zod runtime contracts and an executable handler.
+  if (!isPlainObject(def) || !(def.input instanceof $ZodType) || !(def.output instanceof $ZodType) || typeof def.execute !== "function") {
+    throw new Error("useFunction requires Zod input/output schemas and execute()");
+  }
+  return buildRegisteredFunction(def);
+}
+
+// Validate optional function policy fields and freeze the registered entry descriptor.
+function buildRegisteredFunction<Input extends $ZodType, Output extends $ZodType>(
+  def: FunctionDefinition<Input, Output>,
+): RegisteredFunction<Input, Output> {
+  const searchable = validateSearchablePaths(def.searchable ?? []);
+  // Reject non-boolean snapshot flags so truthy values never silently alter replay semantics.
+  if (def.snapshot !== undefined && typeof def.snapshot !== "boolean") {
+    throw new Error("useFunction snapshot must be a boolean");
+  }
+  // Manifest v2 requires an explicit recovery policy whenever automatic snapshots are enabled.
+  if (def.snapshot === true && def.recovery === undefined) {
+    throw new Error("useFunction snapshot: true requires an explicit recovery policy");
+  }
+  const recovery = def.recovery !== undefined ? validateRecoveryPolicy(def.recovery) : undefined;
+  const idempotency = def.idempotency !== undefined ? assertIdempotency(def.idempotency, "useFunction idempotency") : undefined;
+  return Object.freeze({
+    kind: "function",
+    input: def.input,
+    output: def.output,
+    description: def.description,
+    searchable,
+    idempotency,
+    recovery,
+    snapshot: def.snapshot === true,
+    uses: validateUsesList(def.uses),
+    execute: def.execute,
+  });
+}
+
+// Validate an optional explicit operation upper-bound list on useFunction().
+function validateUsesList(uses: readonly string[] | undefined): readonly string[] | undefined {
+  // Omitted uses leaves static AST inference as the complete operation set.
+  if (uses === undefined) return undefined;
+  // Require a list of non-empty target strings so bounds remain unambiguous.
+  if (!Array.isArray(uses)) {
+    throw new Error("useFunction uses must be an array of operation strings");
+  }
+  for (const item of uses) {
+    assertNonEmptyString(item, "useFunction uses entry");
+  }
+  return Object.freeze([...uses]);
+}
+
+// Declare a cross-app dependency handle inside setup(); callable members are enforced by AST analysis.
+export function useApp(ref: string | AppRefOptions): AppDependencyHandle {
+  const ctx = requireBuildContext("useApp");
+  const name = typeof ref === "string" ? ref : ref?.name;
+  assertNonEmptyString(name, "useApp ref");
+  const version = typeof ref === "object" ? ref?.version : undefined;
+  const team = typeof ref === "object" ? ref?.team : undefined;
+  const prior = ctx.apps.get(name);
+  const fingerprint = `${version ?? ""}:${team ?? ""}`;
+  // Conflicting version or team pins for the same app name cannot be merged silently.
+  if (prior !== undefined && prior !== fingerprint) {
+    throw new Error(`Conflicting useApp declaration for ${name}`);
+  }
+  ctx.apps.set(name, fingerprint);
+  return Object.freeze({ kind: "app_ref", name, version, team });
+}
+
+// Create a symbolic handle for bucket values/secrets templates used in service header bindings.
+function makeTemplateNamespace(section: "values" | "secrets"): Readonly<Record<string, string>> {
+  return new Proxy(Object.create(null) as Record<string, string>, {
+    // Emit deterministic template strings without reading any real credential values.
+    get(_target, prop) {
+      return typeof prop === "string" ? `\${bucket.${section}.${prop}}` : undefined;
+    },
+  });
+}
+
+// Declare a bucket reference inside setup() for symbolic value and secret header bindings.
+export function useBucket(name: string): BucketHandle {
+  const ctx = requireBuildContext("useBucket");
+  assertNonEmptyString(name, "useBucket name");
+  ctx.buckets.add(name);
+  return Object.freeze({
+    kind: "bucket_ref",
+    name,
+    values: makeTemplateNamespace("values"),
+    secrets: makeTemplateNamespace("secrets"),
+  });
+}
+
+// Enable MCP delivery metadata for this app version inside setup().
+export function useMcp(description: string): void {
+  const ctx = requireBuildContext("useMcp");
+  assertNonEmptyString(description, "useMcp description");
+  // Allowing multiple MCP declarations would make the published server description ambiguous.
+  if (ctx.mcp !== undefined) {
+    throw new Error("useMcp may only be called once per app");
+  }
+  ctx.mcp = description;
+}
+
+// Enable generated SDK delivery for one or more unique target languages inside setup().
+export function useSdk(...languages: string[]): void {
+  const ctx = requireBuildContext("useSdk");
+  // Reject duplicate declarations so generated language sets remain singular and deterministic.
+  if (ctx.sdkLanguages !== undefined) {
+    throw new Error("useSdk may only be called once per app");
+  }
+  // At least one language must be named explicitly when opting into SDK delivery.
+  if (languages.length === 0) {
+    throw new Error("useSdk requires at least one target language");
+  }
+  const seen = new Set<string>();
+  for (const lang of languages) {
+    assertNonEmptyString(lang, "useSdk language");
+    // Limit SDK targets to supported generators and forbid duplicates.
+    if (!DEFAULT_SUPPORTED_LANGUAGES.has(lang) || seen.has(lang)) {
+      throw new Error(`Invalid or duplicate useSdk language "${lang}"`);
+    }
+    seen.add(lang);
+  }
+  ctx.sdkLanguages = Object.freeze([...seen]);
+}
+
+// Register a provider event trigger handler inside the active app setup context.
+export function useEvent(serviceRef: string | ServiceRef, eventName: string, handler: (...args: unknown[]) => unknown): void {
+  const ctx = requireBuildContext("useEvent");
+  const target = typeof serviceRef === "string" ? serviceRef : serviceRef?.ref;
+  assertNonEmptyString(target, "useEvent service");
+  assertNonEmptyString(eventName, "useEvent eventName");
+  // Event triggers require a callable handler so Engine can bind delivery routes.
+  if (typeof handler !== "function") {
+    throw new Error("useEvent requires a handler function");
+  }
+  ctx.triggers.push({ service: target, eventName });
+}
+
+// Assemble the immutable delivery metadata captured during app setup.
+function buildDeliveryMetadata(mcp?: string, sdkLanguages?: readonly string[]): AppDeliveryMetadata {
+  const delivery: { rest: true; mcp?: Readonly<{ enabled: true; description: string }>; sdk?: Readonly<{ languages: readonly string[] }> } = { rest: true };
+  // Include MCP metadata only when explicitly opted in via useMcp().
+  if (mcp !== undefined) {
+    delivery.mcp = Object.freeze({ enabled: true, description: mcp });
+  }
+  // Include SDK metadata only when explicitly opted in via useSdk().
+  if (sdkLanguages !== undefined) {
+    delivery.sdk = Object.freeze({ languages: sdkLanguages });
+  }
+  return Object.freeze(delivery);
+}
+
+// Author a v2 Fused Unified App whose public namespace comes solely from setup()'s return object.
+export function app(name: string, opts: AppOptions, setup: () => Record<string, unknown>): V2UnifiedApp {
+  assertNonEmptyString(name, "app name");
+  // Explicit versions ensure immutable deployment identity across plans and rollbacks.
+  if (!isPlainObject(opts)) {
+    throw new Error("app requires an options object with version");
+  }
+  const version = assertNonEmptyString(opts.version, "app opts.version");
+  const idempotency = opts.idempotency !== undefined ? assertIdempotency(opts.idempotency, "app opts.idempotency") : "on";
+  // Setup must be a synchronous factory returning the complete public namespace.
+  if (typeof setup !== "function") {
+    throw new Error("app requires a setup function");
+  }
+  const ctx = beginBuildContext("app");
+  let returned: unknown;
+  try {
+    returned = setup();
+  } finally {
+    freezeBuildContext();
+  }
+  // Public namespace derives exclusively from a plain object returned by setup().
+  if (!isPlainObject(returned)) {
+    throw new Error("app setup() must return a plain object namespace");
+  }
+  const entries: Record<string, RegisteredFunction> = {};
+  const exportsMap: Record<string, string> = {};
+  flattenNamespace(returned, "", entries, exportsMap, new Set());
+  // Prefix collision check defends against any subtle nesting ambiguity.
+  if (hasDottedPrefixCollision(Object.keys(exportsMap))) {
+    throw new Error("App export paths cannot collide by prefix");
+  }
+  return Object.freeze({
+    kind: "app",
+    name,
+    version,
+    team: opts.team,
+    idempotency,
+    entries: Object.freeze(entries),
+    exports: Object.freeze(exportsMap),
+    delivery: buildDeliveryMetadata(ctx.mcp, ctx.sdkLanguages),
+    services: Object.freeze([...ctx.services]),
+    triggers: Object.freeze(ctx.triggers.map((item) => Object.freeze(item))),
+    lifecycle: Object.freeze(ctx.lifecycle.map((item) => Object.freeze(item))),
+  });
 }
 
 // Load only explicitly saved JSON progress; a fresh run returns null.
@@ -137,10 +477,10 @@ async function saveSnapshot(state: JsonValue): Promise<void> {
 export const snapshot = Object.freeze({ load: loadSnapshot, save: saveSnapshot });
 
 // Restore explicit progress only in manual checkpoint mode; automatic provider replay stays inside Engine.
-export async function executeWithSnapshot<Input extends $ZodType, Output extends $ZodType>(app: UnifiedApp<Input, Output>, input: output<Input>): Promise<input<Output>> {
+export async function executeWithSnapshot(entry: RunnableEntry, inputValue: unknown): Promise<unknown> {
   // Automatic checkpoints live in Engine provider results; authored code always restarts with ordinary input.
-  const snapshot = app.snapshot ? null : await loadSnapshot();
-  return app.execute({ input, snapshot });
+  const restored = entry.snapshot ? null : await loadSnapshot();
+  return entry.execute({ input: inputValue, snapshot: restored });
 }
 
 // Ensure host-bound effects cannot run while build declarations are evaluated.
@@ -155,30 +495,19 @@ function host(): ExecutionHost {
 // Check actual JSON values before serialization can silently discard unsupported data.
 function assertJsonValue(value: unknown, label: string, ancestors: Set<object>): void {
   // JSON scalars must be finite when represented as numbers.
-  if (isJsonScalar(value)) {
-    return;
-  }
+  if (isJsonScalar(value)) return;
   // JSON.stringify otherwise changes non-finite numbers into null.
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) {
-      throw new Error(`${label} contains a non-finite number`);
-    }
+    if (!Number.isFinite(value)) throw new Error(`${label} contains a non-finite number`);
     return;
   }
   // Undefined, functions, symbols, and bigint have no stable JSON representation.
-  if (typeof value !== "object") {
-    throw new Error(`${label} must be JSON-serializable`);
-  }
+  if (typeof value !== "object") throw new Error(`${label} must be JSON-serializable`);
   // Only plain objects and arrays preserve their meaning across the Engine boundary.
-  if (!Array.isArray(value) && !isPlainObject(value)) {
-    throw new Error(`${label} must contain plain JSON objects`);
-  }
+  if (!Array.isArray(value) && !isPlainObject(value)) throw new Error(`${label} must contain plain JSON objects`);
   // Cycles cannot become a bounded provider request or JSONB document.
-  if (ancestors.has(value)) {
-    throw new Error(`${label} contains a cycle`);
-  }
+  if (ancestors.has(value)) throw new Error(`${label} contains a cycle`);
   ancestors.add(value);
-  // Every nested value must remain representable after JSON serialization.
   for (const child of Object.values(value)) {
     assertJsonValue(child, label, ancestors);
   }
@@ -197,13 +526,13 @@ function encodeJson(value: unknown, label: string, byteLimit?: number): string {
 }
 
 // Invoke an admitted workspace operation through the Engine-owned sandbox bridge.
-async function fetchOperation(request: WorkspaceOperationRequest): Promise<JsonValue> {
+export async function fetch(request: WorkspaceOperationRequest): Promise<JsonValue> {
   // The bridge accepts identities, never a caller-controlled URL.
   if (!request || !request.service || !request.operation || typeof request.service !== "string" || typeof request.operation !== "string") {
     throw new Error("fused.fetch requires service and operation identities");
   }
   // Provider parameters must remain a named JSON object at the Engine dispatch boundary.
-  if (!isJsonObject(request.input)) {
+  if (!isPlainObject(request.input)) {
     throw new Error("fused.fetch input must be a JSON object");
   }
   validateFetchPagination(request.pagination);
@@ -224,24 +553,23 @@ async function callHostTarget<T>(
   if (!isValidAlias(alias)) {
     throw new Error(aliasError);
   }
-  // Run target-specific payload checks after alias validation so error precedence stays stable.
   validatePayload?.();
   const response = await host().fetch(encodeJson(payload, `${targetLabel} request`, byteLimit));
   return JSON.parse(response) as T;
 }
 
 // Call an explicitly attached app through the recorded host bridge without exposing its token.
-async function callApp(alias: string, input: JsonObject): Promise<UnifiedAppCallResult> {
+export async function callApp(alias: string, inputValue: JsonObject): Promise<UnifiedAppCallResult> {
   return callHostTarget<UnifiedAppCallResult>(
     alias,
-    { unifiedApp: alias, input },
+    { unifiedApp: alias, input: inputValue },
     "fused.callApp",
     "fused.callApp requires a selected Unified App alias",
     undefined,
     // Validate the child payload shape before encoding so malformed calls fail locally.
     () => {
       // Hosted app contracts have object roots, matching their normal execution API.
-      if (!isJsonObject(input)) {
+      if (!isPlainObject(inputValue)) {
         throw new Error("fused.callApp input must be a JSON object");
       }
     },
@@ -249,10 +577,10 @@ async function callApp(alias: string, input: JsonObject): Promise<UnifiedAppCall
 }
 
 // Call an explicitly selected Bridge capability through the recorded host effect channel.
-async function callBridge(alias: string, input: JsonValue): Promise<JsonValue> {
+export async function callBridge(alias: string, inputValue: JsonValue): Promise<JsonValue> {
   return callHostTarget<JsonValue>(
     alias,
-    { bridge: alias, input },
+    { bridge: alias, input: inputValue },
     "fused.callBridge",
     "fused.callBridge requires a selected Bridge alias",
     1 << 20,
@@ -262,9 +590,7 @@ async function callBridge(alias: string, input: JsonValue): Promise<JsonValue> {
 // Check the author-owned page ceiling locally while leaving operation policy to the Engine.
 function validateFetchPagination(pagination: WorkspaceOperationRequest["pagination"]): void {
   // Omission retains automatic pagination exactly as configured for the selected provider operation.
-  if (pagination === undefined) {
-    return;
-  }
+  if (pagination === undefined) return;
   // A supplied bound must be a positive JSON integer before it crosses the worker bridge.
   if (!pagination || !Number.isSafeInteger(pagination.maxPages) || pagination.maxPages < 1) {
     throw new Error("fused.fetch pagination.maxPages must be a positive integer");
@@ -287,11 +613,11 @@ async function fetchWithBoundUserRef(request: WorkspaceOperationRequest, endUser
   if (request?.selector?.endUserRef && request.selector.endUserRef !== endUserRef) {
     throw new Error("Fused bound fetch cannot override the bound user reference");
   }
-  return fetchOperation({ ...request, selector: { ...request.selector, endUserRef } });
+  return fetch({ ...request, selector: { ...request.selector, endUserRef } });
 }
 
 // Bind one stable connected-user reference to every workspace call made through this helper.
-function forUserRef(endUserRef: string): UserBoundFetch {
+export function forUserRef(endUserRef: string): UserBoundFetch {
   validateBoundUserRef(endUserRef);
   return Object.freeze({
     // The same immutable binding is reused by each call through this helper.
@@ -302,19 +628,19 @@ function forUserRef(endUserRef: string): UserBoundFetch {
 }
 
 // Bind each selected service to its own stable connected-user reference.
-function forServiceUserRefs(refs: Readonly<Record<string, string>>): UserBoundFetch {
+export function forServiceUserRefs(refs: Readonly<Record<string, string>>): UserBoundFetch {
   // An empty or non-object map has no safe default for an OAuth-backed service.
   if (!refs || !isPlainObject(refs) || Object.keys(refs).length === 0) {
     throw new Error("fused.forServiceUserRefs requires a non-empty service map");
   }
   const bindings = new Map<string, string>();
-  for (const [service, endUserRef] of Object.entries(refs)) {
+  for (const [serviceName, endUserRef] of Object.entries(refs)) {
     // Exact service keys and validated references match the immutable operation selection and OAuth connection.
-    if (!service || service.trim() !== service) {
+    if (!serviceName || serviceName.trim() !== serviceName) {
       throw new Error("fused.forServiceUserRefs requires unpadded service names");
     }
     validateBoundUserRef(endUserRef);
-    bindings.set(service, endUserRef);
+    bindings.set(serviceName, endUserRef);
   }
   return Object.freeze({
     // A service absent from the map must not inherit another provider's user reference.
@@ -339,22 +665,22 @@ async function dbSet(value: JsonValue): Promise<void> {
   await host().dbSet(encodeJson(value, "fused.db data", MAX_JSON_BYTES));
 }
 
+export const db = Object.freeze({ get: dbGet, set: dbSet });
+
 export const fused = Object.freeze({
   snapshot,
-  fetch: fetchOperation,
+  fetch,
   callApp,
   callBridge,
   forUserRef,
   forServiceUserRefs,
-  db: Object.freeze({ get: dbGet, set: dbSet }),
+  db,
 });
 
 // Reject Zod checks that JSON Schema would silently omit from public adapters.
 function rejectUnrepresentedChecks(value: unknown, seen: Set<object>): void {
   // Only schema definitions and their collections can contain executable checks.
-  if (!value || typeof value !== "object" || seen.has(value)) {
-    return;
-  }
+  if (!value || typeof value !== "object" || seen.has(value)) return;
   seen.add(value);
   // A custom refinement has no equivalent validator in the published JSON Schema.
   if (value instanceof $ZodType) {
@@ -366,7 +692,6 @@ function rejectUnrepresentedChecks(value: unknown, seen: Set<object>): void {
     rejectUnrepresentedChecks(definition, seen);
     return;
   }
-  // Walk nested Zod shapes because a child refinement can weaken public validation.
   for (const child of Object.values(value)) {
     rejectUnrepresentedChecks(child, seen);
   }
@@ -383,11 +708,16 @@ export function toPublicSchema(schema: $ZodType): Record<string, unknown> {
   return converted as Record<string, unknown>;
 }
 
-// Parse both boundaries and restore progress through the same entry point as hosted execution.
-export async function runUnifiedApp<Input extends $ZodType, Output extends $ZodType>(app: UnifiedApp<Input, Output>, rawInput: unknown): Promise<output<Output>> {
-  const input = await parseAsync(app.input, rawInput);
-  const output = await executeWithSnapshot(app, input);
-  const parsed = await parseAsync(app.output, output);
-  encodeJson(parsed, "Unified App output");
-  return parsed;
+// Parse both boundaries for a specific v2 entry ID and restore progress through the Engine host contract.
+export async function runUnifiedApp(appDef: RunnableApp, entryId: string, rawInput: unknown): Promise<unknown> {
+  // Reject missing or inherited keys so prototype properties cannot masquerade as entries.
+  if (!appDef || !appDef.entries || !Object.prototype.hasOwnProperty.call(appDef.entries, entryId)) {
+    throw new Error(`Unknown Unified App entry "${entryId}"`);
+  }
+  const entry = appDef.entries[entryId];
+  const parsedInput = await parseAsync(entry.input, rawInput);
+  const rawOutput = await executeWithSnapshot(entry, parsedInput);
+  const parsedOutput = await parseAsync(entry.output, rawOutput);
+  encodeJson(parsedOutput, "Unified App output");
+  return parsedOutput;
 }

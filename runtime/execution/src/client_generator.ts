@@ -1,4 +1,4 @@
-import { parseExecutionManifest } from "./bundle";
+import { validateManifestV2 } from "./manifest_v2";
 import { renderPublicType } from "./client_schema";
 
 const CLIENT_RUNTIME = String.raw`
@@ -149,14 +149,19 @@ export function createFusedExecutionClient(options: FusedExecutionClientOptions)
 }
 `;
 
-// Generate one typed REST client from the app version's Zod-derived public schemas.
-export function generateExecutionClientSource(rawManifest: unknown): string {
-  const manifest = parseExecutionManifest(rawManifest);
-  const fields = ["executionId", "status", "createdAt", ...manifest.searchable.map((path) => `data.${path}`)];
+// Generate one typed REST client from the app version's Manifest v2 public schemas.
+export function generateExecutionClientSource(rawManifest: unknown, entryId?: string): string {
+  const manifest = validateManifestV2(rawManifest);
+  const entry = entryId
+    ? manifest.entries.find((item) => item.id === entryId)
+    : manifest.entries.find((item) => item.kind === "function") ?? manifest.entries[0];
+  // A client requires at least one public entry contract to render input and output types.
+  if (!entry) throw new Error("Manifest v2 contains no callable entry for client generation");
+  const fields = ["executionId", "status", "createdAt", ...(entry.searchable ?? []).map((path) => `data.${path}`)];
   const searchType = fields.map((field) => JSON.stringify(field)).join(" | ");
   return [
-    renderPublicType(manifest.inputSchema, "ExecutionInput"),
-    renderPublicType(manifest.outputSchema, "ExecutionOutput"),
+    renderPublicType(entry.inputSchema, "ExecutionInput"),
+    renderPublicType(entry.outputSchema, "ExecutionOutput"),
     CLIENT_RUNTIME.replace("/* SEARCH_FIELDS */", searchType),
   ].join("\n\n");
 }

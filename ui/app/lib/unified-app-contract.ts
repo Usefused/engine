@@ -1,3 +1,5 @@
+import type { ManifestV2, ManifestV2SourceFile } from "./unified-app-manifest-inspector";
+
 export interface UnifiedServicePin {
   service_id: string;
   service_version_id: string;
@@ -9,13 +11,16 @@ export interface UnifiedDraft {
   name: string;
   description: string;
   source: string;
+  files?: ManifestV2SourceFile[];
+  repositoryUrl?: string;
+  manifest?: ManifestV2;
   services: Record<string, UnifiedServicePin>;
   webhookAttachment?: string;
   serviceSettings?: Record<string, { service_id: string; config: Record<string, unknown> }>;
   configSettings?: Record<string, unknown>;
 }
 export interface UnifiedTemplate extends UnifiedDraft {
-  schema_version: 1;
+  schema_version: 2;
   slug: string;
   version: string;
   category: string;
@@ -42,15 +47,17 @@ export class UnifiedSourceClarificationError extends AppDescriptionClarification
   constructor(message: string) { super(message); this.name = "UnifiedSourceClarificationError"; }
 }
 
-/** Rejects ambiguous or malformed model output before it enters a reviewable app config. */
+/** Rejects ambiguous or malformed model output before it enters a reviewable v2 app contract. */
 export function decodeUnifiedSource(raw: string): string {
   // Mirror CLI byte bounds so browser and terminal admit the same source envelope.
   if (new TextEncoder().encode(raw).length > 128 * 1024) throw new Error("Unified App draft exceeds the size limit.");
   const draft = JSON.parse(raw);
   // Clarification must preserve the goal for revision, never produce an empty shell.
   if (typeof draft.clarification === "string" && draft.clarification.trim()) throw new UnifiedSourceClarificationError(draft.clarification);
-  // Engine remains the compiler authority; this guard rejects incomplete model responses early.
-  if (typeof draft.source !== "string" || new TextEncoder().encode(draft.source).length > 64 * 1024 || !draft.source.includes("buildUnifiedApp")) throw new Error("The draft must contain bounded buildUnifiedApp TypeScript source.");
+  // Engine remains the compiler authority; this guard checks for a bounded v2 app(...) declaration early.
+  if (typeof draft.source !== "string" || new TextEncoder().encode(draft.source).length > 64 * 1024 || !/\bapp\s*\(/.test(draft.source)) {
+    throw new Error("The draft must contain bounded app(...) TypeScript source.");
+  }
   return draft.source;
 }
 
@@ -76,12 +83,12 @@ export function decodeUnifiedSourceRevision(raw: string): UnifiedSourceRevision 
   return { source: "", explanation: explanation.trim() };
 }
 
-/** Shares current form metadata between the visible TypeScript declaration and the deployment configuration. */
+/** Shares current form metadata for the v2 deployment configuration without embedding inline source overrides. */
 export function unifiedMetadata(draft: UnifiedDraft, name: string, version: string, bucket: string): Record<string, unknown> {
   // Explicit empty event lists clear earlier settings when the picker removes a trigger.
   const services = Object.fromEntries(Object.entries(draft.services).map(([key, pin]) => [key, { ...unifiedServiceSettings(draft, key), version: pin.version, operations: pin.operations, webhooks: pin.webhooks ?? [] }]));
   const hasEvents = unifiedDraftHasEvents(draft);
-  const config: Record<string, unknown> = { ...draft.configSettings, apiVersion: "fused/v1", kind: "unified_app", name: name.trim(), description: draft.description, version: version.trim(), bucket: bucket.trim(), services };
+  const config: Record<string, unknown> = { ...draft.configSettings, apiVersion: "fused/v2", kind: "unified_app", name: name.trim(), description: draft.description, version: version.trim(), bucket: bucket.trim(), services };
   // The declaration owns metadata only; embedding source would recursively duplicate the file inside itself.
   delete config.source; delete config.source_path; delete config.bundle_digest; delete config.webhook_attachment;
   // Form previews remain available while the author is still choosing a required registration.
@@ -95,14 +102,16 @@ export function unifiedConfig(draft: UnifiedDraft, name: string, version: string
   if (!name.trim() || !version.trim() || !bucket.trim()) throw new Error("Name, version, and a bucket are required.");
   // A selected event without an applied registration would never reach the hosted worker.
   if (unifiedDraftHasEvents(draft) && !draft.webhookAttachment?.trim()) throw new Error("Choose a webhook registration for the selected events.");
-  return { ...unifiedMetadata(draft, name, version, bucket), source: draft.source };
+  const files = draft.files?.length ? { files: draft.files } : {};
+  const repository = draft.repositoryUrl?.trim() ? { repository_url: draft.repositoryUrl.trim() } : {};
+  return { ...unifiedMetadata(draft, name, version, bucket), source: draft.source, ...files, ...repository };
 }
 
-/** Decodes published source templates for review before installation. */
+/** Decodes published v2 source templates for review before installation. */
 export function decodeUnifiedRelease(release: Omit<UnifiedRelease, "template"> & { template: string }): UnifiedRelease {
   const template = JSON.parse(release.template) as UnifiedTemplate;
-  // Catalogue content must have exact dependencies and the supported source schema before installation.
-  if (template.schema_version !== 1 || !template.services || !Object.keys(template.services).length || !template.name || !template.slug || !template.version) throw new Error("Unsupported Unified App template.");
+  // Catalogue content must have exact dependencies and the v2 source schema before installation.
+  if (template.schema_version !== 2 || !template.services || !Object.keys(template.services).length || !template.name || !template.slug || !template.version) throw new Error("Unsupported Unified App template.");
   decodeUnifiedSource(JSON.stringify({ source: template.source }));
   // Requirements are optional authoring metadata, but presentation always consumes a list.
   template.requirements = template.requirements ?? [];

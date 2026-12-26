@@ -181,3 +181,63 @@ test('automatic mode respects exact app permissions and offers supplied-token mo
     await act(async () => root.unmount()); dom.window.close(); Object.assign(globalThis, prior);
   }
 });
+
+// Unified Apps with multiple Manifest v2 exports show an operation selector and omit internal operations.
+test('unified app Try sidebar lists public exports and switches schemas without execute hardcoding', async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' });
+  const keys = ['window', 'document', 'HTMLElement', 'MutationObserver', 'IS_REACT_ACT_ENVIRONMENT'];
+  const prior = Object.fromEntries(keys.map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, MutationObserver: dom.window.MutationObserver, IS_REACT_ACT_ENVIRONMENT: true });
+  const { createRoot } = await import('react-dom/client');
+  const { Simulate } = await import('react-dom/test-utils');
+  const root = createRoot(document.getElementById('root'));
+  const requestedOperations = [];
+  const doc = {
+    'x-fused-app-id': 'v2-app',
+    paths: {
+      '/v1/apps/{app_id}/executions': {
+        post: {
+          requestBody: {
+            content: {
+              'application/json': {
+                schema: {
+                  oneOf: [
+                    { properties: { operation: { const: 'billing.notify' }, input: { type: 'object', required: ['invoiceId'], properties: { invoiceId: { type: 'string' } } } } },
+                    { properties: { operation: { const: 'customers.get' }, input: { type: 'object', required: ['customerId'], properties: { customerId: { type: 'string' } } } } },
+                    { 'x-fused-visibility': 'internal', properties: { operation: { const: 'slack.postMessage' }, input: { type: 'object' } } },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  };
+  const { AppTrySidebar } = loadSidebar({
+    appConfig: {
+      /** Record the OpenAPI operation filter so tests prove no hardcoded execute request is sent. */
+      openAPI: async (_id, op) => { requestedOperations.push(op); return doc; },
+      /** Provide empty readiness metadata for the UI selector test. */
+      tryReadiness: async () => ({ requirements: [], runtime_buckets: [] }),
+    },
+    appTokens: { generate: async () => ({ token: 'unused' }), revoke: async () => {} },
+  });
+  try {
+    await act(async () => root.render(createElement(AppTrySidebar, {
+      target: { versionID: 'v2-app', executionID: 'v2-app', familyID: 'family', name: 'Billing', unified: true, publicExports: ['billing.notify', 'customers.get'] },
+      /** Keep sidebar mounted until assertions finish. */
+      onClose() {},
+    })));
+    assert.deepEqual(requestedOperations, ['']);
+    const select = document.querySelector('select[aria-label="Operation"]');
+    assert.ok(select);
+    const options = [...select.querySelectorAll('option')].map(option => option.value);
+    assert.deepEqual(options, ['billing.notify', 'customers.get']);
+    assert.ok(document.querySelector('[aria-label="invoiceId"]'));
+    await act(async () => Simulate.change(select, { target: { value: 'customers.get' } }));
+    assert.ok(document.querySelector('[aria-label="customerId"]'));
+  } finally {
+    await act(async () => root.unmount()); dom.window.close(); Object.assign(globalThis, prior);
+  }
+});

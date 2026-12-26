@@ -5,6 +5,7 @@ import { UnifiedAppSchedules } from "~/components/apps/UnifiedAppSchedules";
 import { useEffect, useState, type ReactNode } from "react";
 import { useNavigate, useParams, useSearchParams } from "@remix-run/react";
 import { UnifiedAppContract } from "~/components/apps/UnifiedAppContract";
+import { UnifiedAppFeaturesInspector, UnifiedAppMultiFileSourceView } from "~/components/apps/UnifiedAppFeaturesInspector";
 import { UnifiedAppUsage } from "~/components/apps/UnifiedAppUsage";
 import { AppConnectedServices } from "~/components/apps/AppConnectedServices";
 import { AppExecutionEndpoint } from "~/components/apps/AppExecutionEndpoint";
@@ -22,8 +23,26 @@ import { AppVersionSelect } from "~/components/apps/AppVersionSelect";
 import { AppActivityOverview } from "~/components/activity/AppActivityOverview";
 import { AppRequestsPanel } from "~/components/activity/AppRequestsPanel";
 import { useToast } from "~/components/Toast";
+import { manifestFromPayload, publicExportNamesFromManifest, repositoryUrlFromConfig, sourceFilesFromConfig, unwrapConfig, type ManifestV2, type ManifestV2SourceFile } from "~/lib/unified-app-manifest-inspector";
 
 interface UnifiedApp { app_id: string; app_family_id: string; name: string; description: string; version: string; status: string; kind: string; created_at: string; selections: AppSelectionPayload[] }
+interface ManifestSnapshot {
+  manifest: ManifestV2 | null;
+  promotedManifest: ManifestV2 | null;
+  promotedVersion?: string;
+  files: ManifestV2SourceFile[];
+  repositoryUrl?: string;
+}
+
+/** Reads an optional Manifest v2 bundle payload without failing the detail page for read-only callers. */
+async function readOptionalManifestPayload(appID: string): Promise<Record<string, unknown> | undefined> {
+  try {
+    return await api.appConfig.source<Record<string, unknown>>(appID);
+  } catch {
+    // Non-managers and legacy apps without v2 source remain inspectable via OpenAPI and service summaries.
+    return undefined;
+  }
+}
 
 /** Loads every immutable version of one Unified App family for history display and full-app deletion. */
 function readUnifiedAppVersions(family: string): Promise<AppVersionHistoryItem[]> {
@@ -44,6 +63,7 @@ export default function UnifiedAppDetails() {
   const [services, setServices] = useState<AppServiceSummary[]>([]);
   const [selections, setSelections] = useState<AppConnectedServiceSelection[]>([]);
   const [versions, setVersions] = useState<AppVersionHistoryItem[]>([]);
+  const [snapshot, setSnapshot] = useState<ManifestSnapshot>({ manifest: null, promotedManifest: null, files: [] });
   const [error, setError] = useState("");
   const [deleting, setDeleting] = useState("");
   const [deletingApp, setDeletingApp] = useState(false);
@@ -54,6 +74,7 @@ export default function UnifiedAppDetails() {
   useEffect(() => {
     let current = true;
     setApp(null); setError(""); setServices([]); setSelections([]); setVersions([]); setTraffic(null);
+    setSnapshot({ manifest: null, promotedManifest: null, files: [] });
     /** Loads exact identity before asking for its authorized family history. */
     async function load() {
       try {
@@ -69,8 +90,33 @@ export default function UnifiedAppDetails() {
         const detailedSelections = appConnectedServiceSelections(data.app.selections, data.appServices);
         const appVersions = await readUnifiedAppVersions(data.app.app_family_id);
         const deployment = await api.appConfig.traffic(id);
-        // Cleanup owns the stale response boundary for both dependent requests.
-        if (current) { setApp(data.app); setServices(data.appServices); setSelections(detailedSelections); setVersions(appVersions); setTraffic(deployment.active_app_id); }
+        const rawSource = await readOptionalManifestPayload(id);
+        // Unwrap nested object configs safely so malformed array payloads never break source extraction.
+        const rawConfig = unwrapConfig(rawSource);
+        const manifest = manifestFromPayload(rawSource);
+        let promotedManifest: ManifestV2 | null = null;
+        let promotedVersion: string | undefined;
+        // Fetch the promoted baseline only when inspecting a different candidate version with a v2 manifest.
+        if (manifest && deployment.active_app_id && deployment.active_app_id !== id) {
+          const promotedRaw = await readOptionalManifestPayload(deployment.active_app_id);
+          promotedManifest = manifestFromPayload(promotedRaw);
+          promotedVersion = appVersions.find((item) => item.id === deployment.active_app_id)?.version;
+        }
+        // Cleanup owns the stale response boundary for all dependent requests.
+        if (current) {
+          setApp(data.app);
+          setServices(data.appServices);
+          setSelections(detailedSelections);
+          setVersions(appVersions);
+          setTraffic(deployment.active_app_id);
+          setSnapshot({
+            manifest,
+            promotedManifest,
+            promotedVersion,
+            files: sourceFilesFromConfig(rawConfig),
+            repositoryUrl: repositoryUrlFromConfig(rawSource),
+          });
+        }
       } catch (cause) { if (current) setError(String(cause)); }
     }
     void load();
@@ -96,7 +142,6 @@ export default function UnifiedAppDetails() {
     finally { setDeleting(""); }
   }
 
-  /** Permanently deactivates every version of this Unified App and archives the family identity. */
   /** Permanently deactivates all versions of this Unified App and archives its family identity. */
   async function deleteApp() {
     // Family deletion requires a loaded app identity and an active family management grant.
@@ -154,13 +199,15 @@ export default function UnifiedAppDetails() {
   const canPublishTemplate = canManage && hasWorkspacePermission(access, "catalogue.manage");
   // Historical schemas remain readable, but only the current version offers live invocation controls.
   const executionFamilyID = traffic === id ? app.app_family_id : undefined;
+  // Preserve an explicit empty array whenever a Manifest v2 contract is present so zero-export apps fail closed.
+  const publicExports = snapshot.manifest ? publicExportNamesFromManifest(snapshot.manifest) : undefined;
   const tabs = unifiedAppTabs(canManage, canReadActivity);
   // Unknown or denied deep links resolve to Overview without mounting unauthorized consumers.
   const active = selectedUnifiedAppTab(tabs, params.get("tab"));
   return <div className="space-y-6">
     <AppDetailBackLink to="/integrations/sdks?type=unified_app" />
     {/* Private source, successor deployment, and family deletion require management of this exact family. */}
-    <AppDetailHeader kind="unified_app" name={app.name} summary={app.description} status={app.status} version={app.version} createdAt={app.created_at} action={<div className="flex shrink-0 items-center gap-2"><UnifiedAppUsage key={id} app={app} executionFamilyID={executionFamilyID} />{canManage && <UnifiedAppHeaderActions key={id} appID={id} canPublishTemplate={canPublishTemplate} canDelete={canManage} deleting={deletingApp} onDelete={deleteApp} />}</div>} />
+    <AppDetailHeader kind="unified_app" name={app.name} summary={app.description} status={app.status} version={app.version} createdAt={app.created_at} action={<div className="flex shrink-0 items-center gap-2"><UnifiedAppUsage key={id} app={app} executionFamilyID={executionFamilyID} publicExports={publicExports} />{canManage && <UnifiedAppHeaderActions key={id} appID={id} canPublishTemplate={canPublishTemplate} canDelete={canManage} deleting={deletingApp} onDelete={deleteApp} />}</div>} />
     <AppDetailTabs label="Unified App details" active={active} tabs={tabs} onChange={(tab) => setParams({ tab })} />
     <UnifiedAppTabBody
       active={active}
@@ -170,6 +217,8 @@ export default function UnifiedAppDetails() {
       selections={selections}
       versions={versions}
       traffic={traffic}
+      snapshot={snapshot}
+      publicExports={publicExports}
       busy={[promoting, deleting, deletingApp].some(Boolean)}
       canManage={canManage}
       onSelectVersion={(next) => navigate(`/integrations/unified-apps/${next}?tab=changes`)}
@@ -188,6 +237,8 @@ function UnifiedAppTabBody({
   selections,
   versions,
   traffic,
+  snapshot,
+  publicExports,
   busy,
   canManage,
   onSelectVersion,
@@ -201,6 +252,8 @@ function UnifiedAppTabBody({
   selections: AppConnectedServiceSelection[];
   versions: AppVersionHistoryItem[];
   traffic: string | null;
+  snapshot: ManifestSnapshot;
+  publicExports?: string[];
   busy: boolean;
   canManage: boolean;
   onSelectVersion: (next: string) => void;
@@ -219,7 +272,19 @@ function UnifiedAppTabBody({
           <AppExecutionEndpoint appID={app.app_family_id} appName={app.name} />
           <p className="mt-2 text-xs text-slate-500">This URL follows the active version. Your URL and tokens stay the same when traffic switches.</p>
         </section>
-        <UnifiedAppContract key={id} appID={id} version={app.version} />
+        <UnifiedAppContract key={id} appID={id} version={app.version} publicExports={publicExports} />
+        {/* Mount the Services & Features Used inspector whenever a Manifest v2 contract is available. */}
+        {snapshot.manifest && (
+          <UnifiedAppFeaturesInspector
+            manifest={snapshot.manifest}
+            promotedManifest={snapshot.promotedManifest}
+            promotedVersion={snapshot.promotedVersion}
+          />
+        )}
+        {/* Show read-only multi-file source when available so operators can inspect without inline editing. */}
+        {snapshot.files.length > 0 && (
+          <UnifiedAppMultiFileSourceView files={snapshot.files} repositoryUrl={snapshot.repositoryUrl} />
+        )}
         <section aria-label="Connected services" className="space-y-3">
           <h2 className="font-semibold text-slate-900">Connected services</h2>
           <AppConnectedServices selections={selections} />

@@ -20,6 +20,7 @@ type UnifiedAppSchedule struct {
 	AccountID       uuid.UUID       `json:"-"`
 	FamilyID        uuid.UUID       `json:"app_family_id"`
 	Name            string          `json:"name"`
+	EntryID         string          `json:"entry_id"`
 	Input           json.RawMessage `json:"input"`
 	Cron            string          `json:"cron"`
 	Timezone        string          `json:"timezone"`
@@ -88,8 +89,8 @@ func ValidateSchedule(schedule *UnifiedAppSchedule, now time.Time) error {
 
 // validateScheduleIdentity bounds ownership and labels before private input is persisted.
 func validateScheduleIdentity(schedule UnifiedAppSchedule) error {
-	// Complete ownership and a small label are mandatory before persistence.
-	if schedule.ID == uuid.Nil || schedule.AccountID == uuid.Nil || schedule.FamilyID == uuid.Nil || schedule.Name == "" || len(schedule.Name) > 128 || schedule.Revision < 0 {
+	// Complete ownership, a small label, and a bounded v2 entry ID are mandatory before persistence.
+	if schedule.ID == uuid.Nil || schedule.AccountID == uuid.Nil || schedule.FamilyID == uuid.Nil || schedule.Name == "" || len(schedule.Name) > 128 || len(schedule.EntryID) > 256 || schedule.Revision < 0 {
 		return errors.New("schedule identity or name is invalid")
 	}
 	return nil

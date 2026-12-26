@@ -696,6 +696,11 @@ func mergeExecutionPolicyOverride(metadata *fusedobject.ServiceMetadata, overrid
 	if override.IncomingWebhookConfig != nil {
 		overridden.IncomingWebhookConfig = override.IncomingWebhookConfig
 	}
+	// Merge workspace default headers key-by-key case-insensitively onto a fresh
+	// map so the cached immutable snapshot is never mutated across requests.
+	if override.DefaultHeaders != nil {
+		overridden.DefaultHeaders = fusedobject.DefaultHeaders(models.MergeDefaultHeaders(metadata.DefaultHeaders, override.DefaultHeaders))
+	}
 	return &overridden
 }
 

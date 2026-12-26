@@ -29,9 +29,9 @@ func (*nestedPlanStore) ReadUnifiedAppBindings(context.Context, uuid.UUID, uuid.
 	return nil, store.ErrAppNotFound
 }
 
-// TestUnifiedAppNestedPlanPinsPermissionsAndRechecksApply exercises reference-only planning through the real HTTP path.
-func TestUnifiedAppNestedPlanPinsPermissionsAndRechecksApply(t *testing.T) {
-	stubExecutionCompiler(t)
+// TestUnifiedAppNestedPlanRejectsLegacyV1Source verifies removed v1 inline nested config plans
+// return a 400 migration error pointing to v2 fused/apps/*.ts authoring.
+func TestUnifiedAppNestedPlanRejectsLegacyV1Source(t *testing.T) {
 	child := models.UnifiedAppBinding{Alias: "child", Name: "Child", Version: "1.0.0", AppID: uuid.New(), AppFamilyID: uuid.New(), SourceHash: "sha256:child", BundleDigest: store.UnifiedAppBundleDigest([]byte("child"))}
 	workspace := &nestedPlanStore{executionHTTPTestStore: &executionHTTPTestStore{&workspaceTestStore{accountID: uuid.New(), workspaceID: uuid.New()}}, bindings: []models.UnifiedAppBinding{child}}
 	configs := &mockConfigStore{}
@@ -46,27 +46,8 @@ func TestUnifiedAppNestedPlanPinsPermissionsAndRechecksApply(t *testing.T) {
 	request.Header.Set("X-API-Key", "fsk_test")
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, request)
-	// Hosted-only scope must reach a durable plan, including the child's use requirement.
-	if response.Code != http.StatusOK || configs.createdPlan == nil {
+	// Legacy inline v1 config plan must fail with 400 migration guidance and zero created plan.
+	if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "export default app(...)") || configs.createdPlan != nil {
 		t.Fatalf("plan=%d %s", response.Code, response.Body.String())
-	}
-	var payload appResolvedPayload
-	// The child must remain pinned by runtime identity rather than only by its authored name.
-	if json.Unmarshal(configs.createdPlan.ResolvedPayload, &payload) != nil || len(payload.UnifiedApps) != 1 || payload.UnifiedApps[0].AppID != child.AppID {
-		t.Fatal("child pin missing")
-	}
-	// Actor and owner preflight must receive the same app.use permission required by SDK/MCP consumers.
-	if !strings.Contains(string(configs.createdPlan.RequiredPermissions), "app.unified_app.use") || !strings.Contains(string(configs.createdPlan.RequiredPermissions), child.AppFamilyID.String()) {
-		t.Fatalf("permissions=%s", configs.createdPlan.RequiredPermissions)
-	}
-	workspace.bindings[0].AppID = uuid.New()
-	body, _ = json.Marshal(map[string]any{"plan_id": configs.plan.ID, "source_hash": "sha256:parent", "skip_token": true})
-	request = httptest.NewRequest(http.MethodPost, "/unified-app-config/apply", bytes.NewReader(body))
-	request.Header.Set("X-API-Key", "fsk_test")
-	response = httptest.NewRecorder()
-	router.ServeHTTP(response, request)
-	// A dependency changed since review must never be silently substituted during apply.
-	if response.Code != http.StatusConflict || configs.artifactApply != nil {
-		t.Fatalf("apply=%d %s", response.Code, response.Body.String())
 	}
 }

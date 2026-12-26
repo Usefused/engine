@@ -83,17 +83,19 @@ func TestManifestV2SharedFixtures(t *testing.T) {
 	}
 }
 
-// TestManifestV2VersionHeaderAndDispatch verifies Phase 0 version-header bounds and v1/v2 validation dispatch.
+// TestManifestV2VersionHeaderAndDispatch verifies Phase 0 version-header bounds and v1 rejection / v2 dispatch.
 func TestManifestV2VersionHeaderAndDispatch(t *testing.T) {
 	v1Raw := []byte(`{"schemaVersion":1,"inputSchema":{},"outputSchema":{},"searchable":[],"selectedOperations":[]}`)
 	v2Raw, err := os.ReadFile(filepath.Join("testdata", "app-v2", "positive_minimal.json"))
 	if err != nil {
 		t.Fatalf("read positive_minimal.json: %v", err)
 	}
-	// Dispatch accepts both v1 and v2 while returning their exact schema versions.
-	if version, err := validateUnifiedAppManifestAnyVersion(v1Raw); err != nil || version != 1 {
-		t.Fatalf("validate v1 = (%d, %v), want (1, nil)", version, err)
+	// Dispatch rejects v1 manifests loudly with unsupported_schema_version now that Manifest v2 is mandatory.
+	var v1Err *ManifestV2ValidationError
+	if _, err := validateUnifiedAppManifestAnyVersion(v1Raw); !errors.As(err, &v1Err) || v1Err.Code != ManifestV2ErrUnsupportedSchema {
+		t.Fatalf("validate v1 = %v, want %q", err, ManifestV2ErrUnsupportedSchema)
 	}
+	// Valid v2 manifests are accepted and report schema version 2.
 	if version, err := validateUnifiedAppManifestAnyVersion(v2Raw); err != nil || version != 2 {
 		t.Fatalf("validate v2 = (%d, %v), want (2, nil)", version, err)
 	}

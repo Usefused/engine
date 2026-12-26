@@ -101,7 +101,18 @@ func (s *EngineGRPCServer) recoveryRunSpec(ctx context.Context, source store.Exe
 	if source.SourceWebhookEventID != "" {
 		transport = "webhook"
 	} // Provider event runs keep their original trigger.
-	return capabilityRunSpec{identity: identity, version: source.AppVersion, bundle: bundle, manifest: manifest, input: source.Input, mode: "rerun", transport: transport, bucketID: source.BucketID, sourceExecutionID: &source.ID, webhookEventID: source.SourceWebhookEventID}, nil
+	resolvedEntry, err := resolveReplayEntry(bundle.Manifest, manifest, &source)
+	// Recovery must target the exact Manifest v2 entry that created the original run.
+	if err != nil {
+		return capabilityRunSpec{}, newRESTExecutionError(409, "recovery_unavailable", "execution entry cannot be resolved for recovery")
+	}
+	return capabilityRunSpec{
+		identity: identity, version: source.AppVersion, bundle: bundle,
+		manifest: synthesizeV2RunManifest(resolvedEntry), resolvedEntry: resolvedEntry,
+		EntryID: resolvedEntry.EntryID, PublicOperation: resolvedEntry.PublicPath,
+		input: source.Input, mode: "rerun", transport: transport, bucketID: source.BucketID,
+		sourceExecutionID: &source.ID, webhookEventID: source.SourceWebhookEventID,
+	}, nil
 }
 
 // finishRecoverySchedule updates only the scheduled occurrence still owned by this attempt.

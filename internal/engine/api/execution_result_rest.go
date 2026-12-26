@@ -183,13 +183,23 @@ func executionSearchWhere(values []string) (map[string]json.RawMessage, *restExe
 	return where, nil
 }
 
-// searchablePathsForUnifiedApp extracts policy only from the persisted immutable bundle.
+// searchablePathsForUnifiedApp extracts the union of admitted searchable data paths from a Manifest v2 bundle.
 func searchablePathsForUnifiedApp(manifest json.RawMessage) ([]string, error) {
-	decoded, err := parseUnifiedAppManifest(manifest)
+	decoded, err := ParseUnifiedAppManifestV2(manifest)
 	if err != nil {
 		return nil, err
 	}
-	return decoded.Searchable, nil
+	seen := make(map[string]struct{})
+	paths := make([]string, 0)
+	for _, entry := range decoded.Entries {
+		for _, p := range entry.Searchable {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				paths = append(paths, p)
+			}
+		}
+	}
+	return paths, nil
 }
 
 // handleExecutionResultSearch authorizes a first page and applies the bundle's immutable filter policy.

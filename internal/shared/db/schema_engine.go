@@ -1298,10 +1298,19 @@ func engineSchemaQueries() []string {
 			-- column on this table (see LocalObjectCache.applyExecutionPolicyOverride).
 			base_url                text,
 			server_variables        jsonb,
+			default_headers         jsonb,
 			created_at timestamptz NOT NULL DEFAULT NOW(),
 			updated_at timestamptz NOT NULL DEFAULT NOW(),
 			CHECK (timeout_ms IS NULL OR timeout_ms BETWEEN 1 AND 86400000)
 		);`,
+		// Existing databases need default_headers added idempotently before
+		// workspace policy reads and upserts reference the column.
+		`DO $$
+		BEGIN
+			-- Share row exclusive lock prevents DDL races across concurrent Engine startups.
+			LOCK TABLE fused_workspace_execution_policies IN SHARE ROW EXCLUSIVE MODE;
+			ALTER TABLE fused_workspace_execution_policies ADD COLUMN IF NOT EXISTS default_headers jsonb;
+		END $$;`,
 		// Every configuration write route advances the same revision; progress commits record their own resulting value.
 		`CREATE OR REPLACE FUNCTION fused_bump_workspace_apply_revision() RETURNS trigger AS $$
 		BEGIN
@@ -1329,6 +1338,27 @@ func engineSchemaQueries() []string {
 		// Exactly one version-override row per version.
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_workspace_execution_policies_version_override
 		ON fused_workspace_execution_policies(service_version_id) WHERE service_version_id IS NOT NULL;`,
+
+		// Published cross-repo service extensions store immutable versioned defaults
+		// (headers, retry policy, timeout) shared across repos via service(...) authoring.
+		`CREATE TABLE IF NOT EXISTS fused_published_services (
+			service_ref               text NOT NULL,
+			version                   text NOT NULL,
+			owner_team_id             uuid NULL REFERENCES fused_teams(id),
+			owner_subject_id          uuid NULL REFERENCES fused_subjects(id),
+			parent_service_id         uuid NOT NULL,
+			parent_service_version_id uuid NOT NULL,
+			default_headers           jsonb,
+			retry_config              jsonb,
+			timeout_ms                int CHECK (timeout_ms IS NULL OR timeout_ms BETWEEN 1 AND 86400000),
+			source_hash               text NOT NULL,
+			created_at                timestamptz NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (service_ref, version),
+			CONSTRAINT chk_fused_published_services_principal CHECK ((owner_team_id IS NOT NULL) <> (owner_subject_id IS NOT NULL))
+		);`,
+		// Lookup index accelerates resolving the latest compatible major version for a service_ref.
+		`CREATE INDEX IF NOT EXISTS idx_fused_published_services_ref_created
+		ON fused_published_services(service_ref, created_at DESC);`,
 
 		// JetStream coordinates live provider limits. This table is its eventual
 		// projection for recovery and audit queries; the complete scope key keeps
@@ -1706,6 +1736,8 @@ func engineSchemaQueries() []string {
 			app_family_id uuid NOT NULL,
 			app_id uuid NOT NULL,
 			app_version text NOT NULL,
+			entry_id text NOT NULL DEFAULT '',
+			public_operation text NOT NULL DEFAULT '',
 			app_token_id uuid NOT NULL,
 			read_handle_hash text NOT NULL CHECK (read_handle_hash ~ '^[0-9a-f]{64}$'),
 			idempotency_key_hash text CHECK (idempotency_key_hash IS NULL OR idempotency_key_hash ~ '^[0-9a-f]{64}$'),
@@ -1737,9 +1769,13 @@ func engineSchemaQueries() []string {
 		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS recovery_origin jsonb;`,
 		// Retain runtime routing independently of authored input and mutable family defaults.
 		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS runtime_bucket_id uuid;`,
+		// Attribute every v2 result to its exact compiled entry and exported public operation.
+		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS entry_id text NOT NULL DEFAULT '';`,
+		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS public_operation text NOT NULL DEFAULT '';`,
 		`CREATE TABLE IF NOT EXISTS fused_unified_app_schedules (
 			id uuid PRIMARY KEY, account_id uuid NOT NULL, app_family_id uuid NOT NULL REFERENCES fused_app_families(app_family_id),
 			name text NOT NULL CHECK (octet_length(name) BETWEEN 1 AND 128),
+			entry_id text NOT NULL DEFAULT '',
 			cron text NOT NULL DEFAULT '', timezone text NOT NULL, run_at timestamptz,
 			enabled boolean NOT NULL DEFAULT true, revision bigint NOT NULL DEFAULT 1,
 			next_run_at timestamptz, last_execution_id uuid, last_app_id uuid,
@@ -1748,6 +1784,8 @@ func engineSchemaQueries() []string {
 			created_by uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT NOW(),
 			CHECK ((run_at IS NULL) <> (cron=''))
 		);`,
+		// Existing databases gain schedule entry attribution without rewriting historical rows.
+		`ALTER TABLE fused_unified_app_schedules ADD COLUMN IF NOT EXISTS entry_id text NOT NULL DEFAULT '';`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_schedules_due ON fused_unified_app_schedules(next_run_at) WHERE enabled AND last_status<>'running';`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_schedules_family ON fused_unified_app_schedules(account_id,app_family_id);`,
 		// Payload-free delivery fences outlive result bodies and survive app promotion or worker restart.

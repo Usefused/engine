@@ -2,6 +2,7 @@ package retrypolicy
 
 import (
 	"errors"
+	"net/http"
 	"regexp"
 	"strings"
 )
@@ -13,7 +14,6 @@ const (
 	maxV3Errors            = 16
 	maxV3RequiredHeaders   = 16
 	maxV3RetryAfterHeaders = 8
-	maxV3ElapsedMs         = int64(86_400_000)
 )
 
 var retryMethodPattern = regexp.MustCompile(`^[A-Z][A-Z0-9!#$%&'*+.^_` + "`" + `|~-]{0,31}$`)
@@ -89,7 +89,7 @@ func uniqueValidMethods(values []string) bool {
 func uniqueValidKinds(values []OperationKind) bool {
 	seen := make(map[OperationKind]struct{}, len(values))
 	for _, value := range values {
-		if !validV3OperationKind(value) {
+		if !ValidOperationKind(value) {
 			return false
 		}
 		if _, duplicate := seen[value]; duplicate {
@@ -100,8 +100,26 @@ func uniqueValidKinds(values []OperationKind) bool {
 	return true
 }
 
-func validV3OperationKind(value OperationKind) bool {
+// ValidOperationKind reports whether value belongs to the closed retrypolicy v3
+// operation kind enum.
+func ValidOperationKind(value OperationKind) bool {
 	return value == OperationRead || value == OperationWrite || value == OperationDelete || value == OperationStream || value == OperationQuery || value == OperationMutation
+}
+
+// MethodRequiresIdempotencyKey reports whether method lacks standard HTTP
+// idempotency semantics and therefore requires an idempotency key to retry
+// safely (e.g., POST can create duplicates, PATCH can double-apply). Standard
+// idempotent methods and QUERY return false; unknown, empty, or extension
+// methods fail closed and return true.
+func MethodRequiresIdempotencyKey(method string) bool {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodTrace, "QUERY":
+		return false
+	default:
+		// Extension and empty methods have no standard idempotency guarantee, so
+		// requiring a provider key is safer than guessing replay semantics.
+		return true
+	}
 }
 
 func validNonoverlappingStatuses(values []StatusRange) bool {
@@ -143,16 +161,22 @@ func validV3Idempotency(value IdempotencyKeyPredicate) bool {
 	return (value.Requirement == IdempotencyKeyAny || value.Requirement == IdempotencyKeyAbsent) && value.Header == ""
 }
 
+// unsafeRetryRule reports whether a retry rule can match a request that may
+// duplicate provider side effects without replay and idempotency guarantees.
 func unsafeRetryRule(value Predicates) bool {
+	// Unscoped rules can match any HTTP method or operation kind, so fail closed.
 	if len(value.Methods) == 0 && len(value.OperationKinds) == 0 {
 		return true
 	}
 	for _, method := range value.Methods {
-		if method == "POST" || method == "PATCH" {
+		// Reuse the shared idempotency classification so validation, compilation,
+		// and runtime replay enforce the same rule (including extension verbs).
+		if MethodRequiresIdempotencyKey(method) {
 			return true
 		}
 	}
 	for _, kind := range value.OperationKinds {
+		// Write and mutation kinds represent side-effecting operations regardless of verb.
 		if kind == OperationWrite || kind == OperationMutation {
 			return true
 		}
@@ -189,7 +213,7 @@ func validateV3Action(value Action) error {
 }
 
 func validV3ActionBounds(value Action) bool {
-	return value.MaxAttempts >= 2 && value.MaxAttempts <= maxAttempts && value.MaxElapsedMs >= 1 && value.MaxElapsedMs <= maxV3ElapsedMs
+	return value.MaxAttempts >= 2 && value.MaxAttempts <= MaxV3Attempts && value.MaxElapsedMs >= 1 && value.MaxElapsedMs <= MaxV3ElapsedMs
 }
 
 func validV3BackoffStrategy(value BackoffStrategy) bool {

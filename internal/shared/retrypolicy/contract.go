@@ -19,6 +19,11 @@ type RetryAfterFormat string
 const (
 	Version = 3
 
+	// MaxV3Attempts is the operator ceiling for total attempts (initial + retries) in retrypolicy v3.
+	MaxV3Attempts = 16
+	// MaxV3ElapsedMs is the operator ceiling (24 hours) for total elapsed retry duration in retrypolicy v3.
+	MaxV3ElapsedMs = int64(86_400_000)
+
 	OperationRead     OperationKind = "read"
 	OperationWrite    OperationKind = "write"
 	OperationDelete   OperationKind = "delete"
@@ -133,9 +138,8 @@ func (c *Config) Scan(value interface{}) error {
 }
 
 const (
-	maxRules    = 32
-	maxAttempts = 16
-	maxDelayMs  = int64(86_400_000)
+	maxRules   = 32
+	maxDelayMs = int64(86_400_000)
 )
 
 // Validate accepts only exact v3 at the Engine boundary because Registry owns

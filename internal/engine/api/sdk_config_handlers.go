@@ -254,6 +254,7 @@ type appResolvedPayload struct {
 	ContractBindings           []sdkContractBinding               `json:"contract_bindings,omitempty"`
 	CredentialSourceBindings   []sdkContractBinding               `json:"credential_source_bindings,omitempty"`
 	ExecutionBundle            *executionPlanArtifact             `json:"execution_bundle,omitempty"`
+	Project                    *ProjectSourceEnvelope             `json:"project,omitempty"`
 	// ApprovalRevision pins the authorization revision verified at plan time for Manifest v2 operation grants.
 	ApprovalRevision int64 `json:"approval_revision,omitempty"`
 	// MCPSkill pins the served Agent Skill's scope and optional AI prose to the reviewed MCP plan.
@@ -349,9 +350,11 @@ func SDKConfigPlanHandler(configStore store.ConfigRepository, s store.Store, reg
 	return appConfigPlanHandler(store.ConfigTypeSDK, configStore, s, registryClient, defaultEngineURLs...)
 }
 
-// UnifiedAppConfigPlanHandler plans a compiled execute under its own App family kind.
-func UnifiedAppConfigPlanHandler(configStore store.ConfigRepository, s store.Store, registryClient sandbox.RegistryClient) http.HandlerFunc {
-	return appConfigPlanHandler(store.ConfigTypeUnifiedApp, configStore, s, registryClient)
+// UnifiedAppConfigPlanHandler plans a v2 multi-file Unified App project via the 3-pass compiler.
+func UnifiedAppConfigPlanHandler(configStore store.ConfigRepository, s store.Store, _ sandbox.RegistryClient) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		handleUnifiedAppProjectPlan(w, r, configStore, s)
+	}
 }
 
 // requireConfigActor resolves the authenticated actor for config plan/apply
@@ -630,88 +633,9 @@ func validateAuthoredAppConfigDocument(doc sdkConfigDocument, kind store.ConfigT
 	return validateSDKConfigDocument(doc)
 }
 
-// validateUnifiedAppConfigDocument admits one digest-pinned TypeScript execute with bounded provider scope.
-func validateUnifiedAppConfigDocument(doc sdkConfigDocument) error {
-	// Reject invalid code identity before checking transport and provider scope.
-	if err := validateExecutionIdentityAndRuntime(doc); err != nil {
-		return err
-	}
-	if err := validateSDKMCPDelivery(doc); err != nil {
-		return err
-	}
-	// Every authored App has a reviewed provider scope for its fused.fetch calls.
-	if strings.TrimSpace(doc.Bucket) == "" {
-		return errors.New("Unified App config requires exactly one bucket")
-	}
-	if err := validateWebhookAttachmentRequired(doc); err != nil {
-		return err
-	}
-	if err := validateAttachedAppServices(doc); err != nil {
-		return err
-	}
-	return validateExecutionOperationScope(doc.Services, len(doc.UnifiedApps)+len(doc.Bridges)+len(doc.Agents))
-}
-
-// validateExecutionIdentityAndRuntime validates hosted source identity and rejects unsupported runtime declarations.
-func validateExecutionIdentityAndRuntime(doc sdkConfigDocument) error {
-	// No authored code can be attached unless the compiler identity was planned exactly.
-	if !validExecutionDocumentIdentity(doc) {
-		return errors.New("Unified App config requires fused/v1, kind: unified_app, name, and SemVer version")
-	}
-	// The app kind already selects TypeScript; retain explicit TypeScript for older carts.
-	if doc.Language != "" && doc.Language != "typescript" {
-		return errors.New("Unified App config supports only TypeScript")
-	}
-	// A hosted function cannot promise a generated SDK package.
-	if doc.Generate != nil && *doc.Generate {
-		return errors.New("Unified App config cannot generate an SDK package")
-	}
-	if err := validateExecutionSourceMode(doc); err != nil {
-		return err
-	}
-	// Classifier consent belongs only to MCP discovery, not authored app execution.
-	if doc.FusedIntelligentClassifier {
-		return errors.New("Unified App config contains unsupported discovery fields")
-	}
-	// The browser's authored summary is metadata rather than executable source and remains bounded.
-	if len(doc.Description) > models.MCPServerDescriptionMaxBytes {
-		return errors.New("Unified App description is too long")
-	}
-	return nil
-}
-
-// validExecutionDocumentIdentity keeps route kind, authored name, and version tied to one immutable plan.
-func validExecutionDocumentIdentity(doc sdkConfigDocument) bool {
-	return doc.APIVersion == "fused/v1" && doc.Kind == store.AppKindUnifiedApp.String() && strings.TrimSpace(doc.Name) != "" && validAppVersion(doc.Version)
-}
-
-// validateExecutionOperationScope bounds raw calls while admitting an explicitly selected inbound trigger.
-func validateExecutionOperationScope(services map[string]sdkConfigServiceDoc, attachmentCount int) error {
-	operationCount := 0
-	eventCount := 0
-	for _, service := range services {
-		// Explicit names reserve execute for the authored entry; select_all could include that raw name.
-		if service.SelectAll {
-			return errors.New("Unified App config requires explicit operations")
-		}
-		for _, operation := range service.Operations {
-			// The entry point name cannot be shadowed by a provider operation.
-			if operation == "execute" {
-				return errors.New("Unified App config reserves raw operation execute")
-			}
-			operationCount++
-		}
-		eventCount += len(service.Webhooks)
-		// An all-event selection is still an explicit inbound capability.
-		if service.WebhooksSelectAll {
-			eventCount++
-		}
-	}
-	// Hosted dependencies and inbound events can supply the entire app capability surface.
-	if operationCount > 64 || (operationCount == 0 && eventCount == 0 && attachmentCount == 0) {
-		return errors.New("Unified App config requires an attached app, an event, or 1 to 64 selected operations")
-	}
-	return nil
+// validateUnifiedAppConfigDocument rejects removed v1 inline Unified App configs loudly.
+func validateUnifiedAppConfigDocument(_ sdkConfigDocument) error {
+	return errors.New(v1MigrationHintMessage)
 }
 
 // validateSDKMCPDelivery admits one hosted transport only when its immutable server metadata is complete.
@@ -1363,7 +1287,7 @@ func resolveSDKPlanDefinition(ctx context.Context, configStore store.ConfigRepos
 	}
 	targetBindings, credentialSourceBindings := splitAppContractBindings(bindings, resolvedServices)
 	selections = finalizeAppSelections(selections, targetBindings)
-	artifact, err := compileAppPlanDeclarations(ctx, s, call.document, appID, selections, resolvedServices, &stateDoc)
+	err = compileAppPlanDeclarations(ctx, s, call.document, appID, selections)
 	// Authored runtime code must bind to the same selected physical scope.
 	if err != nil {
 		return sdkPlanDefinition{}, err
@@ -1389,7 +1313,7 @@ func resolveSDKPlanDefinition(ctx context.Context, configStore store.ConfigRepos
 	payload := resolvedSDKPayload(generationRequest, bucket.ID, appID, noop, buckets.Overrides)
 	payload.RuntimeBuckets = runtimeBucketRefs(buckets.Runtime)
 	// Metadata and attachments belong to the same immutable payload as runtime bucket scope.
-	err = completeResolvedAppPayload(ctx, s, call, credentialSourceBindings, artifact, &payload)
+	err = completeResolvedAppPayload(ctx, s, call, credentialSourceBindings, nil, &payload)
 	if err != nil {
 		return sdkPlanDefinition{}, err
 	}
@@ -1437,18 +1361,10 @@ func resolveSDKSelectionsWithRuntimeBuckets(ctx context.Context, configStore sto
 	return selections, summary, services, sources, state, buckets, err
 }
 
-// compileAppPlanDeclarations checks hosted code and direct API output against one resolved scope.
-func compileAppPlanDeclarations(ctx context.Context, s store.Store, doc sdkConfigDocument, appID uuid.UUID, selections []models.SDKSelection, services []sdkResolvedService, stateDoc *sdkConfigDocument) (*executionPlanArtifact, error) {
-	artifact, err := compileExecutionPlanAndPinDigest(ctx, s, doc, selections, services, stateDoc)
-	// A hosted plan cannot become durable until authored code compiles against its exact selected operations.
-	if err != nil {
-		return nil, err
-	}
+// compileAppPlanDeclarations checks direct API OpenAPI projections against the resolved SDK scope.
+func compileAppPlanDeclarations(ctx context.Context, s store.Store, doc sdkConfigDocument, appID uuid.UUID, selections []models.SDKSelection) error {
 	// A direct REST API must prove its exact immutable OpenAPI projection before a plan can become apply authority.
-	if err := validateDirectAPIOpenAPIPlan(ctx, s, doc, appID, selections); err != nil {
-		return nil, err
-	}
-	return artifact, nil
+	return validateDirectAPIOpenAPIPlan(ctx, s, doc, appID, selections)
 }
 
 // sdkPlanIsNoop requires canonical desired state and delivery to match the existing app runtime.
@@ -2863,8 +2779,14 @@ func resolveSDKVersionAllowed(
 	}
 }
 
+// activationVersionExistsByUUID reports whether serviceVersionID is present in the service's activated versions.
 func activationVersionExistsByUUID(versions []store.WorkspaceServiceVersion, serviceVersionID uuid.UUID) bool {
+	// Never match an unset version UUID against a potentially zero-valued row.
+	if serviceVersionID == uuid.Nil {
+		return false
+	}
 	for _, allowed := range versions {
+		// Match strictly by immutable version UUID so label changes cannot bypass activation checks.
 		if allowed.ServiceVersionID == serviceVersionID {
 			return true
 		}
@@ -2954,7 +2876,7 @@ func stringSet(items []string) map[string]bool {
 }
 
 func missingFrom(source, comparison map[string]bool) []string {
-	var out []string
+	out := make([]string, 0)
 	for item := range source {
 		if !comparison[item] {
 			out = append(out, item)
@@ -3135,9 +3057,22 @@ func sdkGenerationFailureReleasable(ctx context.Context, proxy Forwarder, result
 	return !result.registryGenerationAttempted || result.registryGenerationOutcomeConfirmed
 }
 
+// applyNoopSDKPlan advances config state for a no-op plan only while the pinned
+// app version still matches current state, exists, and remains runnable, without
+// invoking external package generation.
 func applyNoopSDKPlan(ctx context.Context, configStore store.ConfigRepository, s store.Store, call sdkApplyCall, plan *store.ConfigPlan, payload appResolvedPayload) (sdkGenerationResult, error) {
 	current, err := configStore.GetConfigState(ctx, plan.ConfigKey)
+	// Refuse convergence if current state drifted away from the app version pinned by the plan.
 	if err != nil || current == nil || current.LatestResourceID == nil || *current.LatestResourceID != payload.AppID {
+		return sdkGenerationResult{}, workspaceConfigHTTPError{status: http.StatusConflict, message: "plan_stale_or_mismatched"}
+	}
+	app, err := s.GetApp(ctx, payload.AppID)
+	// Confirm the target app version still exists before advancing plan state as a no-op.
+	if err != nil {
+		return sdkGenerationResult{}, workspaceConfigHTTPError{status: http.StatusConflict, message: "app_scope_not_found"}
+	}
+	// Reject no-op convergence if the target app version became non-runnable after planning.
+	if !app.Status.Runnable() {
 		return sdkGenerationResult{}, workspaceConfigHTTPError{status: http.StatusConflict, message: "plan_stale_or_mismatched"}
 	}
 	_, err = configStore.ApplyConfigPlan(ctx, store.ApplyConfigPlanParams{
@@ -3148,12 +3083,9 @@ func applyNoopSDKPlan(ctx context.Context, configStore store.ConfigRepository, s
 		},
 		PlanID: plan.ID, BaseGeneration: plan.BaseGeneration, ExpectedRevision: call.planRevision, ApplyLeaseID: call.applyLeaseID,
 	})
+	// Translate lease, generation, or persistence conflicts before emitting success telemetry.
 	if err != nil {
 		return sdkGenerationResult{}, appApplyPersistenceError(ctx, err, payload.AppID)
-	}
-	app, err := s.GetApp(ctx, payload.AppID)
-	if err != nil {
-		return sdkGenerationResult{}, workspaceConfigHTTPError{status: http.StatusConflict, message: "app_scope_not_found"}
 	}
 	span := trace.SpanFromContext(ctx)
 	span.SetAttributes(attribute.String("sdk.apply_mode", "noop"), attribute.String("outcome", "success"))
@@ -3813,8 +3745,8 @@ func ensureAppPayloadContractsCurrent(ctx context.Context, registryClient sandbo
 		local.setGenerationTargetBindings(resolved.ContractBindings)
 	}
 	bindings := allAppContractBindings(resolved)
-	// Bridge-only scope has no provider revisions; its exact local contracts are revalidated by verifyBridgeAttachments.
-	if len(bindings) == 0 && len(resolved.Selections) == 0 && (len(resolved.Bridges) > 0 || len(resolved.Agents) > 0) {
+	// Bridge-only, agent-only, or pure-compute v2 Unified App scopes have no provider revisions to revalidate.
+	if len(bindings) == 0 && len(resolved.Selections) == 0 && (len(resolved.Bridges) > 0 || len(resolved.Agents) > 0 || (resolved.TargetType == store.AppKindUnifiedApp.String() && resolved.Project != nil)) {
 		return nil
 	}
 	// Local runtime or retained generation identity must remain unchanged at each publication checkpoint.
@@ -4952,16 +4884,16 @@ func explicitWebhookSelectionChanged(planned, returned models.SDKSelection) bool
 // sameReturnedSelectionPolicy ensures Registry resolution cannot widen or reroute the authored app selection.
 func sameReturnedSelectionPolicy(planned, returned models.SDKSelection) bool {
 	// Authored operation names remain authoritative when they were explicitly selected.
-	if len(planned.OperationNames) > 0 && !sameStrings(planned.OperationNames, returned.OperationNames) {
+	if len(planned.OperationNames) > 0 && !sameSortedStrings(planned.OperationNames, returned.OperationNames) {
 		return false
 	}
 	// Authored webhook names remain authoritative when they were explicitly selected.
-	if len(planned.WebhookNames) > 0 && !sameStrings(planned.WebhookNames, returned.WebhookNames) {
+	if len(planned.WebhookNames) > 0 && !sameSortedStrings(planned.WebhookNames, returned.WebhookNames) {
 		return false
 	}
 	return sameReturnedAuthPolicy(planned, returned) &&
 		sameJSONValue(planned.RequiredAuth, returned.RequiredAuth) &&
-		sameStrings(planned.ConnectScopes, returned.ConnectScopes) && sameJSONValue(planned.Injections, returned.Injections)
+		sameSortedStrings(planned.ConnectScopes, returned.ConnectScopes) && sameJSONValue(planned.Injections, returned.Injections)
 }
 
 // sameReturnedAuthPolicy compares the immutable target and credential-source routing fields as one policy unit.
@@ -4978,20 +4910,6 @@ func sameJSONValue[T any](expected, actual T) bool {
 	want, _ := json.Marshal(expected)
 	got, _ := json.Marshal(actual)
 	return bytes.Equal(want, got)
-}
-
-func sameStrings(expected, actual []string) bool {
-	if len(expected) != len(actual) {
-		return false
-	}
-	want := stringSet(expected)
-	for _, value := range actual {
-		if !want[value] {
-			return false
-		}
-		delete(want, value)
-	}
-	return len(want) == 0
 }
 
 func endpointSelectionMismatch(planned, returned models.SDKSelection) error {

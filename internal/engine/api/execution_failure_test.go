@@ -19,7 +19,7 @@ import (
 
 // TestUnifiedAppThrownMessageProjection exercises actual JavaScript errors through the public result projection.
 func TestUnifiedAppThrownMessageProjection(t *testing.T) {
-	bundle := `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{throw new Error("Customer account is suspended")}};`
+	bundle := `globalThis.FusedUnifiedApp={name:"throw-test",version:"1.0.0",entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{throw new Error("Customer account is suspended")}}},exports:{execute:"execute"}};`
 	_, runErr := executionappvm.RunInProcess(context.Background(), []byte(bundle), json.RawMessage(`{}`), &diagnosticProviderHost{})
 	status, code := capabilityCompletion(runErr, nil, false)
 	record := &store.ExecutionResult{Status: status, ErrorCode: code, ErrorMessage: capabilityPublicError(code, runErr)}
@@ -131,7 +131,8 @@ func TestExecutionFailurePermissions(t *testing.T) {
 // TestCredentialFailureReachesAuthoredException exercises the VM bridge rather than only the host return value.
 func TestCredentialFailureReachesAuthoredException(t *testing.T) {
 	host := newReplayTestRecorder(t, &credentialFailureHost{})
-	bundle := `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{return await __fusedHost.fetch(JSON.stringify({operation:"create"}))}};`
+	manifest := makeTestManifestV2(t, testManifestV2Options{ExportPath: "execute", EntryID: "execute"})
+	bundle := makeTestBundleV2(manifest, "test-app", "1.0.0", "execute", "execute", `return await __fusedHost.fetch(JSON.stringify({operation:"create"}));`)
 	_, runErr := executionappvm.RunInProcess(context.Background(), []byte(bundle), json.RawMessage(`{}`), host)
 	message := capabilityPublicError("execution_failed", runErr)
 	// A failed await must deliver actionable guidance instead of either generic masking layer.
@@ -142,12 +143,13 @@ func TestCredentialFailureReachesAuthoredException(t *testing.T) {
 
 // TestProviderFailureReachesCallerAndReplay verifies failed awaits and authored catches receive the real explanation.
 func TestProviderFailureReachesCallerAndReplay(t *testing.T) {
+	manifest := makeTestManifestV2(t, testManifestV2Options{ExportPath: "execute", EntryID: "execute"})
 	for _, execute := range []string{
 		`return await __fusedHost.fetch('{"operation":"create"}')`,
 		`try { await __fusedHost.fetch('{"operation":"create"}') } catch (error) { throw new Error("Checkout failed: " + error.message) }`,
 	} {
 		host := newReplayTestRecorder(t, &diagnosticProviderHost{})
-		bundle := []byte(`globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>{` + execute + `}};`)
+		bundle := []byte(makeTestBundleV2(manifest, "test-app", "1.0.0", "execute", "execute", execute))
 		_, runErr := executionappvm.RunInProcess(context.Background(), bundle, json.RawMessage(`{}`), host)
 		message := capabilityPublicError("execution_failed", runErr)
 		// Both the direct rejection and an authored wrapper must preserve the provider's explanation.

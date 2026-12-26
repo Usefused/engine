@@ -44,12 +44,12 @@ func capabilityWasmEngine() (*qjswasm.Engine, error) {
 	return sharedWasmRuntime.engine, nil
 }
 
-// IsCapabilityWorkerAvailable probes the real QuickJS WASM sandbox with a fixed, side-effect-free declaration.
+// IsCapabilityWorkerAvailable probes the real QuickJS WASM sandbox with a fixed, side-effect-free v2 declaration.
 func IsCapabilityWorkerAvailable(ctx context.Context) bool {
-	const probe = `globalThis.FusedExecutionManifest={schemaVersion:1,inputSchema:{},outputSchema:{},searchable:[],selectedOperations:[]};globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>({})};`
+	const probe = `globalThis.FusedExecutionManifest={schemaVersion:2,entries:[],exports:{}};globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>({})}},exports:{execute:"execute"}};`
 	manifest, err := InspectCapabilityBundle(ctx, []byte(probe))
-	// Availability requires real WASM compilation and manifest evaluation to succeed.
-	return err == nil && string(manifest) == `{"schemaVersion":1,"inputSchema":{},"outputSchema":{},"searchable":[],"selectedOperations":[]}`
+	// Availability requires real WASM compilation and v2 manifest evaluation to succeed.
+	return err == nil && string(manifest) == `{"schemaVersion":2,"entries":[],"exports":{}}`
 }
 
 // CapabilityCallOrdinal returns the authored host-call order assigned by the interpreter.
@@ -66,9 +66,9 @@ func CapabilityCallOrdinal(ctx context.Context) (int, bool) {
 	return ordinal, true
 }
 
-// runCapabilityInspect evaluates one bundle declaration inside the bounded QuickJS WASM sandbox.
-func runCapabilityInspect(ctx context.Context, bundle []byte) (json.RawMessage, error) {
-	// Exhausted inspection capacity must reject work before acquiring a WASM instance.
+// withCapabilityWasmEngine reserves one transient worker slot, resolves the shared WASM engine, and bounds execution with timeout.
+func withCapabilityWasmEngine(ctx context.Context, timeout time.Duration, fn func(context.Context, *qjswasm.Engine) (json.RawMessage, error)) (json.RawMessage, error) {
+	// Exhausted transient capacity must reject work before acquiring a WASM instance.
 	select {
 	case capabilityProcessSlots <- struct{}{}:
 		defer func() { <-capabilityProcessSlots }()
@@ -76,30 +76,25 @@ func runCapabilityInspect(ctx context.Context, bundle []byte) (json.RawMessage, 
 		return nil, ErrCapabilityWorkerOverloaded
 	}
 	engine, err := capabilityWasmEngine()
-	// Missing runtime availability must reject inspection rather than running unsandboxed code.
+	// Missing runtime availability must reject work rather than running unsandboxed code.
 	if err != nil {
 		return nil, err
 	}
-	inspectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	boundedCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return engine.InspectSource(inspectCtx, bundle)
+	return fn(boundedCtx, engine)
 }
 
-// runCapabilityOneShot compiles and executes one authored request inside the bounded QuickJS WASM sandbox.
-func runCapabilityOneShot(ctx context.Context, bundle []byte, input json.RawMessage, host CapabilityScriptHost, control CapabilityDeterminism) (json.RawMessage, error) {
-	// Exhausted one-shot capacity must reject work before acquiring a WASM instance.
-	select {
-	case capabilityProcessSlots <- struct{}{}:
-		defer func() { <-capabilityProcessSlots }()
-	default:
-		return nil, ErrCapabilityWorkerOverloaded
-	}
-	engine, err := capabilityWasmEngine()
-	// Missing runtime availability must reject execution rather than falling back unsandboxed.
-	if err != nil {
-		return nil, err
-	}
-	runCtx, cancel := context.WithTimeout(ctx, capabilityWallTime)
-	defer cancel()
-	return engine.RunSource(runCtx, bundle, input, host, control)
+// runCapabilityInspect evaluates one bundle declaration inside the bounded QuickJS WASM sandbox.
+func runCapabilityInspect(ctx context.Context, bundle []byte) (json.RawMessage, error) {
+	return withCapabilityWasmEngine(ctx, 5*time.Second, func(inspectCtx context.Context, engine *qjswasm.Engine) (json.RawMessage, error) {
+		return engine.InspectSource(inspectCtx, bundle)
+	})
+}
+
+// runCapabilityOneShot compiles and executes one authored entry request inside the bounded QuickJS WASM sandbox.
+func runCapabilityOneShot(ctx context.Context, bundle []byte, entryID string, input json.RawMessage, host CapabilityScriptHost, control CapabilityDeterminism) (json.RawMessage, error) {
+	return withCapabilityWasmEngine(ctx, capabilityWallTime, func(runCtx context.Context, engine *qjswasm.Engine) (json.RawMessage, error) {
+		return engine.RunSource(runCtx, bundle, entryID, input, host, control)
+	})
 }

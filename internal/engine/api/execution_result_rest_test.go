@@ -38,8 +38,18 @@ func TestExecutionReadHandleDigest(t *testing.T) {
 
 // TestSearchablePathsUseImmutableAppDescriptor rejects a search policy outside the exact app bundle.
 func TestSearchablePathsUseImmutableAppDescriptor(t *testing.T) {
-	manifest := json.RawMessage(`{"schemaVersion":1,"inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"searchable":["customer.id"],"selectedOperations":[{"service":"crm","operation":"readCustomer","serviceId":"11111111-1111-4111-8111-111111111111","serviceVersionId":"22222222-2222-4222-8222-222222222222","endpointId":"33333333-3333-4333-8333-333333333333"}]}`)
+	manifest := makeTestManifestV2(t, testManifestV2Options{
+		Searchable: []string{"customer.id"},
+		Operations: []ManifestV2OperationPin{{
+			Service:          "crm",
+			Operation:        "readCustomer",
+			ServiceID:        "11111111-1111-4111-8111-111111111111",
+			ServiceVersionID: "22222222-2222-4222-8222-222222222222",
+			EndpointID:       "33333333-3333-4333-8333-333333333333",
+		}},
+	})
 	paths, err := searchablePathsForUnifiedApp(manifest)
+	// Valid Manifest v2 entries must expose their pinned searchable allowlist verbatim.
 	if err != nil || len(paths) != 1 || paths[0] != "customer.id" {
 		t.Fatalf("expected persisted allowlist, got %v, %v", paths, err)
 	}

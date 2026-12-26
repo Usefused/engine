@@ -13,9 +13,14 @@ const binding: SelectedBridge = {
   output_schema: { type: "object", properties: { accepted: { type: "boolean" } }, required: ["accepted"], additionalProperties: false },
 };
 
-// Compile one inline Unified App body against the supplied Bridge capability selections.
+// Compile one inline v2 Unified App body against the supplied Bridge capability selections.
 function compile(body: string, bindings: SelectedBridge[] = [binding]) {
-  const source = `import * as z from 'zod/mini';import {buildUnifiedApp} from '@fused/unified-app';import {bridges} from '@fused/operations';export default buildUnifiedApp({input:z.object({}),output:z.object({accepted:z.boolean()}),async execute(){${body}}});`;
+  const source = `import * as z from "zod/mini";
+import { app, useFunction } from "@fused/unified-app";
+import { bridges } from "@fused/operations";
+export default app("bridge-groups", { version: "1.0.0" }, () => ({
+  run: useFunction({ input: z.object({}), output: z.object({ accepted: z.boolean() }), async execute() { ${body} } }),
+}));`;
   return compileTempApp(source, { selectedOperations: [], selectedBridges: bindings }, "bridge-groups-");
 }
 
@@ -23,7 +28,6 @@ function compile(body: string, bindings: SelectedBridge[] = [binding]) {
 test("grouped calls use immutable aliases and preserve typed outputs", async () => {
   const bundle = await compile(`return await bridges.home["echo-show-8"].volume.set({level:25});`);
   const calls: unknown[] = [];
-  // Record only Bridge dispatch payloads while snapshot reads fall back to null.
   const host = createMockHost((request) => {
     calls.push(request);
     return { accepted: true };

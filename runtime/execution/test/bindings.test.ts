@@ -27,30 +27,33 @@ test("operation aliases match the Registry call-map contract", () => {
 
 // Exercise the real bundler and bridge so method ergonomics cannot change provider identities or routing.
 test("SDK-style methods preserve Engine dispatch, options and connected-user scope", async () => {
-  const source = `import {z} from "zod";
-import {buildUnifiedApp} from "@fused/unified-app";
-import {fused} from "@fused/operations";
-export default buildUnifiedApp({input:z.object({email:z.string()}),output:z.object({count:z.number()}),
-// All variants share the same selected operation and provider execution path.
-async execute({input}) {
- await fused.stripe.getCustomers(input, {pagination:{maxPages:2}, selector:{environment:"prod"}, idempotencyKey:"customer-lookup"});
- await fused.forUserRef("alice").stripe.getCustomers(input);
- const result = await fused.forServiceUserRefs({"@public/stripe":"bob"}).stripe.getCustomers(input);
- await fused.db.set({count:result.count});
- return result;
-}});`;
+  const source = `import { z } from "zod";
+import { app, useFunction } from "@fused/unified-app";
+import { fused } from "@fused/operations";
+export default app("stripe-demo", { version: "1.0.0" }, () => ({
+  // All variants share the same selected operation and provider execution path.
+  count: useFunction({
+    input: z.object({ email: z.string() }),
+    output: z.object({ count: z.number() }),
+    async execute({ input }) {
+      await fused.stripe.getCustomers(input, { pagination: { maxPages: 2 }, selector: { environment: "prod" }, idempotencyKey: "customer-lookup" });
+      await fused.forUserRef("alice").stripe.getCustomers(input);
+      const result = await fused.forServiceUserRefs({ "@public/stripe": "bob" }).stripe.getCustomers(input);
+      await fused.db.set({ count: result.count });
+      return result;
+    },
+  }),
+}));`;
   const bundle = await compileTempApp(source, { selectedOperations: [selection] }, ".bindings-test-", root);
   const requests: any[] = [];
   let failProvider = false;
   const host = createMockHost(
     // Collect only the bridge request; no provider credentials or network client exist in authored code.
     (request) => {
-      // Trigger failure after snapshot restoration to exercise provider error propagation.
       if (failProvider) throw new Error("provider failure");
       requests.push(request);
       return { count: 3 };
     },
-    // The facade must preserve the existing execution data helper as well.
     { dbSet: (raw: string) => { assert.equal(raw, '{"count":3}'); } },
   );
   const vmApp = executeBundleInVm(bundle.code, host);
@@ -66,8 +69,13 @@ async execute({input}) {
   assert.equal(requests[0].selector.environment, "prod");
   assert.equal(requests[1].selector.endUserRef, "alice");
   assert.equal(requests[2].selector.endUserRef, "bob");
-  assert.deepEqual(JSON.parse(JSON.stringify(vmApp.manifest.selectedOperations[0])), { service: selection.service, operation: selection.operation, serviceId: selection.serviceId, serviceVersionId: selection.serviceVersionId, endpointId: selection.endpointId });
-  // Provider failures must propagate unchanged and stop subsequent authored calls.
+  assert.deepEqual(JSON.parse(JSON.stringify(vmApp.app.selectedOperations[0])), {
+    service: selection.service,
+    operation: selection.operation,
+    serviceId: selection.serviceId,
+    serviceVersionId: selection.serviceVersionId,
+    endpointId: selection.endpointId,
+  });
   failProvider = true;
   await assert.rejects(vmApp.execute({ email: "test@example.com" }), /provider failure/);
 });
@@ -76,7 +84,6 @@ async execute({input}) {
 test("SDK-style declarations reject incorrect inputs and unselected methods", async () => {
   await withTempApp(
     "",
-    // Write a standalone tsconfig and declaration fixture so tsc checks the public authoring surface.
     (_entryFile, directory) => {
       fs.writeFileSync(path.join(directory, "operations.d.ts"), generateExecutionBindingsDeclaration([selection]));
       fs.writeFileSync(path.join(directory, "usage.ts"), `import {fused} from "@fused/operations";

@@ -1,48 +1,54 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Loader2 } from "lucide-react";
-import { api } from "~/lib/api";
-import { unifiedAppContract, type UnifiedAppContract as Contract } from "~/lib/unified-app-io";
+import { type UnifiedAppContract as Contract } from "~/lib/unified-app-io";
 import { schemaExample } from "~/lib/schema-example";
 import { SchemaViewer } from "~/components/SchemaViewer";
 import { CopyButton } from "~/components/CopyValue";
+import { Select } from "~/components/forms/Select";
+import { usePublicOperations } from "./usePublicOperations";
 
-/** Shows the saved public contract and supplies that exact version's schema to the value editor. */
-export function UnifiedAppContract({ appID, version }: { appID: string; version: string }) {
-  const [contract, setContract] = useState<Contract | null>(null);
-  const [error, setError] = useState("");
-  const [attempt, setAttempt] = useState(0);
+/** Shows the saved public contract catalog and supplies the selected operation schema to viewers. */
+export function UnifiedAppContract({ appID, version, publicExports }: { appID: string; version: string; publicExports?: string[] }) {
   const [view, setView] = useState<"fields" | "json">("fields");
-  // Abort and discard stale responses when changing versions or leaving the overview.
-  useEffect(() => {
-    const controller = new AbortController();
-    setContract(null); setError("");
-    /** Keeps failed contract reads local so usage and execution controls remain available. */
-    async function load() {
-      try {
-        const document = await api.appConfig.openAPI(appID, "execute", controller.signal);
-        // A late response must never label another version's schema as the current version.
-        if (!controller.signal.aborted) setContract(unifiedAppContract(document));
-      } catch (cause) {
-        // Navigation cancellation is not a user-visible contract failure.
-        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Could not load the app contract.");
-      }
-    }
-    void load();
-    return () => controller.abort();
-  }, [appID, attempt]);
+  const {
+    contracts,
+    activeContract: contract,
+    setSelectedOperation: setSelected,
+    error,
+    reload,
+  } = usePublicOperations({
+    appID,
+    publicExports,
+    fallbackErrorMessage: "Could not load the app contract.",
+  });
 
   // Loading and errors stay distinct from genuinely unconstrained JSON schemas.
   return <section className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white" aria-label="Input and output">
     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-4">
       <div><h2 className="font-semibold text-slate-900">Input and output</h2><p className="mt-1 text-sm text-slate-500">What version {version} accepts and returns.</p></div>
-      <div className="fused-tabs-scroll rounded-lg bg-slate-100 p-1" aria-label="Schema display">
-        {/* These controls change presentation only; the saved contract remains authoritative. */}
-        {(["fields", "json"] as const).map((mode) => <button key={mode} type="button" aria-pressed={view === mode} onClick={() => setView(mode)} className={`rounded-md px-3 py-1.5 text-sm font-medium ${view === mode ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-900"}`}>{mode === "fields" ? "Fields" : "JSON Schema"}</button>)}
+      <div className="flex flex-wrap items-center gap-3">
+        {/* Render an explicit operation selector whenever Manifest v2 exports multiple public operations. */}
+        {contracts.length > 1 && (
+          <Select
+            aria-label="Public operation"
+            searchable
+            searchPlaceholder="Search operations…"
+            value={contract?.operation ?? ""}
+            onChange={(event) => setSelected(event.target.value)}
+            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-800"
+          >
+            {contracts.map((item) => <option key={item.operation} value={item.operation}>{item.operation}</option>)}
+          </Select>
+        )}
+        <div className="fused-tabs-scroll rounded-lg bg-slate-100 p-1" aria-label="Schema display">
+          {/* These controls change presentation only; the saved contract remains authoritative. */}
+          {(["fields", "json"] as const).map((mode) => <button key={mode} type="button" aria-pressed={view === mode} onClick={() => setView(mode)} className={`rounded-md px-3 py-1.5 text-sm font-medium ${view === mode ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-900"}`}>{mode === "fields" ? "Fields" : "JSON Schema"}</button>)}
+        </div>
       </div>
     </div>
-    {error ? <div className="space-y-3 p-5"><p role="alert" className="text-sm text-red-700">{error}</p><button type="button" className="text-sm font-medium text-slate-950" onClick={() => setAttempt(attempt + 1)}>Retry</button></div> : !contract ? <p role="status" className="flex items-center gap-2 p-5 text-sm text-slate-500"><Loader2 className="h-4 w-4 animate-spin" />Loading schemas…</p> : <div className="grid min-w-0 gap-4 p-5 xl:grid-cols-2">
+    {error ? <div className="space-y-3 p-5"><p role="alert" className="text-sm text-red-700">{error}</p><button type="button" className="text-sm font-medium text-slate-950" onClick={reload}>Retry</button></div> : !contract ? <p role="status" className="flex items-center gap-2 p-5 text-sm text-slate-500"><Loader2 className="h-4 w-4 animate-spin" />Loading schemas…</p> : <div className="grid min-w-0 gap-4 p-5 xl:grid-cols-2">
       {/* Each schema owns its local references, including nested $defs from the authored app. */}
-      {(["input", "output"] as const).map((direction) => <ContractSchema key={direction} direction={direction} schema={contract[direction]} view={view} appID={appID} />)}
+      {(["input", "output"] as const).map((direction) => <ContractSchema key={`${contract.operation}-${direction}`} direction={direction} schema={contract[direction]} view={view} appID={appID} />)}
     </div>}
 
   </section>;

@@ -18,9 +18,9 @@ func (*operationFailureProcessHost) Fetch(context.Context, json.RawMessage) (jso
 
 // TestCapabilityWasmHostReplyPreservesOperationMessage verifies typed OperationError messages cross the WASM bridge as Error instances.
 func TestCapabilityWasmHostReplyPreservesOperationMessage(t *testing.T) {
-	const bundle = `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},async execute(){try{await __fusedHost.fetch(JSON.stringify({}));return {caught:""};}catch(e){return {caught:e instanceof Error ? e.message : String(e)};}}};`
+	const bundle = `globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},async execute(){try{await __fusedHost.fetch(JSON.stringify({}));return {caught:""};}catch(e){return {caught:e instanceof Error ? e.message : String(e)};}}}},exports:{execute:"execute"}};`
 	control := CapabilityDeterminism{StartedAtUnixMs: 1700000000123, RandomSeed: 42}
-	output, err := RunCapabilityScriptWithDeterminism(context.Background(), []byte(bundle), json.RawMessage(`{}`), &operationFailureProcessHost{}, control)
+	output, err := RunCapabilityScriptWithDeterminism(context.Background(), []byte(bundle), "execute", json.RawMessage(`{}`), &operationFailureProcessHost{}, control)
 	if err != nil || string(output) != `{"caught":"No such price: price_example"}` {
 		t.Fatalf("unexpected operation failure result: output=%s err=%v", output, err)
 	}
@@ -28,9 +28,9 @@ func TestCapabilityWasmHostReplyPreservesOperationMessage(t *testing.T) {
 
 // TestCapabilityWasmPreservesInterpreterOrdinal verifies parent host context observes monotonic authored call order.
 func TestCapabilityWasmPreservesInterpreterOrdinal(t *testing.T) {
-	const bundle = `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},async execute({input}){const first=JSON.parse(await __fusedHost.fetch(JSON.stringify({input:{value:input.name}})));await __fusedHost.dbSet(JSON.stringify({id:first.id}));const second=JSON.parse(await __fusedHost.fetch(JSON.stringify({input:{value:first.id}})));return {id:second.id};}};`
+	const bundle = `globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},async execute({input}){const first=JSON.parse(await __fusedHost.fetch(JSON.stringify({input:{value:input.name}})));await __fusedHost.dbSet(JSON.stringify({id:first.id}));const second=JSON.parse(await __fusedHost.fetch(JSON.stringify({input:{value:first.id}})));return {id:second.id};}}},exports:{execute:"execute"}};`
 	host := &capabilityScriptTestHost{}
-	output, err := RunCapabilityScript(context.Background(), []byte(bundle), json.RawMessage(`{"name":"Jane"}`), host)
+	output, err := RunCapabilityScript(context.Background(), []byte(bundle), "execute", json.RawMessage(`{"name":"Jane"}`), host)
 	if err != nil || string(output) != `{"id":"Jane"}` || string(host.data) != `{"id":"Jane"}` {
 		t.Fatalf("wasm output=%s data=%s error=%v", output, host.data, err)
 	}
@@ -44,13 +44,13 @@ func TestCapabilityWasmPreservesInterpreterOrdinal(t *testing.T) {
 
 // TestInspectCapabilityBundleInWasm exercises a large authored bundle in the QuickJS WASM runtime.
 func TestInspectCapabilityBundleInWasm(t *testing.T) {
-	const declaration = `globalThis.FusedExecutionManifest={schemaVersion:1,inputSchema:{type:"object"},outputSchema:{type:"object"},searchable:[],selectedOperations:[]};globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>({})};`
+	const declaration = `globalThis.FusedExecutionManifest={schemaVersion:2,entries:[],exports:{}};globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>({})}},exports:{execute:"execute"}};`
 	bundle := []byte(declaration + strings.Repeat("/* bundled dependency padding */", 25000))
 	manifest, err := InspectCapabilityBundle(context.Background(), bundle)
 	if err != nil {
 		t.Fatalf("wasm bundle inspection: %v", err)
 	}
-	const want = `{"schemaVersion":1,"inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"searchable":[],"selectedOperations":[]}`
+	const want = `{"schemaVersion":2,"entries":[],"exports":{}}`
 	if string(manifest) != want {
 		t.Fatalf("wasm manifest = %s", manifest)
 	}
@@ -61,14 +61,14 @@ func TestCapabilityWorkerRoundTripsDeterminism(t *testing.T) {
 	if !IsCapabilityWorkerAvailable(context.Background()) {
 		t.Fatal("QuickJS WASM worker must be available without OS-specific confinement")
 	}
-	const bundle = `globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},async execute(){return {time:Date.now(),random:Math.random()}}};`
+	const bundle = `globalThis.FusedUnifiedApp={entries:{execute:{input:{parse(v){return v}},output:{parse(v){return v}},async execute(){return {time:Date.now(),random:Math.random()}}}},exports:{execute:"execute"}};`
 	control := CapabilityDeterminism{StartedAtUnixMs: 1700000000123, RandomSeed: 42}
 	host := &capabilityScriptTestHost{}
-	first, err := RunCapabilityScriptWithDeterminism(context.Background(), []byte(bundle), json.RawMessage(`{}`), host, control)
+	first, err := RunCapabilityScriptWithDeterminism(context.Background(), []byte(bundle), "execute", json.RawMessage(`{}`), host, control)
 	if err != nil {
 		t.Fatalf("first worker execution: %v", err)
 	}
-	second, err := RunCapabilityScriptWithDeterminism(context.Background(), []byte(bundle), json.RawMessage(`{}`), host, control)
+	second, err := RunCapabilityScriptWithDeterminism(context.Background(), []byte(bundle), "execute", json.RawMessage(`{}`), host, control)
 	if err != nil || string(first) != string(second) {
 		t.Fatalf("worker replay differs: first=%s second=%s error=%v", first, second, err)
 	}

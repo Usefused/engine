@@ -19,8 +19,22 @@ func (host *executionCapabilityHost) executeSnapshot(ctx context.Context, raw js
 	host.snapshotMu.Lock()
 	defer host.snapshotMu.Unlock()
 	var request snapshotRequest
-	// Snapshot effects require a recovery-enabled bundle and an admitted owner.
-	if host.automaticSnapshot || host.recovery == nil || json.Unmarshal(raw, &request) != nil {
+	// Reject malformed snapshot envelopes before inspecting recovery state.
+	if json.Unmarshal(raw, &request) != nil {
+		return nil, errors.New("snapshot is unavailable")
+	}
+	// Automatic snapshot runs reserve encrypted snapshot storage strictly for Engine-owned
+	// determinism controls; reject direct authored snapshot.load/save calls before touching persistence.
+	if host.automaticSnapshot {
+		return nil, errors.New("snapshot is unavailable")
+	}
+	// Entries without a recovery policy have no durable checkpoint store. Because
+	// executeWithSnapshot() still calls snapshot.load() when entry.snapshot is false,
+	// return null for reads and reject writes or unknown operations.
+	if host.recovery == nil {
+		if request.Snapshot == "load" {
+			return json.RawMessage("null"), nil
+		}
 		return nil, errors.New("snapshot is unavailable")
 	}
 	snapshot, err := host.recovery.ReadExecutionSnapshot(ctx, host.identity.AccountID, host.identity.AppID, host.executionID, host.apps.masterKey)

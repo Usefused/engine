@@ -115,6 +115,7 @@ func decodeUnifiedAppSchedule(w http.ResponseWriter, r *http.Request) (store.Uni
 	var body struct {
 		ID       uuid.UUID       `json:"id"`
 		Name     string          `json:"name"`
+		EntryID  string          `json:"entry_id"`
 		Input    json.RawMessage `json:"input"`
 		Cron     string          `json:"cron"`
 		Timezone string          `json:"timezone"`
@@ -130,10 +131,10 @@ func decodeUnifiedAppSchedule(w http.ResponseWriter, r *http.Request) (store.Uni
 	if err != nil || decoder.Decode(&trailing) != io.EOF {
 		return store.UnifiedAppSchedule{}, workspaceConfigHTTPError{status: 400, message: "invalid schedule document"}
 	}
-	return store.UnifiedAppSchedule{ID: body.ID, Name: body.Name, Input: body.Input, Cron: body.Cron, Timezone: body.Timezone, RunAt: body.RunAt, Enabled: body.Enabled, Revision: body.Revision}, nil
+	return store.UnifiedAppSchedule{ID: body.ID, Name: body.Name, EntryID: body.EntryID, Input: body.Input, Cron: body.Cron, Timezone: body.Timezone, RunAt: body.RunAt, Enabled: body.Enabled, Revision: body.Revision}, nil
 }
 
-// validateScheduledInput checks the current public input contract without running authored code or fetching external schemas.
+// validateScheduledInput checks the target Manifest v2 entry input contract without running authored code.
 func validateScheduledInput(ctx context.Context, s store.Store, item store.UnifiedAppSchedule) error {
 	targets, ok := s.(store.UnifiedAppPromotionStore)
 	// A versionless family cannot accept new runnable automation.
@@ -152,11 +153,40 @@ func validateScheduledInput(ctx context.Context, s store.Store, item store.Unifi
 	if err != nil {
 		return err
 	}
-	manifest, err := parseUnifiedAppManifest(bundle.Manifest)
+	manifest, err := ParseUnifiedAppManifestV2(bundle.Manifest)
 	if err != nil {
 		return err
 	}
-	return validateScheduleSchema(manifest.InputSchema, item.Input)
+	entry := resolveScheduleManifestEntry(manifest, item.EntryID)
+	// Reject schedules targeting unknown or removed entries before saving encrypted inputs.
+	if entry == nil {
+		return workspaceConfigHTTPError{status: 400, message: "schedule entry_id does not match any active Unified App entry"}
+	}
+	rawSchema, err := json.Marshal(entry.InputSchema)
+	// Fail explicitly if the manifest schema cannot be serialized for local validation.
+	if err != nil {
+		return workspaceConfigHTTPError{status: 400, message: "invalid entry input schema"}
+	}
+	return validateScheduleSchema(rawSchema, item.Input)
+}
+
+// resolveScheduleManifestEntry locates the scheduled target entry by explicit entry_id, export path, or sole export.
+func resolveScheduleManifestEntry(manifest *UnifiedAppManifestV2, requested string) *ManifestV2EntryDefinition {
+	// Explicit selectors match either an exact entry ID (including private handlers) or a declared export path.
+	if requested != "" {
+		if entry := findManifestV2Entry(manifest, requested); entry != nil {
+			return entry
+		}
+		if entryID, ok := manifest.Exports[requested]; ok {
+			return findManifestV2Entry(manifest, entryID)
+		}
+		return nil
+	}
+	// When no entry_id was supplied and exactly one public export exists, select it unambiguously.
+	if exportPath, ok := soleManifestV2Export(manifest); ok {
+		return findManifestV2Entry(manifest, manifest.Exports[exportPath])
+	}
+	return nil
 }
 
 // validateScheduleSchema uses only bounded local documents and emits no caller values in errors.

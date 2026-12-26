@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
@@ -73,7 +74,7 @@ func inspectAppTry(ctx context.Context, s store.Store, contracts appOpenAPIContr
 	if invalidTrySelection(operation, userRef) {
 		return nil, workspaceConfigHTTPError{status: 400, message: "invalid readiness selection"}
 	}
-	selections, names, err := appTrySelections(ctx, contracts, app, family, operation)
+	selections, names, err := appTrySelections(ctx, s, contracts, app, family, operation)
 	// Unselected or ambiguous operations cannot probe another service's credentials.
 	if err != nil {
 		return nil, err
@@ -99,19 +100,28 @@ func inspectAppTry(ctx context.Context, s store.Store, contracts appOpenAPIContr
 	return result, err
 }
 
-// appTrySelections narrows REST readiness to the selected operation and keeps authored app dependencies intact.
-func appTrySelections(ctx context.Context, contracts appOpenAPIContractStore, app *store.App, family *store.AppFamily, operation string) ([]models.SDKSelection, map[uuid.UUID]string, error) {
+// appTrySelections narrows REST readiness to the selected operation and validates Unified App operations against Manifest v2 exports.
+func appTrySelections(ctx context.Context, s store.Store, contracts appOpenAPIContractStore, app *store.App, family *store.AppFamily, operation string) ([]models.SDKSelection, map[uuid.UUID]string, error) {
 	selections, err := decodeAppOpenAPISelections(app.Selections)
 	// Invalid immutable selections must fail before any mutable metadata query.
 	if err != nil {
 		return nil, nil, err
 	}
 	filter := operation
-	// Authored execution may use every declared physical dependency.
+	// Unified Apps accept any declared Manifest v2 public export and reject private or unknown names.
 	if family.Kind == store.AppKindUnifiedApp {
-		// Hosted execution has one authored entry point, not an arbitrary provider-operation alias.
-		if operation != "execute" {
-			return nil, nil, workspaceConfigHTTPError{status: 400, message: "select the app execute operation"}
+		bundles, ok := s.(store.UnifiedAppBundleStore)
+		if !ok {
+			return nil, nil, unavailableAppOpenAPISchemaError()
+		}
+		bundle, err := bundles.GetUnifiedAppBundle(ctx, app.AppID)
+		if err != nil || bundle == nil {
+			return nil, nil, unavailableAppOpenAPISchemaError()
+		}
+		if _, err := resolveUnifiedAppEntry(bundle.Manifest, operation); errors.Is(err, ErrUnifiedAppExportNotFound) {
+			return nil, nil, workspaceConfigHTTPError{status: 400, message: "select a valid public export operation"}
+		} else if err != nil {
+			return nil, nil, unavailableAppOpenAPISchemaError()
 		}
 		filter = ""
 	}

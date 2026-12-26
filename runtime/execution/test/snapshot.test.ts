@@ -1,25 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { z } from "zod";
-import { buildUnifiedApp, runUnifiedApp, snapshot, validateRecoveryPolicy } from "../src/index";
+import { app, runUnifiedApp, snapshot, useFunction, validateRecoveryPolicy } from "../src/index";
 import { compileTempApp, createMockHost, executeBundleInVm } from "./helpers";
 
 // Hosted bundles must restore Engine state on every invocation without trusting caller-supplied progress.
 test("compiled execution automatically restores snapshots in independent interpreters", async () => {
   const bundle = await compileTempApp(`import * as z from "zod/mini";
-import {buildUnifiedApp,snapshot} from "@fused/unified-app";
-export default buildUnifiedApp({input:z.object({}),output:z.object({cursor:z.number()}),
-// A replacement receives its committed continuation without loading it in authored code.
-async execute({snapshot:restored}) {
- const saved=z.nullable(z.object({cursor:z.number()})).parse(restored);
- // Fresh work fails only after its checkpoint has been acknowledged.
- if(saved===null){await snapshot.save({cursor:7});throw new Error("deliberate failure");}
- return saved;
-}});`, { selectedOperations: [] }, "fused-snapshot-context-");
+import { app, snapshot, useFunction } from "@fused/unified-app";
+export default app("snap-app", { version: "1.0.0" }, () => ({
+  // A replacement receives its committed continuation without loading it in authored code.
+  step: useFunction({
+    input: z.object({}),
+    output: z.object({ cursor: z.number() }),
+    async execute({ snapshot: restored }) {
+      const saved = z.nullable(z.object({ cursor: z.number() })).parse(restored);
+      // Fresh work fails only after its checkpoint has been acknowledged.
+      if (saved === null) { await snapshot.save({ cursor: 7 }); throw new Error("deliberate failure"); }
+      return saved;
+    },
+  }),
+}));`, { selectedOperations: [] }, "fused-snapshot-context-");
   let stored = "null";
   const requests: unknown[] = [];
   const host = createMockHost(
-    // Model durable storage shared by otherwise isolated worker instances.
     (request) => {
       requests.push(request);
       assert.equal(request.snapshot, "save");
@@ -27,14 +31,12 @@ async execute({snapshot:restored}) {
       return null;
     },
     {
-      // Record reads so every fresh interpreter proves it restores from Engine storage.
       loadSnapshot: () => {
         requests.push({ snapshot: "load" });
         return stored;
       },
     },
   );
-  // Each invocation gets a new interpreter, matching replacement-worker isolation.
   const invoke = async () => executeBundleInVm(bundle.code, host).execute({}, { snapshot: { cursor: 999 } });
   await assert.rejects(invoke(), /deliberate failure/);
   assert.deepEqual(JSON.parse(JSON.stringify(await invoke())), { cursor: 7 });
@@ -48,31 +50,28 @@ async execute({snapshot:restored}) {
 test("runtime restores JSON snapshots and fails closed before execute", async () => {
   let stored = "false";
   let entered = 0;
-  const app = buildUnifiedApp({
-    input: z.object({}),
-    output: z.object({ value: z.unknown() }),
-    // Count entry to distinguish restoration failures from authored failures.
-    execute({ snapshot }) { entered++; return { value: snapshot }; },
-  });
+  const myApp = app("snap-rt", { version: "1.0.0" }, () => ({
+    run: useFunction({
+      input: z.object({}),
+      output: z.object({ value: z.unknown() }),
+      execute({ snapshot: restored }) { entered++; return { value: restored }; },
+    }),
+  }));
+  const entryId = myApp.exports.run;
   globalThis.__fusedHost = {
-    // Only the automatic restore request is valid before authored execution.
     async fetch(raw) { assert.deepEqual(JSON.parse(raw), { snapshot: "load" }); return stored; },
-    // Snapshot restoration cannot fall back to buffered data.
     async dbGet() { throw new Error("unexpected data read"); },
-    // Snapshot restoration must remain read-only.
     async dbSet() { throw new Error("unexpected data write"); },
   };
   try {
-    // Falsy JSON values are checkpoints, not missing state.
     for (const value of [false, 0, "", [], null]) {
       stored = JSON.stringify(value);
-      assert.deepEqual(await runUnifiedApp(app, {}), { value });
+      assert.deepEqual(await runUnifiedApp(myApp, entryId, {}), { value });
     }
     stored = "invalid JSON";
-    await assert.rejects(runUnifiedApp(app, {}), SyntaxError);
-    // An unavailable read cannot silently reset a retry to fresh work.
+    await assert.rejects(runUnifiedApp(myApp, entryId, {}), SyntaxError);
     globalThis.__fusedHost.fetch = async () => { throw new Error("snapshot unavailable"); };
-    await assert.rejects(runUnifiedApp(app, {}), /snapshot unavailable/);
+    await assert.rejects(runUnifiedApp(myApp, entryId, {}), /snapshot unavailable/);
     assert.equal(entered, 5);
   } finally {
     globalThis.__fusedHost = undefined;
@@ -83,17 +82,13 @@ test("runtime restores JSON snapshots and fails closed before execute", async ()
 test("snapshot uses durable host calls and propagates lost acknowledgements", async () => {
   const requests: unknown[] = [];
   globalThis.__fusedHost = {
-    // Simulate one persisted continuation and an unavailable save acknowledgement.
     async fetch(raw) {
       const request = JSON.parse(raw);
       requests.push(request);
-      // Reads return saved JSON; writes must not pretend persistence succeeded.
       if (request.snapshot === "load") return '{"cursor":7}';
       throw new Error("save acknowledgement lost");
     },
-    // Buffered data must remain independent of crash-safe snapshots.
     async dbGet() { throw new Error("unexpected buffered data access"); },
-    // A checkpoint cannot accidentally route to terminal-only data storage.
     async dbSet() { throw new Error("unexpected buffered data write"); },
   };
   try {
@@ -110,34 +105,47 @@ test("snapshot uses durable host calls and propagates lost acknowledgements", as
 test("recovery policy defaults to manual and bounds both trigger modes", () => {
   assert.deepEqual(validateRecoveryPolicy(), { mode: "manual", maxAttempts: 3, backoffSeconds: 5 });
   assert.equal(validateRecoveryPolicy({ mode: "automatic" }).mode, "automatic");
-  // Invalid budgets cannot create an unbounded background execution loop.
   for (const maxAttempts of [0, 11, 1.5, Infinity]) {
     assert.throws(() => validateRecoveryPolicy({ maxAttempts }), /maxAttempts/);
   }
   assert.throws(() => validateRecoveryPolicy({ backoffSeconds: 0 }), /backoffSeconds/);
 });
 
-// Automatic snapshots run ordinary authored code without issuing explicit state loads or saves.
-test("snapshot opt-in delegates checkpoints to Engine", async () => {
-  const app = buildUnifiedApp({
+// Automatic snapshots require explicit recovery policy in v2 and delegate checkpoints to Engine.
+test("snapshot opt-in delegates checkpoints to Engine and requires recovery", async () => {
+  assert.throws(() => useFunction({
     snapshot: true,
     input: z.object({}), output: z.object({ value: z.number() }),
-    // No snapshot API is needed to execute a snapshot-enabled app.
     execute() { return { value: 7 }; },
-  });
-  assert.equal(app.snapshot, true);
-  assert.deepEqual(await runUnifiedApp(app, {}), { value: 7 });
-  assert.throws(() => buildUnifiedApp({ ...app, snapshot: "yes" } as never), /snapshot/);
+  }), /recovery/);
+  const myApp = app("auto-snap", { version: "1.0.0" }, () => ({
+    run: useFunction({
+      snapshot: true,
+      recovery: { mode: "automatic", maxAttempts: 3, backoffSeconds: 5 },
+      input: z.object({}), output: z.object({ value: z.number() }),
+      execute() { return { value: 7 }; },
+    }),
+  }));
+  assert.equal(myApp.entries[myApp.exports.run].snapshot, true);
+  assert.deepEqual(await runUnifiedApp(myApp, myApp.exports.run, {}), { value: 7 });
+  assert.throws(() => useFunction({ ...myApp.entries[myApp.exports.run], snapshot: "yes" } as never), /snapshot/);
 });
 
-// Bundle verification must retain the opt-in bit across compilation and immutable manifest admission.
-test("compiler preserves automatic snapshot mode", async () => {
+// Bundle verification must retain snapshot and recovery across compilation and Manifest v2 admission.
+test("compiler preserves automatic snapshot mode in Manifest v2", async () => {
   const bundle = await compileTempApp(`import * as z from "zod/mini";
-import {buildUnifiedApp} from "@fused/unified-app";
-export default buildUnifiedApp({snapshot:true,input:z.object({}),output:z.object({ok:z.boolean()}),
-// Ordinary execution has no manual checkpoint responsibility.
-execute(){return {ok:true};}});`, { selectedOperations: [] }, "fused-auto-snapshot-");
+import { app, useFunction } from "@fused/unified-app";
+export default app("auto-snap", { version: "1.0.0" }, () => ({
+  run: useFunction({
+    snapshot: true,
+    recovery: { mode: "automatic", maxAttempts: 2, backoffSeconds: 10 },
+    input: z.object({}),
+    output: z.object({ ok: z.boolean() }),
+    execute() { return { ok: true }; },
+  }),
+}));`, { selectedOperations: [] }, "fused-auto-snapshot-");
   const vmApp = executeBundleInVm(bundle.code);
-  assert.equal(vmApp.manifest.snapshot, true);
+  assert.equal(vmApp.manifest.schemaVersion, 2);
+  assert.equal(vmApp.manifest.entries[0].snapshot, true);
   assert.equal((await vmApp.execute({}) as { ok: boolean }).ok, true);
 });

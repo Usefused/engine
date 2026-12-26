@@ -90,9 +90,17 @@ func (s *EngineGRPCServer) handleCapabilityRerun(writer http.ResponseWriter, req
 		writeCapabilityError(writer, span, requestErr)
 		return
 	}
+	resolvedEntry, resolveErr := resolveReplayEntry(bundle.Manifest, manifest, source.result)
+	// Rerun must execute strictly the same Manifest v2 entry as the original run.
+	if resolveErr != nil {
+		writeCapabilityError(writer, span, newRESTExecutionError(http.StatusConflict, "rerun_unavailable", "execution entry cannot be resolved for rerun"))
+		return
+	}
 	result, requestErr := s.executeCapabilityRun(ctx, capabilityRunSpec{
 		identity: source.identity, version: source.scope.Version, bundle: bundle,
-		manifest: manifest, input: source.result.Input, mode: "rerun", bucketID: source.result.BucketID,
+		manifest: synthesizeV2RunManifest(resolvedEntry), resolvedEntry: resolvedEntry,
+		EntryID: resolvedEntry.EntryID, PublicOperation: resolvedEntry.PublicPath,
+		input: source.result.Input, mode: "rerun", bucketID: source.result.BucketID,
 		sourceExecutionID: &source.result.ID, idempotencyKeyHash: keyHash,
 	})
 	writeCapabilityRun(writer, span, result, requestErr)
