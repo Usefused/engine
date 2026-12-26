@@ -1,0 +1,850 @@
+{
+  "schemaVersion": 2,
+  "app": {
+    "name": "orders-app",
+    "version": "1.0.0",
+    "sourceSetDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "compilerRevision": "compiler-v2.0.0"
+  },
+  "services": [
+    {
+      "localId": "svc_orders",
+      "serviceKey": "fixture/orders",
+      "serviceId": "11111111-1111-4111-8111-000000000101",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000201",
+      "contractDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+    }
+  ],
+  "operations": [
+    {
+      "id": "op_00",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_00",
+      "stableKey": "fixture/orders:operation_00",
+      "serviceId": "11111111-1111-4111-8111-000000000101",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000201",
+      "endpointId": "11111111-1111-4111-8111-000000000301",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    },
+    {
+      "id": "op_01",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_01",
+      "stableKey": "fixture/orders:operation_01",
+      "serviceId": "11111111-1111-4111-8111-000000000102",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000202",
+      "endpointId": "11111111-1111-4111-8111-000000000302",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+    },
+    {
+      "id": "op_02",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_02",
+      "stableKey": "fixture/orders:operation_02",
+      "serviceId": "11111111-1111-4111-8111-000000000103",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000203",
+      "endpointId": "11111111-1111-4111-8111-000000000303",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3"
+    },
+    {
+      "id": "op_03",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_03",
+      "stableKey": "fixture/orders:operation_03",
+      "serviceId": "11111111-1111-4111-8111-000000000104",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000204",
+      "endpointId": "11111111-1111-4111-8111-000000000304",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb4"
+    },
+    {
+      "id": "op_04",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_04",
+      "stableKey": "fixture/orders:operation_04",
+      "serviceId": "11111111-1111-4111-8111-000000000105",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000205",
+      "endpointId": "11111111-1111-4111-8111-000000000305",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5"
+    },
+    {
+      "id": "op_05",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_05",
+      "stableKey": "fixture/orders:operation_05",
+      "serviceId": "11111111-1111-4111-8111-000000000106",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000206",
+      "endpointId": "11111111-1111-4111-8111-000000000306",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6"
+    },
+    {
+      "id": "op_06",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_06",
+      "stableKey": "fixture/orders:operation_06",
+      "serviceId": "11111111-1111-4111-8111-000000000107",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000207",
+      "endpointId": "11111111-1111-4111-8111-000000000307",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7"
+    },
+    {
+      "id": "op_07",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_07",
+      "stableKey": "fixture/orders:operation_07",
+      "serviceId": "11111111-1111-4111-8111-000000000108",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000208",
+      "endpointId": "11111111-1111-4111-8111-000000000308",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb8"
+    },
+    {
+      "id": "op_08",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_08",
+      "stableKey": "fixture/orders:operation_08",
+      "serviceId": "11111111-1111-4111-8111-000000000109",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000209",
+      "endpointId": "11111111-1111-4111-8111-000000000309",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb9"
+    },
+    {
+      "id": "op_09",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_09",
+      "stableKey": "fixture/orders:operation_09",
+      "serviceId": "11111111-1111-4111-8111-000000000110",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000210",
+      "endpointId": "11111111-1111-4111-8111-000000000310",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0"
+    },
+    {
+      "id": "op_10",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_10",
+      "stableKey": "fixture/orders:operation_10",
+      "serviceId": "11111111-1111-4111-8111-000000000111",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000211",
+      "endpointId": "11111111-1111-4111-8111-000000000311",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    },
+    {
+      "id": "op_11",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_11",
+      "stableKey": "fixture/orders:operation_11",
+      "serviceId": "11111111-1111-4111-8111-000000000112",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000212",
+      "endpointId": "11111111-1111-4111-8111-000000000312",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+    },
+    {
+      "id": "op_12",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_12",
+      "stableKey": "fixture/orders:operation_12",
+      "serviceId": "11111111-1111-4111-8111-000000000113",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000213",
+      "endpointId": "11111111-1111-4111-8111-000000000313",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3"
+    },
+    {
+      "id": "op_13",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_13",
+      "stableKey": "fixture/orders:operation_13",
+      "serviceId": "11111111-1111-4111-8111-000000000114",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000214",
+      "endpointId": "11111111-1111-4111-8111-000000000314",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb4"
+    },
+    {
+      "id": "op_14",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_14",
+      "stableKey": "fixture/orders:operation_14",
+      "serviceId": "11111111-1111-4111-8111-000000000115",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000215",
+      "endpointId": "11111111-1111-4111-8111-000000000315",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5"
+    },
+    {
+      "id": "op_15",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_15",
+      "stableKey": "fixture/orders:operation_15",
+      "serviceId": "11111111-1111-4111-8111-000000000116",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000216",
+      "endpointId": "11111111-1111-4111-8111-000000000316",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6"
+    },
+    {
+      "id": "op_16",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_16",
+      "stableKey": "fixture/orders:operation_16",
+      "serviceId": "11111111-1111-4111-8111-000000000117",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000217",
+      "endpointId": "11111111-1111-4111-8111-000000000317",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7"
+    },
+    {
+      "id": "op_17",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_17",
+      "stableKey": "fixture/orders:operation_17",
+      "serviceId": "11111111-1111-4111-8111-000000000118",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000218",
+      "endpointId": "11111111-1111-4111-8111-000000000318",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb8"
+    },
+    {
+      "id": "op_18",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_18",
+      "stableKey": "fixture/orders:operation_18",
+      "serviceId": "11111111-1111-4111-8111-000000000119",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000219",
+      "endpointId": "11111111-1111-4111-8111-000000000319",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb9"
+    },
+    {
+      "id": "op_19",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_19",
+      "stableKey": "fixture/orders:operation_19",
+      "serviceId": "11111111-1111-4111-8111-000000000120",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000220",
+      "endpointId": "11111111-1111-4111-8111-000000000320",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0"
+    },
+    {
+      "id": "op_20",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_20",
+      "stableKey": "fixture/orders:operation_20",
+      "serviceId": "11111111-1111-4111-8111-000000000121",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000221",
+      "endpointId": "11111111-1111-4111-8111-000000000321",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    },
+    {
+      "id": "op_21",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_21",
+      "stableKey": "fixture/orders:operation_21",
+      "serviceId": "11111111-1111-4111-8111-000000000122",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000222",
+      "endpointId": "11111111-1111-4111-8111-000000000322",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+    },
+    {
+      "id": "op_22",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_22",
+      "stableKey": "fixture/orders:operation_22",
+      "serviceId": "11111111-1111-4111-8111-000000000123",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000223",
+      "endpointId": "11111111-1111-4111-8111-000000000323",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3"
+    },
+    {
+      "id": "op_23",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_23",
+      "stableKey": "fixture/orders:operation_23",
+      "serviceId": "11111111-1111-4111-8111-000000000124",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000224",
+      "endpointId": "11111111-1111-4111-8111-000000000324",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb4"
+    },
+    {
+      "id": "op_24",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_24",
+      "stableKey": "fixture/orders:operation_24",
+      "serviceId": "11111111-1111-4111-8111-000000000125",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000225",
+      "endpointId": "11111111-1111-4111-8111-000000000325",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5"
+    },
+    {
+      "id": "op_25",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_25",
+      "stableKey": "fixture/orders:operation_25",
+      "serviceId": "11111111-1111-4111-8111-000000000126",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000226",
+      "endpointId": "11111111-1111-4111-8111-000000000326",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6"
+    },
+    {
+      "id": "op_26",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_26",
+      "stableKey": "fixture/orders:operation_26",
+      "serviceId": "11111111-1111-4111-8111-000000000127",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000227",
+      "endpointId": "11111111-1111-4111-8111-000000000327",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7"
+    },
+    {
+      "id": "op_27",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_27",
+      "stableKey": "fixture/orders:operation_27",
+      "serviceId": "11111111-1111-4111-8111-000000000128",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000228",
+      "endpointId": "11111111-1111-4111-8111-000000000328",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb8"
+    },
+    {
+      "id": "op_28",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_28",
+      "stableKey": "fixture/orders:operation_28",
+      "serviceId": "11111111-1111-4111-8111-000000000129",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000229",
+      "endpointId": "11111111-1111-4111-8111-000000000329",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb9"
+    },
+    {
+      "id": "op_29",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_29",
+      "stableKey": "fixture/orders:operation_29",
+      "serviceId": "11111111-1111-4111-8111-000000000130",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000230",
+      "endpointId": "11111111-1111-4111-8111-000000000330",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0"
+    },
+    {
+      "id": "op_30",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_30",
+      "stableKey": "fixture/orders:operation_30",
+      "serviceId": "11111111-1111-4111-8111-000000000131",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000231",
+      "endpointId": "11111111-1111-4111-8111-000000000331",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    },
+    {
+      "id": "op_31",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_31",
+      "stableKey": "fixture/orders:operation_31",
+      "serviceId": "11111111-1111-4111-8111-000000000132",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000232",
+      "endpointId": "11111111-1111-4111-8111-000000000332",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+    },
+    {
+      "id": "op_32",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_32",
+      "stableKey": "fixture/orders:operation_32",
+      "serviceId": "11111111-1111-4111-8111-000000000133",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000233",
+      "endpointId": "11111111-1111-4111-8111-000000000333",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3"
+    },
+    {
+      "id": "op_33",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_33",
+      "stableKey": "fixture/orders:operation_33",
+      "serviceId": "11111111-1111-4111-8111-000000000134",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000234",
+      "endpointId": "11111111-1111-4111-8111-000000000334",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb4"
+    },
+    {
+      "id": "op_34",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_34",
+      "stableKey": "fixture/orders:operation_34",
+      "serviceId": "11111111-1111-4111-8111-000000000135",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000235",
+      "endpointId": "11111111-1111-4111-8111-000000000335",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5"
+    },
+    {
+      "id": "op_35",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_35",
+      "stableKey": "fixture/orders:operation_35",
+      "serviceId": "11111111-1111-4111-8111-000000000136",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000236",
+      "endpointId": "11111111-1111-4111-8111-000000000336",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6"
+    },
+    {
+      "id": "op_36",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_36",
+      "stableKey": "fixture/orders:operation_36",
+      "serviceId": "11111111-1111-4111-8111-000000000137",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000237",
+      "endpointId": "11111111-1111-4111-8111-000000000337",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7"
+    },
+    {
+      "id": "op_37",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_37",
+      "stableKey": "fixture/orders:operation_37",
+      "serviceId": "11111111-1111-4111-8111-000000000138",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000238",
+      "endpointId": "11111111-1111-4111-8111-000000000338",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb8"
+    },
+    {
+      "id": "op_38",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_38",
+      "stableKey": "fixture/orders:operation_38",
+      "serviceId": "11111111-1111-4111-8111-000000000139",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000239",
+      "endpointId": "11111111-1111-4111-8111-000000000339",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb9"
+    },
+    {
+      "id": "op_39",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_39",
+      "stableKey": "fixture/orders:operation_39",
+      "serviceId": "11111111-1111-4111-8111-000000000140",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000240",
+      "endpointId": "11111111-1111-4111-8111-000000000340",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0"
+    },
+    {
+      "id": "op_40",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_40",
+      "stableKey": "fixture/orders:operation_40",
+      "serviceId": "11111111-1111-4111-8111-000000000141",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000241",
+      "endpointId": "11111111-1111-4111-8111-000000000341",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    },
+    {
+      "id": "op_41",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_41",
+      "stableKey": "fixture/orders:operation_41",
+      "serviceId": "11111111-1111-4111-8111-000000000142",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000242",
+      "endpointId": "11111111-1111-4111-8111-000000000342",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+    },
+    {
+      "id": "op_42",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_42",
+      "stableKey": "fixture/orders:operation_42",
+      "serviceId": "11111111-1111-4111-8111-000000000143",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000243",
+      "endpointId": "11111111-1111-4111-8111-000000000343",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3"
+    },
+    {
+      "id": "op_43",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_43",
+      "stableKey": "fixture/orders:operation_43",
+      "serviceId": "11111111-1111-4111-8111-000000000144",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000244",
+      "endpointId": "11111111-1111-4111-8111-000000000344",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb4"
+    },
+    {
+      "id": "op_44",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_44",
+      "stableKey": "fixture/orders:operation_44",
+      "serviceId": "11111111-1111-4111-8111-000000000145",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000245",
+      "endpointId": "11111111-1111-4111-8111-000000000345",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5"
+    },
+    {
+      "id": "op_45",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_45",
+      "stableKey": "fixture/orders:operation_45",
+      "serviceId": "11111111-1111-4111-8111-000000000146",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000246",
+      "endpointId": "11111111-1111-4111-8111-000000000346",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6"
+    },
+    {
+      "id": "op_46",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_46",
+      "stableKey": "fixture/orders:operation_46",
+      "serviceId": "11111111-1111-4111-8111-000000000147",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000247",
+      "endpointId": "11111111-1111-4111-8111-000000000347",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7"
+    },
+    {
+      "id": "op_47",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_47",
+      "stableKey": "fixture/orders:operation_47",
+      "serviceId": "11111111-1111-4111-8111-000000000148",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000248",
+      "endpointId": "11111111-1111-4111-8111-000000000348",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb8"
+    },
+    {
+      "id": "op_48",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_48",
+      "stableKey": "fixture/orders:operation_48",
+      "serviceId": "11111111-1111-4111-8111-000000000149",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000249",
+      "endpointId": "11111111-1111-4111-8111-000000000349",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb9"
+    },
+    {
+      "id": "op_49",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_49",
+      "stableKey": "fixture/orders:operation_49",
+      "serviceId": "11111111-1111-4111-8111-000000000150",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000250",
+      "endpointId": "11111111-1111-4111-8111-000000000350",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0"
+    },
+    {
+      "id": "op_50",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_50",
+      "stableKey": "fixture/orders:operation_50",
+      "serviceId": "11111111-1111-4111-8111-000000000151",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000251",
+      "endpointId": "11111111-1111-4111-8111-000000000351",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    },
+    {
+      "id": "op_51",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_51",
+      "stableKey": "fixture/orders:operation_51",
+      "serviceId": "11111111-1111-4111-8111-000000000152",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000252",
+      "endpointId": "11111111-1111-4111-8111-000000000352",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+    },
+    {
+      "id": "op_52",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_52",
+      "stableKey": "fixture/orders:operation_52",
+      "serviceId": "11111111-1111-4111-8111-000000000153",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000253",
+      "endpointId": "11111111-1111-4111-8111-000000000353",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3"
+    },
+    {
+      "id": "op_53",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_53",
+      "stableKey": "fixture/orders:operation_53",
+      "serviceId": "11111111-1111-4111-8111-000000000154",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000254",
+      "endpointId": "11111111-1111-4111-8111-000000000354",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb4"
+    },
+    {
+      "id": "op_54",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_54",
+      "stableKey": "fixture/orders:operation_54",
+      "serviceId": "11111111-1111-4111-8111-000000000155",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000255",
+      "endpointId": "11111111-1111-4111-8111-000000000355",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5"
+    },
+    {
+      "id": "op_55",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_55",
+      "stableKey": "fixture/orders:operation_55",
+      "serviceId": "11111111-1111-4111-8111-000000000156",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000256",
+      "endpointId": "11111111-1111-4111-8111-000000000356",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb6"
+    },
+    {
+      "id": "op_56",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_56",
+      "stableKey": "fixture/orders:operation_56",
+      "serviceId": "11111111-1111-4111-8111-000000000157",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000257",
+      "endpointId": "11111111-1111-4111-8111-000000000357",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb7"
+    },
+    {
+      "id": "op_57",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_57",
+      "stableKey": "fixture/orders:operation_57",
+      "serviceId": "11111111-1111-4111-8111-000000000158",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000258",
+      "endpointId": "11111111-1111-4111-8111-000000000358",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb8"
+    },
+    {
+      "id": "op_58",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_58",
+      "stableKey": "fixture/orders:operation_58",
+      "serviceId": "11111111-1111-4111-8111-000000000159",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000259",
+      "endpointId": "11111111-1111-4111-8111-000000000359",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb9"
+    },
+    {
+      "id": "op_59",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_59",
+      "stableKey": "fixture/orders:operation_59",
+      "serviceId": "11111111-1111-4111-8111-000000000160",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000260",
+      "endpointId": "11111111-1111-4111-8111-000000000360",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb0"
+    },
+    {
+      "id": "op_60",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_60",
+      "stableKey": "fixture/orders:operation_60",
+      "serviceId": "11111111-1111-4111-8111-000000000161",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000261",
+      "endpointId": "11111111-1111-4111-8111-000000000361",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    },
+    {
+      "id": "op_61",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_61",
+      "stableKey": "fixture/orders:operation_61",
+      "serviceId": "11111111-1111-4111-8111-000000000162",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000262",
+      "endpointId": "11111111-1111-4111-8111-000000000362",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+    },
+    {
+      "id": "op_62",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_62",
+      "stableKey": "fixture/orders:operation_62",
+      "serviceId": "11111111-1111-4111-8111-000000000163",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000263",
+      "endpointId": "11111111-1111-4111-8111-000000000363",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3"
+    },
+    {
+      "id": "op_63",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_63",
+      "stableKey": "fixture/orders:operation_63",
+      "serviceId": "11111111-1111-4111-8111-000000000164",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000264",
+      "endpointId": "11111111-1111-4111-8111-000000000364",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb4"
+    },
+    {
+      "id": "op_64",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "operation_64",
+      "stableKey": "fixture/orders:operation_64",
+      "serviceId": "11111111-1111-4111-8111-000000000165",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000265",
+      "endpointId": "11111111-1111-4111-8111-000000000365",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5"
+    }
+  ],
+  "apps": [],
+  "entries": [
+    {
+      "id": "entry_get_order",
+      "kind": "function",
+      "handlerId": "handler_entry_get_order",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "idempotency": "on",
+      "directOperationIds": [
+        "op_00"
+      ],
+      "transitiveOperationIds": [
+        "op_00"
+      ],
+      "calledAppExports": [],
+      "approvedEntryCalls": [],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      }
+    }
+  ],
+  "exports": {
+    "orders.get": "entry_get_order"
+  },
+  "triggers": [],
+  "lifecycle": [],
+  "delivery": {
+    "rest": true,
+    "publicContractDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  }
+}

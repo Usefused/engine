@@ -3,7 +3,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import vm from "node:vm";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -12,6 +11,7 @@ import { buildExecutionBundle, inspectExecutionBundle } from "../src/bundle";
 import { generateExecutionClientSource } from "../src/client_generator";
 import { renderPublicType } from "../src/client_schema";
 import { generateExecutionBindingsDeclaration } from "../src/bindings";
+import { compileTempApp, createMockHost, executeBundleInVm, withTempApp } from "./helpers";
 
 const selectedOperations = [{
   service: "crm", operation: "create", serviceId: "11111111-1111-4111-8111-111111111111",
@@ -143,30 +143,27 @@ test("bundle exports a singular Engine contract", async () => {
   const entryFile = path.resolve(__dirname, "../../test/fixture.ts");
   const bundle = await buildExecutionBundle({ entryFile, selectedOperations });
   assert.ok(bundle.code.length > 1000);
-  const sandbox: Record<string, unknown> = { Promise, JSON, Object, Array, String, Number, Error, Set, Map, Symbol, Date, RegExp, encodeURIComponent };
-  sandbox.globalThis = sandbox;
   let stored = "null";
-  sandbox.__fusedHost = {
+  const host = createMockHost(
     // Return one workspace operation result via the JSON bridge.
-    async fetch(requestJson: string) {
-      // Fresh runs restore empty progress before the selected provider call.
-      if (JSON.parse(requestJson).snapshot === "load") return "null";
-      assert.deepEqual(JSON.parse(requestJson), { service: "crm", operation: "create", input: { name: "Jane" }, selector: { environment: "prod" } });
-      return JSON.stringify({ id: "cus_123" });
+    (request) => {
+      assert.deepEqual(request, { service: "crm", operation: "create", input: { name: "Jane" }, selector: { environment: "prod" } });
+      return { id: "cus_123" };
     },
-    // Read the execution's single document.
-    async dbGet() { return stored; },
-    // Capture the data written by the authored execute function.
-    async dbSet(valueJson: string) { stored = valueJson; },
-  };
-  vm.runInNewContext(bundle.code, sandbox, { timeout: 5000 });
-  const manifest = sandbox.FusedExecutionManifest as { schemaVersion: number; searchable: string[]; selectedOperations: unknown[] };
+    {
+      // Read the execution's single document.
+      dbGet: () => stored,
+      // Capture the data written by the authored execute function.
+      dbSet: (valueJson: string) => { stored = valueJson; },
+    },
+  );
+  const vmApp = executeBundleInVm(bundle.code, host);
+  const manifest = vmApp.manifest as { schemaVersion: number; searchable: string[]; selectedOperations: unknown[] };
   assert.equal(manifest.schemaVersion, 1);
   assert.deepEqual([...manifest.searchable], ["customerId"]);
   assert.equal(manifest.selectedOperations.length, 1);
-  const app = sandbox.FusedUnifiedApp as { input: z.ZodType; output: z.ZodType; execute(context: { input: unknown }): Promise<unknown> };
-  const parsedInput = app.input.parse({ name: "Jane" });
-  const parsedOutput = app.output.parse(await app.execute({ input: parsedInput }));
+  const parsedInput = vmApp.app.input.parse({ name: "Jane" });
+  const parsedOutput = vmApp.app.output.parse(await vmApp.execute(parsedInput));
   assert.deepEqual(JSON.parse(JSON.stringify(parsedOutput)), { customerId: "cus_123" });
   assert.deepEqual(JSON.parse(stored), { customerId: "cus_123" });
   const inspected = await inspectExecutionBundle(bundle.code, async () => JSON.parse(JSON.stringify(manifest)));
@@ -183,37 +180,39 @@ test("bundle rejects incomplete and non-UUID operation bindings", async () => {
 
 // Event-only authored code can validate an inbound envelope without receiving physical provider methods.
 test("bundle accepts a webhook-only execute contract", async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fused-execution-webhook-"));
-  try {
-    const entryFile = path.join(directory, "app.ts");
-    fs.writeFileSync(entryFile, `import { z } from "zod";
+  const bundle = await compileTempApp(`import { z } from "zod";
 import { buildUnifiedApp } from "@fused/unified-app";
-export default buildUnifiedApp({ input: z.object({ body: z.object({ id: z.string() }) }), output: z.object({ id: z.string() }), execute({ input }) { return { id: input.body.id }; } });`);
-    const bundle = await buildExecutionBundle({ entryFile, selectedOperations: [] });
-    const inspected = await inspectExecutionBundle(bundle.code, async () => {
-      const sandbox: Record<string, unknown> = {};
-      vm.runInNewContext(bundle.code, sandbox, { timeout: 5000 });
-      return JSON.parse(JSON.stringify(sandbox.FusedExecutionManifest));
-    });
-    assert.deepEqual(inspected.selectedOperations, []);
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+export default buildUnifiedApp({ input: z.object({ body: z.object({ id: z.string() }) }), output: z.object({ id: z.string() }), execute({ input }) { return { id: input.body.id }; } });`, { selectedOperations: [] }, "fused-execution-webhook-");
+  const inspected = await inspectExecutionBundle(bundle.code, async () => JSON.parse(JSON.stringify(executeBundleInVm(bundle.code).manifest)));
+  assert.deepEqual(inspected.selectedOperations, []);
+});
+
+// Verify current inline configuration stays inert while the ordinary builder compiles and executes.
+test("bundle accepts source-owned Unified App metadata", async () => {
+  const bundle = await compileTempApp(`import { z } from "zod";
+import { buildUnifiedApp } from "@fused/unified-app";
+export default buildUnifiedApp({ config: {"name":"customer","version":"1.0.0","bucket":"default","services":{"crm":{"version":"v1","operations":["create"]}}}, input: z.object({}), output: z.object({ ready: z.boolean() }), execute() { return { ready: true }; } });`, { selectedOperations }, "fused-execution-source-config-");
+  const vmApp = executeBundleInVm(bundle.code);
+  // Engine's bundle still gets its immutable operation pins from planning, not runtime metadata evaluation.
+  const manifest = vmApp.manifest as { selectedOperations: unknown[] };
+  assert.equal(manifest.selectedOperations.length, 1);
+  assert.equal(vmApp.context.config, undefined);
 });
 
 // Verify Engine compilation never reads a tenant-selected local file or Node module into its bundle.
 test("bundle rejects imports outside the pinned authoring modules", async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fused-execution-imports-"));
-  try {
-    for (const imported of ["node:fs", "./private.json", "/etc/passwd", "other-package"]) {
-      const entryFile = path.join(directory, "app.ts");
-      fs.writeFileSync(entryFile, `import value from ${JSON.stringify(imported)};\nexport default value;\n`);
-      // A compiler rejection must happen before an arbitrary import can become executable artifact bytes.
-      await assert.rejects(buildExecutionBundle({ entryFile, selectedOperations }), /Unified App source cannot import/);
-    }
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+  await withTempApp(
+    "",
+    // Overwrite app.ts with each disallowed import while sharing one scoped temp directory.
+    async (entryFile) => {
+      for (const imported of ["node:fs", "./private.json", "/etc/passwd", "other-package"]) {
+        fs.writeFileSync(entryFile, `import value from ${JSON.stringify(imported)};\nexport default value;\n`);
+        // A compiler rejection must happen before an arbitrary import can become executable artifact bytes.
+        await assert.rejects(buildExecutionBundle({ entryFile, selectedOperations }), /Unified App source cannot import/);
+      }
+    },
+    "fused-execution-imports-",
+  );
 });
 
 // Verify manifest inspection rejects malformed evaluator results before persistence.
@@ -235,27 +234,24 @@ test("selected operation methods compile and omit local schema hints", async () 
   const entryFile = path.resolve(__dirname, "../../examples/live-greeting.ts");
   const spec = JSON.parse(fs.readFileSync(path.resolve(__dirname, "../../examples/live-greeting.spec.json"), "utf8"));
   const bundle = await buildExecutionBundle({ entryFile, selectedOperations: spec.selectedOperations });
-  const sandbox: Record<string, unknown> = { Promise, JSON, Object, Array, String, Number, Error, Set, Map, Symbol, Date, RegExp, encodeURIComponent };
-  sandbox.globalThis = sandbox;
   let stored = "null";
-  sandbox.__fusedHost = {
+  const host = createMockHost(
     // The typed method still carries only its selected author keys to Engine.
-    async fetch(requestJson: string) {
-      // Fresh runs restore empty progress before the selected provider call.
-      if (JSON.parse(requestJson).snapshot === "load") return "null";
-      assert.deepEqual(JSON.parse(requestJson), { service: "greeting", operation: "greet", input: { name: "Jane" } });
-      return JSON.stringify({ greeting: "Hello Jane" });
+    (request) => {
+      assert.deepEqual(request, { service: "greeting", operation: "greet", input: { name: "Jane" } });
+      return { greeting: "Hello Jane" };
     },
-    // The example stores one searchable field in the execution document.
-    async dbGet() { return stored; },
-    // Preserve the authored document for the result assertion.
-    async dbSet(valueJson: string) { stored = valueJson; },
-  };
-  vm.runInNewContext(bundle.code, sandbox, { timeout: 5000 });
-  const app = sandbox.FusedUnifiedApp as { execute(context: { input: unknown }): Promise<unknown> };
-  assert.deepEqual(JSON.parse(JSON.stringify(await app.execute({ input: { name: "Jane" } }))), { greeting: "Hello Jane" });
+    {
+      // The example stores one searchable field in the execution document.
+      dbGet: () => stored,
+      // Preserve the authored document for the result assertion.
+      dbSet: (valueJson: string) => { stored = valueJson; },
+    },
+  );
+  const vmApp = executeBundleInVm(bundle.code, host);
+  assert.deepEqual(JSON.parse(JSON.stringify(await vmApp.execute({ name: "Jane" }))), { greeting: "Hello Jane" });
   assert.deepEqual(JSON.parse(stored), { name: "Jane" });
-  const manifest = sandbox.FusedExecutionManifest as { selectedOperations: Array<Record<string, unknown>> };
+  const manifest = vmApp.manifest as { selectedOperations: Array<Record<string, unknown>> };
   assert.deepEqual(Object.keys(manifest.selectedOperations[0]).sort(), ["endpointId", "operation", "service", "serviceId", "serviceVersionId"]);
   const declaration = generateExecutionBindingsDeclaration(spec.selectedOperations);
   assert.match(declaration, /"greet": \(input: Operation0Input, options\?: OperationOptions\) => Promise<Operation0Output>/);
@@ -320,10 +316,12 @@ test("generated client compiles and routes execution lifecycle calls", async () 
     await client.search({ "data.customerId": "cus_123" }, 10);
     await client.replay("run-id", "a".repeat(64));
     await client.rerun("run-id", "a".repeat(64), "new-key");
+    await client.execute({ name: "Jane" }, { bucketId: "bucket-id" });
     await client.attempts("run-id", "a".repeat(64));
-    assert.equal(calls.length, 6);
-    assert.ok(calls[5].url.endsWith("/attempts"));
-    assert.equal(calls[5].init.headers["X-Execution-Read-Handle"], "a".repeat(64));
+    assert.equal(calls.length, 7);
+    assert.equal(calls[5].init.body, JSON.stringify({ operation: "execute", input: { name: "Jane" }, bucket_id: "bucket-id" }));
+    assert.ok(calls[6].url.endsWith("/attempts"));
+    assert.equal(calls[6].init.headers["X-Execution-Read-Handle"], "a".repeat(64));
     assert.equal(calls[0].url, "http://engine/v1/apps/app-id/executions");
     assert.equal(calls[0].init.headers.Authorization, "Bearer secret");
     assert.equal(calls[0].init.body, JSON.stringify({ operation: "execute", input: { name: "Jane" } }));

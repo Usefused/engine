@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/Usefused/engine/internal/engine"
@@ -14,8 +17,11 @@ import (
 	"github.com/Usefused/engine/internal/engine/executionevent"
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
+	"github.com/Usefused/engine/internal/shared/canonicaljson"
 	"github.com/google/uuid"
 )
+
+const maxUnifiedAppSelectedOperations = 64
 
 type unifiedAppManifest struct {
 	Snapshot           bool                           `json:"snapshot,omitempty"`
@@ -72,6 +78,84 @@ type executionCapabilityHost struct {
 	called            bool
 }
 
+// parseRawSchemaVersion extracts a literal non-negative integer schemaVersion from raw JSON bytes
+// that have already passed canonicaljson validation (preserving exact number spelling so 2.0 is rejected).
+func parseRawSchemaVersion(raw []byte) (int, error) {
+	var envelope map[string]json.RawMessage
+	// Non-object roots cannot carry a schemaVersion header.
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope == nil {
+		return 0, newManifestV2Error(ManifestV2ErrInvalidJSON, "", "manifest root must be a JSON object")
+	}
+	rawVersion, ok := envelope["schemaVersion"]
+	// Omitted schemaVersion cannot default silently to v1 or v2.
+	if !ok {
+		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion is required")
+	}
+	versionText := strings.TrimSpace(string(rawVersion))
+	// Reject non-integer spellings such as strings, floats, booleans, signs, or null before integer conversion.
+	if versionText == "" {
+		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion must be an integer")
+	}
+	for i := 0; i < len(versionText); i++ {
+		if versionText[i] < '0' || versionText[i] > '9' {
+			return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion must be an integer")
+		}
+	}
+	version, err := strconv.Atoi(versionText)
+	// Reject digit sequences that overflow Go int rather than wrapping silently.
+	if err != nil {
+		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", "schemaVersion integer out of range")
+	}
+	return version, nil
+}
+
+// parseUnifiedAppManifestVersionHeader reads and validates the top-level schemaVersion within the 1 MiB ceiling.
+func parseUnifiedAppManifestVersionHeader(raw []byte) (int, error) {
+	// Bound inspection to the canonical JSON ordinary input limit before allocating parser state.
+	if len(raw) == 0 || len(raw) > canonicaljson.MaxInputBytes {
+		return 0, newManifestV2Error(ManifestV2ErrTooLarge, "", fmt.Sprintf("manifest exceeds %d bytes or is empty", canonicaljson.MaxInputBytes))
+	}
+	// Reject duplicate keys (including duplicate schemaVersion), invalid UTF-8, and trailing tokens before version dispatch.
+	if _, err := canonicaljson.Canonicalize(raw); err != nil {
+		return 0, newManifestV2Error(ManifestV2ErrInvalidJSON, "", err.Error())
+	}
+	return parseRawSchemaVersion(raw)
+}
+
+// validateUnifiedAppManifestAnyVersion dispatches manifest validation strictly by schemaVersion while keeping v1 intact for Phase 0.
+func validateUnifiedAppManifestAnyVersion(raw []byte) (int, error) {
+	version, err := parseUnifiedAppManifestVersionHeader(raw)
+	// Abort dispatch on invalid JSON, duplicate keys, or oversized manifests.
+	if err != nil {
+		return 0, err
+	}
+	// Dispatch only known closed schema versions; everything else fails with unsupported_schema_version.
+	switch version {
+	case 1:
+		if _, err := parseUnifiedAppManifest(raw); err != nil {
+			return 0, err
+		}
+		return 1, nil
+	case UnifiedAppManifestV2SchemaVersion:
+		// Skip repeating canonicalization and schemaVersion header parsing already completed above.
+		if _, err := parseUnifiedAppManifestV2AfterHeader(raw); err != nil {
+			return 0, err
+		}
+		return UnifiedAppManifestV2SchemaVersion, nil
+	default:
+		return 0, newManifestV2Error(ManifestV2ErrUnsupportedSchema, "schemaVersion", fmt.Sprintf("unsupported manifest schemaVersion %d", version))
+	}
+}
+
+// validateRecoveryPolicy shares bounded retry policy validation between Manifest v1 and v2.
+func validateRecoveryPolicy(policy *store.ExecutionRecoveryPolicy) error {
+	// Absent recovery policies are valid when snapshot durability is not enabled.
+	if policy == nil {
+		return nil
+	}
+	return policy.Validate()
+}
+
 // parseUnifiedAppManifest admits one bounded app-level execute descriptor shared by deployment and execution.
 func parseUnifiedAppManifest(raw json.RawMessage) (*unifiedAppManifest, error) {
 	// Oversized manifests cannot establish a bounded public execute contract.
@@ -81,6 +165,7 @@ func parseUnifiedAppManifest(raw json.RawMessage) (*unifiedAppManifest, error) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	var manifest unifiedAppManifest
+	// Reject malformed JSON and any manifest schema version other than the pinned contract.
 	if err := decoder.Decode(&manifest); err != nil || manifest.SchemaVersion != 1 {
 		return nil, errors.New("unified app manifest is invalid")
 	}
@@ -102,17 +187,53 @@ func validateUnifiedAppManifest(manifest *unifiedAppManifest) error {
 		return errors.New("snapshot requires recovery")
 	}
 	// Authored retry policy must be finite before an immutable bundle can be accepted.
-	if manifest.Recovery != nil {
-		if err := manifest.Recovery.Validate(); err != nil {
-			return err
-		} // Invalid recovery cannot acquire execution authority.
-	}
+	if err := validateRecoveryPolicy(manifest.Recovery); err != nil {
+		return err
+	} // Invalid recovery cannot acquire execution authority.
 	// Event-only apps have no physical methods; app config validation separately requires an inbound selection.
 	if !json.Valid(manifest.InputSchema) || !json.Valid(manifest.OutputSchema) || len(manifest.SelectedOperations) > maxUnifiedAppSelectedOperations {
 		return errors.New("unified app manifest is invalid")
 	}
+	// Search only accepts bounded scalar paths approved when the compiled bundle is admitted.
+	if err := validateUnifiedAppSearchable(manifest.Searchable); err != nil {
+		return err
+	}
 	_, err := unifiedAppBindings(manifest)
 	return err
+}
+
+// unifiedAppBundleInspectionError separates unavailable worker isolation from invalid authored code.
+func unifiedAppBundleInspectionError(err error) error {
+	// Global inspection admission failures should be retried rather than blamed on authored code.
+	if errors.Is(err, sandbox.ErrCapabilityWorkerOverloaded) {
+		return workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "unified app worker is busy; retry later"}
+	}
+	// A missing OS isolation boundary is an Engine deployment fault, so retrying other bundle bytes cannot help.
+	if errors.Is(err, sandbox.ErrCapabilityWorkerUnavailable) {
+		return workspaceConfigHTTPError{status: http.StatusServiceUnavailable, message: "unified app worker is unavailable"}
+	}
+	return workspaceConfigHTTPError{status: http.StatusBadRequest, message: "bundle declaration is invalid"}
+}
+
+// validateUnifiedAppSearchable bounds immutable data filters to scalar object paths.
+func validateUnifiedAppSearchable(paths []string) error {
+	// Search index policy shares the Manifest v2 authored data path ceiling per app version.
+	if len(paths) > MaxManifestV2SearchablePaths {
+		return errors.New("too many searchable data paths")
+	}
+	seen := make(map[string]struct{}, len(paths))
+	for _, path := range paths {
+		// The same path syntax is enforced again by execution-result search.
+		if !store.ValidExecutionDataPath(path) {
+			return errors.New("invalid searchable data path")
+		}
+		// Duplicate searchable paths waste index budget and make manifest declarations ambiguous.
+		if _, duplicate := seen[path]; duplicate {
+			return errors.New("duplicate searchable data path")
+		}
+		seen[path] = struct{}{}
+	}
+	return nil
 }
 
 // executionOperationKey keeps the author-facing service and operation pair exact and collision-free.
@@ -152,17 +273,20 @@ func (host *executionCapabilityHost) Fetch(ctx context.Context, raw json.RawMess
 	}
 	// A dedicated discriminator keeps hosted inputs separate from provider selectors and credentials.
 	var kind map[string]json.RawMessage
-	// Snapshot calls share recorded replay transport without being dispatched to a provider.
-	if json.Unmarshal(raw, &kind) == nil && kind["snapshot"] != nil {
-		return host.executeSnapshot(ctx, raw)
-	}
-	// Hosted app calls retain their existing selected dependency boundary.
-	if json.Unmarshal(raw, &kind) == nil && kind["unifiedApp"] != nil {
-		return host.callUnifiedApp(ctx, raw)
-	}
-	// Local effects use the same recorded fetch channel and immutable alias admission.
-	if kind["bridge"] != nil {
-		return host.callBridge(ctx, raw)
+	// Decode the discriminator once so malformed payloads fall through to strict workspace request parsing.
+	if json.Unmarshal(raw, &kind) == nil {
+		// Snapshot calls share recorded replay transport without being dispatched to a provider.
+		if kind["snapshot"] != nil {
+			return host.executeSnapshot(ctx, raw)
+		}
+		// Hosted app calls retain their existing selected dependency boundary.
+		if kind["unifiedApp"] != nil {
+			return host.callUnifiedApp(ctx, raw)
+		}
+		// Local effects use the same recorded fetch channel and immutable alias admission.
+		if kind["bridge"] != nil {
+			return host.callBridge(ctx, raw)
+		}
 	}
 	return host.fetchWorkspaceOperation(ctx, raw)
 }

@@ -167,9 +167,10 @@ func TestCredentialAwareAppPlans(t *testing.T) {
 			} else {
 				config["description"] = "Test credentials"
 			}
-			// A precompiled Unified App tests auth planning independently of worker isolation availability.
+			// Unified Apps require inline source; stub compilation to test auth planning without a Node bundle binary.
 			if kind == "unified_app" {
-				config["bundle_digest"] = store.UnifiedAppBundleDigest([]byte("auth-choice-fixture"))
+				stubExecutionCompiler(t)
+				config["source"] = "export default {};"
 			}
 
 			body, _ := json.Marshal(map[string]any{"source_hash": "fixture", "config_key": kind + ":auth-choice:1.0.0", "config": config})

@@ -3,6 +3,7 @@ import path from "node:path";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { build } from "esbuild";
+import { isPlainObject, UUID_PATTERN } from "./aliases";
 import { validateSearchablePaths, validateRecoveryPolicy, type RecoveryPolicy } from "./index";
 import { generateExecutionBindingsSource } from "./bindings";
 import { validateExecutionSource } from "./typecheck";
@@ -43,7 +44,6 @@ export interface ExecutionBundle {
 
 export type ManifestEvaluator = (code: string) => Promise<unknown>;
 
-const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const AUTHOR_IMPORTS = new Set(["@fused/unified-app", "@fused/operations", "zod", "zod/mini"]);
 
 // Validate one exact endpoint and its optional local typing hints before bundling.
@@ -53,15 +53,15 @@ function validateSelection(operation: SelectedOperation): void {
     throw new Error("Unified App contains an incomplete selected operation");
   }
   // Engine decodes each target ID as a UUID at its physical dispatch boundary.
-  if (![operation.serviceId, operation.serviceVersionId, operation.endpointId].every((identifier) => UUID.test(identifier))) {
+  if (![operation.serviceId, operation.serviceVersionId, operation.endpointId].every((identifier) => UUID_PATTERN.test(identifier))) {
     throw new Error("Unified App contains a non-UUID selected operation ID");
   }
   // Reviewed input contracts must preserve the provider parameter object required by Engine.
-  if (operation.inputSchema !== undefined && (!isRecord(operation.inputSchema) || operation.inputSchema.type !== "object")) {
+  if (operation.inputSchema !== undefined && (!isPlainObject(operation.inputSchema) || operation.inputSchema.type !== "object")) {
     throw new Error("Unified App operation input schema must be a JSON object");
   }
   // Output typing may represent any JSON response root, but never executable values.
-  if (operation.outputSchema !== undefined && !isRecord(operation.outputSchema)) {
+  if (operation.outputSchema !== undefined && !isPlainObject(operation.outputSchema)) {
     throw new Error("Unified App operation output schema must be a JSON Schema object");
   }
 }
@@ -185,15 +185,10 @@ Object.defineProperty(globalThis, "FusedExecutionManifest", {
   return { code, bundleDigest };
 }
 
-// Distinguish public manifest records from arrays and executable values.
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 // Validate the one public app contract before client generation or Engine persistence.
 export function parseExecutionManifest(raw: unknown): ExecutionBundleManifest {
   // The app descriptor must contain both object contracts and its declared effects.
-  if (!isRecord(raw) || raw.schemaVersion !== 1 || !isRecord(raw.inputSchema) || !isRecord(raw.outputSchema) || !Array.isArray(raw.searchable) || !Array.isArray(raw.selectedOperations)) {
+  if (!isPlainObject(raw) || raw.schemaVersion !== 1 || !isPlainObject(raw.inputSchema) || !isPlainObject(raw.outputSchema) || !Array.isArray(raw.searchable) || !Array.isArray(raw.selectedOperations)) {
     throw new Error("Invalid Unified App bundle manifest");
   }
   // REST and generated client arguments use named fields, not a scalar root.
@@ -227,7 +222,7 @@ function manifestRecovery(value: unknown): Pick<ExecutionBundleManifest, "recove
   // An absent policy must not silently change an existing bundle's public manifest.
   if (value === undefined) return {};
   // A policy must be a structured declaration, never a primitive coerced into defaults.
-  if (!isRecord(value)) throw new Error("Invalid Unified App recovery policy");
+  if (!isPlainObject(value)) throw new Error("Invalid Unified App recovery policy");
   return { recovery: validateRecoveryPolicy(value as Partial<RecoveryPolicy>) };
 }
 

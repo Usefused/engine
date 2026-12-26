@@ -52,9 +52,8 @@ func TestUnifiedAppTrafficControl(t *testing.T) {
 	for _, tc := range cases {
 		// Each request gets fresh authorization and mutation state.
 		t.Run(tc.name, func(t *testing.T) {
-			base, _, _ := newUnifiedAppBundleControlFixture(t)
+			base, router := newUnifiedAppBundleControlFixture(t)
 			f := &trafficControlFixture{unifiedAppBundleControlStore: base, failure: tc.failure}
-			router := newControlTestRouter(base.app.AccountID)
 			router.Post("/apps/{app_id}/promote", UnifiedAppTrafficHandler(f))
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/apps/"+base.app.AppID.String()+"/promote", strings.NewReader(tc.body)))
@@ -71,7 +70,7 @@ func TestUnifiedAppTrafficControl(t *testing.T) {
 
 // TestUnifiedAppTrafficAuthorization rejects unprivileged and foreign actors before mutation.
 func TestUnifiedAppTrafficAuthorization(t *testing.T) {
-	base, _, _ := newUnifiedAppBundleControlFixture(t)
+	base, _ := newUnifiedAppBundleControlFixture(t)
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		// Both discovery and mutation require family access in the current workspace.
 		t.Run(method, func(t *testing.T) {
@@ -106,7 +105,7 @@ func TestUnifiedAppTrafficTypedGrants(t *testing.T) {
 	for _, tc := range cases {
 		// Each test grants only the declared permission on this exact family.
 		t.Run(tc.name, func(t *testing.T) {
-			base, _, _ := newUnifiedAppBundleControlFixture(t)
+			base, _ := newUnifiedAppBundleControlFixture(t)
 			f := &trafficControlFixture{unifiedAppBundleControlStore: base}
 			snapshot, err := accesscontrol.NewAuthorizationSnapshot(1, accesscontrol.Grant{Permission: tc.permission, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: base.app.AppFamilyID}})
 			// A malformed fixture must not be mistaken for a permission denial.

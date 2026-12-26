@@ -30,10 +30,9 @@ func (fixture *scheduleControlFixture) ListUnifiedAppSchedules(context.Context, 
 
 // TestScheduleControlAuthorization rejects unauthenticated, read-only, and cross-account access before decrypting inputs.
 func TestScheduleControlAuthorization(t *testing.T) {
-	base, _, _ := newUnifiedAppBundleControlFixture(t)
+	base, owner := newUnifiedAppBundleControlFixture(t)
 	fixture := &scheduleControlFixture{unifiedAppBundleControlStore: base}
 	path := "/apps/" + base.app.AppID.String() + "/schedules"
-	owner := newControlTestRouter(base.app.AccountID)
 	owner.Get("/apps/{app_id}/schedules", UnifiedAppSchedulesHandler(fixture, nil))
 	response := httptest.NewRecorder()
 	owner.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))

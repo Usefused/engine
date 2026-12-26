@@ -1185,10 +1185,14 @@ func validateAppApplyParams(params ApplyAppConfigPlanParams) error {
 	return validateAppGenerationState(params)
 }
 
-// validatePlannedExecutionBundle binds the optional Engine-compiled artifact to one reviewed app version.
+// validatePlannedExecutionBundle binds the Engine-compiled artifact to one reviewed Unified App version.
 func validatePlannedExecutionBundle(params ApplyAppConfigPlanParams) error {
-	// Precompiled applications retain the explicit attach path after apply.
+	// Every Unified App version must commit its compiled bundle atomically with publication; other kinds carry no bundle.
 	if params.ExecutionBundle == nil {
+		// Reject Unified App publication without a compiled artifact now that post-apply bundle upload is removed.
+		if params.Scope.Kind == AppKindUnifiedApp {
+			return ErrUnifiedAppBundleNotFound
+		}
 		return nil
 	}
 	bundle := *params.ExecutionBundle

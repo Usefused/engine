@@ -16,6 +16,31 @@ import (
 	"github.com/google/uuid"
 )
 
+// stubExecutionCompiler replaces the Node compiler subprocess with a deterministic artifact emitter for unit tests.
+func stubExecutionCompiler(t *testing.T) {
+	t.Helper()
+	previous := compileExecutionSource
+	t.Cleanup(func() { compileExecutionSource = previous })
+	compileExecutionSource = func(_ context.Context, source string, pins []executionCompilerSelection, _ ...[]models.BridgeBinding) (*executionPlanArtifact, error) {
+		selected := make([]unifiedAppManifestOperation, 0, len(pins))
+		for _, pin := range pins {
+			selected = append(selected, unifiedAppManifestOperation{
+				Service: pin.Service, Operation: pin.Operation,
+				ServiceID: uuid.MustParse(pin.ServiceID), ServiceVersionID: uuid.MustParse(pin.ServiceVersionID), EndpointID: uuid.MustParse(pin.EndpointID),
+			})
+		}
+		manifest, err := json.Marshal(unifiedAppManifest{
+			SchemaVersion: 1, InputSchema: json.RawMessage(`{"type":"object"}`),
+			OutputSchema: json.RawMessage(`{"type":"object"}`), SelectedOperations: selected,
+		})
+		if err != nil {
+			return nil, err
+		}
+		bundle := "/* compiled test stub */\n" + source
+		return &executionPlanArtifact{Digest: store.UnifiedAppBundleDigest([]byte(bundle)), BundleJS: bundle, Manifest: manifest}, nil
+	}
+}
+
 type executionCompileSelectionStore struct {
 	requests []store.ServiceContractEndpointSelection
 	matches  []store.ServiceContractEndpointMatch
@@ -24,17 +49,29 @@ type executionCompileSelectionStore struct {
 
 type executionHTTPTestStore struct{ *workspaceTestStore }
 
-// TestValidateExecutionSourceModePreservesPrecompiled admits existing digest-pinned app authoring without Engine source.
-func TestValidateExecutionSourceModePreservesPrecompiled(t *testing.T) {
-	doc := sdkConfigDocument{BundleDigest: store.UnifiedAppBundleDigest([]byte("precompiled app"))}
-	// The manual attach workflow remains valid while describe sends inline source by default.
+// TestValidateExecutionSourceModeRequiresInlineSource rejects legacy precompiled digest-only configs.
+func TestValidateExecutionSourceModeRequiresInlineSource(t *testing.T) {
+	// Precompiled bundle_digest without inline source is rejected now that manual bundle attach is removed.
+	if err := validateExecutionSourceMode(sdkConfigDocument{BundleDigest: store.UnifiedAppBundleDigest([]byte("precompiled app"))}); err == nil {
+		t.Fatal("precompiled bundle_digest without source was accepted")
+	}
+	// Empty config without source or digest must also fail validation.
+	if err := validateExecutionSourceMode(sdkConfigDocument{}); err == nil {
+		t.Fatal("empty source mode was accepted")
+	}
+	// Valid inline source without a caller-chosen digest is admitted.
+	doc := sdkConfigDocument{Source: "export default {}"}
 	if err := validateExecutionSourceMode(doc); err != nil {
-		t.Fatalf("precompiled digest rejected: %v", err)
+		t.Fatalf("inline source rejected: %v", err)
 	}
 	// A caller cannot claim both a compiler output and source for one immutable version.
-	doc.Source = "export default {}"
+	doc.BundleDigest = store.UnifiedAppBundleDigest([]byte("precompiled app"))
 	if err := validateExecutionSourceMode(doc); err == nil {
 		t.Fatal("source and caller digest were both accepted")
+	}
+	// Oversized source must be rejected before invoking compiler infrastructure.
+	if err := validateExecutionSourceMode(sdkConfigDocument{Source: strings.Repeat("x", maxUnifiedAppSourceBytes+1)}); err == nil {
+		t.Fatal("oversized source was accepted")
 	}
 }
 

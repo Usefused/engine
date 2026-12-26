@@ -1,0 +1,27 @@
+{
+  "manifest_version": 1,
+  "fixtures": [
+    { "file": "positive_minimal.json", "outcome": "accepted" },
+    { "file": "positive_support_multi_entry.json", "outcome": "accepted" },
+    { "file": "positive_snapshot_recovery.json", "outcome": "accepted" },
+    { "file": "positive_lifecycle_and_triggers.json", "outcome": "accepted" },
+    { "file": "positive_cross_app.json", "outcome": "accepted" },
+    {
+      "file": "positive_canonical_digest.json",
+      "outcome": "accepted",
+      "canonical_digest": "sha256:f80a0f10aa88bb77dde348b6a32437848adbedcb4b7548ff8a77d90c14bcd857"
+    },
+    { "file": "negative_wrong_schema_version.json", "outcome": "unsupported_schema_version" },
+    { "file": "negative_unknown_field.json", "outcome": "unknown_field" },
+    { "file": "negative_duplicate_entry_id.json", "outcome": "duplicate_entry_id" },
+    { "file": "negative_dangling_operation_id.json", "outcome": "dangling_operation_id" },
+    { "file": "negative_dangling_export_entry.json", "outcome": "dangling_export_entry" },
+    { "file": "negative_entry_call_cycle.json", "outcome": "entry_call_cycle" },
+    { "file": "negative_invalid_searchable_path.json", "outcome": "invalid_searchable_path" },
+    { "file": "negative_snapshot_without_recovery.json", "outcome": "snapshot_without_recovery" },
+    { "file": "negative_protected_default_header.json", "outcome": "protected_default_header" },
+    { "file": "negative_too_many_operations.json", "outcome": "too_many_operations" },
+    { "file": "negative_prototype_export_key.json", "outcome": "prototype_export_key" },
+    { "file": "negative_ambiguous_export_path.json", "outcome": "ambiguous_export_path" }
+  ]
+}

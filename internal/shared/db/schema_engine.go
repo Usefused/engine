@@ -1602,8 +1602,38 @@ func engineSchemaQueries() []string {
 			bundle_js text NOT NULL CHECK (octet_length(bundle_js) <= 2097152),
 			manifest jsonb NOT NULL,
 			source_hash text NOT NULL,
-			created_at timestamptz NOT NULL DEFAULT NOW()
+			approval_record jsonb,
+			approval_digest text,
+			created_at timestamptz NOT NULL DEFAULT NOW(),
+			CONSTRAINT chk_fused_unified_app_bundles_approval_digest CHECK (approval_digest IS NULL OR approval_digest ~ '^sha256:[0-9a-f]{64}$'),
+			CONSTRAINT chk_fused_unified_app_bundles_approval_pair CHECK ((approval_record IS NULL) = (approval_digest IS NULL))
 		);`,
+		// Idempotently add Engine-sealed approval columns, digest format, and paired-NULL constraints on existing databases.
+		`DO $$
+		BEGIN
+			-- Serialize bundle constraint convergence across concurrent Engine startups.
+			LOCK TABLE fused_unified_app_bundles IN SHARE ROW EXCLUSIVE MODE;
+			ALTER TABLE fused_unified_app_bundles ADD COLUMN IF NOT EXISTS approval_record jsonb;
+			ALTER TABLE fused_unified_app_bundles ADD COLUMN IF NOT EXISTS approval_digest text;
+			IF NOT EXISTS (
+				SELECT 1 FROM pg_constraint
+				WHERE conname = 'chk_fused_unified_app_bundles_approval_digest'
+				  AND conrelid = 'fused_unified_app_bundles'::regclass
+			) THEN
+				ALTER TABLE fused_unified_app_bundles
+				ADD CONSTRAINT chk_fused_unified_app_bundles_approval_digest
+				CHECK (approval_digest IS NULL OR approval_digest ~ '^sha256:[0-9a-f]{64}$');
+			END IF;
+			IF NOT EXISTS (
+				SELECT 1 FROM pg_constraint
+				WHERE conname = 'chk_fused_unified_app_bundles_approval_pair'
+				  AND conrelid = 'fused_unified_app_bundles'::regclass
+			) THEN
+				ALTER TABLE fused_unified_app_bundles
+				ADD CONSTRAINT chk_fused_unified_app_bundles_approval_pair
+				CHECK ((approval_record IS NULL) = (approval_digest IS NULL));
+			END IF;
+		END $$;`,
 		// A family selects one ready Unified App version. Backfill only families
 		// without a target so restarts never undo an explicit later promotion.
 		`DO $$

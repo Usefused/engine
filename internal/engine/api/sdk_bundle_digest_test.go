@@ -9,7 +9,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// TestExecutionBundleDigestPlanAdmission keeps compiler identity canonical before any plan can become immutable state.
+// TestExecutionBundleDigestPlanAdmission enforces inline-source admission and rejects legacy caller-supplied digests.
 func TestExecutionBundleDigestPlanAdmission(t *testing.T) {
 	generate := false
 	base := sdkConfigDocument{
@@ -18,24 +18,27 @@ func TestExecutionBundleDigestPlanAdmission(t *testing.T) {
 			"crm": {Version: "v1", Operations: []string{"customers.create"}},
 		},
 	}
-	valid := store.UnifiedAppBundleDigest([]byte("compiled capability"))
+	validDigest := store.UnifiedAppBundleDigest([]byte("compiled capability"))
+	const validSource = "export default {};"
 	for _, testCase := range []struct {
-		name, language, digest                  string
+		name, language, source, digest          string
 		defaultGenerate, enabledGenerate bool
 		wantErr                                 bool
 	}{
-		{name: "authored TypeScript", language: "typescript", digest: valid},
-		{name: "missing compiler identity", language: "typescript", wantErr: true},
-		{name: "uppercase digest", language: "typescript", digest: strings.ToUpper(valid), wantErr: true},
-		{name: "bare digest", language: "typescript", digest: strings.TrimPrefix(valid, "sha256:"), wantErr: true},
-		{name: "other language", language: "python", digest: valid, wantErr: true},
-		{name: "omitted package fields", language: "typescript", digest: valid, defaultGenerate: true},
-		{name: "explicit package", language: "typescript", digest: valid, enabledGenerate: true, wantErr: true},
+		{name: "inline TypeScript source", language: "typescript", source: validSource},
+		{name: "missing source and digest", language: "typescript", wantErr: true},
+		{name: "legacy digest without source", language: "typescript", digest: validDigest, wantErr: true},
+		{name: "source with caller digest", language: "typescript", source: validSource, digest: validDigest, wantErr: true},
+		{name: "uppercase digest without source", language: "typescript", digest: strings.ToUpper(validDigest), wantErr: true},
+		{name: "other language", language: "python", source: validSource, wantErr: true},
+		{name: "omitted package fields", language: "typescript", source: validSource, defaultGenerate: true},
+		{name: "explicit package", language: "typescript", source: validSource, enabledGenerate: true, wantErr: true},
 	} {
-		// Each independent input proves the plan boundary rejects an unpinnable code identity.
+		// Each independent input proves the plan boundary requires inline source and rejects caller-pinned digests.
 		t.Run(testCase.name, func(t *testing.T) {
 			doc := base
 			doc.Language = testCase.language
+			doc.Source = testCase.source
 			doc.BundleDigest = testCase.digest
 			// Unified Apps infer their TypeScript runtime and never generate an SDK package.
 			if testCase.defaultGenerate {
@@ -46,9 +49,9 @@ func TestExecutionBundleDigestPlanAdmission(t *testing.T) {
 				doc.Generate = &enabled
 			}
 			err := validateUnifiedAppConfigDocument(doc)
-			// A hosted execute needs its own immutable compiler identity.
+			// Only valid inline-source Unified Apps may proceed to Engine compilation.
 			if (err != nil) != testCase.wantErr {
-				t.Fatalf("validateSDKConfigDocument() error = %v, want error %t", err, testCase.wantErr)
+				t.Fatalf("validateUnifiedAppConfigDocument() error = %v, want error %t", err, testCase.wantErr)
 			}
 		})
 	}
@@ -60,9 +63,9 @@ func TestExecutionBundleDigestRequiresServiceScope(t *testing.T) {
 	doc := sdkConfigDocument{
 		APIVersion: "fused/v1", Kind: "unified_app", Name: "greeting", Version: "1.0.0",
 		Language: "typescript", Generate: &generate, Bucket: "default",
-		BundleDigest: store.UnifiedAppBundleDigest([]byte("authored execute")),
+		Source: "export default {};",
 	}
-	// A pinned bundle cannot authorize unselected provider operations.
+	// Authored source alone cannot authorize unselected provider operations.
 	if err := validateUnifiedAppConfigDocument(doc); err == nil {
 		t.Fatal("service-free Unified App accepted")
 	}

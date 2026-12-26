@@ -1,4 +1,5 @@
 import { $ZodType, parseAsync, toJSONSchema, type $ZodTypeDef, type input, type output } from "zod/v4/core";
+import { isPlainObject, isValidAlias, validateRecoveryFields, validateSearchablePathsWith } from "./aliases";
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
@@ -71,16 +72,12 @@ export interface UnifiedAppConfig<Input extends $ZodType, Output extends $ZodTyp
   execute: (context: ExecutionContext<output<Input>>) => Promise<input<Output>> | input<Output>;
 }
 
-const SEARCH_PATH = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*){0,3}$/;
-const FORBIDDEN_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
 const MAX_SEARCHABLE = 16;
 const MAX_JSON_BYTES = 512 * 1024;
 
-// Accept plain objects from the worker or host realm without admitting class instances.
-function isPlainObject(value: object): boolean {
-  const prototype = Object.getPrototypeOf(value);
-  // A plain object's prototype is the last object before null in either realm.
-  return prototype === null || Object.getPrototypeOf(prototype) === null;
+// Accept only non-null, non-array plain objects as named JSON object roots.
+function isJsonObject(value: unknown): value is JsonObject {
+  return isPlainObject(value);
 }
 
 // Identify values that need no recursive JSON validation.
@@ -90,24 +87,17 @@ function isJsonScalar(value: unknown): value is null | string | boolean {
 
 // Reject malformed or unsafe paths before an immutable app version is published.
 export function validateSearchablePaths(paths: readonly string[]): readonly string[] {
-  // A small allowlist keeps queries and indexes bounded for every app version.
-  if (paths.length > MAX_SEARCHABLE) {
-    throw new Error(`fetch.searchable supports at most ${MAX_SEARCHABLE} data paths`);
-  }
-  const seen = new Set<string>();
-  // Validate each declared path once so search policy is stable across adapters.
-  for (const path of paths) {
-    // Valid paths are scalar field chains rooted in the execution's data document.
-    if (typeof path !== "string" || !SEARCH_PATH.test(path) || path.split(".").some((part) => FORBIDDEN_SEGMENTS.has(part))) {
-      throw new Error(`Invalid fetch.searchable data path: ${String(path)}`);
-    }
-    // Duplicate paths would make manifest and search policy ambiguous.
-    if (seen.has(path)) {
-      throw new Error(`Duplicate fetch.searchable data path: ${path}`);
-    }
-    seen.add(path);
-  }
-  return Object.freeze([...paths]);
+  return validateSearchablePathsWith(paths, {
+    maxPaths: MAX_SEARCHABLE,
+    // Keep v1 searchable contracts backwards-compatible by allowing nested prefixes.
+    rejectPrefixCollisions: false,
+    onError: (kind, detail) => {
+      // Preserve v1 error phrasing so existing tooling and tests match deterministically.
+      if (kind === "too_many") throw new Error(`fetch.searchable supports at most ${detail} data paths`);
+      if (kind === "duplicate") throw new Error(`Duplicate fetch.searchable data path: ${detail}`);
+      throw new Error(`Invalid fetch.searchable data path: ${detail}`);
+    },
+  });
 }
 
 // Preserve the authored contract while validating its public search declaration.
@@ -127,12 +117,10 @@ export function buildUnifiedApp<Input extends $ZodType, Output extends $ZodType>
 // Validate immutable retry policy before an app can be published with automatic effects.
 export function validateRecoveryPolicy(policy?: Partial<RecoveryPolicy>): Readonly<RecoveryPolicy> {
   const value = { mode: "manual", maxAttempts: 3, backoffSeconds: 5, ...policy } as RecoveryPolicy;
-  // Unknown modes cannot accidentally opt a user into unattended execution.
-  if (value.mode !== "manual" && value.mode !== "automatic") throw new Error("recovery.mode must be manual or automatic");
-  // A finite total attempt budget includes the initial execution and manual retries.
-  if (!Number.isInteger(value.maxAttempts) || value.maxAttempts < 1 || value.maxAttempts > 10) throw new Error("recovery.maxAttempts must be between 1 and 10");
-  // Even immediate failures must wait before another automatic attempt.
-  if (!Number.isInteger(value.backoffSeconds) || value.backoffSeconds < 1 || value.backoffSeconds > 300) throw new Error("recovery.backoffSeconds must be between 1 and 300");
+  // Share bounds and mode checks with Manifest v2 so v1 and v2 reject identical invalid policies.
+  validateRecoveryFields(value as unknown as Record<string, unknown>, (_field, message) => {
+    throw new Error(message);
+  });
   return Object.freeze(value);
 }
 
@@ -215,7 +203,7 @@ async function fetchOperation(request: WorkspaceOperationRequest): Promise<JsonV
     throw new Error("fused.fetch requires service and operation identities");
   }
   // Provider parameters must remain a named JSON object at the Engine dispatch boundary.
-  if (!request.input || typeof request.input !== "object" || Array.isArray(request.input) || !isPlainObject(request.input)) {
+  if (!isJsonObject(request.input)) {
     throw new Error("fused.fetch input must be a JSON object");
   }
   validateFetchPagination(request.pagination);
@@ -223,28 +211,52 @@ async function fetchOperation(request: WorkspaceOperationRequest): Promise<JsonV
   return JSON.parse(response) as JsonValue;
 }
 
+// Validate a reviewed target alias and dispatch one JSON payload through the recorded host channel.
+async function callHostTarget<T>(
+  alias: string,
+  payload: Record<string, unknown>,
+  targetLabel: string,
+  aliasError: string,
+  byteLimit?: number,
+  validatePayload?: () => void,
+): Promise<T> {
+  // Aliases identify reviewed dependencies; URLs and runtime IDs cannot select another target.
+  if (!isValidAlias(alias)) {
+    throw new Error(aliasError);
+  }
+  // Run target-specific payload checks after alias validation so error precedence stays stable.
+  validatePayload?.();
+  const response = await host().fetch(encodeJson(payload, `${targetLabel} request`, byteLimit));
+  return JSON.parse(response) as T;
+}
+
 // Call an explicitly attached app through the recorded host bridge without exposing its token.
 async function callApp(alias: string, input: JsonObject): Promise<UnifiedAppCallResult> {
-  // Aliases identify reviewed dependencies; URLs and runtime IDs cannot select another app.
-  if (typeof alias !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(alias)) {
-    throw new Error("fused.callApp requires a selected Unified App alias");
-  }
-  // Hosted app contracts have object roots, matching their normal execution API.
-  if (!input || typeof input !== "object" || Array.isArray(input) || !isPlainObject(input)) {
-    throw new Error("fused.callApp input must be a JSON object");
-  }
-  const response = await host().fetch(encodeJson({ unifiedApp: alias, input }, "fused.callApp request"));
-  return JSON.parse(response) as UnifiedAppCallResult;
+  return callHostTarget<UnifiedAppCallResult>(
+    alias,
+    { unifiedApp: alias, input },
+    "fused.callApp",
+    "fused.callApp requires a selected Unified App alias",
+    undefined,
+    // Validate the child payload shape before encoding so malformed calls fail locally.
+    () => {
+      // Hosted app contracts have object roots, matching their normal execution API.
+      if (!isJsonObject(input)) {
+        throw new Error("fused.callApp input must be a JSON object");
+      }
+    },
+  );
 }
 
 // Call an explicitly selected Bridge capability through the recorded host effect channel.
 async function callBridge(alias: string, input: JsonValue): Promise<JsonValue> {
-  // The alias selects an immutable app binding; runtime destinations cannot be supplied.
-  if (typeof alias !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(alias)) {
-    throw new Error("fused.callBridge requires a selected Bridge alias");
-  }
-  const response = await host().fetch(encodeJson({ bridge: alias, input }, "fused.callBridge request", 1 << 20));
-  return JSON.parse(response) as JsonValue;
+  return callHostTarget<JsonValue>(
+    alias,
+    { bridge: alias, input },
+    "fused.callBridge",
+    "fused.callBridge requires a selected Bridge alias",
+    1 << 20,
+  );
 }
 
 // Check the author-owned page ceiling locally while leaving operation policy to the Engine.

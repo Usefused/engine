@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Usefused/engine/internal/shared/canonicaljson"
 	"github.com/Usefused/engine/internal/shared/db"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
@@ -33,16 +34,26 @@ func TestUnifiedAppBundleDigestIsVersionIdentity(t *testing.T) {
 // TestUnifiedAppBundleAdmissionBounds protects the database artifact limit and object-shaped manifest contract.
 func TestUnifiedAppBundleAdmissionBounds(t *testing.T) {
 	valid := UnifiedAppBundle{AppID: uuid.New(), SourceHash: "sha256:source", BundleJS: "exports.run = () => 1;", Manifest: json.RawMessage(`{"schemaVersion":1,"inputSchema":{},"outputSchema":{},"searchable":[],"selectedOperations":[]}`)}
+	validApprovalRecord := json.RawMessage(`{"schemaVersion":2,"ownerType":"team","ownerId":"t1"}`)
+	validApprovalHex, err := canonicaljson.HexSHA256(validApprovalRecord)
+	if err != nil {
+		t.Fatalf("compute approval digest: %v", err)
+	}
+	validApprovalDigest := "sha256:" + validApprovalHex
 	cases := []struct {
 		name    string
 		bundle  UnifiedAppBundle
 		wantErr bool
 	}{
 		{name: "valid", bundle: valid},
+		{name: "valid with approval", bundle: UnifiedAppBundle{AppID: valid.AppID, SourceHash: valid.SourceHash, BundleJS: valid.BundleJS, Manifest: valid.Manifest, ApprovalRecord: validApprovalRecord, ApprovalDigest: validApprovalDigest}},
 		{name: "no identity", bundle: UnifiedAppBundle{SourceHash: valid.SourceHash, BundleJS: valid.BundleJS, Manifest: valid.Manifest}, wantErr: true},
 		{name: "empty source", bundle: UnifiedAppBundle{AppID: valid.AppID, BundleJS: valid.BundleJS, Manifest: valid.Manifest}, wantErr: true},
 		{name: "oversized bundle", bundle: UnifiedAppBundle{AppID: valid.AppID, SourceHash: valid.SourceHash, BundleJS: strings.Repeat("x", maxUnifiedAppBundleBytes+1), Manifest: valid.Manifest}, wantErr: true},
 		{name: "array manifest", bundle: UnifiedAppBundle{AppID: valid.AppID, SourceHash: valid.SourceHash, BundleJS: valid.BundleJS, Manifest: json.RawMessage(`[]`)}, wantErr: true},
+		{name: "approval record without digest", bundle: UnifiedAppBundle{AppID: valid.AppID, SourceHash: valid.SourceHash, BundleJS: valid.BundleJS, Manifest: valid.Manifest, ApprovalRecord: validApprovalRecord}, wantErr: true},
+		{name: "approval digest without record", bundle: UnifiedAppBundle{AppID: valid.AppID, SourceHash: valid.SourceHash, BundleJS: valid.BundleJS, Manifest: valid.Manifest, ApprovalDigest: validApprovalDigest}, wantErr: true},
+		{name: "mismatched approval digest", bundle: UnifiedAppBundle{AppID: valid.AppID, SourceHash: valid.SourceHash, BundleJS: valid.BundleJS, Manifest: valid.Manifest, ApprovalRecord: validApprovalRecord, ApprovalDigest: "sha256:" + strings.Repeat("0", 64)}, wantErr: true},
 	}
 	for _, testCase := range cases {
 		// Each boundary is checked independently so an earlier malformed field cannot hide a later regression.
@@ -88,7 +99,13 @@ func TestUnifiedAppBundleImmutableVersions(t *testing.T) {
 		t.Fatalf("seed app family: %v", err)
 	}
 	manifest := json.RawMessage(`{"schemaVersion":1,"inputSchema":{},"outputSchema":{},"searchable":[],"selectedOperations":[]}`)
-	first := UnifiedAppBundle{AppID: firstID, SourceHash: "sha256:first", BundleJS: "exports.run = () => 1;", Manifest: manifest}
+	approvalRecord := json.RawMessage(`{"schemaVersion":2,"ownerType":"team","ownerId":"team-1","grants":[]}`)
+	approvalHex, err := canonicaljson.HexSHA256(approvalRecord)
+	if err != nil {
+		t.Fatalf("hash approval record fixture: %v", err)
+	}
+	approvalDigest := "sha256:" + approvalHex
+	first := UnifiedAppBundle{AppID: firstID, SourceHash: "sha256:first", BundleJS: "exports.run = () => 1;", Manifest: manifest, ApprovalRecord: approvalRecord, ApprovalDigest: approvalDigest}
 	second := UnifiedAppBundle{AppID: secondID, SourceHash: "sha256:second", BundleJS: "exports.run = () => 2;", Manifest: manifest}
 	_, err = pool.Exec(ctx, `
 		INSERT INTO fused_apps (app_id, app_family_id, account_id, version, config_key, source_hash, bundle_digest, hosted_mcp, status, scope_schema_version, selections)
@@ -136,9 +153,37 @@ func assertUnifiedAppBundleRequiresPlannedDigest(t *testing.T, ctx context.Conte
 	}
 }
 
-// assertUnifiedAppBundleRejectsTampering keeps stored-byte corruption from executing under a valid source label.
+// assertUnifiedAppBundleRejectsTampering keeps stored-byte and approval corruption from executing under a valid source label.
 func assertUnifiedAppBundleRejectsTampering(t *testing.T, ctx context.Context, pool *pgxpool.Pool, repository UnifiedAppBundleStore, appID uuid.UUID) {
 	t.Helper()
+	// Save original approval columns so each tamper vector can be tested independently.
+	var originalRecord []byte
+	var originalDigest *string
+	if err := pool.QueryRow(ctx, `SELECT approval_record, approval_digest FROM fused_unified_app_bundles WHERE app_id = $1`, appID).Scan(&originalRecord, &originalDigest); err != nil {
+		t.Fatalf("read original approval columns: %v", err)
+	}
+	// Mutated approval_record under the original digest must be rejected on read.
+	if _, err := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET approval_record = '{"schemaVersion":2,"ownerType":"team","ownerId":"tampered","grants":[]}'::jsonb WHERE app_id = $1`, appID); err != nil {
+		t.Fatalf("mutate approval_record for integrity test: %v", err)
+	}
+	if _, err := repository.GetUnifiedAppBundle(ctx, appID); !errors.Is(err, ErrUnifiedAppBundleDigestMismatch) {
+		t.Fatalf("tampered approval_record read error = %v, want digest mismatch", err)
+	}
+	// Database paired-NULL CHECK constraint must reject clearing approval_digest while keeping approval_record.
+	if _, err := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET approval_record = $2::jsonb, approval_digest = NULL WHERE app_id = $1`, appID, originalRecord); err == nil {
+		t.Fatal("expected half-sealed approval columns to violate paired-NULL CHECK constraint")
+	}
+	// Database paired-NULL CHECK constraint must also reject setting approval_digest without approval_record.
+	if _, err := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET approval_record = NULL, approval_digest = $2 WHERE app_id = $1`, appID, originalDigest); err == nil {
+		t.Fatal("expected approval_digest without approval_record to violate paired-NULL CHECK constraint")
+	}
+	// Database CHECK constraint must reject malformed approval_digest syntax.
+	if _, err := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET approval_digest = 'not-a-sha256-digest' WHERE app_id = $1`, appID); err == nil {
+		t.Fatal("expected invalid approval_digest format to violate CHECK constraint")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET approval_digest = $2 WHERE app_id = $1`, appID, originalDigest); err != nil {
+		t.Fatalf("restore approval_digest: %v", err)
+	}
 	// Even database corruption cannot turn an attached artifact into executable code with a valid source label.
 	if _, err := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET bundle_js = $2 WHERE app_id = $1`, appID, "exports.run = () => 99;"); err != nil {
 		t.Fatalf("mutate stored bundle for integrity test: %v", err)
@@ -225,12 +270,24 @@ func assertUnifiedAppBundleRetryAndRollback(t *testing.T, ctx context.Context, r
 	// JSONB equality makes a semantically identical retry idempotent despite whitespace.
 	identical := first
 	identical.Manifest = json.RawMessage(`{ "schemaVersion": 1, "inputSchema": {}, "outputSchema": {}, "searchable": [], "selectedOperations": [] }`)
+	identical.ApprovalRecord = json.RawMessage(`{ "grants": [], "ownerId": "team-1", "ownerType": "team", "schemaVersion": 2 }`)
 	if err := repository.CreateUnifiedAppBundle(ctx, identical); err != nil {
 		t.Fatalf("retry identical bundle: %v", err)
 	}
 	// An explicit exact-version reapply can roll the family back without replacing immutable code.
 	assertUnifiedAppTarget(t, ctx, targets, first.AppID, true)
 	assertUnifiedAppTarget(t, ctx, targets, second.AppID, false)
+	changedApproval := first
+	changedApproval.ApprovalRecord = json.RawMessage(`{"schemaVersion":2,"ownerType":"team","ownerId":"team-2","grants":[]}`)
+	changedApprovalHex, err := canonicaljson.HexSHA256(changedApproval.ApprovalRecord)
+	if err != nil {
+		t.Fatalf("hash changed approval record: %v", err)
+	}
+	changedApproval.ApprovalDigest = "sha256:" + changedApprovalHex
+	// Replacing approval metadata for the same app version must be rejected as immutable conflict.
+	if err := repository.CreateUnifiedAppBundle(ctx, changedApproval); !errors.Is(err, ErrUnifiedAppBundleImmutable) {
+		t.Fatalf("changed approval error = %v, want immutable", err)
+	}
 	changed := first
 	changed.BundleJS = "exports.run = () => 99;"
 	// Replacing any compiled script for the same app version must be rejected.
@@ -253,13 +310,13 @@ func assertUnifiedAppTarget(t *testing.T, ctx context.Context, targets UnifiedAp
 func assertUnifiedAppBundleReads(t *testing.T, ctx context.Context, repository UnifiedAppBundleStore, first, second UnifiedAppBundle) {
 	t.Helper()
 	loadedFirst, err := repository.GetUnifiedAppBundle(ctx, first.AppID)
-	// The rejected replacement cannot alter the retained exact-version bundle.
-	if err != nil || loadedFirst.BundleJS != first.BundleJS || loadedFirst.SourceHash != first.SourceHash {
+	// The rejected replacement cannot alter the retained exact-version bundle or its sealed approval digest.
+	if err != nil || loadedFirst.BundleJS != first.BundleJS || loadedFirst.SourceHash != first.SourceHash || loadedFirst.ApprovalDigest != first.ApprovalDigest || len(loadedFirst.ApprovalRecord) == 0 {
 		t.Fatalf("first bundle = (%#v, %v)", loadedFirst, err)
 	}
 	loadedSecond, err := repository.GetUnifiedAppBundle(ctx, second.AppID)
-	// Fetch by app ID must not resolve to another version in the same family.
-	if err != nil || loadedSecond.BundleJS != second.BundleJS || loadedSecond.AppID != second.AppID {
+	// Fetch by app ID must not resolve to another version in the same family, and legacy rows remain NULL.
+	if err != nil || loadedSecond.BundleJS != second.BundleJS || loadedSecond.AppID != second.AppID || loadedSecond.ApprovalDigest != "" || len(loadedSecond.ApprovalRecord) != 0 {
 		t.Fatalf("second bundle = (%#v, %v)", loadedSecond, err)
 	}
 }

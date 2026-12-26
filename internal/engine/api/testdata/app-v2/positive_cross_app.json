@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 2,
+  "app": {
+    "name": "checkout-app",
+    "version": "1.0.0",
+    "sourceSetDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "compilerRevision": "compiler-v2.0.0"
+  },
+  "services": [
+    {
+      "localId": "svc_orders",
+      "serviceKey": "fixture/orders",
+      "serviceId": "11111111-1111-4111-8111-000000000101",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000201",
+      "contractDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+    }
+  ],
+  "operations": [
+    {
+      "id": "op_get_order",
+      "serviceLocalId": "svc_orders",
+      "service": "fixture/orders",
+      "operation": "getOrder",
+      "stableKey": "fixture/orders:getOrder",
+      "serviceId": "11111111-1111-4111-8111-000000000101",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000201",
+      "endpointId": "11111111-1111-4111-8111-000000000301",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    }
+  ],
+  "apps": [
+    {
+      "localId": "billing",
+      "name": "billing-core",
+      "targetFamilyId": "11111111-1111-4111-8111-000000000900",
+      "versionConstraint": "^2.0.0",
+      "contractDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "calledExports": [
+        "customer.ensure",
+        "invoice.preview"
+      ]
+    }
+  ],
+  "entries": [
+    {
+      "id": "entry_checkout",
+      "kind": "function",
+      "handlerId": "handler_entry_checkout",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "idempotency": "required",
+      "directOperationIds": [
+        "op_get_order"
+      ],
+      "transitiveOperationIds": [
+        "op_get_order"
+      ],
+      "calledAppExports": [
+        "billing.customer.ensure",
+        "billing.invoice.preview"
+      ],
+      "approvedEntryCalls": [],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      }
+    }
+  ],
+  "exports": {
+    "checkout.create": "entry_checkout"
+  },
+  "triggers": [],
+  "lifecycle": [],
+  "delivery": {
+    "rest": true,
+    "publicContractDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  }
+}

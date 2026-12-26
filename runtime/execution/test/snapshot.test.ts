@@ -1,19 +1,12 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import test from "node:test";
-import vm from "node:vm";
 import { z } from "zod";
 import { buildUnifiedApp, runUnifiedApp, snapshot, validateRecoveryPolicy } from "../src/index";
-import { buildExecutionBundle } from "../src/bundle";
+import { compileTempApp, createMockHost, executeBundleInVm } from "./helpers";
 
 // Hosted bundles must restore Engine state on every invocation without trusting caller-supplied progress.
 test("compiled execution automatically restores snapshots in independent interpreters", async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fused-snapshot-context-"));
-  try {
-    const entryFile = path.join(directory, "app.ts");
-    fs.writeFileSync(entryFile, `import * as z from "zod/mini";
+  const bundle = await compileTempApp(`import * as z from "zod/mini";
 import {buildUnifiedApp,snapshot} from "@fused/unified-app";
 export default buildUnifiedApp({input:z.object({}),output:z.object({cursor:z.number()}),
 // A replacement receives its committed continuation without loading it in authored code.
@@ -22,37 +15,33 @@ async execute({snapshot:restored}) {
  // Fresh work fails only after its checkpoint has been acknowledged.
  if(saved===null){await snapshot.save({cursor:7});throw new Error("deliberate failure");}
  return saved;
-}});`);
-    const bundle = await buildExecutionBundle({ entryFile, selectedOperations: [] });
-    let stored = "null";
-    const requests: unknown[] = [];
-    const host = {
-      // Model durable storage shared by otherwise isolated worker instances.
-      async fetch(raw: string) {
-        const request = JSON.parse(raw);
-        requests.push(request);
-        // Reads expose only the current run's persisted value.
-        if (request.snapshot === "load") return stored;
-        assert.equal(request.snapshot, "save");
-        stored = JSON.stringify(request.state);
-        return "null";
+}});`, { selectedOperations: [] }, "fused-snapshot-context-");
+  let stored = "null";
+  const requests: unknown[] = [];
+  const host = createMockHost(
+    // Model durable storage shared by otherwise isolated worker instances.
+    (request) => {
+      requests.push(request);
+      assert.equal(request.snapshot, "save");
+      stored = JSON.stringify(request.state);
+      return null;
+    },
+    {
+      // Record reads so every fresh interpreter proves it restores from Engine storage.
+      loadSnapshot: () => {
+        requests.push({ snapshot: "load" });
+        return stored;
       },
-    };
-    // Each invocation gets a new interpreter, matching replacement-worker isolation.
-    const invoke = async () => {
-      const context = vm.createContext({ __fusedHost: host });
-      vm.runInContext(bundle.code, context);
-      return context.FusedUnifiedApp.execute({ input: {}, snapshot: { cursor: 999 } });
-    };
-    await assert.rejects(invoke(), /deliberate failure/);
-    assert.deepEqual(JSON.parse(JSON.stringify(await invoke())), { cursor: 7 });
-    assert.deepEqual(requests, [{ snapshot: "load" }, { snapshot: "save", state: { cursor: 7 } }, { snapshot: "load" }]);
-    stored = "null";
-    await assert.rejects(invoke(), /deliberate failure/);
-    assert.equal(requests.length, 5);
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+    },
+  );
+  // Each invocation gets a new interpreter, matching replacement-worker isolation.
+  const invoke = async () => executeBundleInVm(bundle.code, host).execute({}, { snapshot: { cursor: 999 } });
+  await assert.rejects(invoke(), /deliberate failure/);
+  assert.deepEqual(JSON.parse(JSON.stringify(await invoke())), { cursor: 7 });
+  assert.deepEqual(requests, [{ snapshot: "load" }, { snapshot: "save", state: { cursor: 7 } }, { snapshot: "load" }]);
+  stored = "null";
+  await assert.rejects(invoke(), /deliberate failure/);
+  assert.equal(requests.length, 5);
 });
 
 // Failed restoration must stop before authored effects, while scalar JSON checkpoints remain valid.
@@ -143,18 +132,12 @@ test("snapshot opt-in delegates checkpoints to Engine", async () => {
 
 // Bundle verification must retain the opt-in bit across compilation and immutable manifest admission.
 test("compiler preserves automatic snapshot mode", async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "fused-auto-snapshot-"));
-  try {
-    const entryFile = path.join(directory, "app.ts");
-    fs.writeFileSync(entryFile, `import * as z from "zod/mini";
+  const bundle = await compileTempApp(`import * as z from "zod/mini";
 import {buildUnifiedApp} from "@fused/unified-app";
 export default buildUnifiedApp({snapshot:true,input:z.object({}),output:z.object({ok:z.boolean()}),
 // Ordinary execution has no manual checkpoint responsibility.
-execute(){return {ok:true};}});`);
-    const bundle = await buildExecutionBundle({entryFile,selectedOperations:[]});
-    const context=vm.createContext({});
-    vm.runInContext(bundle.code,context);
-    assert.equal(context.FusedExecutionManifest.snapshot,true);
-    assert.equal((await context.FusedUnifiedApp.execute({input:{}})).ok,true);
-  } finally { fs.rmSync(directory,{recursive:true,force:true}); }
+execute(){return {ok:true};}});`, { selectedOperations: [] }, "fused-auto-snapshot-");
+  const vmApp = executeBundleInVm(bundle.code);
+  assert.equal(vmApp.manifest.snapshot, true);
+  assert.equal((await vmApp.execute({}) as { ok: boolean }).ok, true);
 });

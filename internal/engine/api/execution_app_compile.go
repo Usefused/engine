@@ -24,18 +24,27 @@ import (
 
 const maxUnifiedAppSourceBytes = 256 << 10
 
-// validateExecutionSourceMode separates Engine compilation from the retained precompiled attachment workflow.
-func validateExecutionSourceMode(doc sdkConfigDocument) error {
-	// Inline source must be finite and may not smuggle a caller-chosen compiled digest.
-	if strings.TrimSpace(doc.Source) != "" {
-		if doc.BundleDigest != "" || len(doc.Source) > maxUnifiedAppSourceBytes {
-			return errors.New("execution source must be at most 256 KiB and omit bundle_digest")
-		}
-		return nil
+// compileExecutionSource defaults to the Engine-owned compiler and can be swapped only by package tests.
+var compileExecutionSource = runExecutionCompiler
+
+// requireInlineSource rejects empty inline source before planning, compilation, or bundle promotion.
+func requireInlineSource(source string) error {
+	// Unified Apps must supply inline source so Engine owns compilation and bundle identity.
+	if strings.TrimSpace(source) == "" {
+		return errors.New("Unified App config requires inline source")
 	}
-	// Older authored deployments still require the exact bundle identity they attach separately.
-	if !store.IsCanonicalUnifiedAppBundleDigest(doc.BundleDigest) {
-		return errors.New("Unified App config requires source or a canonical bundle_digest")
+	return nil
+}
+
+// validateExecutionSourceMode requires inline source because precompiled bundle attachment is no longer supported.
+func validateExecutionSourceMode(doc sdkConfigDocument) error {
+	// Reject missing inline source before size or digest checks because Engine compiles every Unified App version.
+	if err := requireInlineSource(doc.Source); err != nil {
+		return err
+	}
+	// Inline source must be finite and may not smuggle a caller-chosen compiled digest.
+	if doc.BundleDigest != "" || len(doc.Source) > maxUnifiedAppSourceBytes {
+		return errors.New("execution source must be at most 256 KiB and omit bundle_digest")
 	}
 	return nil
 }
@@ -61,7 +70,7 @@ func compileExecutionPlanAndPinDigest(ctx context.Context, s store.Store, doc sd
 	if err != nil {
 		return nil, err
 	}
-	// A precompiled config retains its already-reviewed digest unchanged.
+	// Only Unified Apps produce a compiled artifact whose digest must pin desired state.
 	if artifact != nil {
 		stateDoc.BundleDigest = artifact.Digest
 	}
@@ -70,9 +79,13 @@ func compileExecutionPlanAndPinDigest(ctx context.Context, s store.Store, doc sd
 
 // compileExecutionPlanSource freezes authored code and exact local operation IDs before an apply can publish it.
 func compileExecutionPlanSource(ctx context.Context, s store.Store, doc sdkConfigDocument, selections []models.SDKSelection, services []sdkResolvedService) (*executionPlanArtifact, error) {
-	// Explicit precompiled configurations retain their existing attachment workflow.
-	if doc.Kind != store.AppKindUnifiedApp.String() || strings.TrimSpace(doc.Source) == "" {
+	// Non-Unified-App kinds never compile hosted execution bundles.
+	if doc.Kind != store.AppKindUnifiedApp.String() {
 		return nil, nil
+	}
+	// Unified Apps must provide inline source rather than relying on a separate bundle upload.
+	if err := requireInlineSource(doc.Source); err != nil {
+		return nil, workspaceConfigHTTPError{status: 400, message: err.Error()}
 	}
 	repository, ok := s.(store.ServiceContractEndpointSelectionBatchStore)
 	// Compilation cannot infer endpoint IDs from names or a remote catalogue.
@@ -87,22 +100,26 @@ func compileExecutionPlanSource(ctx context.Context, s store.Store, doc sdkConfi
 	defer span.End()
 	span.SetAttributes(attribute.Int("execution.operation_count", len(pins)))
 	var bridges []models.BridgeBinding
+	// Resolve bridge attachments only when declared so apps without bridges avoid unnecessary actor lookups.
 	if len(doc.Bridges) > 0 {
 		actor, ok := accesscontrol.ActorFromContext(ctx)
+		// Bridge resolution enforces account ownership and cannot proceed without an authenticated actor.
 		if !ok {
 			return nil, errors.New("Bridge authorization unavailable")
 		}
 		bridges, err = resolveBridgeAttachments(ctx, s, actor.AccountID, doc)
+		// Abort compilation if any declared bridge cannot be resolved or authorized for this account.
 		if err != nil {
 			return nil, err
 		}
 	}
-	artifact, err := runExecutionCompiler(ctx, doc.Source, pins, bridges)
+	artifact, err := compileExecutionSource(ctx, doc.Source, pins, bridges)
 	// Authored source and compiler diagnostics are deliberately absent from telemetry.
 	if err != nil {
 		span.SetStatus(codes.Error, "compile_failed")
 		return nil, err
 	}
+	// Reject compiled output whose manifest diverges from the Engine-pinned operation identities.
 	if err := validateCompiledExecutionPins(artifact.Manifest, pins); err != nil {
 		span.SetStatus(codes.Error, "compile_scope_mismatch")
 		return nil, err
@@ -141,10 +158,15 @@ func validateCompiledExecutionPins(raw json.RawMessage, pins []executionCompiler
 
 // executionPlanBundleForApply promotes only the compiler output pinned inside the reviewed immutable plan.
 func executionPlanBundleForApply(doc sdkConfigDocument, artifact *executionPlanArtifact, sourceHash string, appID uuid.UUID) (*store.UnifiedAppBundle, error) {
-	// Legacy precompiled versions use the explicit attachment API; inline source always needs a plan artifact.
-	if strings.TrimSpace(doc.Source) == "" {
+	// Only Unified Apps carry a compiled execution bundle.
+	if doc.Kind != store.AppKindUnifiedApp.String() {
 		return nil, nil
 	}
+	// Unified Apps cannot publish without inline source and its plan-pinned compiled artifact.
+	if err := requireInlineSource(doc.Source); err != nil {
+		return nil, workspaceConfigHTTPError{status: 400, message: err.Error()}
+	}
+	// Apply rejects missing or modified artifacts so persisted bytes always match the reviewed plan digest.
 	if artifact == nil || artifact.Digest != doc.BundleDigest || store.UnifiedAppBundleDigest([]byte(artifact.BundleJS)) != doc.BundleDigest {
 		return nil, workspaceConfigHTTPError{status: 409, message: "unified app compiled plan artifact is missing or changed"}
 	}
@@ -255,12 +277,14 @@ func runExecutionCompiler(ctx context.Context, source string, pins []executionCo
 		}
 	}
 	dir, err := os.MkdirTemp("", "fused-execution-compile-")
+	// Compilation cannot isolate temporary inputs without a writable scratch directory.
 	if err != nil {
 		return nil, workspaceConfigHTTPError{status: 503, message: "unified app compiler storage is unavailable"}
 	}
 	defer os.RemoveAll(dir)
 	paths := []string{filepath.Join(dir, "app.ts"), filepath.Join(dir, "spec.json"), filepath.Join(dir, "bundle.js"), filepath.Join(dir, "manifest.json"), filepath.Join(dir, "digest.json")}
 	var bridges []models.BridgeBinding
+	// Accept an optional single bridge binding slice so callers without bridges keep the signature concise.
 	if len(bridgeGroups) > 0 {
 		bridges = bridgeGroups[0]
 	}
@@ -320,6 +344,7 @@ func readExecutionCompilerArtifacts(ctx context.Context, bundlePath, digestPath 
 	if err != nil {
 		return nil, unifiedAppBundleInspectionError(err)
 	}
+	// Reject malformed manifests before returning executable bundle bytes to the planner.
 	if _, err := parseUnifiedAppManifest(manifest); err != nil {
 		return nil, workspaceConfigHTTPError{status: 400, message: "unified app manifest is invalid"}
 	}

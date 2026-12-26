@@ -33,10 +33,9 @@ func (*recoveryControlFixture) ListExecutionAttempts(context.Context, uuid.UUID,
 
 // TestRecoveryControlAuthorization prevents runtime credentials and unrelated actors from inspecting or triggering private runs.
 func TestRecoveryControlAuthorization(t *testing.T) {
-	base, _, _ := newUnifiedAppBundleControlFixture(t)
+	base, owner := newUnifiedAppBundleControlFixture(t)
 	fixture := &recoveryControlFixture{unifiedAppBundleControlStore: base}
 	path := "/apps/" + base.app.AppID.String() + "/executions/" + uuid.NewString() + "/attempts"
-	owner := newControlTestRouter(base.app.AccountID)
 	owner.Get("/apps/{app_id}/executions/{execution_id}/attempts", UnifiedAppRecoveryControlHandler(fixture))
 	response := httptest.NewRecorder()
 	owner.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))

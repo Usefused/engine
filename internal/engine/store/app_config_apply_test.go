@@ -132,6 +132,20 @@ func TestApplyUnifiedAppConfigPlanPublishesCompiledBundleAtomically(t *testing.T
 	}
 }
 
+// TestValidatePlannedExecutionBundleRequiresUnifiedAppArtifact ensures Unified Apps cannot publish without a compiled bundle.
+func TestValidatePlannedExecutionBundleRequiresUnifiedAppArtifact(t *testing.T) {
+	// Missing bundle must fail for Unified Apps now that post-apply upload is removed.
+	if err := validatePlannedExecutionBundle(ApplyAppConfigPlanParams{Scope: AppRuntime{Kind: AppKindUnifiedApp}}); !errors.Is(err, ErrUnifiedAppBundleNotFound) {
+		t.Fatalf("missing Unified App bundle error = %v, want ErrUnifiedAppBundleNotFound", err)
+	}
+	// Non-Unified-App kinds continue to publish without an execution bundle.
+	for _, kind := range []AppKind{AppKindSDK, AppKindMCP} {
+		if err := validatePlannedExecutionBundle(ApplyAppConfigPlanParams{Scope: AppRuntime{Kind: kind}}); err != nil {
+			t.Fatalf("%s without bundle rejected: %v", kind, err)
+		}
+	}
+}
+
 // TestApplyUnifiedAppConfigPlanRollsBackBundleFailure proves a late artifact failure cannot publish an app or applied plan.
 func TestApplyUnifiedAppConfigPlanRollsBackBundleFailure(t *testing.T) {
 	fixture := newConcurrentArtifactApplyFixture(t, ConfigTypeUnifiedApp)
@@ -149,6 +163,7 @@ func TestApplyUnifiedAppConfigPlanRollsBackBundleFailure(t *testing.T) {
 		t.Fatalf("lock authorization: %v", err)
 	}
 	_, err = applyAppConfigPlanTx(fixture.ctx, tx, &fixture.params)
+	// The injected source hash mismatch must fail plan application inside the transaction.
 	if err == nil {
 		t.Fatal("late bundle mismatch was admitted")
 	}

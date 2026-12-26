@@ -31,6 +31,7 @@ func (*nestedPlanStore) ReadUnifiedAppBindings(context.Context, uuid.UUID, uuid.
 
 // TestUnifiedAppNestedPlanPinsPermissionsAndRechecksApply exercises reference-only planning through the real HTTP path.
 func TestUnifiedAppNestedPlanPinsPermissionsAndRechecksApply(t *testing.T) {
+	stubExecutionCompiler(t)
 	child := models.UnifiedAppBinding{Alias: "child", Name: "Child", Version: "1.0.0", AppID: uuid.New(), AppFamilyID: uuid.New(), SourceHash: "sha256:child", BundleDigest: store.UnifiedAppBundleDigest([]byte("child"))}
 	workspace := &nestedPlanStore{executionHTTPTestStore: &executionHTTPTestStore{&workspaceTestStore{accountID: uuid.New(), workspaceID: uuid.New()}}, bindings: []models.UnifiedAppBinding{child}}
 	configs := &mockConfigStore{}
@@ -38,7 +39,7 @@ func TestUnifiedAppNestedPlanPinsPermissionsAndRechecksApply(t *testing.T) {
 	router.Post("/unified-app-config/plan", UnifiedAppConfigPlanHandler(configs, workspace, &mockRegistryClient{}))
 	router.Post("/unified-app-config/apply", UnifiedAppConfigApplyHandler(configs, workspace, &mockRegistryClient{}))
 	body, _ := json.Marshal(map[string]any{"source_hash": "sha256:parent", "config_key": "unified_app:Parent:1.0.0", "owner_team": "platform", "config": map[string]any{
-		"apiVersion": "fused/v1", "kind": "unified_app", "name": "Parent", "version": "1.0.0", "bucket": "default", "bundle_digest": store.UnifiedAppBundleDigest([]byte("parent")),
+		"apiVersion": "fused/v1", "kind": "unified_app", "name": "Parent", "version": "1.0.0", "bucket": "default", "source": "export default {};",
 		"unified_apps": map[string]any{"child": map[string]any{"name": "Child", "version": "1.0.0"}},
 	}})
 	request := httptest.NewRequest(http.MethodPost, "/unified-app-config/plan", bytes.NewReader(body))

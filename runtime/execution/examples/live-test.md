@@ -1,4 +1,4 @@
-> Historical test record: local manifest/client generation now requires a matching `fused-engine` inspector and its packaged isolated worker. The old Node manifest evaluator has been removed; use Engine inline-source planning on supported Linux hosts.
+> Historical test record: authored bundles are now inspected and executed inside Engine's embedded QuickJS WASM sandbox (Node runs only trusted compiler code). The old Node manifest evaluator and separate OS worker/seccomp setup below are historical records only.
 
 # Unified App local smoke evidence
 
@@ -122,7 +122,10 @@ The final disposable Engine used a separate stripped Linux arm64 `fused-executio
 
 ## Final arm64 seccomp profile
 
-The final test replaced the earlier permissive Docker setting with [the arm64 worker seccomp profile](../../fused-provisioner/deploy/seccomp/fused-execution-worker-arm64.json). The disposable Engine ran as UID/GID `100:101`, with all Linux capabilities dropped, no new privileges, and `FUSED_UNIFIED_APP_WORKER_REQUIRED=true`. `FUSED_SECCOMP_PROFILE` denotes that profile's absolute checkout path. This is the relevant Docker invocation; the protected env file supplied the disposable license, encryption key, and database URL:
+This section records a historical test. For current profile installation, use
+the [host setup runbook](../../docs/k3s-nginx-engine-provisioner-setup.md).
+
+The final test replaced the earlier permissive Docker setting with the then-current arm64 worker seccomp profile (now retired). The disposable Engine ran as UID/GID `100:101`, with all Linux capabilities dropped, no new privileges, and `FUSED_UNIFIED_APP_WORKER_REQUIRED=true`. `FUSED_SECCOMP_PROFILE` denotes that profile's absolute checkout path. This is the relevant Docker invocation; the protected env file supplied the disposable license, encryption key, and database URL:
 
 ```sh
 docker run -d --name fused-execution-test-engine --network fused-execution-test-net \

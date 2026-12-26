@@ -83,8 +83,6 @@ var dynamicControlRequirements = map[string]dynamicRequirementKind{
 	http.MethodPost + " /sdks/generate":                      dynamicSDKGenerate,
 	http.MethodPost + " /integrations/{service_id}/generate": dynamicSDKGenerate,
 	http.MethodPost + " /apps/{app_id}/deprecate":            dynamicAppAccess,
-	// A bundle changes hosted behavior and therefore requires the exact family's manage permission.
-	http.MethodPost + " /apps/{app_id}/bundle": dynamicAppAccess,
 	// Diagnostics resolve the immutable version to its family and require a separate private-data grant.
 	http.MethodGet + " /apps/{app_id}/executions/{execution_id}/diagnostics": dynamicAppAccess,
 	// Recovery reads and triggers resolve ordinary read/manage grants on the exact family.
@@ -267,8 +265,6 @@ var controlRESTPolicies = []controlRoutePolicy{
 	{http.MethodPost, "/unified-app-config/apply", false, nil},
 	{http.MethodGet, "/sdk-config/generation/{app_id}", false, nil},
 	{http.MethodPost, "/apps/{app_id}/deprecate", false, nil},
-	// The dynamic resolver maps this exact version to its family and concrete SDK/API manage grant.
-	{http.MethodPost, "/apps/{app_id}/bundle", false, nil},
 	// The dynamic resolver and handler both protect private execution diagnostics.
 	{http.MethodGet, "/apps/{app_id}/executions/{execution_id}/diagnostics", false, nil},
 	// Manual recovery mutations use the normal control-plane audit boundary.

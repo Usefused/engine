@@ -57,8 +57,6 @@ func MountConfigRoutes(r chi.Router, configStore store.ConfigRepository, s store
 		// Traffic switching selects a retained ready version; it never resurrects a deleted version.
 		r.Get("/traffic", UnifiedAppTrafficHandler(s))
 		r.Post("/promote", UnifiedAppTrafficHandler(s))
-		// Transitional bundle attachment keeps authored code on the exact existing app version.
-		r.Post("/bundle", UnifiedAppBundleHandler(s))
 		r.Post("/deprecate", DeprecateAppHandler(s))
 		r.Post("/undeprecate", UndeprecateAppHandler(s))
 		r.Delete("/", DeactivateAppHandler(s, proxy))

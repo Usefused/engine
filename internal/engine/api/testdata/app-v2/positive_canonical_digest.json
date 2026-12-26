@@ -1,0 +1,93 @@
+{
+  "triggers": [],
+  "schemaVersion": 2,
+  "lifecycle": [],
+  "exports": {
+    "vector.check": "entry_vec"
+  },
+  "delivery": {
+    "rest": true,
+    "mcp": {
+      "enabled": true,
+      "description": "a<b>c&d e f"
+    },
+    "publicContractDigest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "apps": [],
+  "services": [
+    {
+      "localId": "svc_vec",
+      "serviceKey": "fixture/vector",
+      "serviceId": "11111111-1111-4111-8111-000000000101",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000201",
+      "contractDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+      "compiledPolicy": {
+        "ratio": 1.0,
+        "zero": 0,
+        "scale": 1000,
+        "café": "😀"
+      }
+    }
+  ],
+  "operations": [
+    {
+      "id": "op_vec",
+      "serviceLocalId": "svc_vec",
+      "service": "fixture/vector",
+      "operation": "checkVector",
+      "stableKey": "fixture/vector:checkVector",
+      "serviceId": "11111111-1111-4111-8111-000000000101",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000201",
+      "endpointId": "11111111-1111-4111-8111-000000000301",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    }
+  ],
+  "entries": [
+    {
+      "id": "entry_vec",
+      "kind": "function",
+      "handlerId": "handler_entry_vec",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "z": {
+            "type": "number"
+          },
+          "a": {
+            "type": "string"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "idempotency": "on",
+      "directOperationIds": [
+        "op_vec"
+      ],
+      "transitiveOperationIds": [
+        "op_vec"
+      ],
+      "calledAppExports": [],
+      "approvedEntryCalls": [],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      },
+      "description": "vector <test> & café"
+    }
+  ],
+  "app": {
+    "version": "1.0.0",
+    "sourceSetDigest": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    "name": "canonical-vector",
+    "compilerRevision": "compiler-v2.0.0"
+  }
+}

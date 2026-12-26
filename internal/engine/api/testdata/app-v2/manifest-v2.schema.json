@@ -1,0 +1,548 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fused.dev/schemas/app-manifest-v2.schema.json",
+  "title": "Fused App Manifest v2",
+  "description": "Immutable compiled contract for a Fused App version (schemaVersion 2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "app",
+    "services",
+    "operations",
+    "apps",
+    "entries",
+    "exports",
+    "triggers",
+    "lifecycle",
+    "delivery"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 2
+    },
+    "app": {
+      "$ref": "#/$defs/appMetadata"
+    },
+    "services": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/serviceBinding"
+      }
+    },
+    "operations": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/operationPin"
+      }
+    },
+    "apps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/appDependency"
+      }
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/entryDefinition"
+      }
+    },
+    "exports": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "triggers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/triggerBinding"
+      }
+    },
+    "lifecycle": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/lifecycleBinding"
+      }
+    },
+    "delivery": {
+      "$ref": "#/$defs/deliveryConfig"
+    }
+  },
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "stringMap": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "appMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "sourceSetDigest",
+        "compilerRevision"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ownerRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sourceSetDigest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "compilerRevision": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "serviceBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "localId",
+        "serviceKey",
+        "serviceId",
+        "serviceVersionId",
+        "contractDigest"
+      ],
+      "properties": {
+        "localId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "serviceKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "serviceId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "serviceVersionId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "contractDigest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parentServiceRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parentLineage": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "authPolicy": {
+          "type": "object"
+        },
+        "defaultHeaders": {
+          "$ref": "#/$defs/stringMap"
+        },
+        "dynamicHeaders": {
+          "$ref": "#/$defs/stringMap"
+        },
+        "bucketRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "compiledPolicy": {
+          "type": "object"
+        }
+      }
+    },
+    "operationPin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "serviceLocalId",
+        "service",
+        "operation",
+        "stableKey",
+        "serviceId",
+        "serviceVersionId",
+        "endpointId",
+        "protocol",
+        "contractDigest"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "serviceLocalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "service": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stableKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "serviceId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "serviceVersionId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "endpointId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "protocol": {
+          "type": "string",
+          "minLength": 1
+        },
+        "protocolMeta": {
+          "type": "object"
+        },
+        "contractDigest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "selectors": {
+          "type": "object"
+        },
+        "policy": {
+          "type": "object"
+        }
+      }
+    },
+    "appDependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "localId",
+        "name",
+        "targetFamilyId",
+        "versionConstraint",
+        "contractDigest",
+        "calledExports"
+      ],
+      "properties": {
+        "localId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "targetFamilyId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "versionConstraint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "contractDigest": {
+          "type": "string",
+          "minLength": 1
+        },
+        "calledExports": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "recoveryPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "maxAttempts",
+        "backoffSeconds"
+      ],
+      "properties": {
+        "mode": {
+          "enum": ["manual", "automatic"]
+        },
+        "maxAttempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10
+        },
+        "backoffSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300
+        }
+      }
+    },
+    "sourceSpan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "line",
+        "column"
+      ],
+      "properties": {
+        "file": {
+          "type": "string",
+          "minLength": 1
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "entryDefinition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "inputSchema",
+        "outputSchema",
+        "idempotency",
+        "directOperationIds",
+        "transitiveOperationIds",
+        "calledAppExports",
+        "approvedEntryCalls",
+        "sourceSpan"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": ["function", "native", "trigger", "lifecycle"]
+        },
+        "handlerId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nativeOperationId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "inputSchema": {
+          "type": "object"
+        },
+        "outputSchema": {
+          "type": "object"
+        },
+        "description": {
+          "type": "string"
+        },
+        "searchable": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*){0,3}$"
+          }
+        },
+        "idempotency": {
+          "enum": ["on", "off", "required"]
+        },
+        "recovery": {
+          "$ref": "#/$defs/recoveryPolicy"
+        },
+        "snapshot": {
+          "type": "boolean"
+        },
+        "directOperationIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "transitiveOperationIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "calledAppExports": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "approvedEntryCalls": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "sourceSpan": {
+          "$ref": "#/$defs/sourceSpan"
+        },
+        "dataCapabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "triggerBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "sourceRef",
+        "handlerEntryId",
+        "operationIds"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": ["event", "schedule"]
+        },
+        "sourceRef": {
+          "type": "string",
+          "minLength": 1
+        },
+        "eventName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handlerEntryId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operationIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "lifecycleBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "phase",
+        "serviceLocalId",
+        "handlerEntryId",
+        "operationIds"
+      ],
+      "properties": {
+        "phase": {
+          "enum": ["connect", "webhook_register", "webhook_remove"]
+        },
+        "serviceLocalId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "handlerEntryId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "operationIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "mcpDeliveryConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled"],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "sdkDeliveryConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["languages"],
+      "properties": {
+        "languages": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "deliveryConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rest",
+        "publicContractDigest"
+      ],
+      "properties": {
+        "rest": {
+          "type": "boolean"
+        },
+        "mcp": {
+          "$ref": "#/$defs/mcpDeliveryConfig"
+        },
+        "sdk": {
+          "$ref": "#/$defs/sdkDeliveryConfig"
+        },
+        "publicContractDigest": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

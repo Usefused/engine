@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/Usefused/engine/internal/engine"
@@ -62,5 +63,53 @@ func TestUnifiedAppEventOnlyConfigScope(t *testing.T) {
 	// An empty service pin cannot create a callable or triggered hosted app.
 	if err := validateExecutionOperationScope(map[string]sdkConfigServiceDoc{"issues": {}}, 0); err == nil {
 		t.Fatal("empty scope accepted")
+	}
+}
+
+// TestUnifiedAppBundleInspectionDistinguishesWorkerFailure preserves a retryable deployment error.
+func TestUnifiedAppBundleInspectionDistinguishesWorkerFailure(t *testing.T) {
+	worker := unifiedAppBundleInspectionError(sandbox.ErrCapabilityWorkerUnavailable).(workspaceConfigHTTPError)
+	overloaded := unifiedAppBundleInspectionError(sandbox.ErrCapabilityWorkerOverloaded).(workspaceConfigHTTPError)
+	invalid := unifiedAppBundleInspectionError(errors.New("invalid declaration")).(workspaceConfigHTTPError)
+	// Isolation failure and overload are service errors while an invalid bundle remains a caller error.
+	if worker.status != http.StatusServiceUnavailable || overloaded.status != http.StatusServiceUnavailable || invalid.status != http.StatusBadRequest {
+		t.Fatalf("worker=%d overloaded=%d invalid=%d", worker.status, overloaded.status, invalid.status)
+	}
+}
+
+// TestUnifiedAppManifestValidatesSearchablePaths proves compiled manifests enforce the searchable path bounds.
+func TestUnifiedAppManifestValidatesSearchablePaths(t *testing.T) {
+	tooMany := make([]string, 33)
+	for index := range tooMany {
+		tooMany[index] = fmt.Sprintf("field_%d", index)
+	}
+	for _, testCase := range []struct {
+		name       string
+		searchable []string
+		wantErr    bool
+	}{
+		{name: "valid scalar paths", searchable: []string{"customer.id", "status"}},
+		{name: "too many paths", searchable: tooMany, wantErr: true},
+		{name: "duplicate path", searchable: []string{"name", "name"}, wantErr: true},
+		{name: "invalid path syntax", searchable: []string{"bad..path"}, wantErr: true},
+	} {
+		// Each case asserts one invariant previously enforced only by the removed manual bundle-attach endpoint.
+		t.Run(testCase.name, func(t *testing.T) {
+			manifest := unifiedAppManifest{
+				SchemaVersion: 1,
+				InputSchema:   json.RawMessage(`{"type":"object"}`),
+				OutputSchema:  json.RawMessage(`{"type":"object"}`),
+				Searchable:    testCase.searchable,
+			}
+			raw, err := json.Marshal(manifest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = parseUnifiedAppManifest(raw)
+			// Each case must match its expected acceptance or rejection outcome against the manifest bounds.
+			if (err != nil) != testCase.wantErr {
+				t.Fatalf("parseUnifiedAppManifest() error = %v, wantErr = %t", err, testCase.wantErr)
+			}
+		})
 	}
 }

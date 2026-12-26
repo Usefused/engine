@@ -51,8 +51,6 @@ func TestAppAccessRequirementsUseFamilyBoundary(t *testing.T) {
 		permission accesscontrol.Permission
 	}{
 		{method: http.MethodPost, path: "/apps/" + appID.String() + "/deprecate", permission: accesscontrol.PermissionAppSDKManage},
-		// Bundle attachment must inherit the same exact family management boundary.
-		{method: http.MethodPost, path: "/apps/" + appID.String() + "/bundle", permission: accesscontrol.PermissionAppSDKManage},
 		// New traffic routes inherit the persisted family kind rather than granting a generic app permission.
 		{method: http.MethodPost, path: "/apps/" + appID.String() + "/promote", permission: accesscontrol.PermissionAppSDKManage},
 		{method: http.MethodGet, path: "/apps/" + appID.String() + "/traffic", permission: accesscontrol.PermissionAppSDKRead},
@@ -473,10 +471,13 @@ func TestDynamicDesiredConfigPlanRejectsUnboundApps(t *testing.T) {
 	bucketID := uuid.New()
 	stores := &controlRequirementStoreStub{buckets: []store.Bucket{{ID: bucketID, Name: "default"}}}
 	resolver := newControlRequirementResolver(stores, &controlConfigRepositoryStub{})
-	digest := "sha256:" + strings.Repeat("a", 64)
-	for _, test := range []struct{ kind, route string }{{"sdk", "/sdk-config/plan"}, {"unified_app", "/unified-app-config/plan"}} {
-		body := `{"config_key":"` + test.kind + `:greeting:1.0.0","config":{"kind":"` + test.kind + `","bucket":"default","language":"typescript","bundle_digest":"` + digest + `"}}`
-		request := httptest.NewRequest(http.MethodPost, test.route, strings.NewReader(body))
+	for _, test := range []struct {
+		kind, route, body string
+	}{
+		{"sdk", "/sdk-config/plan", `{"config_key":"sdk:greeting:1.0.0","config":{"kind":"sdk","bucket":"default","language":"typescript"}}`},
+		{"unified_app", "/unified-app-config/plan", `{"config_key":"unified_app:greeting:1.0.0","config":{"kind":"unified_app","bucket":"default","language":"typescript","source":"export default {};"}}`},
+	} {
+		request := httptest.NewRequest(http.MethodPost, test.route, strings.NewReader(test.body))
 		// Authorization must deny an unbound version before any service or bucket lookup.
 		if _, err := resolver.ResolveControlRequirements(context.Background(), accesscontrol.Actor{WorkspaceID: workspaceID}, dynamicDesiredConfigPlan, nil, request); !errors.Is(err, accesscontrol.ErrPolicyDenied) {
 			t.Fatalf("unbound %s app must be denied, got %v", test.kind, err)

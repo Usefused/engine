@@ -145,6 +145,18 @@ func (s *EngineGRPCServer) findUnifiedAppBundle(ctx context.Context, appID uuid.
 	if err != nil || app == nil || app.SourceHash != bundle.SourceHash || app.BundleDigest != store.UnifiedAppBundleDigest([]byte(bundle.BundleJS)) {
 		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
 	}
+	version, err := parseUnifiedAppManifestVersionHeader(bundle.Manifest)
+	// Malformed or oversized version headers fail closed before any execution record or provider call.
+	if err != nil {
+		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
+	}
+	// Phase 0 validates stored v2 manifests without serving live v2 invocations before Phase 1 per-entry enforcement.
+	if version == UnifiedAppManifestV2SchemaVersion {
+		if _, err := ParseUnifiedAppManifestV2(bundle.Manifest); err != nil {
+			return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
+		}
+		return nil, nil, true, newRESTExecutionError(http.StatusNotImplemented, "unified_app_v2_not_servable", ErrUnifiedAppV2NotServable.Error())
+	}
 	manifest, err := parseUnifiedAppManifest(bundle.Manifest)
 	// Corrupt descriptors fail closed before any execution record or provider call.
 	if err != nil {

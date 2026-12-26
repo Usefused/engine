@@ -24,6 +24,7 @@ export interface ExecutionResult {
   status: ExecutionStatus;
   mode: ExecutionMode;
   sourceExecutionId?: string;
+  bucketId?: string;
   readHandle?: string;
   output?: ExecutionOutput;
   error?: { code: string; message: string };
@@ -106,9 +107,9 @@ export class FusedExecutionClient {
     this.transport = new ExecutionTransport(options);
   }
 
-  // Invoke the app's one authored execute function through the shared Engine REST route.
-  execute(input: ExecutionInput): Promise<ExecutionHandle> {
-    return this.transport.request("POST", this.transport.appPath() + "/executions", { operation: "execute", input });
+  // Invoke the authored function with an optional bucket from its deployed runtime scope.
+  execute(input: ExecutionInput, options: { bucketId?: string } = {}): Promise<ExecutionHandle> {
+    return this.transport.request("POST", this.transport.appPath() + "/executions", { operation: "execute", input, bucket_id: options.bucketId });
   }
 
   // Fetch one execution by ID using its caller-held read handle.

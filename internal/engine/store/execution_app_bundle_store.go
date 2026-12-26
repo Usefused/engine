@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Usefused/engine/internal/shared/canonicaljson"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -36,11 +38,13 @@ func UnifiedAppBundleDigest(script []byte) string {
 
 // UnifiedAppBundle belongs to one exact immutable app version, identified by AppID.
 type UnifiedAppBundle struct {
-	AppID      uuid.UUID
-	SourceHash string
-	BundleJS   string
-	Manifest   json.RawMessage
-	CreatedAt  time.Time
+	AppID          uuid.UUID
+	SourceHash     string
+	BundleJS       string
+	Manifest       json.RawMessage
+	ApprovalRecord json.RawMessage
+	ApprovalDigest string
+	CreatedAt      time.Time
 }
 
 // UnifiedAppBundleStore is the narrow persistence contract for hosted capability bundles.
@@ -50,9 +54,12 @@ type UnifiedAppBundleStore interface {
 }
 
 // CreateUnifiedAppBundle writes one exact app bundle and treats identical retries as idempotent.
+// Production publication commits bundles via createUnifiedAppBundleTx inside ApplyAppConfigPlan;
+// this direct entry point is retained for Postgres-backed store and recovery integration tests.
 func (s *postgresStore) CreateUnifiedAppBundle(ctx context.Context, bundle UnifiedAppBundle) error {
-	// Invalid or oversized bundles must fail before the database allocates immutable storage.
-	if err := validateUnifiedAppBundle(bundle); err != nil {
+	// Reject invalid or oversized core bundle fields before opening a DB transaction;
+	// approval record/digest sealing is verified once inside createUnifiedAppBundleTx.
+	if err := validateUnifiedAppBundleCore(bundle); err != nil {
 		return err
 	}
 	tx, err := s.db.Begin(ctx)
@@ -88,16 +95,27 @@ func (s *postgresStore) CreateUnifiedAppBundle(ctx context.Context, bundle Unifi
 
 // createUnifiedAppBundleTx preserves immutable bytes while the caller owns promotion's family lock.
 func createUnifiedAppBundleTx(ctx context.Context, tx pgx.Tx, bundle UnifiedAppBundle) error {
+	// Reject half-sealed or tampered approval payloads before inserting even when called directly from ApplyAppConfigPlan.
+	if err := validateUnifiedAppApprovalPair(bundle.ApprovalRecord, bundle.ApprovalDigest); err != nil {
+		return err
+	}
 	digest := UnifiedAppBundleDigest([]byte(bundle.BundleJS))
+	var approvalRecordParam any
+	var approvalDigestParam any
+	// Keep both columns SQL NULL for legacy bundles that do not carry an Engine-sealed approval record.
+	if len(bundle.ApprovalRecord) > 0 {
+		approvalRecordParam = bundle.ApprovalRecord
+		approvalDigestParam = bundle.ApprovalDigest
+	}
 	var inserted uuid.UUID
 	err := tx.QueryRow(ctx, `
-		INSERT INTO fused_unified_app_bundles (app_id, source_hash, bundle_js, manifest)
-		SELECT app_id, $2, $3, $4::jsonb
+		INSERT INTO fused_unified_app_bundles (app_id, source_hash, bundle_js, manifest, approval_record, approval_digest)
+		SELECT app_id, $2, $3, $4::jsonb, $6::jsonb, $7
 		FROM fused_apps
 		WHERE app_id = $1 AND source_hash = $2 AND bundle_digest = $5 AND status = 'active'
 		ON CONFLICT (app_id) DO NOTHING
 		RETURNING app_id
-	`, bundle.AppID, bundle.SourceHash, bundle.BundleJS, bundle.Manifest, digest).Scan(&inserted)
+	`, bundle.AppID, bundle.SourceHash, bundle.BundleJS, bundle.Manifest, digest, approvalRecordParam, approvalDigestParam).Scan(&inserted)
 	// The app row predicate keeps active status and source identity authoritative at write time.
 	if err == nil {
 		return nil
@@ -108,11 +126,16 @@ func createUnifiedAppBundleTx(ctx context.Context, tx pgx.Tx, bundle UnifiedAppB
 	}
 	var identical bool
 	err = tx.QueryRow(ctx, `
-		SELECT artifact.source_hash = $2 AND artifact.bundle_js = $3 AND artifact.manifest = $4::jsonb AND app.bundle_digest = $5
+		SELECT artifact.source_hash = $2
+		   AND artifact.bundle_js = $3
+		   AND artifact.manifest = $4::jsonb
+		   AND app.bundle_digest = $5
+		   AND artifact.approval_record IS NOT DISTINCT FROM $6::jsonb
+		   AND artifact.approval_digest IS NOT DISTINCT FROM $7
 		FROM fused_unified_app_bundles artifact
 		JOIN fused_apps app ON app.app_id = artifact.app_id
 		WHERE artifact.app_id = $1 AND app.status = 'active'
-	`, bundle.AppID, bundle.SourceHash, bundle.BundleJS, bundle.Manifest, digest).Scan(&identical)
+	`, bundle.AppID, bundle.SourceHash, bundle.BundleJS, bundle.Manifest, digest, approvalRecordParam, approvalDigestParam).Scan(&identical)
 	// A concurrently removed exact version cannot be treated as a successful retry.
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnifiedAppBundleNotFound
@@ -121,7 +144,7 @@ func createUnifiedAppBundleTx(ctx context.Context, tx pgx.Tx, bundle UnifiedAppB
 	if err != nil {
 		return fmt.Errorf("compare unified app bundle: %w", err)
 	}
-	// A source, compiled bundle, or manifest change requires a new app version.
+	// A source, compiled bundle, manifest, or approval change requires a new app version.
 	if !identical {
 		return ErrUnifiedAppBundleImmutable
 	}
@@ -148,6 +171,7 @@ func promoteUnifiedAppVersionTx(ctx context.Context, tx pgx.Tx, familyID, appID 
 	if err != nil {
 		return fmt.Errorf("promote unified app version: %w", err)
 	}
+	// Zero affected rows means the app version, bundle, or active family predicate was no longer satisfied.
 	if result.RowsAffected() != 1 {
 		return ErrUnifiedAppBundleNotFound
 	}
@@ -172,12 +196,15 @@ func (s *postgresStore) GetUnifiedAppBundle(ctx context.Context, appID uuid.UUID
 	}
 	var bundle UnifiedAppBundle
 	var pinnedDigest string
+	var approvalRecord []byte
+	var approvalDigest *string
 	err := s.db.QueryRow(ctx, `
-		SELECT artifact.app_id, artifact.source_hash, artifact.bundle_js, artifact.manifest, artifact.created_at, app.bundle_digest
+		SELECT artifact.app_id, artifact.source_hash, artifact.bundle_js, artifact.manifest,
+		       artifact.approval_record, artifact.approval_digest, artifact.created_at, app.bundle_digest
 		FROM fused_unified_app_bundles artifact
 		JOIN fused_apps app ON app.app_id = artifact.app_id
 		WHERE artifact.app_id = $1 AND app.bundle_digest IS NOT NULL
-	`, appID).Scan(&bundle.AppID, &bundle.SourceHash, &bundle.BundleJS, &bundle.Manifest, &bundle.CreatedAt, &pinnedDigest)
+	`, appID).Scan(&bundle.AppID, &bundle.SourceHash, &bundle.BundleJS, &bundle.Manifest, &approvalRecord, &approvalDigest, &bundle.CreatedAt, &pinnedDigest)
 	// Absence is part of the bundle lookup contract, including removed app versions.
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrUnifiedAppBundleNotFound
@@ -190,11 +217,22 @@ func (s *postgresStore) GetUnifiedAppBundle(ctx context.Context, appID uuid.UUID
 	if UnifiedAppBundleDigest([]byte(bundle.BundleJS)) != pinnedDigest {
 		return nil, ErrUnifiedAppBundleDigestMismatch
 	}
+	// Retain nil/empty approval columns for legacy v1 bundles that carry no Engine-sealed approval metadata.
+	if len(approvalRecord) > 0 {
+		bundle.ApprovalRecord = json.RawMessage(approvalRecord)
+	}
+	if approvalDigest != nil {
+		bundle.ApprovalDigest = *approvalDigest
+	}
+	// Reject half-sealed or tampered approval records read back from PostgreSQL.
+	if err := validateUnifiedAppApprovalPair(bundle.ApprovalRecord, bundle.ApprovalDigest); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrUnifiedAppBundleDigestMismatch, err)
+	}
 	return &bundle, nil
 }
 
-// validateUnifiedAppBundle rejects malformed immutable material before persistence.
-func validateUnifiedAppBundle(bundle UnifiedAppBundle) error {
+// validateUnifiedAppBundleCore enforces core immutable bundle bounds before persistence.
+func validateUnifiedAppBundleCore(bundle UnifiedAppBundle) error {
 	// Every bundle must be attached to one exact app version and source identity.
 	if bundle.AppID == uuid.Nil || strings.TrimSpace(bundle.SourceHash) == "" {
 		return errors.New("unified app bundle identity is incomplete")
@@ -209,6 +247,55 @@ func validateUnifiedAppBundle(bundle UnifiedAppBundle) error {
 		return errors.New("unified app bundle manifest must be a JSON object")
 	}
 	return nil
+}
+
+// validateUnifiedAppBundle verifies both core bundle fields and paired approval seal integrity.
+func validateUnifiedAppBundle(bundle UnifiedAppBundle) error {
+	if err := validateUnifiedAppBundleCore(bundle); err != nil {
+		return err
+	}
+	// Approval record and digest must be either both absent (legacy v1) or canonically sealed together.
+	return validateUnifiedAppApprovalPair(bundle.ApprovalRecord, bundle.ApprovalDigest)
+}
+
+// VerifyUnifiedAppApprovalDigest enforces canonical digest syntax, canonical JSON integrity,
+// JSON-object root shape, and constant-time equality against the fused-canonical-json-v1 SHA-256 of record.
+func VerifyUnifiedAppApprovalDigest(record json.RawMessage, digest string) error {
+	// Reject non-canonical digest syntax before spending CPU canonicalizing untrusted bytes.
+	if !IsCanonicalUnifiedAppBundleDigest(digest) {
+		return errors.New("unified app approval digest format is invalid")
+	}
+	// Canonicalize and hash first so size bounds, UTF-8, trailing tokens, and duplicate keys fail before unmarshaling.
+	hexDigest, err := canonicaljson.HexSHA256(record)
+	if err != nil {
+		return fmt.Errorf("unified app approval record canonicalization failed: %w", err)
+	}
+	var object map[string]json.RawMessage
+	// Approval payloads must be JSON objects so downstream verification can enforce strict field rules.
+	if err := json.Unmarshal(record, &object); err != nil || object == nil {
+		return errors.New("unified app approval record must be a JSON object")
+	}
+	computed := "sha256:" + hexDigest
+	// Constant-time comparison verifies the stored record matches its canonical seal.
+	if subtle.ConstantTimeCompare([]byte(computed), []byte(digest)) != 1 {
+		return errors.New("unified app approval digest does not match approval record")
+	}
+	return nil
+}
+
+// validateUnifiedAppApprovalPair enforces that persisted approval records and digests are either both absent or cryptographically matched.
+func validateUnifiedAppApprovalPair(record json.RawMessage, digest string) error {
+	hasRecord := len(record) > 0
+	hasDigest := digest != ""
+	// Legacy v1 bundles omit both columns and remain valid during Phase 0.
+	if !hasRecord && !hasDigest {
+		return nil
+	}
+	// Half-sealed bundles cannot prove approval integrity.
+	if !hasRecord || !hasDigest {
+		return errors.New("unified app approval record and digest must both be present")
+	}
+	return VerifyUnifiedAppApprovalDigest(record, digest)
 }
 
 // CreateUnifiedAppBundle preserves narrow bundle access through the cached store wrapper.

@@ -1,0 +1,306 @@
+{
+  "schemaVersion": 2,
+  "app": {
+    "name": "events-app",
+    "version": "1.0.0",
+    "sourceSetDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "compilerRevision": "compiler-v2.0.0"
+  },
+  "services": [
+    {
+      "localId": "svc_events",
+      "serviceKey": "fixture/events",
+      "serviceId": "11111111-1111-4111-8111-000000000101",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000201",
+      "contractDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+      "parentServiceRef": "fixture/core",
+      "parentLineage": [
+        "fixture/base",
+        "fixture/core"
+      ],
+      "compiledPolicy": {
+        "retries": 3
+      }
+    }
+  ],
+  "operations": [
+    {
+      "id": "op_reg",
+      "serviceLocalId": "svc_events",
+      "service": "fixture/events",
+      "operation": "registerWebhook",
+      "stableKey": "fixture/events:registerWebhook",
+      "serviceId": "11111111-1111-4111-8111-000000000101",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000201",
+      "endpointId": "11111111-1111-4111-8111-000000000301",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    },
+    {
+      "id": "op_del",
+      "serviceLocalId": "svc_events",
+      "service": "fixture/events",
+      "operation": "deleteWebhook",
+      "stableKey": "fixture/events:deleteWebhook",
+      "serviceId": "11111111-1111-4111-8111-000000000102",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000202",
+      "endpointId": "11111111-1111-4111-8111-000000000302",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+    },
+    {
+      "id": "op_handle",
+      "serviceLocalId": "svc_events",
+      "service": "fixture/events",
+      "operation": "getEvent",
+      "stableKey": "fixture/events:getEvent",
+      "serviceId": "11111111-1111-4111-8111-000000000103",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000203",
+      "endpointId": "11111111-1111-4111-8111-000000000303",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb3"
+    }
+  ],
+  "apps": [],
+  "entries": [
+    {
+      "id": "entry_on_event",
+      "kind": "trigger",
+      "handlerId": "h_event",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "idempotency": "on",
+      "directOperationIds": [
+        "op_handle"
+      ],
+      "transitiveOperationIds": [
+        "op_handle"
+      ],
+      "calledAppExports": [],
+      "approvedEntryCalls": [],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      }
+    },
+    {
+      "id": "entry_connect",
+      "kind": "lifecycle",
+      "handlerId": "h_connect",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "idempotency": "on",
+      "directOperationIds": [],
+      "transitiveOperationIds": [],
+      "calledAppExports": [],
+      "approvedEntryCalls": [],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      }
+    },
+    {
+      "id": "entry_wh_reg",
+      "kind": "lifecycle",
+      "handlerId": "h_wh_reg",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "idempotency": "on",
+      "directOperationIds": [
+        "op_reg"
+      ],
+      "transitiveOperationIds": [
+        "op_reg"
+      ],
+      "calledAppExports": [],
+      "approvedEntryCalls": [],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      }
+    },
+    {
+      "id": "entry_wh_del",
+      "kind": "lifecycle",
+      "handlerId": "h_wh_del",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "idempotency": "on",
+      "directOperationIds": [
+        "op_del"
+      ],
+      "transitiveOperationIds": [
+        "op_del"
+      ],
+      "calledAppExports": [],
+      "approvedEntryCalls": [],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      }
+    },
+    {
+      "id": "entry_status",
+      "kind": "native",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "idempotency": "on",
+      "directOperationIds": [
+        "op_handle"
+      ],
+      "transitiveOperationIds": [
+        "op_handle"
+      ],
+      "calledAppExports": [],
+      "approvedEntryCalls": [],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      },
+      "nativeOperationId": "op_handle"
+    }
+  ],
+  "exports": {
+    "events.get": "entry_status"
+  },
+  "triggers": [
+    {
+      "id": "trg_invoice",
+      "kind": "event",
+      "sourceRef": "svc_events",
+      "eventName": "record.created",
+      "scope": "tenant",
+      "handlerEntryId": "entry_on_event",
+      "operationIds": [
+        "op_handle"
+      ]
+    },
+    {
+      "id": "trg_nightly",
+      "kind": "schedule",
+      "sourceRef": "cron:0 2 * * *",
+      "handlerEntryId": "entry_on_event",
+      "operationIds": [
+        "op_handle"
+      ]
+    }
+  ],
+  "lifecycle": [
+    {
+      "phase": "connect",
+      "serviceLocalId": "svc_events",
+      "handlerEntryId": "entry_connect",
+      "operationIds": []
+    },
+    {
+      "phase": "webhook_register",
+      "serviceLocalId": "svc_events",
+      "handlerEntryId": "entry_wh_reg",
+      "operationIds": [
+        "op_reg"
+      ]
+    },
+    {
+      "phase": "webhook_remove",
+      "serviceLocalId": "svc_events",
+      "handlerEntryId": "entry_wh_del",
+      "operationIds": [
+        "op_del"
+      ]
+    }
+  ],
+  "delivery": {
+    "rest": true,
+    "publicContractDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+  }
+}

@@ -1,0 +1,211 @@
+{
+  "schemaVersion": 2,
+  "app": {
+    "name": "support-triage",
+    "version": "1.0.0",
+    "sourceSetDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "compilerRevision": "compiler-v2.0.0",
+    "ownerRef": "team:support"
+  },
+  "services": [
+    {
+      "localId": "svc_tickets",
+      "serviceKey": "fixture/tickets",
+      "serviceId": "11111111-1111-4111-8111-000000000101",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000201",
+      "contractDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+      "defaultHeaders": {
+        "X-Fused-Fixture": "support"
+      },
+      "dynamicHeaders": {
+        "X-Tenant-Id": "${resource.tenant_id}"
+      },
+      "bucketRef": "bucket_support",
+      "authPolicy": {
+        "mode": "oauth"
+      }
+    }
+  ],
+  "operations": [
+    {
+      "id": "op_list_tickets",
+      "serviceLocalId": "svc_tickets",
+      "service": "fixture/tickets",
+      "operation": "listTickets",
+      "stableKey": "fixture/tickets:listTickets",
+      "serviceId": "11111111-1111-4111-8111-000000000101",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000201",
+      "endpointId": "11111111-1111-4111-8111-000000000301",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1"
+    },
+    {
+      "id": "op_update_ticket",
+      "serviceLocalId": "svc_tickets",
+      "service": "fixture/tickets",
+      "operation": "updateTicket",
+      "stableKey": "fixture/tickets:updateTicket",
+      "serviceId": "11111111-1111-4111-8111-000000000102",
+      "serviceVersionId": "11111111-1111-4111-8111-000000000202",
+      "endpointId": "11111111-1111-4111-8111-000000000302",
+      "protocol": "http",
+      "contractDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2"
+    }
+  ],
+  "apps": [],
+  "entries": [
+    {
+      "id": "entry_list",
+      "kind": "native",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "idempotency": "on",
+      "directOperationIds": [
+        "op_list_tickets"
+      ],
+      "transitiveOperationIds": [
+        "op_list_tickets"
+      ],
+      "calledAppExports": [],
+      "approvedEntryCalls": [],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      },
+      "nativeOperationId": "op_list_tickets",
+      "description": "List tickets directly",
+      "dataCapabilities": [
+        "read"
+      ]
+    },
+    {
+      "id": "entry_helper",
+      "kind": "function",
+      "handlerId": "h_helper",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "idempotency": "required",
+      "directOperationIds": [
+        "op_update_ticket"
+      ],
+      "transitiveOperationIds": [
+        "op_update_ticket"
+      ],
+      "calledAppExports": [],
+      "approvedEntryCalls": [],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      },
+      "searchable": [
+        "ticket.id",
+        "ticket.priority"
+      ],
+      "dataCapabilities": [
+        "write"
+      ]
+    },
+    {
+      "id": "entry_triage",
+      "kind": "function",
+      "handlerId": "h_triage",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "idempotency": "on",
+      "directOperationIds": [
+        "op_list_tickets"
+      ],
+      "transitiveOperationIds": [
+        "op_list_tickets",
+        "op_update_ticket"
+      ],
+      "calledAppExports": [],
+      "approvedEntryCalls": [
+        "entry_helper"
+      ],
+      "sourceSpan": {
+        "file": "src/app.ts",
+        "line": 12,
+        "column": 1
+      },
+      "description": "Triage open tickets",
+      "searchable": [
+        "ticket.id",
+        "customer.email"
+      ]
+    }
+  ],
+  "exports": {
+    "tickets.list": "entry_list",
+    "tickets.triage": "entry_triage"
+  },
+  "triggers": [],
+  "lifecycle": [],
+  "delivery": {
+    "rest": true,
+    "mcp": {
+      "enabled": true,
+      "description": "Support triage tools"
+    },
+    "sdk": {
+      "languages": [
+        "typescript",
+        "python"
+      ]
+    },
+    "publicContractDigest": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+  }
+}
