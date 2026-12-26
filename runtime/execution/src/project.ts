@@ -72,6 +72,8 @@ export interface DiscoveredIdentity {
 export interface DiscoveredPolicy {
   category: "cache" | "retry" | "timeout";
   ttlMs?: number;
+  /** Additional stale-while-revalidate window in ms after ttlMs (total max age = ttlMs + staleMs). */
+  staleMs?: number;
   attempts?: number;
   durationMs?: number;
   scope?: string;
@@ -544,14 +546,16 @@ function parsePolicyArgs(
 }
 
 // Parse cache options object using shared runtime validators so malformed entries fail loudly.
-function parseCacheOptions(opts: Record<string, unknown>): { scope: string; key: string[]; clearedBy: string[] } {
+function parseCacheOptions(opts: Record<string, unknown>): { scope: string; key: string[]; clearedBy: string[]; staleMs?: number } {
   const scope = validateCacheScope(opts.scope ?? "global");
   const clearedBy = [...validateStringList(opts.clearedBy, "cache.clearedBy")];
   const key = [...validateStringList(opts.key, "cache.key")];
-  return { scope, key, clearedBy };
+  // Validate optional stale-while-revalidate duration with the same ceiling as ttl; total max age is ttlMs + staleMs.
+  const staleMs = opts.stale !== undefined ? parseDurationMs(opts.stale as number | string, MAX_CACHE_TTL_MS, "cache stale") : undefined;
+  return { scope, key, clearedBy, ...(staleMs !== undefined ? { staleMs } : {}) };
 }
 
-// Parse cache ttl and optional scope/key/clearedBy (invalidation-only dependencies).
+// Parse cache ttl and optional stale/scope/key/clearedBy (invalidation-only dependencies).
 function parseCachePolicy(
   source: ts.SourceFile,
   call: ts.CallExpression,
@@ -563,8 +567,17 @@ function parseCachePolicy(
   if (!optsRes.ok || !isPlainObject(optsRes.value)) {
     throw new Error("cache() options must be a static object literal");
   }
-  const { scope, key, clearedBy } = parseCacheOptions(optsRes.value);
-  return { category: "cache", ttlMs, scope, key, invalidationDeps: clearedBy, span: spanOf(source, call) };
+  const { scope, key, clearedBy, staleMs } = parseCacheOptions(optsRes.value);
+  return {
+    category: "cache",
+    ttlMs,
+    // Omit staleMs when unset so discovered policies never emit explicit undefined fields.
+    ...(staleMs !== undefined ? { staleMs } : {}),
+    scope,
+    key,
+    invalidationDeps: clearedBy,
+    span: spanOf(source, call),
+  };
 }
 
 // Extract optional literal string properties into a discovered service reference.

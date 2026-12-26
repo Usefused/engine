@@ -14,7 +14,7 @@ import {
   type ManifestV2ServiceBinding,
   type ManifestV2TriggerBinding,
 } from "./manifest_v2";
-import { discoverProject, type DiscoverResult, type DiscoveredFunction, type DiscoveredNativeExport } from "./project";
+import { discoverProject, type DiscoverResult, type DiscoveredFunction, type DiscoveredNativeExport, type DiscoveredPolicy, type DiscoveredServiceRef } from "./project";
 import {
   DEFAULT_COMPILER_REVISION,
   createVirtualProgram,
@@ -1014,6 +1014,11 @@ function resolveNativeOperation(
   return opName ? (index.opByPair.get(`${svcKey}\u0000${opName}`) ?? null) : null;
 }
 
+// Extract the trailing slug segment from a scoped service key (e.g. "@public/jira" -> "jira").
+function serviceKeySlug(serviceKey: string): string {
+  return serviceKey.slice(serviceKey.lastIndexOf("/") + 1);
+}
+
 // Match a native export's service ref by alias, localId, exact serviceKey, or slug suffix.
 function resolveNativeServiceKey(
   serviceRef: string,
@@ -1026,7 +1031,7 @@ function resolveNativeServiceKey(
   const byId = findResolvedService(resolvedServices, serviceRef);
   // Match exact serviceKey or localId declarations before falling back to slug suffixes.
   if (byId) return byId.serviceKey;
-  const slugMatch = resolvedServices.find((s) => s.serviceKey.slice(s.serviceKey.lastIndexOf("/") + 1) === serviceRef);
+  const slugMatch = resolvedServices.find((s) => serviceKeySlug(s.serviceKey) === serviceRef);
   // Allow bare slug references (e.g. "jira" for "@public/jira") when unambiguous.
   if (slugMatch) return slugMatch.serviceKey;
   // Last resort: match the normalized identifier alias form of the service ref.
@@ -1286,8 +1291,65 @@ function toOperationPin(
   return pin;
 }
 
+// Match a resolved service contract back to its Pass 1 useService declaration for inline policy overrides.
+function findDiscoveredService(
+  discovery: DiscoverResult,
+  svc: ResolvedServiceContract,
+): DiscoveredServiceRef | undefined {
+  // Prefer localName equality so multiple aliases of the same service keep distinct inline policies.
+  const byLocal = discovery.services.find((d) => d.localName === svc.localId);
+  if (byLocal) return byLocal;
+  // Fall back to exact serviceKey ref matching only when unambiguous across anonymous declarations.
+  const byRef = discovery.services.filter((d) => d.ref === svc.serviceKey);
+  if (byRef.length > 0) return byRef.length === 1 ? byRef[0] : undefined;
+  // Allow an unambiguous bare slug reference (e.g. "jira" for "@public/jira").
+  const slug = serviceKeySlug(svc.serviceKey);
+  const slugMatches = slug ? discovery.services.filter((d) => d.ref === slug) : [];
+  return slugMatches.length === 1 ? slugMatches[0] : undefined;
+}
+
+// Convert a discovered cache policy into the canonical compiledPolicy.cache object without undefined keys.
+function serializeCompiledCachePolicy(policy: DiscoveredPolicy): Record<string, unknown> {
+  return {
+    ttlMs: policy.ttlMs,
+    // Omit staleMs when unset so Manifest v2 validation never sees explicit undefined values.
+    ...(policy.staleMs !== undefined ? { staleMs: policy.staleMs } : {}),
+    scope: policy.scope ?? "global",
+    key: [...(policy.key ?? [])],
+    // clearedBy is invalidation-only metadata and never enters usedOpIds or admittedOperations.
+    clearedBy: [...(policy.invalidationDeps ?? [])],
+  };
+}
+
+// Resolve the effective cache policy for a service binding (inline useService overrides top-level cache()).
+function compiledCachePolicyForService(
+  svc: ResolvedServiceContract,
+  discovery: DiscoverResult,
+): Record<string, unknown> | undefined {
+  const inlineSvc = findDiscoveredService(discovery, svc);
+  const inlineCache = inlineSvc?.policies.find((p) => p.category === "cache");
+  // Inline layer policies override app/service top-level cache declarations.
+  const effective = inlineCache ?? discovery.policies.find((p) => p.category === "cache");
+  // Keep caching disabled unless a valid cache policy with ttlMs applies to this service.
+  if (!effective || effective.ttlMs === undefined) return undefined;
+  return serializeCompiledCachePolicy(effective);
+}
+
+// Combine existing compiled service policy fields with an optional resolved cache policy.
+function mergeCompiledPolicy(
+  existing: Record<string, unknown> | undefined,
+  cachePolicy: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  // Attach cache only when declared so services without caching keep compiledPolicy untouched.
+  if (cachePolicy) return { ...(existing ?? {}), cache: cachePolicy };
+  return existing;
+}
+
 // Convert resolved service contracts into Manifest v2 service bindings preserving optional policy fields.
-function buildServiceBindings(resolvedServices: readonly ResolvedServiceContract[]): ManifestV2ServiceBinding[] {
+function buildServiceBindings(
+  resolvedServices: readonly ResolvedServiceContract[],
+  discovery: DiscoverResult,
+): ManifestV2ServiceBinding[] {
   return resolvedServices.map((s) => {
     const binding: ManifestV2ServiceBinding = {
       localId: s.localId,
@@ -1302,7 +1364,9 @@ function buildServiceBindings(resolvedServices: readonly ResolvedServiceContract
     if (s.defaultHeaders) binding.defaultHeaders = s.defaultHeaders;
     if (s.dynamicHeaders) binding.dynamicHeaders = s.dynamicHeaders;
     if (s.bucketRef) binding.bucketRef = s.bucketRef;
-    if (s.compiledPolicy) binding.compiledPolicy = s.compiledPolicy;
+    const compiledPolicy = mergeCompiledPolicy(s.compiledPolicy, compiledCachePolicyForService(s, discovery));
+    // Preserve compiledPolicy only when present so Manifest v2 stays free of undefined fields.
+    if (compiledPolicy) binding.compiledPolicy = compiledPolicy;
     return binding;
   });
 }
@@ -1358,7 +1422,7 @@ export function analyzeProject(request: AnalyzeRequest): AnalyzeResult {
       sourceSetDigest: discovery.sourceSetDigest,
       compilerRevision: request.compilerRevision ?? DEFAULT_COMPILER_REVISION,
     },
-    services: buildServiceBindings(request.resolvedServices),
+    services: buildServiceBindings(request.resolvedServices, discovery),
     operations,
     apps,
     entries,

@@ -47,6 +47,7 @@ type restExecutionRequest struct {
 	Input         json.RawMessage        `json:"input"`
 	Selector      *restExecutionSelector `json:"selector,omitempty"`
 	Pagination    *restPaginationIntent  `json:"pagination,omitempty"`
+	ForceRefresh  bool                   `json:"force_refresh,omitempty"`
 }
 
 // restPaginationIntent mirrors the provider-neutral public control without accepting policy-owned limits.
@@ -427,7 +428,7 @@ func (s *EngineGRPCServer) executePhysicalRESTCall(
 	requestHash := restPhysicalRequestHash(request, hashSource)
 	result, err := s.restRuntime.ExecuteResolvedPhysicalJSON(ctx, identity, physical, sandbox.PhysicalExecutionRequest{
 		Params: input, Credentials: physicalRESTCredentials(request.Selector), Environment: selectors.Environment,
-		IdempotencyKey: idempotencyKey, RequestBodyHash: requestHash, Pagination: pagination, Transport: transport,
+		IdempotencyKey: idempotencyKey, ForceRefresh: request.ForceRefresh, RequestBodyHash: requestHash, Pagination: pagination, Transport: transport,
 	})
 	// Normalize physical dispatch errors into stable REST responses without leaking raw provider text.
 	if err != nil {
@@ -436,14 +437,16 @@ func (s *EngineGRPCServer) executePhysicalRESTCall(
 	return result, nil
 }
 
-// restPhysicalRequestHash leaves pagination for the shared physical hash binder while retaining every other public REST input.
+// restPhysicalRequestHash strips pagination (left for the shared physical hash binder) and
+// transient force_refresh so toggling refresh never forks idempotency request identity.
 func restPhysicalRequestHash(request restExecutionRequest, fallback []byte) string {
-	// Requests without pagination already have the complete canonical replay identity.
-	if request.Pagination == nil {
+	// Requests without pagination or force_refresh already have the complete canonical replay identity.
+	if request.Pagination == nil && !request.ForceRefresh {
 		digest := sha256.Sum256(fallback)
 		return hex.EncodeToString(digest[:])
 	}
 	request.Pagination = nil
+	request.ForceRefresh = false
 	encoded, err := json.Marshal(request)
 	// Strict decoding makes marshal failure unreachable, but the original canonical request remains a safe deterministic fallback.
 	if err != nil {

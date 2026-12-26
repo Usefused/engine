@@ -971,3 +971,302 @@ func TestTriggerIdentityChangesDiff(t *testing.T) {
 		t.Fatalf("unexpected fresh-family trigger identity changes: %+v", fresh)
 	}
 }
+
+// buildCacheEligibilityFixture returns a valid Jira Manifest v2 and matching resolved service contract
+// with both read (GET) and write (POST/DELETE) operations for cache eligibility tests.
+func buildCacheEligibilityFixture() (*UnifiedAppManifestV2, []resolvedServiceContract) {
+	svcID, verID := uuid.NewString(), uuid.NewString()
+	epGet, epUpdate, epDelete := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	digest := "sha256:" + strings.Repeat("a", 64)
+	getDigest := "sha256:" + strings.Repeat("1", 64)
+	updDigest := "sha256:" + strings.Repeat("2", 64)
+	delDigest := "sha256:" + strings.Repeat("3", 64)
+	span := ManifestV2SourceSpan{File: "app.ts", Line: 1, Column: 1}
+	manifest := &UnifiedAppManifestV2{
+		SchemaVersion: UnifiedAppManifestV2SchemaVersion,
+		App:           ManifestV2AppMetadata{Name: "jira-cache", Version: "1.0.0", SourceSetDigest: digest, CompilerRevision: "rev-1"},
+		Services: []ManifestV2ServiceBinding{{
+			LocalID: "jira", ServiceKey: "@public/jira", ServiceID: svcID, ServiceVersionID: verID, ContractDigest: digest,
+			CompiledPolicy: map[string]any{
+				"cache": map[string]any{
+					"ttlMs":     float64(300_000),
+					"staleMs":   float64(600_000),
+					"scope":     "global",
+					"key":       []any{},
+					"clearedBy": []any{"updateIssue"},
+				},
+			},
+		}},
+		Operations: []ManifestV2OperationPin{{
+			ID: "op_jira_get", ServiceLocalID: "jira", Service: "@public/jira", Operation: "getIssue",
+			StableKey: "rest:GET:/issues/{id}", ServiceID: svcID, ServiceVersionID: verID, EndpointID: epGet,
+			Protocol: "rest", ContractDigest: getDigest,
+			ProtocolMeta: map[string]any{"method": "GET", "sse": false},
+		}},
+		Apps: []ManifestV2AppDependency{},
+		Entries: []ManifestV2EntryDefinition{{
+			ID: "entry_issue", Kind: "function", HandlerID: "entry_issue",
+			InputSchema: map[string]any{"type": "object"}, OutputSchema: map[string]any{"type": "object"},
+			Idempotency: "on", DirectOperationIds: []string{"op_jira_get"}, TransitiveOperationIds: []string{"op_jira_get"},
+			CalledAppExports: []string{}, ApprovedEntryCalls: []string{}, SourceSpan: span,
+		}},
+		Exports:   map[string]string{"issue": "entry_issue"},
+		Triggers:  []ManifestV2TriggerBinding{},
+		Lifecycle: []ManifestV2LifecycleBinding{},
+		Delivery:  ManifestV2DeliveryConfig{Rest: true, PublicContractDigest: digest},
+	}
+	services := []resolvedServiceContract{{
+		LocalID: "jira", ServiceKey: "@public/jira", ServiceID: svcID, ServiceVersionID: verID, ContractDigest: digest,
+		Operations: []resolvedOperationContract{
+			{ID: "op_jira_get", Operation: "getIssue", EndpointID: epGet, Protocol: "rest", ContractDigest: getDigest, ProtocolMeta: map[string]any{"method": "GET", "sse": false}},
+			{ID: "op_jira_update", Operation: "updateIssue", EndpointID: epUpdate, Protocol: "rest", ContractDigest: updDigest, ProtocolMeta: map[string]any{"method": "POST", "sse": false}},
+			{ID: "op_jira_delete", Operation: "deleteIssue", EndpointID: epDelete, Protocol: "rest", ContractDigest: delDigest, ProtocolMeta: map[string]any{"method": "DELETE", "sse": false}},
+		},
+	}}
+	return manifest, services
+}
+
+// TestCheckCachePolicyEligibility validates service-level and operation-level cache eligibility guards,
+// GraphQL query/mutation handling, bounds checks, and grant non-expansion for clearedBy targets.
+func TestCheckCachePolicyEligibility(t *testing.T) {
+	// Valid service-level cache with staleMs and write clearedBy passes, and clearedBy adds zero grant requirements.
+	validManifest, validSvcs := buildCacheEligibilityFixture()
+	if err := checkCachePolicyEligibility(validManifest, validSvcs); err != nil {
+		t.Fatalf("expected valid cache policy to pass, got: %v", err)
+	}
+	rawValid, err := json.Marshal(validManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, reqs, isV2, err := extractManifestV2OperationGrantRequirements(rawValid)
+	if err != nil || !isV2 {
+		t.Fatalf("extractManifestV2OperationGrantRequirements isV2=%v err=%v", isV2, err)
+	}
+	// Ensure only the invoked read op requires a grant; clearedBy write targets never grant or request authority.
+	if len(reqs) != 1 || reqs[0].OperationID != "op_jira_get" {
+		t.Fatalf("expected only op_jira_get grant requirement, got %+v", reqs)
+	}
+
+	// Service without cache policy is disabled by default and passes even with write-only operations.
+	disabledManifest, disabledSvcs := buildCacheEligibilityFixture()
+	disabledManifest.Services[0].CompiledPolicy = nil
+	disabledSvcs[0].Operations = disabledSvcs[0].Operations[1:2]
+	if err := checkCachePolicyEligibility(disabledManifest, disabledSvcs); err != nil {
+		t.Fatalf("expected caching disabled by default to pass, got: %v", err)
+	}
+
+	// Service declaring cache with only POST write ops (zero eligible reads) must be rejected.
+	writeOnlyManifest, writeOnlySvcs := buildCacheEligibilityFixture()
+	writeOnlySvcs[0].Operations = writeOnlySvcs[0].Operations[1:2]
+	if err := checkCachePolicyEligibility(writeOnlyManifest, writeOnlySvcs); err == nil || !strings.Contains(err.Error(), "no eligible read operations") {
+		t.Fatalf("expected write-only cached service rejection, got: %v", err)
+	}
+
+	// Explicit op.policy.cache must reject POST write, SSE streaming, missing/zero contractDigest, and lifecycle entries.
+	t.Run("explicit_op_policy_rejections", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			mutate  func(m *UnifiedAppManifestV2, svcs []resolvedServiceContract)
+			wantErr string
+		}{
+			{
+				name: "post_write_op",
+				mutate: func(m *UnifiedAppManifestV2, svcs []resolvedServiceContract) {
+					m.Operations[0].ProtocolMeta = map[string]any{"method": "POST", "sse": false}
+					svcs[0].Operations[0].ProtocolMeta = map[string]any{"method": "POST", "sse": false}
+					m.Operations[0].Policy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+				},
+				wantErr: "only GET, HEAD, and GraphQL query",
+			},
+			{
+				name: "sse_streaming_op",
+				mutate: func(m *UnifiedAppManifestV2, svcs []resolvedServiceContract) {
+					m.Operations[0].ProtocolMeta = map[string]any{"method": "GET", "sse": true}
+					svcs[0].Operations[0].ProtocolMeta = map[string]any{"method": "GET", "sse": true}
+					m.Operations[0].Policy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+				},
+				wantErr: "SSE streaming",
+			},
+			{
+				name: "missing_contract_digest",
+				mutate: func(m *UnifiedAppManifestV2, _ []resolvedServiceContract) {
+					m.Operations[0].ContractDigest = ""
+					m.Operations[0].Policy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+				},
+				wantErr: "contractDigest",
+			},
+			{
+				name: "zero_contract_digest",
+				mutate: func(m *UnifiedAppManifestV2, _ []resolvedServiceContract) {
+					m.Operations[0].ContractDigest = "sha256:" + strings.Repeat("0", 64)
+					m.Operations[0].Policy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+				},
+				wantErr: "contractDigest",
+			},
+			{
+				name: "uppercase_zero_contract_digest",
+				mutate: func(m *UnifiedAppManifestV2, _ []resolvedServiceContract) {
+					m.Operations[0].ContractDigest = "SHA256:" + strings.Repeat("0", 64)
+					m.Operations[0].Policy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+				},
+				wantErr: "contractDigest",
+			},
+			{
+				name: "lifecycle_entry_op",
+				mutate: func(m *UnifiedAppManifestV2, _ []resolvedServiceContract) {
+					m.Lifecycle = []ManifestV2LifecycleBinding{{Phase: "connect", ServiceLocalID: "jira", HandlerEntryID: "entry_lc", OperationIDs: []string{"op_jira_get"}}}
+					m.Operations[0].Policy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+				},
+				wantErr: "lifecycle entry",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m, svcs := buildCacheEligibilityFixture()
+				tc.mutate(m, svcs)
+				err := checkCachePolicyEligibility(m, svcs)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("case %s: err=%v, want substring %q", tc.name, err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	// Parameter validation rejects invalid ttlMs, zero/unbounded staleMs, bad scope, unknown fields, invalid key entries, and unknown clearedBy operation.
+	t.Run("parameter_validation_rejections", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			cacheCfg map[string]any
+			wantErr  string
+		}{
+			{name: "zero_ttl", cacheCfg: map[string]any{"ttlMs": float64(0)}, wantErr: "ttlMs"},
+			{name: "fractional_ttl", cacheCfg: map[string]any{"ttlMs": float64(1.5)}, wantErr: "ttlMs"},
+			{name: "over_ceiling_ttl", cacheCfg: map[string]any{"ttlMs": float64(86_400_001)}, wantErr: "ttlMs"},
+			{name: "zero_stale", cacheCfg: map[string]any{"ttlMs": float64(60_000), "staleMs": float64(0)}, wantErr: "staleMs"},
+			{name: "over_ceiling_stale", cacheCfg: map[string]any{"ttlMs": float64(60_000), "staleMs": float64(86_400_001)}, wantErr: "staleMs"},
+			{name: "negative_stale", cacheCfg: map[string]any{"ttlMs": float64(60_000), "staleMs": float64(-1)}, wantErr: "staleMs"},
+			{name: "invalid_scope", cacheCfg: map[string]any{"ttlMs": float64(60_000), "scope": "public"}, wantErr: "scope"},
+			{name: "unknown_field", cacheCfg: map[string]any{"ttlMs": float64(60_000), "extra": true}, wantErr: "unknown field"},
+			{name: "blank_key_entry", cacheCfg: map[string]any{"ttlMs": float64(60_000), "key": []any{"  "}}, wantErr: "cache key"},
+			{name: "non_string_key_entry", cacheCfg: map[string]any{"ttlMs": float64(60_000), "key": []any{123}}, wantErr: "cache key"},
+			{name: "unknown_cleared_by", cacheCfg: map[string]any{"ttlMs": float64(60_000), "clearedBy": []any{"ghostOp"}}, wantErr: "unknown operation"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m, svcs := buildCacheEligibilityFixture()
+				m.Services[0].CompiledPolicy = map[string]any{"cache": tc.cacheCfg}
+				err := checkCachePolicyEligibility(m, svcs)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("case %s: err=%v, want substring %q", tc.name, err, tc.wantErr)
+				}
+			})
+		}
+	})
+
+	// GraphQL query document passes while mutation/subscription documents fail over POST and GET,
+	// and pinMeta cannot shadow a mutation declared in opMeta.
+	t.Run("graphql_query_vs_mutation", func(t *testing.T) {
+		qm, qsvcs := buildCacheEligibilityFixture()
+		qm.Operations[0].Protocol = "graphql"
+		qsvcs[0].Operations[0].Protocol = "graphql"
+		qsvcs[0].Operations[0].ProtocolMeta = map[string]any{"method": "POST", "sse": false}
+		qm.Operations[0].ProtocolMeta = map[string]any{
+			"method":           "POST",
+			"sse":              false,
+			"graphqlDocuments": []any{map[string]any{"operationKind": "query", "rootFields": []any{"issue"}}},
+		}
+		qm.Operations[0].Policy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+		if err := checkCachePolicyEligibility(qm, qsvcs); err != nil {
+			t.Fatalf("expected GraphQL query cache policy to pass, got: %v", err)
+		}
+		for _, tc := range []struct {
+			name   string
+			method string
+			kind   string
+			root   string
+		}{
+			{name: "mutation_post", method: "POST", kind: "mutation", root: "updateIssue"},
+			{name: "mutation_get", method: "GET", kind: "mutation", root: "updateIssue"},
+			{name: "subscription_post", method: "POST", kind: "subscription", root: "issueUpdated"},
+			{name: "subscription_get", method: "GET", kind: "subscription", root: "issueUpdated"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m, svcs := buildCacheEligibilityFixture()
+				m.Operations[0].Protocol = "graphql"
+				svcs[0].Operations[0].Protocol = "graphql"
+				svcs[0].Operations[0].ProtocolMeta = map[string]any{"method": tc.method, "sse": false}
+				m.Operations[0].ProtocolMeta = map[string]any{
+					"method":           tc.method,
+					"sse":              false,
+					"graphqlDocuments": []any{map[string]any{"operationKind": tc.kind, "rootFields": []any{tc.root}}},
+				}
+				m.Operations[0].Policy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+				if err := checkCachePolicyEligibility(m, svcs); err == nil || !strings.Contains(err.Error(), "GraphQL query") {
+					t.Fatalf("case %s: expected GraphQL query rejection, got: %v", tc.name, err)
+				}
+			})
+		}
+		// Ensure a query in pinMeta cannot mask a mutation declared on the resolved operation contract.
+		shadowM, shadowSvcs := buildCacheEligibilityFixture()
+		shadowM.Operations[0].Protocol = "graphql"
+		shadowSvcs[0].Operations[0].Protocol = "graphql"
+		shadowSvcs[0].Operations[0].ProtocolMeta = map[string]any{
+			"method":           "POST",
+			"sse":              false,
+			"graphqlDocuments": []any{map[string]any{"operationKind": "mutation", "rootFields": []any{"updateIssue"}}},
+		}
+		shadowM.Operations[0].ProtocolMeta = map[string]any{
+			"method":           "POST",
+			"sse":              false,
+			"graphqlDocuments": []any{map[string]any{"operationKind": "query", "rootFields": []any{"issue"}}},
+		}
+		shadowM.Operations[0].Policy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+		if err := checkCachePolicyEligibility(shadowM, shadowSvcs); err == nil || !strings.Contains(err.Error(), "GraphQL query") {
+			t.Fatalf("expected opMeta mutation not to be shadowed by pinMeta query, got: %v", err)
+		}
+	})
+
+	// Service-level compiledPolicy.cache must fail closed when the only GET op is ineligible
+	// via lifecycle binding, GraphQL mutation pin metadata, or uppercase zero pin digest.
+	t.Run("service_level_ineligible_only_get", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(m *UnifiedAppManifestV2, svcs []resolvedServiceContract)
+		}{
+			{
+				name: "only_get_in_lifecycle",
+				mutate: func(m *UnifiedAppManifestV2, svcs []resolvedServiceContract) {
+					svcs[0].Operations = svcs[0].Operations[:1]
+					m.Services[0].CompiledPolicy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+					m.Lifecycle = []ManifestV2LifecycleBinding{{Phase: "connect", ServiceLocalID: "jira", HandlerEntryID: "entry_lc", OperationIDs: []string{"op_jira_get"}}}
+				},
+			},
+			{
+				name: "only_get_with_pin_graphql_mutation",
+				mutate: func(m *UnifiedAppManifestV2, svcs []resolvedServiceContract) {
+					svcs[0].Operations = svcs[0].Operations[:1]
+					m.Services[0].CompiledPolicy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+					m.Operations[0].ProtocolMeta = map[string]any{
+						"method":           "GET",
+						"sse":              false,
+						"graphqlDocuments": []any{map[string]any{"operationKind": "mutation", "rootFields": []any{"mutateIssue"}}},
+					}
+				},
+			},
+			{
+				name: "only_get_with_uppercase_zero_pin_digest",
+				mutate: func(m *UnifiedAppManifestV2, svcs []resolvedServiceContract) {
+					svcs[0].Operations = svcs[0].Operations[:1]
+					m.Services[0].CompiledPolicy = map[string]any{"cache": map[string]any{"ttlMs": float64(60_000)}}
+					m.Operations[0].ContractDigest = "SHA256:" + strings.Repeat("0", 64)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				m, svcs := buildCacheEligibilityFixture()
+				tc.mutate(m, svcs)
+				if err := checkCachePolicyEligibility(m, svcs); err == nil || !strings.Contains(err.Error(), "no eligible read operations") {
+					t.Fatalf("case %s: err=%v, want 'no eligible read operations'", tc.name, err)
+				}
+			})
+		}
+	})
+}

@@ -61,7 +61,6 @@ test("@fused/services context rejects outside-setup, duplicate policies, conflic
   const ctx = beginBuildContext("service");
   try {
     retry(3);
-    assert.throws(() => retry(1), /Duplicate retry policy/);
     assert.throws(() => timeout(0), /between 1 and/);
     assert.throws(() => timeout("999h"), /between 1ms and/);
     timeout("5s");
@@ -74,6 +73,15 @@ test("@fused/services context rejects outside-setup, duplicate policies, conflic
     freezeBuildContext();
   }
   assert.equal(ctx.frozen, true);
+  // Duplicate top-level policies are rejected when the setup layer is finalized.
+  assert.throws(
+    () => service("dup-retry", { version: "1.0.0" }, () => {
+      retry(3);
+      retry(1);
+      return {};
+    }),
+    /Duplicate retry policy/,
+  );
   assert.throws(() => useService("billing"), /inside app\(\) or service\(\)/);
 
   beginBuildContext("service", ["cache", "useConnect", "useWebhook"]);
@@ -1662,4 +1670,312 @@ test("useEvent supports default and stable trigger IDs, rejects duplicates, trac
     useEvent("@public/stripe", "evt", { id: "lc_connect_1" }, () => ({ ok: true }));
     return {};
   }), /Duplicate entry ID "entry_lc_connect_1" across exports, triggers, and lifecycle hooks/);
+});
+
+// Build a Jira resolved service fixture containing read and write operations for cache policy tests.
+function sampleJiraService(): ResolvedServiceContract {
+  return {
+    localId: "jira",
+    serviceKey: "@public/jira",
+    serviceId: "22222222-2222-4222-8222-000000000101",
+    serviceVersionId: "22222222-2222-4222-8222-000000000201",
+    contractDigest: `sha256:${"b".repeat(64)}`,
+    compiledPolicy: { timeoutMs: 5000 },
+    operations: [
+      { id: "op_jira_get", operation: "getIssue", stableKey: "rest:GET:/issues/{id}", endpointId: "22222222-2222-4222-8222-000000000301", protocol: "rest", contractDigest: `sha256:${"4".repeat(64)}` },
+      { id: "op_jira_update", operation: "updateIssue", stableKey: "rest:POST:/issues/{id}", endpointId: "22222222-2222-4222-8222-000000000302", protocol: "rest", contractDigest: `sha256:${"5".repeat(64)}` },
+      { id: "op_jira_delete", operation: "deleteIssue", stableKey: "rest:DELETE:/issues/{id}", endpointId: "22222222-2222-4222-8222-000000000303", protocol: "rest", contractDigest: `sha256:${"6".repeat(64)}` },
+    ],
+  };
+}
+
+// Verify cache(ttl, { stale, clearedBy }) compiles into compiledPolicy.cache without granting authority for clearedBy targets.
+test("cache policy compiles staleMs and clearedBy without expanding admitted operations", () => {
+  const ctx = beginBuildContext("app");
+  try {
+    const policy = cache("5m", { stale: "10m", clearedBy: ["updateIssue"] });
+    assert.equal(policy.ttlMs, 300_000);
+    assert.equal(policy.staleMs, 600_000);
+    assert.deepEqual(policy.clearedBy, ["updateIssue"]);
+  } finally {
+    freezeBuildContext();
+  }
+
+  const files = {
+    "app.ts": `
+      import { app, useFunction } from "@fused/unified-app";
+      import { cache, useService } from "@fused/services";
+      import { fused } from "@fused/operations";
+      import { z } from "zod";
+      export default app("jira-cache", { version: "1.0.0" }, () => {
+        cache("5m", { stale: "10m", clearedBy: ["updateIssue", "deleteIssue"] });
+        useService("jira");
+        return {
+          issue: useFunction({
+            input: z.object({ id: z.string() }),
+            output: z.object({ ok: z.boolean() }),
+            execute: async ({ input }) => {
+              await fused.jira.getIssue({ id: input.id });
+              return { ok: true };
+            },
+          }),
+        };
+      });
+    `,
+  };
+  const analyzed = analyzeProject({ files, resolvedServices: [sampleJiraService()] });
+  assert.deepEqual(analyzed.diagnostics, []);
+  assert.deepEqual(analyzed.manifest.services[0].compiledPolicy, {
+    timeoutMs: 5000,
+    cache: {
+      ttlMs: 300_000,
+      staleMs: 600_000,
+      scope: "global",
+      key: [],
+      clearedBy: ["updateIssue", "deleteIssue"],
+    },
+  });
+  // Verify clearedBy invalidation targets never leak into operations, admittedOperations, or entry edges.
+  assert.deepEqual(analyzed.manifest.operations.map((o) => o.operation), ["getIssue"]);
+  assert.deepEqual(analyzed.admittedOperations.map((o) => o.operation), ["getIssue"]);
+  assert.deepEqual(analyzed.manifest.entries[0].directOperationIds, ["op_jira_get"]);
+  assert.deepEqual(analyzed.manifest.entries[0].transitiveOperationIds, ["op_jira_get"]);
+});
+
+// Verify inline useService cache policy overrides top-level cache policy for that service only.
+test("inline useService cache policy overrides top-level cache policy", () => {
+  const files = {
+    "app.ts": `
+      import { app, useFunction } from "@fused/unified-app";
+      import { cache, useService } from "@fused/services";
+      import { fused } from "@fused/operations";
+      import { z } from "zod";
+      export default app("cache-override", { version: "1.0.0" }, () => {
+        cache("5m", { stale: "10m", scope: "tenant" });
+        const jira = useService("jira", { policies: [cache("1m")] });
+        useService("@public/stripe");
+        return {
+          read: useFunction({
+            input: z.object({}),
+            output: z.object({ ok: z.boolean() }),
+            execute: async () => {
+              await fused.jira.getIssue({});
+              await fused.stripe.listCustomers({});
+              return { ok: true };
+            },
+          }),
+        };
+      });
+    `,
+  };
+  const analyzed = analyzeProject({ files, resolvedServices: [sampleJiraService(), sampleService()] });
+  assert.deepEqual(analyzed.diagnostics, []);
+  const jiraSvc = analyzed.manifest.services.find((s) => s.localId === "jira");
+  const stripeSvc = analyzed.manifest.services.find((s) => s.localId === "svc_stripe");
+  assert.deepEqual(jiraSvc?.compiledPolicy?.cache, {
+    ttlMs: 60_000,
+    scope: "global",
+    key: [],
+    clearedBy: [],
+  });
+  assert.deepEqual(stripeSvc?.compiledPolicy?.cache, {
+    ttlMs: 300_000,
+    staleMs: 600_000,
+    scope: "tenant",
+    key: [],
+    clearedBy: [],
+  });
+});
+
+// Verify invalid or unbounded stale durations are rejected at runtime and during Pass 1 AST discovery.
+test("cache stale rejects zero, negative, over-ceiling, and malformed durations", () => {
+  const badValues: Array<number | string> = ["0ms", "48h", -1, "bogus"];
+  for (const stale of badValues) {
+    beginBuildContext("app");
+    try {
+      assert.throws(() => cache("5m", { stale }), /cache stale/);
+    } finally {
+      freezeBuildContext();
+    }
+    const res = discoverProject({
+      files: {
+        "app.ts": `
+          import { app } from "@fused/unified-app";
+          import { cache } from "@fused/services";
+          export default app("bad-stale", { version: "1.0.0" }, () => {
+            cache("5m", { stale: ${JSON.stringify(stale)} });
+            return {};
+          });
+        `,
+      },
+    });
+    assert.ok(res.diagnostics.some((d) => d.code === "invalid_policy"), `expected invalid_policy for stale=${String(stale)}`);
+  }
+});
+
+// Verify two services can declare distinct inline cache policies without colliding in the top-level layer.
+test("runtime policy scoping keeps inline cache policies isolated across services", () => {
+  const builtApp = app("multi-inline-cache", { version: "1.0.0" }, () => {
+    useService("jira", { policies: [cache("5m", { clearedBy: ["updateIssue"] })] });
+    useService("@public/stripe", { policies: [cache("1m")] });
+    return {};
+  });
+  assert.equal(builtApp.services.length, 2);
+  assert.deepEqual(builtApp.services[0].policies, [
+    { category: "cache", ttlMs: 300_000, key: [], clearedBy: ["updateIssue"], scope: "global" },
+  ]);
+  assert.deepEqual(builtApp.services[1].policies, [
+    { category: "cache", ttlMs: 60_000, key: [], clearedBy: [], scope: "global" },
+  ]);
+
+  const builtSvc = service("multi-inline-cache-svc", { version: "1.0.0" }, () => {
+    useService("jira", { policies: [cache("5m", { clearedBy: ["updateIssue"] })] });
+    useService("@public/stripe", { policies: [cache("1m")] });
+    return {};
+  });
+  // Inline policies must stay on their owning service refs and never leak into top-level svc.policies.
+  assert.deepEqual(builtSvc.policies, []);
+  assert.equal(builtSvc.services[0].policies.length, 1);
+  assert.equal(builtSvc.services[1].policies.length, 1);
+});
+
+// Verify top-level cache policy coexists with an inline useService cache override on app() and service().
+test("runtime policy scoping allows app-level cache with inline useService override", () => {
+  const builtApp = app("cache-override-rt", { version: "1.0.0" }, () => {
+    cache("5m", { stale: "10m", scope: "tenant" });
+    useService("jira", { policies: [cache("1m")] });
+    useService("@public/stripe");
+    return {};
+  });
+  assert.deepEqual(builtApp.services[0].policies, [
+    { category: "cache", ttlMs: 60_000, key: [], clearedBy: [], scope: "global" },
+  ]);
+  assert.deepEqual(builtApp.services[1].policies, []);
+
+  const builtSvc = service("cache-override-svc", { version: "1.0.0" }, () => {
+    cache("5m", { stale: "10m", scope: "tenant" });
+    useService("jira", { policies: [cache("1m")] });
+    useService("@public/stripe");
+    return {};
+  });
+  assert.deepEqual(builtSvc.policies, [
+    { category: "cache", ttlMs: 300_000, staleMs: 600_000, key: [], clearedBy: [], scope: "tenant" },
+  ]);
+  assert.deepEqual(builtSvc.services[0].policies, [
+    { category: "cache", ttlMs: 60_000, key: [], clearedBy: [], scope: "global" },
+  ]);
+  assert.deepEqual(builtSvc.services[1].policies, []);
+});
+
+// Verify a shared cache policy constant reused across multiple useService calls stays out of the top-level layer.
+test("runtime policy scoping allows reusing a shared cache policy across services", () => {
+  const builtSvc = service("shared-cache-svc", { version: "1.0.0" }, () => {
+    const sharedCache = cache("2m", { scope: "user" });
+    useService("jira", { policies: [sharedCache] });
+    useService("@public/stripe", { policies: [sharedCache] });
+    return {};
+  });
+  assert.deepEqual(builtSvc.policies, []);
+  assert.deepEqual(builtSvc.services[0].policies, [
+    { category: "cache", ttlMs: 120_000, key: [], clearedBy: [], scope: "user" },
+  ]);
+  assert.deepEqual(builtSvc.services[1].policies, [
+    { category: "cache", ttlMs: 120_000, key: [], clearedBy: [], scope: "user" },
+  ]);
+
+  const builtApp = app("shared-cache-app", { version: "1.0.0" }, () => {
+    const sharedCache = cache("2m", { scope: "user" });
+    useService("jira", { policies: [sharedCache] });
+    useService("@public/stripe", { policies: [sharedCache] });
+    return {};
+  });
+  assert.equal(builtApp.services[0].policies.length, 1);
+  assert.equal(builtApp.services[1].policies.length, 1);
+});
+
+// Verify duplicate cache policies remain rejected both at top level and within a single useService layer.
+test("runtime policy scoping still rejects duplicate cache policies in the same layer", () => {
+  assert.throws(
+    () => app("dup-top-cache-app", { version: "1.0.0" }, () => {
+      cache("1m");
+      cache("2m");
+      return {};
+    }),
+    /Duplicate cache policy in the same layer/,
+  );
+  assert.throws(
+    () => service("dup-top-cache-svc", { version: "1.0.0" }, () => {
+      cache("1m");
+      cache("2m");
+      return {};
+    }),
+    /Duplicate cache policy in the same layer/,
+  );
+  assert.throws(
+    () => app("dup-inline-cache", { version: "1.0.0" }, () => {
+      useService("jira", { policies: [cache("1m"), cache("2m")] });
+      return {};
+    }),
+    /Duplicate cache policy in the same layer/,
+  );
+});
+
+// Verify retry and timeout follow the same layer scoping rules for inline overrides, sharing, and duplicate rejection.
+test("runtime policy scoping applies identically to retry and timeout policies", () => {
+  const builtSvc = service("retry-timeout-scoping", { version: "1.0.0" }, () => {
+    retry(3);
+    timeout("10s");
+    const sharedTimeout = timeout("2s");
+    useService("jira", { policies: [retry(1), sharedTimeout] });
+    useService("@public/stripe", { policies: [retry(5), sharedTimeout] });
+    return {};
+  });
+  assert.deepEqual(builtSvc.policies, [
+    { category: "retry", attempts: 3 },
+    { category: "timeout", durationMs: 10_000 },
+  ]);
+  assert.deepEqual(builtSvc.services[0].policies, [
+    { category: "retry", attempts: 1 },
+    { category: "timeout", durationMs: 2_000 },
+  ]);
+  assert.deepEqual(builtSvc.services[1].policies, [
+    { category: "retry", attempts: 5 },
+    { category: "timeout", durationMs: 2_000 },
+  ]);
+  assert.throws(
+    () => app("dup-top-timeout", { version: "1.0.0" }, () => {
+      timeout("1s");
+      timeout("2s");
+      return {};
+    }),
+    /Duplicate timeout policy in the same layer/,
+  );
+  assert.throws(
+    () => app("dup-inline-retry", { version: "1.0.0" }, () => {
+      useService("jira", { policies: [retry(1), retry(2)] });
+      return {};
+    }),
+    /Duplicate retry policy in the same layer/,
+  );
+  assert.throws(
+    () => app("dup-inline-timeout", { version: "1.0.0" }, () => {
+      useService("jira", { policies: [timeout("1s"), timeout("2s")] });
+      return {};
+    }),
+    /Duplicate timeout policy in the same layer/,
+  );
+});
+
+// Verify a setup error is propagated directly without being masked by deferred duplicate top-level policies.
+test("runtime policy scoping does not mask setup exceptions with deferred policy errors", () => {
+  assert.throws(
+    () => app("setup-error-wins", { version: "1.0.0" }, () => {
+      cache("1m");
+      cache("2m");
+      throw new Error("boom from setup");
+    }),
+    /boom from setup/,
+  );
+  // Ensure the failed build still froze and cleared the active build context.
+  assert.throws(() => cache("1m"), /inside app\(\) or service\(\)/);
 });

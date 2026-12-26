@@ -33,6 +33,7 @@ var _ WebhookSubscriptionStore = (*cachedStore)(nil)
 var _ WebhookSubscriptionAppLifecycleStore = (*cachedStore)(nil)
 var _ UnifiedAppTriggerStore = (*cachedStore)(nil)
 var _ UnifiedAppScheduleDisabler = (*cachedStore)(nil)
+var _ OperationCacheStore = (*cachedStore)(nil)
 
 // AppRuntimeInvalidator terminates volatile consumers holding one exact immutable app authorization.
 type AppRuntimeInvalidator interface {

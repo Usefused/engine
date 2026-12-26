@@ -18,18 +18,18 @@ import (
 )
 
 type capabilityRunSpec struct {
-	bucketID           *uuid.UUID
-	identity           auth.RuntimeIdentity
-	version            string
-	bundle             *store.UnifiedAppBundle
-	manifest           *unifiedAppManifest
-	resolvedEntry      *resolvedUnifiedAppEntry
-	EntryID            string
-	PublicOperation    string
-	input              json.RawMessage
-	mode               string
-	transport          string
-	sourceExecutionID  *uuid.UUID
+	bucketID             *uuid.UUID
+	identity             auth.RuntimeIdentity
+	version              string
+	bundle               *store.UnifiedAppBundle
+	manifest             *unifiedAppManifest
+	resolvedEntry        *resolvedUnifiedAppEntry
+	EntryID              string
+	PublicOperation      string
+	input                json.RawMessage
+	mode                 string
+	transport            string
+	sourceExecutionID    *uuid.UUID
 	idempotencyKeyHash   string
 	webhookEventID       string
 	triggerID            string
@@ -105,7 +105,8 @@ func (s *EngineGRPCServer) runAdmittedCapability(ctx context.Context, spec capab
 	host := &executionCapabilityHost{
 		apps: s, runtime: s.runtime, identity: spec.identity, bucketID: spec.bucketID,
 		executionID: admitted.id, entryID: admitted.entryID, publicOperation: admitted.publicOperation,
-		bindings: admitted.bindings, automaticSnapshot: spec.manifest.Snapshot, snapshotRunID: runID,
+		bindings: admitted.bindings, cacheMeta: resolvedEntryCacheMeta(spec.resolvedEntry),
+		automaticSnapshot: spec.manifest.Snapshot, snapshotRunID: runID,
 		masterKey: s.masterKey,
 	}
 	// Wire durable per-step checkpoint storage when available so step replay and divergence detection stay active.

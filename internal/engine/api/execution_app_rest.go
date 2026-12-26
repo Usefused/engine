@@ -195,6 +195,8 @@ func (s *EngineGRPCServer) executeNativeUnifiedAppEntry(
 	}
 	createdAt := time.Now().UTC()
 	executionID := uuid.New()
+	// Attach verified Manifest v2 cache policy and reverse clearedBy invalidations (never expanding grants).
+	ctx = attachOperationCacheMeta(ctx, resolvedEntry.CacheMeta, binding, decoded.ForceRefresh, s.masterKey)
 	result, requestErr := s.executePhysicalRESTCall(ctx, identity, resolvedOps[0], decoded, hashSource, idempotencyKey, physTransport)
 	// Propagate validation or physical execution failures unchanged.
 	if requestErr != nil {

@@ -85,6 +85,12 @@ export interface ServiceSourceSpec {
 }
 
 export interface CachePolicyOptions {
+  /**
+   * Optional stale-while-revalidate window after ttl expires.
+   * For example, cache("5m", { stale: "10m" }) serves fresh for 5 minutes
+   * and may serve stale for up to 10 additional minutes (total max age = ttlMs + staleMs).
+   */
+  stale?: number | string;
   key?: readonly string[];
   /** Invalidation references only; clearedBy never grants execution authority. */
   clearedBy?: readonly string[];
@@ -94,6 +100,8 @@ export interface CachePolicyOptions {
 export interface CachePolicy {
   readonly category: "cache";
   readonly ttlMs: number;
+  /** Additional stale-while-revalidate duration in ms after ttlMs (total max age = ttlMs + staleMs). */
+  readonly staleMs?: number;
   readonly key: readonly string[];
   readonly clearedBy: readonly string[];
   readonly scope: "global" | "user" | "tenant";
@@ -243,6 +251,8 @@ export interface BuildContextState {
   frozen: boolean;
   readonly disabledFeatures: ReadonlySet<string>;
   readonly policies: Map<string, ServicePolicy>;
+  readonly policyCandidates: ServicePolicy[];
+  readonly consumedPolicies: WeakSet<ServicePolicy>;
   readonly sources: Map<string, string>;
   readonly services: ServiceRef[];
   readonly serviceDefs: Map<string, string>;
@@ -285,6 +295,8 @@ export function beginBuildContext(
     frozen: false,
     disabledFeatures: new Set(disabledFeatures),
     policies: new Map(),
+    policyCandidates: [],
+    consumedPolicies: new WeakSet(),
     sources: new Map(),
     services: [],
     serviceDefs: new Map(),
@@ -401,21 +413,27 @@ export function validateRetryAttempts(attempts: unknown): number {
   return attempts;
 }
 
-// Declare a bounded cache policy; clearedBy registers invalidation dependencies only, never authority.
+// Declare a bounded cache policy; stale extends serving past ttlMs (total max age = ttlMs + staleMs),
+// and clearedBy registers invalidation dependencies only, never execution authority.
 export function cache(ttl: number | string, opts: CachePolicyOptions = {}): CachePolicy {
   const ctx = requireBuildContext("cache");
   assertFeatureEnabled("cache", 6, ctx);
   const ttlMs = parseDurationMs(ttl, MAX_CACHE_TTL_MS, "cache ttl");
+  // Validate optional stale window against the same 24h ceiling so total max age stays bounded.
+  const staleMs = opts.stale !== undefined ? parseDurationMs(opts.stale, MAX_CACHE_TTL_MS, "cache stale") : undefined;
   const scope = validateCacheScope(opts.scope ?? "global");
   const policy: CachePolicy = Object.freeze({
     category: "cache",
     ttlMs,
+    // Omit staleMs when unset so serialized cache metadata stays canonical without undefined keys.
+    ...(staleMs !== undefined ? { staleMs } : {}),
     key: validateStringList(opts.key, "cache.key"),
     // clearedBy only tracks invalidation edges and never grants execution authority.
     clearedBy: validateStringList(opts.clearedBy, "cache.clearedBy"),
     scope,
   });
-  recordPolicy(ctx.policies, policy);
+  // Defer layer assignment until finalization so inline useService arguments cannot collide with the top-level layer.
+  ctx.policyCandidates.push(policy);
   return policy;
 }
 
@@ -424,7 +442,8 @@ export function retry(attempts: number): RetryPolicy {
   const ctx = requireBuildContext("retry");
   const validated = validateRetryAttempts(attempts);
   const policy: RetryPolicy = Object.freeze({ category: "retry", attempts: validated });
-  recordPolicy(ctx.policies, policy);
+  // Defer layer assignment until finalization so inline useService arguments cannot collide with the top-level layer.
+  ctx.policyCandidates.push(policy);
   return policy;
 }
 
@@ -433,12 +452,29 @@ export function timeout(duration: number | string): TimeoutPolicy {
   const ctx = requireBuildContext("timeout");
   const durationMs = parseDurationMs(duration, MAX_TIMEOUT_MS, "timeout");
   const policy: TimeoutPolicy = Object.freeze({ category: "timeout", durationMs });
-  recordPolicy(ctx.policies, policy);
+  // Defer layer assignment until finalization so inline useService arguments cannot collide with the top-level layer.
+  ctx.policyCandidates.push(policy);
   return policy;
 }
 
-// Validate a list of policies supplied directly on a useService layer.
-function validateLayerPolicies(policies: readonly ServicePolicy[] | undefined): readonly ServicePolicy[] {
+// Promote policies not claimed by any useService layer into the app/service-level policy map.
+export function materializeGlobalPolicies(ctx: BuildContextState): void {
+  // Drain candidates so repeated materialization calls stay idempotent without reporting phantom duplicates.
+  const pending = ctx.policyCandidates.splice(0);
+  for (const policy of pending) {
+    // Skip policies already attached to at least one useService layer (including shared constants reused across services).
+    if (ctx.consumedPolicies.has(policy)) {
+      continue;
+    }
+    recordPolicy(ctx.policies, policy);
+  }
+}
+
+// Validate a list of policies supplied directly on a useService layer and claim them out of the top-level layer.
+function validateLayerPolicies(
+  policies: readonly ServicePolicy[] | undefined,
+  ctx: BuildContextState,
+): readonly ServicePolicy[] {
   // Omitted policies leave the service layer inheriting parent defaults.
   if (policies === undefined) {
     return Object.freeze([]);
@@ -446,6 +482,8 @@ function validateLayerPolicies(policies: readonly ServicePolicy[] | undefined): 
   const layer = new Map<string, ServicePolicy>();
   for (const policy of policies) {
     recordPolicy(layer, policy);
+    // Mark after local validation so inline policies stay scoped to useService instead of leaking into ctx.policies.
+    ctx.consumedPolicies.add(policy);
   }
   return Object.freeze([...layer.values()]);
 }
@@ -477,7 +515,7 @@ export function useService(ref: string | ServiceRef, opts: UseServiceOptions = {
   assertNonEmptyString(target, "useService ref");
   const version = opts.version ?? (typeof ref === "object" ? ref?.version : undefined);
   const bucket = opts.bucket ?? (typeof ref === "object" ? ref?.bucket : undefined);
-  const policies = validateLayerPolicies(opts.policies);
+  const policies = validateLayerPolicies(opts.policies, ctx);
   const handle: ServiceRef = wrapServiceRef(Object.freeze({
     kind: "service_ref",
     ref: target,
@@ -597,6 +635,8 @@ export function service<T>(name: string, opts: ServiceOptions, setup: () => T): 
   } finally {
     freezeBuildContext();
   }
+  // Materialize after freezing so setup errors are never masked by deferred duplicate top-level policy checks.
+  materializeGlobalPolicies(ctx);
   const sources = [...ctx.sources.entries()].map(([sourceName, fp]) => {
     const sep = fp.indexOf(":");
     return Object.freeze({

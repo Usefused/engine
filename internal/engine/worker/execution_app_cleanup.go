@@ -30,6 +30,12 @@ type appRequestCleanupStore interface {
 	DeleteExpiredAppRequests(context.Context, time.Time, int) (int64, error)
 }
 
+// operationCacheCleanupStore is an optional extension implemented by Postgres-backed stores
+// to sweep expired fused_operation_cache entries beyond their stale_until window.
+type operationCacheCleanupStore interface {
+	DeleteExpiredOperationCacheEntries(context.Context, time.Time, int) (int64, error)
+}
+
 // UnifiedAppCleanupWorker finalizes abandoned work and removes expired result and replay rows.
 type UnifiedAppCleanupWorker struct {
 	lifecycle *workerLifecycle
@@ -123,6 +129,18 @@ func cleanupUnifiedAppPass(parent context.Context, repository unifiedAppCleanupS
 		if _, err := cleanupUnifiedAppBatches(ctx, now, reqStore.DeleteExpiredAppRequests); err != nil && ctx.Err() == nil {
 			span.SetStatus(codes.Error, "app_request_cleanup_failed")
 			slog.ErrorContext(ctx, "Failed to delete expired app requests", slog.String("error_code", "app_request_cleanup_failed"))
+		}
+	}
+	// Sweep expired operation cache rows non-fatally so backlog never blocks result or request cleanup.
+	if cacheStore, ok := repository.(operationCacheCleanupStore); ok {
+		if deleted, err := cleanupUnifiedAppBatches(ctx, now, cacheStore.DeleteExpiredOperationCacheEntries); err != nil {
+			// Skip error logging on graceful shutdown cancellation.
+			if ctx.Err() == nil {
+				span.SetStatus(codes.Error, "operation_cache_cleanup_failed")
+				slog.ErrorContext(ctx, "Failed to delete expired operation cache entries", slog.String("error_code", "operation_cache_cleanup_failed"))
+			}
+		} else {
+			span.SetAttributes(attribute.Int64("operation_cache.entries_deleted", deleted))
 		}
 	}
 	span.SetAttributes(attribute.Int64("unified_app.results_recovered", recovered), attribute.Int64("unified_app.evidence_deleted", evidenceDeleted), attribute.Int64("unified_app.results_deleted", resultsDeleted))

@@ -12,6 +12,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/authrouting"
 	"github.com/Usefused/engine/internal/shared/authselector"
+	"github.com/Usefused/engine/internal/shared/canonicaljson"
 	"github.com/Usefused/engine/internal/shared/connectionprofile"
 	"github.com/Usefused/engine/internal/shared/credentialkeys"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
@@ -640,6 +641,13 @@ func (r *secretResolver) resolveConnectedAuth(ctx context.Context, bucketID, ser
 	// The opaque connection ID stays inside Engine and lets post-dispatch
 	// diagnostics update exactly one row without repeating the user lookup.
 	credentials["fused_connection_id"] = conn.ID.String()
+	// Propagate normalized granted scopes inside Engine so operation caching isolates
+	// entries across scope changes without aliasing conn.Scopes or keeping stale values.
+	if scopes := canonicaljson.NormalizeSortedUniqueStrings(conn.Scopes); len(scopes) > 0 {
+		credentials["fused_granted_scopes"] = scopes
+	} else {
+		delete(credentials, "fused_granted_scopes")
+	}
 	token, err := decryptAuthConnectionAccessToken(r.masterKey, conn)
 	if err != nil {
 		return fmt.Errorf("failed to decrypt auth connection: %w", err)

@@ -20,16 +20,18 @@ import (
 // PhysicalExecutionRequest contains in-flight provider inputs only. Callers
 // must derive child idempotency identity on ctx before entering this boundary.
 type PhysicalExecutionRequest struct {
-	Params            map[string]any
-	Credentials       map[string]any
-	Environment       string
+	Params      map[string]any
+	Credentials map[string]any
+	Environment string
 	// IdempotencyKey carries only an explicit caller- or author-supplied provider key.
-	IdempotencyKey    string
+	IdempotencyKey string
 	// StepCheckpointKey carries an Engine-internal local checkpoint identity and is
 	// never forwarded as an outbound Idempotency-Key header or retry-safety proof.
 	StepCheckpointKey string
-	RequestBodyHash   string
-	Pagination        *engine.PaginationIntent
+	// ForceRefresh bypasses operation-cache reads for this call without overriding Idempotency-Key replay.
+	ForceRefresh    bool
+	RequestBodyHash string
+	Pagination      *engine.PaginationIntent
 	// Transport is a server-owned ingress label. Public callers cannot set it;
 	// adapters use it to preserve REST across Unified child goroutines.
 	Transport string
@@ -180,6 +182,10 @@ func preparePhysicalExecutionContext(ctx context.Context, request PhysicalExecut
 	ctx = contextWithExecutionIdentity(ctx, localKey, requestHash)
 	ctx = contextWithProviderIdempotencyKey(ctx, providerKey)
 	ctx = engine.ContextWithPaginationIntent(ctx, request.Pagination)
+	// Propagate explicit live-refresh intent only when requested so default contexts stay minimal.
+	if request.ForceRefresh {
+		ctx = ContextWithForceCacheRefresh(ctx, true)
+	}
 	// Empty transport preserves the historical SDK default. Explicit REST is
 	// carried on each child so scheduler goroutines cannot lose attribution.
 	if request.Transport != "" {
@@ -282,12 +288,52 @@ func executeResolvedProviderOperation(
 	if err != nil {
 		return err
 	}
+	// Operation cache runs strictly AFTER authorization, bucket checks, idempotency replay,
+	// and credential resolution so revoked credentials fail closed and replays beat freshness.
+	// Calls without an operation-cache coordinator or policy (including kind: sdk and kind: mcp)
+	// skip this block completely.
+	oc := OperationCacheFromContext(ctx)
+	cachePolicy := OperationCachePolicyFromContext(ctx)
+	invalidations := OperationCacheInvalidationsFromContext(ctx)
+	if oc != nil && cachePolicy != nil {
+		// Honor ForceRefresh directly on request in case a caller bypasses preparePhysicalExecutionContext.
+		if request.ForceRefresh {
+			ctx = ContextWithForceCacheRefresh(ctx, true)
+		}
+		handled, cacheErr := oc.tryServeOrFetchOperationCache(ctx, dispatcher, identity, match, obj, params, credentials, request.Credentials, bucketValues, request.Environment, stream, span, auditState, executionTimeoutMs, resolutionStarted, cachePolicy)
+		if handled || cacheErr != nil {
+			return cacheErr
+		}
+	}
 	ctx, err = contextWithProviderRateLimitIdentity(ctx, identity.AccountID, credentials)
 	if err != nil {
 		return err
 	}
 	engine.MeasureExecutionTiming(ctx, "engine_resolution_total", resolutionStarted)
-	return dispatchResolvedProvider(ctx, dispatcher, identity, match, obj, params, credentials, bucketValues, request.Environment, stream, span, auditState, executionTimeoutMs)
+	err = dispatchResolvedProvider(ctx, dispatcher, identity, match, obj, params, credentials, bucketValues, request.Environment, stream, span, auditState, executionTimeoutMs)
+	// Advance generations for clearedBy read targets after confirmed or ambiguous writes without retrying the provider.
+	if oc != nil && len(invalidations) > 0 {
+		// Prefer the dispatcher-resolved environment so default-server writes match read scope keys.
+		writeEnv := strings.ToLower(strings.TrimSpace(auditState.selectedEnvironment))
+		if writeEnv == "" {
+			writeEnv = canonicalOperationCacheEnvironment(match.service, request.Environment)
+		}
+		if connScopeKey, stable := ComputeOperationCacheConnScope(OperationCacheKeyInput{
+			AccountID:    identity.AccountID,
+			AppFamilyID:  identity.AppFamilyID,
+			AppID:        identity.AppID,
+			ServiceID:    match.service.ID,
+			EndpointID:   match.endpoint.ID,
+			Identity:     identity,
+			AuthConfigs:  match.service.AuthConfigs,
+			Credentials:  credentials,
+			BucketValues: bucketValues,
+			Environment:  writeEnv,
+		}); stable {
+			oc.invalidateTargetsAfterWrite(ctx, connScopeKey, invalidations, err, auditState.providerHTTPStatus)
+		}
+	}
+	return err
 }
 
 // prepareResolvedProviderInputs injects replay headers and maps the exact endpoint to the dispatcher object.

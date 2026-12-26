@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -95,6 +96,7 @@ type compilerDiscoverIdentity struct {
 type compilerPolicyDecl struct {
 	Category         string               `json:"category"`
 	TTLMs            *int                 `json:"ttlMs,omitempty"`
+	StaleMs          *int                 `json:"staleMs,omitempty"`
 	Attempts         *int                 `json:"attempts,omitempty"`
 	DurationMs       *int                 `json:"durationMs,omitempty"`
 	Scope            string               `json:"scope,omitempty"`
@@ -209,18 +211,18 @@ type compilerBundleResult struct {
 // unifiedAppPlanDiff describes all review-time differences between the candidate
 // Manifest v2 and the family's currently promoted version.
 type unifiedAppPlanDiff struct {
-	BaseAppID               string              `json:"base_app_id,omitempty"`
-	BaseVersion             string              `json:"base_version,omitempty"`
-	CandidateVersion        string              `json:"candidate_version"`
-	PublicOperations        planListDiff        `json:"public_operations"`
+	BaseAppID               string                      `json:"base_app_id,omitempty"`
+	BaseVersion             string                      `json:"base_version,omitempty"`
+	CandidateVersion        string                      `json:"candidate_version"`
+	PublicOperations        planListDiff                `json:"public_operations"`
 	InternalAccess          []planEntryAccess           `json:"internal_access"`
 	BackgroundAccess        planBackgroundDiff          `json:"background_access"`
 	TriggerIdentityChanges  []planTriggerIdentityChange `json:"trigger_identity_changes"`
 	Policy                  []planPolicyEntry           `json:"policy"`
-	HiddenFromDirectCallers []string            `json:"hidden_from_direct_callers"`
-	Removals                []string            `json:"removals"`
-	SchemaBreaks            []planSchemaBreak   `json:"schema_breaks"`
-	VersionPins             []planVersionPinRow `json:"version_pins"`
+	HiddenFromDirectCallers []string                    `json:"hidden_from_direct_callers"`
+	Removals                []string                    `json:"removals"`
+	SchemaBreaks            []planSchemaBreak           `json:"schema_breaks"`
+	VersionPins             []planVersionPinRow         `json:"version_pins"`
 }
 
 type planListDiff struct {
@@ -609,6 +611,10 @@ func planUnifiedAppProject(
 	// and surface explicit warnings when stepRecovery is disabled.
 	planWarnings, err := checkStepRecoveryEligibility(parsedManifest, resolvedServices)
 	if err != nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	// Reject malformed or ineligible cache policies at plan time before grant checks or bundling.
+	if err := checkCachePolicyEligibility(parsedManifest, resolvedServices); err != nil {
 		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
 	}
 
@@ -1124,7 +1130,7 @@ var (
 	// Returned when a pinned parent service version ID is missing from activated workspace versions.
 	errWorkspaceServiceVersionNotActive = errors.New("service version not active in workspace")
 	// Returned when a service has no activated workspace version available for latest-version resolution.
-	errNoActiveServiceVersion           = errors.New("no active service version found")
+	errNoActiveServiceVersion = errors.New("no active service version found")
 )
 
 // workspaceServiceVersionLabel returns the version string corresponding to an activated serviceVersionID.
@@ -1885,6 +1891,557 @@ func checkStepRecoveryEligibility(manifest *UnifiedAppManifestV2, resolvedServic
 		}
 	}
 	return warnings, nil
+}
+
+// maxCachePolicyTTLMs caps both ttlMs and staleMs at 24 hours to match the compiler's MAX_CACHE_TTL_MS bound.
+const maxCachePolicyTTLMs int64 = 86_400_000
+
+// checkCachePolicyEligibility validates service-level compiledPolicy.cache and explicit
+// operation-level policy.cache entries at plan time, failing closed on unsafe targets.
+func checkCachePolicyEligibility(manifest *UnifiedAppManifestV2, resolvedServices []resolvedServiceContract) error {
+	// Skip validation when no manifest is present; caching is disabled by default.
+	if manifest == nil {
+		return nil
+	}
+	svcByLocal, svcByKey := indexResolvedServicesForCache(resolvedServices)
+	pinsByEndpoint := indexManifestPinsByEndpoint(manifest.Operations)
+	lifecycleOpIDs := collectLifecycleOperationIDs(manifest)
+
+	// First validate service-layer cache policy configuration (while allowing clearedBy write targets to coexist).
+	cachedServices := make([]struct {
+		key string
+		svc resolvedServiceContract
+	}, 0)
+	for _, svcBinding := range manifest.Services {
+		rawCache, present := svcBinding.CompiledPolicy["cache"]
+		// Caching is disabled for this service unless compiledPolicy.cache is explicitly set.
+		if !present {
+			continue
+		}
+		resolvedSvc := lookupResolvedServiceForCache(svcBinding.LocalID, svcBinding.ServiceKey, svcByLocal, svcByKey)
+		// Fail closed when the service contract is unavailable because clearedBy and read eligibility cannot be verified.
+		if resolvedSvc == nil {
+			return fmt.Errorf("service %q declares cache policy but resolved service contract is missing", svcBinding.ServiceKey)
+		}
+		if err := validateCachePolicyConfig(rawCache, fmt.Sprintf("service %q", svcBinding.ServiceKey), resolvedSvc.Operations); err != nil {
+			return err
+		}
+		cachedServices = append(cachedServices, struct {
+			key string
+			svc resolvedServiceContract
+		}{key: svcBinding.ServiceKey, svc: *resolvedSvc})
+	}
+
+	// Validate explicit operation-level policy.cache entries before the aggregate service check so
+	// callers receive the most specific error for POST, SSE, missing digest, or lifecycle operations.
+	for _, pin := range manifest.Operations {
+		rawCache, present := pin.Policy["cache"]
+		// Skip operations without an explicit cache policy override.
+		if !present {
+			continue
+		}
+		resolvedSvc := lookupResolvedServiceForCache(pin.ServiceLocalID, pin.Service, svcByLocal, svcByKey)
+		// Guard against missing service contracts when verifying operation-level cache policies.
+		if resolvedSvc == nil {
+			return fmt.Errorf("operation %q declares cache policy but resolved service contract for %q is missing", pin.Operation, pin.Service)
+		}
+		if err := validateCachePolicyConfig(rawCache, fmt.Sprintf("operation %q", pin.Operation), resolvedSvc.Operations); err != nil {
+			return err
+		}
+		if err := validateExplicitOperationCacheTarget(pin, *resolvedSvc, lifecycleOpIDs); err != nil {
+			return err
+		}
+	}
+
+	// Require every cached service to expose at least one eligible non-lifecycle, non-SSE read operation with a non-zero contract digest.
+	for _, cs := range cachedServices {
+		if !serviceHasEligibleCachedRead(cs.svc, pinsByEndpoint, lifecycleOpIDs) {
+			return fmt.Errorf("service %q enables cache policy but has no eligible read operations (GET/HEAD or GraphQL query with non-zero contractDigest and non-SSE responses)", cs.key)
+		}
+	}
+	return nil
+}
+
+// serviceEndpointPinKey scopes endpoint pin lookups to a specific service binding so distinct
+// services or aliases cannot leak GraphQL documents or digests across shared endpoint IDs.
+type serviceEndpointPinKey struct {
+	serviceRef string
+	endpointID string
+}
+
+// indexResolvedServicesForCache indexes resolved service contracts by localId and by unique serviceKey.
+func indexResolvedServicesForCache(services []resolvedServiceContract) (map[string]*resolvedServiceContract, map[string]*resolvedServiceContract) {
+	byLocal := make(map[string]*resolvedServiceContract, len(services))
+	byKey := make(map[string]*resolvedServiceContract, len(services))
+	ambiguousKeys := make(map[string]struct{})
+	for i := range services {
+		svc := &services[i]
+		// Skip blank identifiers so empty keys cannot alias unrelated services.
+		if svc.LocalID != "" {
+			byLocal[svc.LocalID] = svc
+		}
+		// Index by serviceKey only when unique so duplicate aliases cannot cross-match policies.
+		if svc.ServiceKey != "" {
+			// Leave keys previously marked ambiguous unindexed so fallback lookups fail closed.
+			if _, ambiguous := ambiguousKeys[svc.ServiceKey]; ambiguous {
+				continue
+			}
+			// Remove previously indexed entries upon seeing a duplicate serviceKey.
+			if _, exists := byKey[svc.ServiceKey]; exists {
+				delete(byKey, svc.ServiceKey)
+				ambiguousKeys[svc.ServiceKey] = struct{}{}
+				continue
+			}
+			byKey[svc.ServiceKey] = svc
+		}
+	}
+	return byLocal, byKey
+}
+
+// lookupResolvedServiceForCache matches a service or operation binding to its resolved contract
+// by localId first, falling back to serviceKey only when that key is unique.
+func lookupResolvedServiceForCache(
+	localID, serviceKey string,
+	byLocal, byKey map[string]*resolvedServiceContract,
+) *resolvedServiceContract {
+	// Prefer exact localId matching so multiple aliases of one service stay isolated.
+	if localID != "" {
+		if svc := byLocal[localID]; svc != nil {
+			return svc
+		}
+	}
+	// Fall back to unique serviceKey matching when localId is absent or unindexed.
+	if serviceKey != "" {
+		return byKey[serviceKey]
+	}
+	return nil
+}
+
+// indexManifestPinsByEndpoint groups manifest operation pins by service binding and endpointId
+// for scoped GraphQL document and contract digest inspection.
+func indexManifestPinsByEndpoint(pins []ManifestV2OperationPin) map[serviceEndpointPinKey][]ManifestV2OperationPin {
+	byEndpoint := make(map[serviceEndpointPinKey][]ManifestV2OperationPin, len(pins))
+	for _, pin := range pins {
+		// Ignore pins lacking an endpointId so unrelated contracts never collide on "".
+		if pin.EndpointID == "" {
+			continue
+		}
+		// Scope pins by localId when present so multiple aliases of the same service never collide.
+		if pin.ServiceLocalID != "" {
+			k := serviceEndpointPinKey{serviceRef: "local:" + pin.ServiceLocalID, endpointID: pin.EndpointID}
+			byEndpoint[k] = append(byEndpoint[k], pin)
+			continue
+		}
+		// Index by serviceKey only when localId is absent so anonymous pins still match their service.
+		if pin.Service != "" {
+			k := serviceEndpointPinKey{serviceRef: "key:" + pin.Service, endpointID: pin.EndpointID}
+			byEndpoint[k] = append(byEndpoint[k], pin)
+		}
+	}
+	return byEndpoint
+}
+
+// matchingPinsForServiceEndpoint returns manifest pins scoped to svc for endpointID.
+func matchingPinsForServiceEndpoint(
+	svc resolvedServiceContract,
+	endpointID string,
+	pinsByEndpoint map[serviceEndpointPinKey][]ManifestV2OperationPin,
+) []ManifestV2OperationPin {
+	// Blank endpoint IDs cannot reliably associate pins with a contract.
+	if endpointID == "" {
+		return nil
+	}
+	// Prefer pins bound to the exact localId when the service contract declares one.
+	if svc.LocalID != "" {
+		if pins := pinsByEndpoint[serviceEndpointPinKey{serviceRef: "local:" + svc.LocalID, endpointID: endpointID}]; len(pins) > 0 {
+			return pins
+		}
+	}
+	// Fall back to anonymous serviceKey-scoped pins when no localId-scoped pins matched.
+	if svc.ServiceKey != "" {
+		return pinsByEndpoint[serviceEndpointPinKey{serviceRef: "key:" + svc.ServiceKey, endpointID: endpointID}]
+	}
+	return nil
+}
+
+// collectLifecycleOperationIDs gathers every operation ID referenced by lifecycle entries or bindings.
+func collectLifecycleOperationIDs(manifest *UnifiedAppManifestV2) map[string]struct{} {
+	ids := make(map[string]struct{})
+	for _, entry := range manifest.Entries {
+		// Only lifecycle entries are barred from explicitly caching invoked operations.
+		if entry.Kind != "lifecycle" {
+			continue
+		}
+		for _, opID := range unionEntryOps(entry) {
+			ids[opID] = struct{}{}
+		}
+	}
+	for _, lc := range manifest.Lifecycle {
+		for _, opID := range lc.OperationIDs {
+			ids[opID] = struct{}{}
+		}
+	}
+	return ids
+}
+
+// validateCachePolicyConfig enforces allowed keys, bounded ttlMs/staleMs, valid scope,
+// non-empty key entries, and known clearedBy operation names.
+func validateCachePolicyConfig(raw any, ownerLabel string, serviceOps []resolvedOperationContract) error {
+	cfg, ok := raw.(map[string]any)
+	// Reject non-object or explicit null cache policy entries.
+	if !ok || cfg == nil {
+		return fmt.Errorf("%s cache policy must be an object", ownerLabel)
+	}
+	// Reject unknown fields so typos or unsupported policy knobs fail loudly at plan time.
+	for k := range cfg {
+		switch k {
+		case "ttlMs", "staleMs", "scope", "key", "clearedBy":
+		default:
+			return fmt.Errorf("%s cache policy contains unknown field %q", ownerLabel, k)
+		}
+	}
+	rawTTL, hasTTL := cfg["ttlMs"]
+	// Every cache policy requires an explicit positive bounded ttlMs.
+	if !hasTTL {
+		return fmt.Errorf("%s cache policy requires ttlMs", ownerLabel)
+	}
+	if _, err := parseBoundedCacheDurationMs(rawTTL, ownerLabel+" cache ttlMs"); err != nil {
+		return err
+	}
+	// Validate optional staleMs against the same 24h ceiling so total max age (ttlMs + staleMs) stays bounded.
+	if rawStale, hasStale := cfg["staleMs"]; hasStale {
+		if _, err := parseBoundedCacheDurationMs(rawStale, ownerLabel+" cache staleMs"); err != nil {
+			return err
+		}
+	}
+	// Validate optional scope against the closed global/user/tenant isolation set.
+	if rawScope, hasScope := cfg["scope"]; hasScope {
+		scope, ok := rawScope.(string)
+		if !ok || (scope != "global" && scope != "user" && scope != "tenant") {
+			return fmt.Errorf("%s cache scope must be global, user, or tenant", ownerLabel)
+		}
+	}
+	// Validate optional key entries are non-empty strings so cache key composition stays deterministic.
+	if rawKey, hasKey := cfg["key"]; hasKey {
+		if err := validateCacheKey(rawKey, ownerLabel); err != nil {
+			return err
+		}
+	}
+	// Validate optional clearedBy entries reference real declared operations on this service (invalidation-only).
+	if rawClearedBy, hasClearedBy := cfg["clearedBy"]; hasClearedBy {
+		if err := validateCacheClearedBy(rawClearedBy, ownerLabel, serviceOps); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parseBoundedCacheDurationMs validates a positive finite integer millisecond duration within 24 hours.
+func parseBoundedCacheDurationMs(raw any, label string) (int64, error) {
+	var ms int64
+	switch v := raw.(type) {
+	case float64:
+		// Reject NaN, Infinity, and fractional numbers decoded from JSON.
+		if math.IsNaN(v) || math.IsInf(v, 0) || math.Trunc(v) != v {
+			return 0, fmt.Errorf("%s must be a positive finite integer between 1 and %d", label, maxCachePolicyTTLMs)
+		}
+		// Reject out-of-range floats before int64 conversion to prevent signed integer overflow.
+		if v < 1 || v > float64(maxCachePolicyTTLMs) {
+			return 0, fmt.Errorf("%s must be between 1 and %d", label, maxCachePolicyTTLMs)
+		}
+		ms = int64(v)
+	case int:
+		ms = int64(v)
+	case int64:
+		ms = v
+	case json.Number:
+		parsed, err := v.Int64()
+		// Reject unparseable, fractional, or overflowing JSON number literals.
+		if err != nil {
+			return 0, fmt.Errorf("%s must be a positive finite integer between 1 and %d", label, maxCachePolicyTTLMs)
+		}
+		ms = parsed
+	default:
+		// Reject non-numeric duration types (strings, booleans, arrays, objects, or nil).
+		return 0, fmt.Errorf("%s must be a positive finite integer between 1 and %d", label, maxCachePolicyTTLMs)
+	}
+	// Enforce the positive 24h ceiling uniformly across all numeric representations.
+	if ms < 1 || ms > maxCachePolicyTTLMs {
+		return 0, fmt.Errorf("%s must be between 1 and %d", label, maxCachePolicyTTLMs)
+	}
+	return ms, nil
+}
+
+// extractCacheStringList extracts a string slice from a decoded JSON array or Go []string value.
+func extractCacheStringList(raw any, label, arrayErr string) ([]string, error) {
+	switch v := raw.(type) {
+	case []any:
+		names := make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			// Reject non-string entries inside decoded JSON string arrays.
+			if !ok {
+				return nil, fmt.Errorf("%s entries must be non-empty strings", label)
+			}
+			names = append(names, s)
+		}
+		return names, nil
+	case []string:
+		return v, nil
+	default:
+		// Reject non-array values so malformed policy fields never silently coerce to empty lists.
+		return nil, fmt.Errorf("%s %s", label, arrayErr)
+	}
+}
+
+// validateCacheKey ensures cache key entries are non-empty strings.
+func validateCacheKey(raw any, ownerLabel string) error {
+	label := ownerLabel + " cache key"
+	entries, err := extractCacheStringList(raw, label, "must be an array of strings")
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		// Reject blank key entries that would produce ambiguous cache keys.
+		if strings.TrimSpace(entry) == "" {
+			return fmt.Errorf("%s entries must be non-empty strings", label)
+		}
+	}
+	return nil
+}
+
+// validateCacheClearedBy ensures clearedBy entries are non-empty strings referencing real operations on the service.
+func validateCacheClearedBy(raw any, ownerLabel string, serviceOps []resolvedOperationContract) error {
+	label := ownerLabel + " cache clearedBy"
+	names, err := extractCacheStringList(raw, label, "must be an array of operation names")
+	if err != nil {
+		return err
+	}
+	declared := make(map[string]struct{}, len(serviceOps))
+	for _, op := range serviceOps {
+		declared[op.Operation] = struct{}{}
+	}
+	for _, name := range names {
+		trimmed := strings.TrimSpace(name)
+		// Reject blank operation names so invalidation targets stay unambiguous.
+		if trimmed == "" {
+			return fmt.Errorf("%s entries must be non-empty strings", label)
+		}
+		// Reject unknown invalidation triggers so typos fail loudly without granting any execution authority.
+		if _, exists := declared[trimmed]; !exists {
+			return fmt.Errorf("%s references unknown operation %q", label, trimmed)
+		}
+	}
+	return nil
+}
+
+// serviceHasEligibleCachedRead reports whether a service contains at least one non-lifecycle,
+// non-SSE read operation with a non-zero contract digest eligible for caching.
+func serviceHasEligibleCachedRead(
+	svc resolvedServiceContract,
+	pinsByEndpoint map[serviceEndpointPinKey][]ManifestV2OperationPin,
+	lifecycleOpIDs map[string]struct{},
+) bool {
+	for _, op := range svc.Operations {
+		// Skip operations invoked by lifecycle hooks because connect/webhook hooks must never serve cached reads.
+		if op.ID != "" {
+			if _, inLifecycle := lifecycleOpIDs[op.ID]; inLifecycle {
+				continue
+			}
+		}
+		matchingPins := matchingPinsForServiceEndpoint(svc, op.EndpointID, pinsByEndpoint)
+		// When pins exist for this service binding and endpoint, require at least one non-lifecycle pin
+		// to pass eligibility instead of short-circuiting with nil pin metadata.
+		if len(matchingPins) > 0 {
+			for _, pin := range matchingPins {
+				// Exclude pins invoked by lifecycle hooks.
+				if _, inLifecycle := lifecycleOpIDs[pin.ID]; inLifecycle {
+					continue
+				}
+				// Reject pins with empty or all-zero digests even if the resolved contract carries a digest.
+				if isZeroContractDigest(pin.ContractDigest) || isZeroContractDigest(op.ContractDigest) {
+					continue
+				}
+				protocol := pin.Protocol
+				// Fall back to the resolved operation protocol when the pin omits it.
+				if protocol == "" {
+					protocol = op.Protocol
+				}
+				if isEligibleCacheOperation(protocol, pin.ContractDigest, op.ProtocolMeta, pin.ProtocolMeta) {
+					return true
+				}
+			}
+			continue
+		}
+		// No pins matched this service binding and endpoint; evaluate the resolved contract directly.
+		if isEligibleCacheOperation(op.Protocol, op.ContractDigest, op.ProtocolMeta, nil) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateExplicitOperationCacheTarget enforces strict read/digest/non-SSE/non-lifecycle checks on op.policy.cache.
+func validateExplicitOperationCacheTarget(
+	pin ManifestV2OperationPin,
+	svc resolvedServiceContract,
+	lifecycleOpIDs map[string]struct{},
+) error {
+	// Reject caching operations invoked by lifecycle hooks because connect/webhook hooks must never serve stale responses.
+	if _, inLifecycle := lifecycleOpIDs[pin.ID]; inLifecycle {
+		return fmt.Errorf("operation %q cannot enable cache policy because it is used by a lifecycle entry", pin.Operation)
+	}
+	var resolvedOp *resolvedOperationContract
+	for i := range svc.Operations {
+		// Match the operation pin to its resolved service contract by endpoint ID or operation name.
+		if svc.Operations[i].EndpointID == pin.EndpointID || svc.Operations[i].Operation == pin.Operation {
+			resolvedOp = &svc.Operations[i]
+			break
+		}
+	}
+	// Require a valid non-zero contract digest on both the pin and its resolved service operation.
+	if isZeroContractDigest(pin.ContractDigest) || (resolvedOp != nil && isZeroContractDigest(resolvedOp.ContractDigest)) {
+		return fmt.Errorf("operation %q cannot enable cache policy without a non-zero contractDigest", pin.Operation)
+	}
+	protocol := pin.Protocol
+	var opMeta map[string]any
+	// Fall back to the resolved service contract's protocol metadata when the pin omits fields.
+	if resolvedOp != nil {
+		if protocol == "" {
+			protocol = resolvedOp.Protocol
+		}
+		opMeta = resolvedOp.ProtocolMeta
+	}
+	// Reject streaming SSE endpoints because cached replay breaks incremental event delivery.
+	if isStreamingSSEOperation(opMeta) || isStreamingSSEOperation(pin.ProtocolMeta) {
+		return fmt.Errorf("operation %q cannot enable cache policy because it uses SSE streaming", pin.Operation)
+	}
+	// Fail closed for mutating HTTP methods or non-query GraphQL operations.
+	if !isEligibleCacheReadMethod(protocol, opMeta, pin.ProtocolMeta) {
+		return fmt.Errorf("operation %q cannot enable cache policy because only GET, HEAD, and GraphQL query operations are cacheable", pin.Operation)
+	}
+	return nil
+}
+
+// isEligibleCacheOperation checks digest presence, non-SSE streaming, and cacheable read method semantics.
+func isEligibleCacheOperation(protocol, contractDigest string, opMeta, pinMeta map[string]any) bool {
+	// Reject empty or placeholder digests so cache keys stay bound to immutable contract revisions.
+	if isZeroContractDigest(contractDigest) {
+		return false
+	}
+	// Exclude streaming SSE responses regardless of HTTP verb.
+	if isStreamingSSEOperation(opMeta) || isStreamingSSEOperation(pinMeta) {
+		return false
+	}
+	return isEligibleCacheReadMethod(protocol, opMeta, pinMeta)
+}
+
+// isZeroContractDigest reports whether a digest is empty or an all-zero sha256 placeholder.
+func isZeroContractDigest(digest string) bool {
+	// Normalize case so uppercase prefixes like "SHA256:000..." are treated identically to lowercase.
+	trimmed := strings.ToLower(strings.TrimSpace(digest))
+	// Treat blank digests as missing.
+	if trimmed == "" {
+		return true
+	}
+	hexPart := strings.TrimPrefix(trimmed, "sha256:")
+	// Reject prefix-only strings lacking digest bytes.
+	if hexPart == "" {
+		return true
+	}
+	for i := 0; i < len(hexPart); i++ {
+		// Return early once any non-zero character proves the digest is populated.
+		if hexPart[i] != '0' {
+			return false
+		}
+	}
+	return true
+}
+
+// isStreamingSSEOperation reports whether either protocolMeta map marks the operation as SSE streaming.
+func isStreamingSSEOperation(meta map[string]any) bool {
+	// Missing metadata cannot assert SSE streaming.
+	if meta == nil {
+		return false
+	}
+	isSSE, _ := meta["sse"].(bool)
+	return isSSE
+}
+
+// isEligibleCacheReadMethod returns true only for GET/HEAD operations or GraphQL query operations.
+func isEligibleCacheReadMethod(protocol string, opMeta, pinMeta map[string]any) bool {
+	// Inspect GraphQL documents from both pinMeta and opMeta so mutations/subscriptions are rejected even over GET.
+	if docs, found := extractGraphQLDocuments(pinMeta, opMeta); found {
+		return allGraphQLDocumentsAreQueries(docs)
+	}
+	// GraphQL operations without parsed documents qualify only when explicitly marked as query operations.
+	if strings.EqualFold(protocol, "graphql") {
+		if kind := lookupMetaString("operationKind", pinMeta, opMeta); kind != "" {
+			return strings.EqualFold(kind, "query")
+		}
+		return strings.EqualFold(lookupMetaString("method", pinMeta, opMeta), "QUERY")
+	}
+	// Non-GraphQL operations are cacheable only for safe HTTP read verbs (GET or HEAD).
+	method := lookupMetaString("method", pinMeta, opMeta)
+	return strings.EqualFold(method, "GET") || strings.EqualFold(method, "HEAD")
+}
+
+// extractGraphQLDocuments collects graphqlDocuments across both pinMeta and opMeta so neither
+// metadata layer can shadow a mutation or subscription declared in the other.
+func extractGraphQLDocuments(pinMeta, opMeta map[string]any) ([]any, bool) {
+	var combined []any
+	found := false
+	for _, meta := range []map[string]any{pinMeta, opMeta} {
+		// Skip absent metadata maps while still inspecting both pin and contract layers.
+		if meta == nil {
+			continue
+		}
+		if raw, ok := meta["graphqlDocuments"]; ok {
+			found = true
+			docs, isSlice := raw.([]any)
+			// Treat malformed non-slice or empty graphqlDocuments as present and invalid so callers fail closed.
+			if !isSlice || len(docs) == 0 {
+				return nil, true
+			}
+			combined = append(combined, docs...)
+		}
+	}
+	return combined, found
+}
+
+// allGraphQLDocumentsAreQueries returns true only when at least one GraphQL document exists and all are queries.
+func allGraphQLDocumentsAreQueries(docs []any) bool {
+	// Empty or unparseable document lists cannot prove read-only GraphQL semantics.
+	if len(docs) == 0 {
+		return false
+	}
+	for _, doc := range docs {
+		docMap, ok := doc.(map[string]any)
+		// Reject malformed non-object entries.
+		if !ok {
+			return false
+		}
+		kind, _ := docMap["operationKind"].(string)
+		// Fail closed if any document is a mutation, subscription, or lacks operationKind.
+		if !strings.EqualFold(kind, "query") {
+			return false
+		}
+	}
+	return true
+}
+
+// lookupMetaString reads the first non-empty string value for key from pinMeta or opMeta.
+func lookupMetaString(key string, pinMeta, opMeta map[string]any) string {
+	for _, meta := range []map[string]any{pinMeta, opMeta} {
+		// Skip absent metadata maps while preferring pin-level metadata over contract defaults.
+		if meta == nil {
+			continue
+		}
+		if val, ok := meta[key].(string); ok && strings.TrimSpace(val) != "" {
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
 }
 
 // reconcileManifestPublicContractDigest preserves the canonical Pass 2 analyzed

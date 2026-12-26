@@ -66,6 +66,7 @@ type executionCapabilityHost struct {
 	entryID           string
 	publicOperation   string
 	bindings          map[string]sandbox.ExactOperationBinding
+	cacheMeta         map[string]operationCacheMeta
 	mu                sync.Mutex
 	callCount         int
 	called            bool
@@ -284,6 +285,8 @@ func (host *executionCapabilityHost) fetchWorkspaceOperation(ctx context.Context
 	if _, hasInvocation := internalEntryInvocationFromContext(ctx); !hasInvocation {
 		return nil, errors.New("missing trusted entry invocation context")
 	}
+	// Attach verified Manifest v2 cache policy and reverse clearedBy invalidations before step/physical dispatch.
+	ctx = attachOperationCacheMeta(ctx, host.cacheMeta, binding, false, host.masterKey)
 	// Check durable step checkpoint BEFORE dispatching to the provider when step recovery is active.
 	if host.stepStore != nil && host.snapshotRunID != uuid.Nil {
 		return host.executeCheckpointedWorkspaceOperation(ctx, ordinal, binding, request, selectors, pagination, providerKey, stepKey)
@@ -312,7 +315,7 @@ func computeStepRequestFingerprint(
 	if bucketID != nil && *bucketID != uuid.Nil {
 		bucket = bucketID.String()
 	}
-	return canonicalSHA256Hex(struct {
+	return canonicaljson.SHA256Hex(struct {
 		ServiceID        uuid.UUID                          `json:"service_id"`
 		ServiceVersionID uuid.UUID                          `json:"service_version_id"`
 		EndpointID       uuid.UUID                          `json:"endpoint_id"`

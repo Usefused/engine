@@ -26,6 +26,7 @@ import {
   freezeBuildContext,
   isNativeOperationRef,
   isValidTriggerId,
+  materializeGlobalPolicies,
   recordTriggerHandler,
   requireBuildContext,
   type LifecyclePhase,
@@ -605,6 +606,8 @@ export function app(name: string, opts: AppOptions, setup: () => Record<string, 
   } finally {
     freezeBuildContext();
   }
+  // Materialize after freezing so setup errors are never masked by deferred duplicate top-level policy checks.
+  materializeGlobalPolicies(ctx);
   // Public namespace derives exclusively from a plain object returned by setup().
   if (!isPlainObject(returned)) {
     throw new Error("app setup() must return a plain object namespace");

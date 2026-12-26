@@ -2249,6 +2249,8 @@ func engineSchemaQueries() []string {
 	queries = append(queries, oauthProviderSchemaQueries()...)
 	// Phase 4 principal backfill depends on fused_oauth_tokens and fused_app_tokens.oauth_token_id.
 	queries = append(queries, phase4PrincipalAndExecutionSchemaQueries()...)
+	// Stage 6.2 durable encrypted operation cache and per-scope invalidation generations.
+	queries = append(queries, operationCacheSchemaQueries()...)
 	queries = append(queries, managedAuthBrokerSchemaQueries()...)
 	// Bridge durability shares the Engine schema lifecycle and backup boundary.
 	queries = append(queries, bridgeSchemaQueries()...)
@@ -2786,5 +2788,77 @@ func phase4PrincipalAndExecutionSchemaQueries() []string {
 		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_steps_unresolved
 			ON fused_unified_app_steps(app_id, status)
 			WHERE status = 'unresolved';`,
+	}
+}
+
+// operationCacheSchemaQueries declares the encrypted cross-replica operation cache
+// and its authoritative monotonic generation table for clearedBy write invalidation.
+func operationCacheSchemaQueries() []string {
+	return []string{
+		// Encrypted cache entries hold finite read responses keyed by a SHA-256 digest of
+		// the full tenant, app, endpoint, contract, policy, credential-revision, and input scope.
+		`CREATE TABLE IF NOT EXISTS fused_operation_cache (
+			cache_key_digest     text PRIMARY KEY,
+			account_id           uuid NOT NULL,
+			app_family_id        uuid NOT NULL,
+			app_id               uuid NOT NULL,
+			service_id           uuid NOT NULL,
+			endpoint_id          uuid NOT NULL,
+			connection_scope_key text NOT NULL,
+			policy_digest        text NOT NULL,
+			generation           bigint NOT NULL,
+			response_status      integer NOT NULL,
+			response_media_type  text NOT NULL DEFAULT 'json',
+			encrypted_dek        text NOT NULL,
+			encrypted_response   text NOT NULL,
+			byte_count           integer NOT NULL,
+			fresh_until          timestamptz NOT NULL,
+			stale_until          timestamptz NOT NULL,
+			refresh_lease_owner  text,
+			refresh_lease_until  timestamptz,
+			created_at           timestamptz NOT NULL DEFAULT NOW(),
+			updated_at           timestamptz NOT NULL DEFAULT NOW(),
+			CONSTRAINT chk_fused_operation_cache_window CHECK (stale_until >= fresh_until),
+			CONSTRAINT chk_fused_operation_cache_lease CHECK ((refresh_lease_owner IS NULL) = (refresh_lease_until IS NULL))
+		);`,
+		// Cleanup scans stale_until ordered by (stale_until, cache_key_digest) to expire obsolete rows in bounded batches.
+		`CREATE INDEX IF NOT EXISTS idx_fused_operation_cache_stale_until
+			ON fused_operation_cache(stale_until, cache_key_digest);`,
+		// Reconcile pre-existing Stage 6.2 tables with the paired lease CHECK constraint and composite expiry index.
+		`DO $$
+		BEGIN
+			IF NOT EXISTS (
+				SELECT 1 FROM pg_constraint
+				WHERE conname = 'chk_fused_operation_cache_lease'
+				  AND conrelid = 'fused_operation_cache'::regclass
+			) THEN
+				ALTER TABLE fused_operation_cache
+					ADD CONSTRAINT chk_fused_operation_cache_lease
+					CHECK ((refresh_lease_owner IS NULL) = (refresh_lease_until IS NULL));
+			END IF;
+			IF EXISTS (
+				SELECT 1 FROM pg_indexes
+				WHERE schemaname = current_schema()
+				  AND indexname = 'idx_fused_operation_cache_stale_until'
+				  AND indexdef NOT LIKE '%(stale_until, cache_key_digest)%'
+			) THEN
+				DROP INDEX idx_fused_operation_cache_stale_until;
+				CREATE INDEX idx_fused_operation_cache_stale_until
+					ON fused_operation_cache(stale_until, cache_key_digest);
+			END IF;
+		END $$;`,
+		// Scope index supports targeted inspection and maintenance per connection identity.
+		`CREATE INDEX IF NOT EXISTS idx_fused_operation_cache_conn_scope
+			ON fused_operation_cache(connection_scope_key);`,
+
+		// Authoritative per-(connection_scope_key, operation_key) generation counter prevents
+		// concurrent stale repopulation after a clearedBy write advances the generation.
+		`CREATE TABLE IF NOT EXISTS fused_operation_cache_generations (
+			connection_scope_key text NOT NULL,
+			operation_key        text NOT NULL,
+			generation           bigint NOT NULL DEFAULT 1,
+			updated_at           timestamptz NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (connection_scope_key, operation_key)
+		);`,
 	}
 }

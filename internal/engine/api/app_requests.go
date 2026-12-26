@@ -35,22 +35,6 @@ const (
 	maxAppRequestReconcileBodyBytes = 4096
 )
 
-// canonicalSHA256Hex JSON-encodes, canonicalizes, and returns the lowercase SHA-256 hex digest of v.
-func canonicalSHA256Hex(v any) (string, error) {
-	encoded, err := json.Marshal(v)
-	// Reject unserializable values before attempting canonicalization.
-	if err != nil {
-		return "", err
-	}
-	canonical, err := canonicaljson.Canonicalize(encoded)
-	// Reject duplicate keys, invalid UTF-8, or oversized canonical JSON.
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(canonical)
-	return hex.EncodeToString(sum[:]), nil
-}
-
 // parseOptionalAppRequestIdempotencyKey validates an optional bounded visible-ASCII
 // Idempotency-Key header and returns its raw value and lowercase SHA-256 hex digest.
 func parseOptionalAppRequestIdempotencyKey(request *http.Request) (string, string, *restExecutionError) {
@@ -135,7 +119,7 @@ func computeAppRequestFingerprint(publicOp string, decoded restExecutionRequest,
 		}
 		canonicalInput = canon
 	}
-	return canonicalSHA256Hex(struct {
+	return canonicaljson.SHA256Hex(struct {
 		Operation  string                 `json:"operation"`
 		Input      json.RawMessage        `json:"input"`
 		BucketID   *uuid.UUID             `json:"bucket_id,omitempty"`
@@ -152,7 +136,7 @@ func computeAppRequestFingerprint(publicOp string, decoded restExecutionRequest,
 
 // computeEntrySchemaDigest hashes the entry's input and output schemas canonically.
 func computeEntrySchemaDigest(inSchema, outSchema map[string]any) string {
-	digest, err := canonicalSHA256Hex(struct {
+	digest, err := canonicaljson.SHA256Hex(struct {
 		Input  map[string]any `json:"input"`
 		Output map[string]any `json:"output"`
 	}{Input: inSchema, Output: outSchema})

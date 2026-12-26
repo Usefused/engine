@@ -30,6 +30,7 @@ type resolvedUnifiedAppEntry struct {
 	EntryKind            string
 	NativeOperationID    string
 	AllowedOperationPins map[string]sandbox.ExactOperationBinding
+	CacheMeta            map[string]operationCacheMeta
 	Entry                *ManifestV2EntryDefinition
 }
 
@@ -100,6 +101,7 @@ func buildResolvedUnifiedAppEntry(manifest *UnifiedAppManifestV2, entry *Manifes
 		EntryKind:            entryCopy.Kind,
 		NativeOperationID:    entryCopy.NativeOperationID,
 		AllowedOperationPins: pins,
+		CacheMeta:            buildManifestOperationCacheMeta(manifest),
 		Entry:                &entryCopy,
 	}
 }

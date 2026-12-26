@@ -679,7 +679,7 @@ func withConnectedResourceRequirement(credentials map[string]any, config *fusedo
 // a connection-scoped database lookup; resourceId remains public by design.
 func isInternalResourceCredential(key string) bool {
 	switch key {
-	case "fused_resource_required", "fused_connection_id", "fused_bucket_id", "fused_resource_base_url", "fused_resource_type", "fused_resource_provider_id", "fused_resource_metadata":
+	case "fused_resource_required", "fused_connection_id", "fused_bucket_id", "fused_resource_base_url", "fused_resource_type", "fused_resource_provider_id", "fused_resource_metadata", "fused_granted_scopes":
 		return true
 	default:
 		return false
