@@ -210,7 +210,32 @@ export interface ServiceDefinition<T> {
 export interface WebhookHooks {
   register?: (...args: unknown[]) => Promise<unknown> | unknown;
   remove?: (...args: unknown[]) => Promise<unknown> | unknown;
-  verify?: (...args: unknown[]) => Promise<unknown> | unknown;
+}
+
+export type LifecyclePhase = "connect" | "webhook_register" | "webhook_remove";
+
+export interface RegisteredTriggerHandler {
+  readonly id: string;
+  readonly service: string;
+  readonly eventName: string;
+  readonly handler: (...args: unknown[]) => unknown;
+}
+
+export interface RegisteredLifecycleHandler {
+  readonly entryId: string;
+  readonly phase: LifecyclePhase;
+  readonly service: string;
+  readonly handler: (...args: unknown[]) => unknown;
+}
+
+// Shared error message prohibiting custom JS webhook signature verifiers across runtime and Pass 1 AST discovery.
+export const CUSTOM_WEBHOOK_VERIFIER_MESSAGE =
+  "Custom JavaScript webhook signature verifiers are not allowed; Engine owns verification via signature_policy";
+
+// Validate a static trigger identifier against identifier syntax and prototype-polluting keys.
+export function isValidTriggerId(id: string): boolean {
+  // Reject empty, dotted, whitespace, or prototype-chain names so entry_${id} remains safe in JS/Go registries.
+  return SINGLE_SEGMENT_PATTERN.test(id) && !PROTOTYPE_SEGMENTS.has(id);
 }
 
 export interface BuildContextState {
@@ -223,8 +248,10 @@ export interface BuildContextState {
   readonly serviceDefs: Map<string, string>;
   readonly apps: Map<string, string>;
   readonly buckets: Set<string>;
-  readonly triggers: Array<{ service: string; eventName: string }>;
-  readonly lifecycle: Array<{ phase: string; service: string }>;
+  readonly triggers: Array<{ id: string; service: string; eventName: string }>;
+  readonly lifecycle: Array<{ entryId: string; phase: LifecyclePhase; service: string }>;
+  readonly triggerHandlers: RegisteredTriggerHandler[];
+  readonly lifecycleHandlers: RegisteredLifecycleHandler[];
   mcp?: string;
   sdkLanguages?: readonly string[];
 }
@@ -265,6 +292,8 @@ export function beginBuildContext(
     buckets: new Set(),
     triggers: [],
     lifecycle: [],
+    triggerHandlers: [],
+    lifecycleHandlers: [],
   };
   return activeContext;
 }
@@ -460,6 +489,56 @@ export function useService(ref: string | ServiceRef, opts: UseServiceOptions = {
   return handle;
 }
 
+// Record a trigger handler and keep metadata synchronized using the same stable ID.
+export function recordTriggerHandler(
+  ctx: BuildContextState,
+  id: string,
+  service: string,
+  eventName: string,
+  handler: (...args: unknown[]) => unknown,
+): void {
+  ctx.triggerHandlers.push(Object.freeze({ id, service, eventName, handler }));
+  ctx.triggers.push({ id, service, eventName });
+}
+
+// Record a lifecycle handler using the same 1-based cross-phase numbering as Pass 2 analyze.ts.
+function recordLifecycleHandler(
+  ctx: BuildContextState,
+  phase: LifecyclePhase,
+  service: string,
+  handler: (...args: unknown[]) => unknown,
+): void {
+  const entryId = `entry_lc_${phase}_${ctx.lifecycleHandlers.length + 1}`;
+  ctx.lifecycleHandlers.push(Object.freeze({ entryId, phase, service, handler }));
+  ctx.lifecycle.push({ entryId, phase, service });
+}
+
+// Reject custom JS webhook signature verifiers so Engine always owns signature_policy verification.
+function assertNoCustomWebhookVerifier(hooks: WebhookHooks): void {
+  // Check own property presence (even if undefined) to match Pass 1 and avoid false positives on inherited keys.
+  if (Object.prototype.hasOwnProperty.call(hooks, "verify")) {
+    throw new Error(CUSTOM_WEBHOOK_VERIFIER_MESSAGE);
+  }
+}
+
+// Validate and register a single optional webhook lifecycle hook phase.
+function registerWebhookHook(
+  ctx: BuildContextState,
+  target: string,
+  key: keyof WebhookHooks,
+  phase: LifecyclePhase,
+  fn: unknown,
+): boolean {
+  // Absent hooks are permitted when only a subset of webhook phases are needed.
+  if (fn === undefined) return false;
+  // Present hooks must be functions so lifecycle dispatch cannot fail at invocation time.
+  if (typeof fn !== "function") {
+    throw new Error(`useWebhook.${key} must be a function`);
+  }
+  recordLifecycleHandler(ctx, phase, target, fn as (...args: unknown[]) => unknown);
+  return true;
+}
+
 // Register a Phase 5 connection lifecycle handler for a declared service reference.
 export function useConnect(serviceRef: string | ServiceRef, handler: (...args: unknown[]) => unknown): void {
   const ctx = requireBuildContext("useConnect");
@@ -470,10 +549,10 @@ export function useConnect(serviceRef: string | ServiceRef, handler: (...args: u
   if (typeof handler !== "function") {
     throw new Error("useConnect requires a handler function");
   }
-  ctx.lifecycle.push({ phase: "connect", service: target });
+  recordLifecycleHandler(ctx, "connect", target, handler);
 }
 
-// Register Phase 5 webhook lifecycle hooks (register, remove, verify) for a declared service.
+// Register Phase 5 webhook lifecycle hooks (register, remove) for a declared service.
 export function useWebhook(serviceRef: string | ServiceRef, hooks: WebhookHooks): void {
   const ctx = requireBuildContext("useWebhook");
   assertFeatureEnabled("useWebhook", 5, ctx);
@@ -483,22 +562,16 @@ export function useWebhook(serviceRef: string | ServiceRef, hooks: WebhookHooks)
   if (!isPlainObject(hooks)) {
     throw new Error("useWebhook requires a hooks object");
   }
-  const phases: Array<[keyof WebhookHooks, string]> = [
+  assertNoCustomWebhookVerifier(hooks);
+  const phases: Array<[keyof WebhookHooks, LifecyclePhase]> = [
     ["register", "webhook_register"],
     ["remove", "webhook_remove"],
-    ["verify", "webhook_verify"],
   ];
   let count = 0;
   for (const [key, phase] of phases) {
-    const fn = hooks[key];
-    // Absent hooks are permitted when only a subset of webhook phases are needed.
-    if (fn === undefined) continue;
-    // Present hooks must be functions so lifecycle dispatch cannot fail at invocation time.
-    if (typeof fn !== "function") {
-      throw new Error(`useWebhook.${key} must be a function`);
+    if (registerWebhookHook(ctx, target, key, phase, hooks[key])) {
+      count += 1;
     }
-    ctx.lifecycle.push({ phase, service: target });
-    count += 1;
   }
   // Empty webhook registrations provide no executable behavior and are rejected early.
   if (count === 0) {

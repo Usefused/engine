@@ -213,9 +213,10 @@ type unifiedAppPlanDiff struct {
 	BaseVersion             string              `json:"base_version,omitempty"`
 	CandidateVersion        string              `json:"candidate_version"`
 	PublicOperations        planListDiff        `json:"public_operations"`
-	InternalAccess          []planEntryAccess   `json:"internal_access"`
-	BackgroundAccess        planBackgroundDiff  `json:"background_access"`
-	Policy                  []planPolicyEntry   `json:"policy"`
+	InternalAccess          []planEntryAccess           `json:"internal_access"`
+	BackgroundAccess        planBackgroundDiff          `json:"background_access"`
+	TriggerIdentityChanges  []planTriggerIdentityChange `json:"trigger_identity_changes"`
+	Policy                  []planPolicyEntry           `json:"policy"`
 	HiddenFromDirectCallers []string            `json:"hidden_from_direct_callers"`
 	Removals                []string            `json:"removals"`
 	SchemaBreaks            []planSchemaBreak   `json:"schema_breaks"`
@@ -242,6 +243,18 @@ type planBackgroundDiff struct {
 	RemovedTriggers  []string `json:"removed_triggers"`
 	AddedLifecycle   []string `json:"added_lifecycle"`
 	RemovedLifecycle []string `json:"removed_lifecycle"`
+}
+
+// planTriggerIdentityChange reports added, removed, or remapped trigger IDs across promoted versions.
+type planTriggerIdentityChange struct {
+	ID                     string `json:"id"`
+	Change                 string `json:"change"`
+	PreviousSourceRef      string `json:"previous_source_ref,omitempty"`
+	NewSourceRef           string `json:"new_source_ref,omitempty"`
+	PreviousEventName      string `json:"previous_event_name,omitempty"`
+	NewEventName           string `json:"new_event_name,omitempty"`
+	PreviousHandlerEntryID string `json:"previous_handler_entry_id,omitempty"`
+	NewHandlerEntryID      string `json:"new_handler_entry_id,omitempty"`
 }
 
 type planPolicyEntry struct {
@@ -1428,6 +1441,7 @@ func computeProjectPlanDiff(
 		PublicOperations:        planListDiff{Added: []string{}, Removed: []string{}, Changed: []string{}},
 		InternalAccess:          []planEntryAccess{},
 		BackgroundAccess:        planBackgroundDiff{AddedTriggers: []string{}, RemovedTriggers: []string{}, AddedLifecycle: []string{}, RemovedLifecycle: []string{}},
+		TriggerIdentityChanges:  []planTriggerIdentityChange{},
 		Removals:                []string{},
 		SchemaBreaks:            []planSchemaBreak{},
 		VersionPins:             []planVersionPinRow{},
@@ -1450,6 +1464,8 @@ func computeProjectPlanDiff(
 		for _, t := range candidate.Triggers {
 			diff.BackgroundAccess.AddedTriggers = append(diff.BackgroundAccess.AddedTriggers, t.ID)
 		}
+		// Reuse computeTriggerIdentityChanges with an empty baseline so fresh-family additions match promoted diffs.
+		diff.TriggerIdentityChanges = computeTriggerIdentityChanges(nil, candidate.Triggers)
 		for _, l := range candidate.Lifecycle {
 			diff.BackgroundAccess.AddedLifecycle = append(diff.BackgroundAccess.AddedLifecycle, l.Phase+":"+l.ServiceLocalID)
 		}
@@ -1565,6 +1581,7 @@ func populateManifestComparisonDiff(diff *unifiedAppPlanDiff, base, cand *Unifie
 	baseTrigs := triggerIDSet(base.Triggers)
 	candTrigs := triggerIDSet(cand.Triggers)
 	diff.BackgroundAccess.AddedTriggers, diff.BackgroundAccess.RemovedTriggers = diffStrings(baseTrigs, candTrigs)
+	diff.TriggerIdentityChanges = computeTriggerIdentityChanges(base.Triggers, cand.Triggers)
 	baseLife := lifecycleSet(base.Lifecycle)
 	candLife := lifecycleSet(cand.Lifecycle)
 	diff.BackgroundAccess.AddedLifecycle, diff.BackgroundAccess.RemovedLifecycle = diffStrings(baseLife, candLife)
@@ -1998,6 +2015,64 @@ func triggerIDSet(triggers []ManifestV2TriggerBinding) []string {
 		out = append(out, t.ID)
 	}
 	return out
+}
+
+// computeTriggerIdentityChanges detects added, removed, and remapped trigger IDs across promoted versions.
+func computeTriggerIdentityChanges(base, cand []ManifestV2TriggerBinding) []planTriggerIdentityChange {
+	baseByID := make(map[string]ManifestV2TriggerBinding, len(base))
+	for _, t := range base {
+		baseByID[t.ID] = t
+	}
+	changes := []planTriggerIdentityChange{}
+	for _, ct := range cand {
+		bt, existed := baseByID[ct.ID]
+		// Record newly introduced trigger IDs separately from remapped existing IDs.
+		if !existed {
+			changes = append(changes, planTriggerIdentityChange{
+				ID:                ct.ID,
+				Change:            "added",
+				NewSourceRef:      ct.SourceRef,
+				NewEventName:      ct.EventName,
+				NewHandlerEntryID: ct.HandlerEntryID,
+			})
+			continue
+		}
+		// Flag any identity remap when kind, scope, sourceRef, eventName, or handlerEntryId diverges on the same trigger ID.
+		if bt.Kind != ct.Kind || bt.Scope != ct.Scope || bt.SourceRef != ct.SourceRef || bt.EventName != ct.EventName || bt.HandlerEntryID != ct.HandlerEntryID {
+			changes = append(changes, planTriggerIdentityChange{
+				ID:                     ct.ID,
+				Change:                 "remapped",
+				PreviousSourceRef:      bt.SourceRef,
+				NewSourceRef:           ct.SourceRef,
+				PreviousEventName:      bt.EventName,
+				NewEventName:           ct.EventName,
+				PreviousHandlerEntryID: bt.HandlerEntryID,
+				NewHandlerEntryID:      ct.HandlerEntryID,
+			})
+		}
+		delete(baseByID, ct.ID)
+	}
+	for _, bt := range baseByID {
+		changes = append(changes, planTriggerIdentityChange{
+			ID:                     bt.ID,
+			Change:                 "removed",
+			PreviousSourceRef:      bt.SourceRef,
+			PreviousEventName:      bt.EventName,
+			PreviousHandlerEntryID: bt.HandlerEntryID,
+		})
+	}
+	sortTriggerIdentityChanges(changes)
+	return changes
+}
+
+// sortTriggerIdentityChanges keeps trigger identity diff output deterministic across map iterations.
+func sortTriggerIdentityChanges(changes []planTriggerIdentityChange) {
+	sort.Slice(changes, func(i, j int) bool {
+		if changes[i].ID != changes[j].ID {
+			return changes[i].ID < changes[j].ID
+		}
+		return changes[i].Change < changes[j].Change
+	})
 }
 
 // lifecycleSet returns canonical phase:service keys for manifest diff comparison.

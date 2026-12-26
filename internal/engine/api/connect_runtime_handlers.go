@@ -41,6 +41,7 @@ const connectSessionTTL = 10 * time.Minute
 type connectSessionStartRequest struct {
 	EndUserRef     string            `json:"end_user_ref"`
 	CreatedByAppID string            `json:"created_by_app_id,omitempty"`
+	AppFamilyID    string            `json:"app_family_id,omitempty"`
 	AuthType       string            `json:"auth_type,omitempty"`
 	AuthName       string            `json:"auth_name,omitempty"`
 	AuthRef        string            `json:"auth_ref,omitempty"`
@@ -81,6 +82,12 @@ func StartConnectSessionHandler(s store.Store, verifier ServiceVerifier, masterK
 		}
 		// Optional SDK attribution is authorized independently and never participates in bucket credential selection.
 		if err := validateConnectAuditSDK(ctx, s, createdByAppID); err != nil {
+			writeConnectRuntimeError(w, ctx, err, "request_admission", "not_committed")
+			return
+		}
+		// Optional Unified App family binding pins callback discovery to one promoted connect lifecycle hook.
+		call, err := resolveConnectLifecycleBinding(ctx, s, call, req.AppFamilyID)
+		if err != nil {
 			writeConnectRuntimeError(w, ctx, err, "request_admission", "not_committed")
 			return
 		}
@@ -158,7 +165,8 @@ func connectAuditSDKUnavailableError() error {
 
 // ConnectCallbackHandler owns the browser-return leg so provider tokens are
 // exchanged and encrypted by Engine, never by generated SDK or CLI code.
-func ConnectCallbackHandler(s store.Store, verifier ServiceVerifier, masterKey []byte, managedConnect connectauth.DelegatedOAuth) http.HandlerFunc {
+func ConnectCallbackHandler(s store.Store, verifier ServiceVerifier, masterKey []byte, managedConnect connectauth.DelegatedOAuth, opts ...ConnectCallbackOption) http.HandlerFunc {
+	cfg := applyConnectCallbackOptions(opts)
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, span := otel.Tracer("engine").Start(r.Context(), "engine.connect.callback")
 		defer span.End()
@@ -215,12 +223,35 @@ func ConnectCallbackHandler(s store.Store, verifier ServiceVerifier, masterKey [
 			writeConnectCallbackFailure(ctx, s, w, r, session, err)
 			return
 		}
-		plan, err := prepareCallbackResources(ctx, verifier, session, resolved.metadata, token)
-		span.SetAttributes(callbackResourceValidationAttrs(plan)...)
-		if err != nil {
-			span.SetAttributes(attribute.String("resource_persistence_status", "not_started"))
-			writeConnectCallbackFailure(ctx, s, w, r, session, connectRuntimeHTTPError{status: http.StatusBadGateway, message: err.Error()})
-			return
+		var plan callbackResourcePlan
+		// Sessions pinned to a Unified App connect lifecycle hook run isolated hook discovery instead of standard discovery.
+		if session.AppID != nil && strings.TrimSpace(session.ConnectHookEntryID) != "" {
+			// Fail closed if the Engine did not wire a connect lifecycle hook runner.
+			if cfg.hookRunner == nil {
+				span.SetAttributes(attribute.String("resource_validation_status", "hook_unavailable"), attribute.String("resource_persistence_status", "not_started"))
+				writeConnectCallbackFailure(ctx, s, w, r, session, connectRuntimeHTTPError{status: http.StatusServiceUnavailable, code: "connect_hook_unavailable", message: "connect lifecycle hook runner is unavailable"})
+				return
+			}
+			plan, err = cfg.hookRunner.RunConnectHook(ctx, ConnectHookRequest{
+				Session:     session,
+				ServiceMeta: resolved.metadata,
+				Verifier:    verifier,
+				Token:       token,
+			})
+			span.SetAttributes(callbackResourceValidationAttrs(plan)...)
+			if err != nil {
+				span.SetAttributes(attribute.String("resource_persistence_status", "not_started"))
+				writeConnectCallbackFailure(ctx, s, w, r, session, connectHookHTTPError(err))
+				return
+			}
+		} else {
+			plan, err = prepareCallbackResources(ctx, verifier, session, resolved.metadata, token)
+			span.SetAttributes(callbackResourceValidationAttrs(plan)...)
+			if err != nil {
+				span.SetAttributes(attribute.String("resource_persistence_status", "not_started"))
+				writeConnectCallbackFailure(ctx, s, w, r, session, connectRuntimeHTTPError{status: http.StatusBadGateway, message: err.Error()})
+				return
+			}
 		}
 		conn, err := encryptAuthConnectionFromToken(session, resolved, token, masterKey)
 		if err != nil {
@@ -827,6 +858,15 @@ func createConnectSession(ctx context.Context, s store.Store, call connectAdminC
 	// supplied values remain API errors so automation cannot silently change
 	// from a fail-fast call into an interactive browser flow.
 	if len(prepared.missing) != 0 {
+		// Reject incomplete resource_input for hook-bound sessions because the hosted-form
+		// session record omits app_family_id and connect_hook_entry_id and would drop the hook.
+		if call.appID != nil {
+			return connectSessionStartResponse{}, connectRuntimeHTTPError{
+				status:  http.StatusBadRequest,
+				code:    "connect_hook_resource_input_required",
+				message: "all required resource_input values must be supplied when binding app_family_id",
+			}
+		}
 		return createConnectInputSession(ctx, s, call, endUserRef, createdByAppID, returnURL, prepared.normalized, effectiveScopes, len(prepared.missing), resolved)
 	}
 	return createProviderConnectSession(ctx, s, call, endUserRef, createdByAppID, returnURL, prepared.canonical, effectiveScopes, resolved, masterKey)
@@ -980,6 +1020,9 @@ func buildProviderConnectSession(call connectAdminCall, endUserRef string, creat
 		ReturnURL:                 returnURL,
 		ResourceInputJSON:         resourceInputJSON,
 		RequestedScopes:           scopes,
+		AppFamilyID:               call.appFamilyID,
+		AppID:                     call.appID,
+		ConnectHookEntryID:        call.connectHookEntryID,
 		ExpiresAt:                 expiresAt,
 	}
 	return session, connectSessionStartResponse{AuthorizeURL: authURL, ExpiresAt: expiresAt, ConnectSessionID: correlationID, Scopes: scopes, Route: "direct"}, nil

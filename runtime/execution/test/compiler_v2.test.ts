@@ -10,7 +10,7 @@ import { analyzeProject, computePublicContractDigest, type ResolvedServiceContra
 import { lowerAuthPolicy, splitAndValidateHeaders } from "../src/auth_headers";
 import { buildVirtualExecutionBundle } from "../src/bundle";
 import { parseGraphQLDocument } from "../src/graphql_ast";
-import { app, runUnifiedApp, useApp, useFunction, useSdk } from "../src/index";
+import { app, runUnifiedApp, useApp, useEvent, useFunction, useSdk } from "../src/index";
 import { ManifestV2ValidationError, manifestV2Digest, validateManifestV2 } from "../src/manifest_v2";
 import { discoverProject } from "../src/project";
 import {
@@ -1325,4 +1325,341 @@ test("literal recovery: undefined is treated as absent for snapshot coupling and
   assert.equal(entry?.stepRecovery, true);
   assert.equal(entry?.snapshot, true);
   assert.deepEqual(entry?.recovery, { mode: "automatic", maxAttempts: 3, backoffSeconds: 5 });
+});
+
+// Verify useConnect wraps input with account.reject(reason) returning a clean structured rejection in VM.
+test("useConnect discovers, analyzes, bundles, and executes account.reject cleanly in VM", async () => {
+  const files = {
+    "app.ts": `
+      import { app } from "@fused/unified-app";
+      import { useService, useConnect } from "@fused/services";
+      import { fused } from "@fused/operations";
+      export default app("connect-app", { version: "1.0.0" }, () => {
+        const stripe = useService("@public/stripe");
+        useConnect(stripe, async (account: any) => {
+          if (account.status === "deactivated") {
+            return account.reject("deactivated");
+          }
+          await fused.stripe.listCustomers({});
+          return { accepted: true, id: account.id };
+        });
+        return {};
+      });
+    `,
+  };
+  const analyzed = analyzeProject({ files, resolvedServices: [sampleService()] });
+  assert.deepEqual(analyzed.diagnostics, []);
+  assert.equal(analyzed.manifest.lifecycle.length, 1);
+  assert.equal(analyzed.manifest.lifecycle[0].phase, "connect");
+  assert.equal(analyzed.manifest.lifecycle[0].handlerEntryId, "entry_lc_connect_1");
+  assert.deepEqual(analyzed.manifest.lifecycle[0].operationIds, ["op_list"]);
+  assert.equal(analyzed.manifest.entries.find((e) => e.id === "entry_lc_connect_1")?.kind, "lifecycle");
+
+  const bundle = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: analyzed.admittedOperations,
+    manifest: analyzed.manifest,
+    sourceSetDigest: analyzed.discovery.sourceSetDigest,
+  });
+  const vmApp = executeBundleInVm(bundle.code, createMockHost(() => ({})));
+  const entry = vmApp.app.entries["entry_lc_connect_1"];
+  assert.equal(entry.kind, "lifecycle");
+  const rejected = await entry.execute({ input: { id: "acct_1", status: "deactivated" } });
+  // Clone across VM realm boundary before deep comparison against host prototypes.
+  assert.deepEqual(JSON.parse(JSON.stringify(rejected)), { rejected: true, reason: "deactivated" });
+  const accepted = await entry.execute({ input: { id: "acct_2", status: "active" } });
+  assert.deepEqual(JSON.parse(JSON.stringify(accepted)), { accepted: true, id: "acct_2" });
+});
+
+// Verify useWebhook separates register/remove into distinct private lifecycle entries and executes both in VM.
+test("useWebhook analyzes separate register and remove entries with distinct operationIds and executes in VM", async () => {
+  const files = {
+    "app.ts": `
+      import { app } from "@fused/unified-app";
+      import { useService, useWebhook } from "@fused/services";
+      import { fused } from "@fused/operations";
+      export default app("webhook-app", { version: "1.0.0" }, () => {
+        const stripe = useService("@public/stripe");
+        useWebhook(stripe, {
+          async register(ctx: any) {
+            await fused.stripe.createCustomer({ url: ctx.url });
+            return { hookId: "wh_1" };
+          },
+          async remove(ctx: any) {
+            await fused.stripe.listCustomers({ hookId: ctx.hookId });
+            return { removed: true };
+          },
+        });
+        return {};
+      });
+    `,
+  };
+  const analyzed = analyzeProject({ files, resolvedServices: [sampleService()] });
+  assert.deepEqual(analyzed.diagnostics, []);
+  assert.equal(analyzed.manifest.lifecycle.length, 2);
+  const reg = analyzed.manifest.lifecycle.find((l) => l.phase === "webhook_register");
+  const rem = analyzed.manifest.lifecycle.find((l) => l.phase === "webhook_remove");
+  assert.equal(reg?.handlerEntryId, "entry_lc_webhook_register_1");
+  assert.deepEqual(reg?.operationIds, ["op_create"]);
+  assert.equal(rem?.handlerEntryId, "entry_lc_webhook_remove_2");
+  assert.deepEqual(rem?.operationIds, ["op_list"]);
+  assert.notEqual(reg?.handlerEntryId, rem?.handlerEntryId);
+
+  const bundle = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: analyzed.admittedOperations,
+    manifest: analyzed.manifest,
+    sourceSetDigest: analyzed.discovery.sourceSetDigest,
+  });
+  const vmApp = executeBundleInVm(bundle.code, createMockHost(() => ({})));
+  const regOut = await vmApp.app.entries["entry_lc_webhook_register_1"].execute({ input: { url: "https://example.test/hook" } });
+  const remOut = await vmApp.app.entries["entry_lc_webhook_remove_2"].execute({ input: { hookId: "wh_1" } });
+  assert.deepEqual(JSON.parse(JSON.stringify(regOut)), { hookId: "wh_1" });
+  assert.deepEqual(JSON.parse(JSON.stringify(remOut)), { removed: true });
+});
+
+// Verify reversed { remove, register } key order still emits register before remove to match services.ts IDs.
+test("useWebhook with reversed { remove, register } order produces identical IDs in analysis and runtime", async () => {
+  const files = {
+    "app.ts": `
+      import { app } from "@fused/unified-app";
+      import { useService, useWebhook } from "@fused/services";
+      import { fused } from "@fused/operations";
+      export default app("webhook-reversed", { version: "1.0.0" }, () => {
+        const stripe = useService("@public/stripe");
+        useWebhook(stripe, {
+          async remove(ctx: any) {
+            await fused.stripe.listCustomers({ hookId: ctx.hookId });
+            return { removed: true };
+          },
+          async register(ctx: any) {
+            await fused.stripe.createCustomer({ url: ctx.url });
+            return { hookId: "wh_rev" };
+          },
+        });
+        return {};
+      });
+    `,
+  };
+  const analyzed = analyzeProject({ files, resolvedServices: [sampleService()] });
+  assert.deepEqual(analyzed.diagnostics, []);
+  assert.equal(analyzed.manifest.lifecycle.length, 2);
+  assert.equal(analyzed.manifest.lifecycle[0].phase, "webhook_register");
+  assert.equal(analyzed.manifest.lifecycle[0].handlerEntryId, "entry_lc_webhook_register_1");
+  assert.deepEqual(analyzed.manifest.lifecycle[0].operationIds, ["op_create"]);
+  assert.equal(analyzed.manifest.lifecycle[1].phase, "webhook_remove");
+  assert.equal(analyzed.manifest.lifecycle[1].handlerEntryId, "entry_lc_webhook_remove_2");
+  assert.deepEqual(analyzed.manifest.lifecycle[1].operationIds, ["op_list"]);
+
+  const bundle = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: analyzed.admittedOperations,
+    manifest: analyzed.manifest,
+    sourceSetDigest: analyzed.discovery.sourceSetDigest,
+  });
+  const vmApp = executeBundleInVm(bundle.code, createMockHost(() => ({})));
+  const regOut = await vmApp.app.entries["entry_lc_webhook_register_1"].execute({ input: { url: "https://example.test/hook" } });
+  const remOut = await vmApp.app.entries["entry_lc_webhook_remove_2"].execute({ input: { hookId: "wh_rev" } });
+  assert.deepEqual(JSON.parse(JSON.stringify(regOut)), { hookId: "wh_rev" });
+  assert.deepEqual(JSON.parse(JSON.stringify(remOut)), { removed: true });
+});
+
+// Verify custom JS webhook verifiers are rejected both at runtime and during Pass 1 AST discovery.
+test("useWebhook rejects custom verify hook at runtime and in Pass 1 with custom_webhook_verifier_forbidden", () => {
+  const expectedMsg = "Custom JavaScript webhook signature verifiers are not allowed; Engine owns verification via signature_policy";
+  const disc = discoverProject({
+    files: {
+      "app.ts": `
+        import { app } from "@fused/unified-app";
+        import { useService, useWebhook } from "@fused/services";
+        export default app("bad-verify", { version: "1.0.0" }, () => {
+          const stripe = useService("@public/stripe");
+          useWebhook(stripe, {
+            register: () => ({ ok: true }),
+            verify: () => true,
+          } as any);
+          return {};
+        });
+      `,
+    },
+  });
+  const diag = disc.diagnostics.find((d) => d.code === "custom_webhook_verifier_forbidden");
+  assert.ok(diag, `expected custom_webhook_verifier_forbidden diagnostic, got ${JSON.stringify(disc.diagnostics)}`);
+  assert.equal(diag.message, expectedMsg);
+  assert.deepEqual(disc.lifecycle.map((l) => l.phase), ["webhook_register"]);
+
+  beginBuildContext("app");
+  try {
+    assert.throws(
+      () => useWebhook("@public/stripe", { verify: () => true } as any),
+      (err: unknown) => err instanceof Error && err.message === expectedMsg,
+    );
+    // Own verify property must be rejected even when its value is undefined to match Pass 1 discovery.
+    assert.throws(
+      () => useWebhook("@public/stripe", { register: () => ({ ok: true }), verify: undefined } as any),
+      (err: unknown) => err instanceof Error && err.message === expectedMsg,
+    );
+  } finally {
+    freezeBuildContext();
+  }
+});
+
+// Verify useEvent supports default trg_1 and explicit stable { id } with 4-arg AST tracing and duplicate rejection.
+test("useEvent supports default and stable trigger IDs, rejects duplicates, traces 4-arg callbacks, and executes in VM", async () => {
+  const files = {
+    "app.ts": `
+      import { app, useEvent } from "@fused/unified-app";
+      import { useService } from "@fused/services";
+      import { fused } from "@fused/operations";
+      export default app("events-app", { version: "1.0.0" }, () => {
+        const stripe = useService("@public/stripe");
+        useEvent(stripe, "customer.created", async (evt: any) => {
+          await fused.stripe.listCustomers({});
+          return { kind: "default", id: evt.id };
+        });
+        useEvent(stripe, "invoice.paid", { id: "ticket_created" }, async (evt: any) => {
+          await fused.stripe.createCustomer({ email: evt.email });
+          return { kind: "stable", email: evt.email };
+        });
+        return {};
+      });
+    `,
+  };
+  const analyzed = analyzeProject({ files, resolvedServices: [sampleService()] });
+  assert.deepEqual(analyzed.diagnostics, []);
+  assert.equal(analyzed.manifest.triggers.length, 2);
+  const defTrg = analyzed.manifest.triggers[0];
+  const stableTrg = analyzed.manifest.triggers[1];
+  assert.equal(defTrg.id, "trg_1");
+  assert.equal(defTrg.handlerEntryId, "entry_trg_1");
+  assert.deepEqual(defTrg.operationIds, ["op_list"]);
+  assert.equal(stableTrg.id, "ticket_created");
+  assert.equal(stableTrg.handlerEntryId, "entry_ticket_created");
+  assert.deepEqual(stableTrg.operationIds, ["op_create"]);
+
+  // Duplicate trigger IDs must fail in both Pass 1 AST discovery and runtime.
+  const dupDisc = discoverProject({
+    files: {
+      "app.ts": `
+        import { app, useEvent } from "@fused/unified-app";
+        export default app("dup-events", { version: "1.0.0" }, () => {
+          useEvent("@public/stripe", "a", { id: "dup_id" }, () => ({}));
+          useEvent("@public/stripe", "b", { id: "dup_id" }, () => ({}));
+          useEvent("@public/stripe", "c", { id: "bad.id" }, () => ({}));
+          return {};
+        });
+      `,
+    },
+  });
+  assert.ok(dupDisc.diagnostics.some((d) => d.code === "duplicate_trigger_id"));
+  assert.ok(dupDisc.diagnostics.some((d) => d.code === "invalid_trigger_id"));
+
+  assert.throws(() => app("dup-rt", { version: "1.0.0" }, () => {
+    useEvent("@public/stripe", "a", { id: "dup_id" }, () => ({}));
+    useEvent("@public/stripe", "b", { id: "dup_id" }, () => ({}));
+    return {};
+  }), /Duplicate useEvent trigger id/);
+  assert.throws(() => app("bad-id-rt", { version: "1.0.0" }, () => {
+    useEvent("@public/stripe", "a", { id: "bad.id" }, () => ({}));
+    return {};
+  }), /valid non-empty identifier/);
+
+  // Bundle with analyzed manifest and execute both trigger entries inside the VM.
+  const bundle = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: analyzed.admittedOperations,
+    manifest: analyzed.manifest,
+    sourceSetDigest: analyzed.discovery.sourceSetDigest,
+  });
+  const vmApp = executeBundleInVm(bundle.code, createMockHost(() => ({})));
+  const out1 = await vmApp.app.entries["entry_trg_1"].execute({ input: { id: "evt_1" } });
+  const out2 = await vmApp.app.entries["entry_ticket_created"].execute({ input: { email: "a@b.test" } });
+  assert.deepEqual(JSON.parse(JSON.stringify(out1)), { kind: "default", id: "evt_1" });
+  assert.deepEqual(JSON.parse(JSON.stringify(out2)), { kind: "stable", email: "a@b.test" });
+
+  // No-manifest fallback bundle must also emit matching trigger/lifecycle entries and bindings.
+  const fallbackBundle = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: analyzed.admittedOperations,
+  });
+  const fallbackVm = executeBundleInVm(fallbackBundle.code, createMockHost(() => ({})));
+  const fallbackManifest = validateManifestV2(JSON.parse(JSON.stringify(fallbackVm.manifest)));
+  assert.deepEqual(fallbackManifest.triggers.map((t) => t.id), ["trg_1", "ticket_created"]);
+  assert.deepEqual(fallbackManifest.entries.map((e) => e.id).sort(), ["entry_ticket_created", "entry_trg_1"]);
+
+  // No-manifest fallback bundle with useConnect and useWebhook must emit valid svc_* serviceLocalId references.
+  const hookFiles = {
+    "app.ts": `
+      import { app } from "@fused/unified-app";
+      import { useService, useConnect, useWebhook } from "@fused/services";
+      import { fused } from "@fused/operations";
+      export default app("fallback-hooks", { version: "1.0.0" }, () => {
+        const stripe = useService("@public/stripe");
+        useConnect(stripe, async (account: any) => {
+          await fused.stripe.listCustomers({});
+          return { ok: Boolean(account?.id) };
+        });
+        useWebhook(stripe, {
+          remove: async () => ({ removed: true }),
+          register: async () => ({ hookId: "wh_fb" }),
+        });
+        return {};
+      });
+    `,
+  };
+  const hookAnalyzed = analyzeProject({ files: hookFiles, resolvedServices: [sampleService()] });
+  assert.deepEqual(hookAnalyzed.diagnostics, []);
+  const hookFallbackBundle = await buildVirtualExecutionBundle({
+    files: hookFiles,
+    entryFile: "app.ts",
+    selectedOperations: hookAnalyzed.admittedOperations,
+  });
+  const hookFallbackVm = executeBundleInVm(hookFallbackBundle.code, createMockHost(() => ({})));
+  const hookFallbackManifest = validateManifestV2(JSON.parse(JSON.stringify(hookFallbackVm.manifest)));
+  assert.equal(hookFallbackManifest.services.length, 1);
+  assert.equal(hookFallbackManifest.services[0].localId, "svc_1");
+  assert.equal(hookFallbackManifest.services[0].serviceKey, "@public/stripe");
+  assert.deepEqual(
+    hookFallbackManifest.lifecycle.map((l) => [l.phase, l.serviceLocalId, l.handlerEntryId]),
+    [
+      ["connect", "svc_1", "entry_lc_connect_1"],
+      ["webhook_register", "svc_1", "entry_lc_webhook_register_2"],
+      ["webhook_remove", "svc_1", "entry_lc_webhook_remove_3"],
+    ],
+  );
+
+  // Unpinned lifecycle service in a no-manifest fallback bundle must fail loudly instead of emitting dangling IDs.
+  const unpinnedFallbackBundle = await buildVirtualExecutionBundle({
+    files: hookFiles,
+    entryFile: "app.ts",
+    selectedOperations: [],
+    skipTypecheck: true,
+  });
+  const unpinnedVm = executeBundleInVm(unpinnedFallbackBundle.code, createMockHost(() => ({})));
+  assert.throws(
+    () => unpinnedVm.manifest,
+    /Lifecycle hook references unpinned service: @public\/stripe/,
+  );
+
+  // Cross-namespace entry ID collisions between exports, triggers, and lifecycle hooks must fail loudly in app().
+  assert.throws(() => app("collision-fn-trg", { version: "1.0.0" }, () => {
+    useEvent("@public/stripe", "evt", { id: "ping" }, () => ({ ok: true }));
+    return {
+      ping: useFunction({
+        input: z.object({}),
+        output: z.object({ ok: z.boolean() }),
+        execute: () => ({ ok: true }),
+      }),
+    };
+  }), /Duplicate entry ID "entry_ping" across exports, triggers, and lifecycle hooks/);
+  assert.throws(() => app("collision-trg-lc", { version: "1.0.0" }, () => {
+    useConnect("@public/stripe", () => ({ ok: true }));
+    useEvent("@public/stripe", "evt", { id: "lc_connect_1" }, () => ({ ok: true }));
+    return {};
+  }), /Duplicate entry ID "entry_lc_connect_1" across exports, triggers, and lifecycle hooks/);
 });

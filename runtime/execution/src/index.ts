@@ -25,8 +25,13 @@ import {
   beginBuildContext,
   freezeBuildContext,
   isNativeOperationRef,
+  isValidTriggerId,
+  recordTriggerHandler,
   requireBuildContext,
+  type LifecyclePhase,
   type NativeOperationRef,
+  type RegisteredLifecycleHandler,
+  type RegisteredTriggerHandler,
   type ServiceRef,
 } from "./services";
 export type { NativeOperationRef };
@@ -146,6 +151,19 @@ export interface AppDeliveryMetadata {
   readonly sdk?: Readonly<{ languages: readonly string[] }>;
 }
 
+export interface UseEventOptions {
+  /** Optional stable identifier overriding the default trg_<n> trigger ID. */
+  id: string;
+}
+
+export interface TriggerEntry extends RegisteredTriggerHandler {
+  readonly kind: "trigger";
+}
+
+export interface LifecycleEntry extends RegisteredLifecycleHandler {
+  readonly kind: "lifecycle";
+}
+
 export interface V2UnifiedApp {
   readonly kind: "app";
   readonly name: string;
@@ -154,11 +172,13 @@ export interface V2UnifiedApp {
   readonly idempotency: IdempotencyMode;
   readonly entries: Readonly<Record<string, RegisteredFunction>>;
   readonly nativeEntries: Readonly<Record<string, NativeOperationRef>>;
+  readonly triggerEntries: Readonly<Record<string, TriggerEntry>>;
+  readonly lifecycleEntries: Readonly<Record<string, LifecycleEntry>>;
   readonly exports: Readonly<Record<string, string>>;
   readonly delivery: AppDeliveryMetadata;
   readonly services: readonly ServiceRef[];
-  readonly triggers: readonly Readonly<{ service: string; eventName: string }>[];
-  readonly lifecycle: readonly Readonly<{ phase: string; service: string }>[];
+  readonly triggers: readonly Readonly<{ id: string; service: string; eventName: string }>[];
+  readonly lifecycle: readonly Readonly<{ entryId: string; phase: LifecyclePhase; service: string }>[];
 }
 
 export interface RunnableEntry {
@@ -459,17 +479,59 @@ export function useSdk(...args: [opts: { readonly languages: readonly string[] }
   ctx.sdkLanguages = validated;
 }
 
+// Resolve and validate trigger ID and callback from either 3-arg or 4-arg useEvent() invocation.
+function resolveUseEventArgs(
+  ctx: ReturnType<typeof requireBuildContext>,
+  optsOrHandler: UseEventOptions | ((...args: unknown[]) => unknown),
+  maybeHandler: ((...args: unknown[]) => unknown) | undefined,
+): { id: string; handler: (...args: unknown[]) => unknown } {
+  // Handle the default 3-arg form useEvent(service, eventName, handler).
+  if (typeof optsOrHandler === "function") {
+    // Reject stray 4th arguments so malformed calls fail loudly rather than dropping options.
+    if (maybeHandler !== undefined) {
+      throw new Error("useEvent accepts (service, eventName, handler) or (service, eventName, { id }, handler)");
+    }
+    return { id: `trg_${ctx.triggerHandlers.length + 1}`, handler: optsOrHandler };
+  }
+  // Handle the 4-arg form useEvent(service, eventName, { id }, handler) with explicit stable trigger ID.
+  if (!isPlainObject(optsOrHandler) || typeof optsOrHandler.id !== "string" || !isValidTriggerId(optsOrHandler.id)) {
+    throw new Error("useEvent options.id must be a valid non-empty identifier");
+  }
+  // Event triggers require a callable handler so Engine can bind delivery routes.
+  if (typeof maybeHandler !== "function") {
+    throw new Error("useEvent requires a handler function");
+  }
+  return { id: optsOrHandler.id, handler: maybeHandler };
+}
+
 // Register a provider event trigger handler inside the active app setup context.
-export function useEvent(serviceRef: string | ServiceRef, eventName: string, handler: (...args: unknown[]) => unknown): void {
+export function useEvent(
+  serviceRef: string | ServiceRef,
+  eventName: string,
+  handler: (...args: unknown[]) => unknown,
+): void;
+export function useEvent(
+  serviceRef: string | ServiceRef,
+  eventName: string,
+  opts: UseEventOptions,
+  handler: (...args: unknown[]) => unknown,
+): void;
+export function useEvent(
+  serviceRef: string | ServiceRef,
+  eventName: string,
+  optsOrHandler: UseEventOptions | ((...args: unknown[]) => unknown),
+  maybeHandler?: (...args: unknown[]) => unknown,
+): void {
   const ctx = requireBuildContext("useEvent");
   const target = typeof serviceRef === "string" ? serviceRef : serviceRef?.ref;
   assertNonEmptyString(target, "useEvent service");
   assertNonEmptyString(eventName, "useEvent eventName");
-  // Event triggers require a callable handler so Engine can bind delivery routes.
-  if (typeof handler !== "function") {
-    throw new Error("useEvent requires a handler function");
+  const { id, handler } = resolveUseEventArgs(ctx, optsOrHandler, maybeHandler);
+  // Reject duplicate trigger IDs so event delivery routing and deduplication stay unambiguous.
+  if (ctx.triggerHandlers.some((item) => item.id === id)) {
+    throw new Error(`Duplicate useEvent trigger id "${id}"`);
   }
-  ctx.triggers.push({ service: target, eventName });
+  recordTriggerHandler(ctx, id, target, eventName, handler);
 }
 
 // Assemble the immutable delivery metadata captured during app setup.
@@ -484,6 +546,43 @@ function buildDeliveryMetadata(mcp?: string, sdkLanguages?: readonly string[]): 
     delivery.sdk = Object.freeze({ languages: sdkLanguages });
   }
   return Object.freeze(delivery);
+}
+
+// Index registered trigger handlers by their canonical entry_<id> key matching Pass 2 analysis.
+function buildTriggerEntries(handlers: readonly RegisteredTriggerHandler[]): Readonly<Record<string, TriggerEntry>> {
+  const map: Record<string, TriggerEntry> = {};
+  for (const item of handlers) {
+    map[`entry_${item.id}`] = Object.freeze({ kind: "trigger", ...item });
+  }
+  return Object.freeze(map);
+}
+
+// Index registered lifecycle handlers by their canonical entry_lc_<phase>_<n> key matching Pass 2 analysis.
+function buildLifecycleEntries(handlers: readonly RegisteredLifecycleHandler[]): Readonly<Record<string, LifecycleEntry>> {
+  const map: Record<string, LifecycleEntry> = {};
+  for (const item of handlers) {
+    map[item.entryId] = Object.freeze({ kind: "lifecycle", ...item });
+  }
+  return Object.freeze(map);
+}
+
+// Reject entry ID collisions across exported entries, triggers, and lifecycle hooks before dispatch tables merge.
+function assertUniqueEntryIds(
+  entries: Readonly<Record<string, unknown>>,
+  nativeEntries: Readonly<Record<string, unknown>>,
+  triggerEntries: Readonly<Record<string, unknown>>,
+  lifecycleEntries: Readonly<Record<string, unknown>>,
+): void {
+  const seen = new Set<string>([...Object.keys(entries), ...Object.keys(nativeEntries)]);
+  for (const namespace of [triggerEntries, lifecycleEntries]) {
+    for (const id of Object.keys(namespace)) {
+      // Fail loudly so a trigger or lifecycle hook can never shadow an exported entry or sibling hook ID.
+      if (seen.has(id)) {
+        throw new Error(`Duplicate entry ID "${id}" across exports, triggers, and lifecycle hooks`);
+      }
+      seen.add(id);
+    }
+  }
 }
 
 // Author a v2 Fused Unified App whose public namespace comes solely from setup()'s return object.
@@ -518,6 +617,9 @@ export function app(name: string, opts: AppOptions, setup: () => Record<string, 
   if (hasDottedPrefixCollision(Object.keys(exportsMap))) {
     throw new Error("App export paths cannot collide by prefix");
   }
+  const triggerEntries = buildTriggerEntries(ctx.triggerHandlers);
+  const lifecycleEntries = buildLifecycleEntries(ctx.lifecycleHandlers);
+  assertUniqueEntryIds(entries, nativeEntries, triggerEntries, lifecycleEntries);
   return Object.freeze({
     kind: "app",
     name,
@@ -526,6 +628,8 @@ export function app(name: string, opts: AppOptions, setup: () => Record<string, 
     idempotency,
     entries: Object.freeze(entries),
     nativeEntries: Object.freeze(nativeEntries),
+    triggerEntries,
+    lifecycleEntries,
     exports: Object.freeze(exportsMap),
     delivery: buildDeliveryMetadata(ctx.mcp, ctx.sdkLanguages),
     services: Object.freeze([...ctx.services]),

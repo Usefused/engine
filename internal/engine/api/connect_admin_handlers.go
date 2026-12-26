@@ -79,13 +79,16 @@ func DeleteAuthConnectionHandler(s store.Store) http.HandlerFunc {
 }
 
 type connectAdminCall struct {
-	bucketID         uuid.UUID
-	serviceID        uuid.UUID
-	authType         string
-	authName         string
-	authRef          string
-	credentialSource connectauth.ApplicationCredentialSource
-	appConnectScopes []string
+	bucketID           uuid.UUID
+	serviceID          uuid.UUID
+	authType           string
+	authName           string
+	authRef            string
+	credentialSource   connectauth.ApplicationCredentialSource
+	appConnectScopes   []string
+	appFamilyID        *uuid.UUID
+	appID              *uuid.UUID
+	connectHookEntryID string
 }
 
 type bucketAdminCall struct {

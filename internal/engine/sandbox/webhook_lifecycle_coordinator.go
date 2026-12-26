@@ -84,6 +84,10 @@ const (
 	WebhookLifecycleOutcomeContractUnavailable WebhookLifecycleOutcome = "contract_unavailable"
 	// WebhookLifecycleOutcomeLeaseContended reports that another replica superseded this lease before commit.
 	WebhookLifecycleOutcomeLeaseContended WebhookLifecycleOutcome = "lease_contended"
+	// WebhookLifecycleOutcomeCleanupBlocked reports a teardown blocked by revoked/unauthorized credentials.
+	WebhookLifecycleOutcomeCleanupBlocked WebhookLifecycleOutcome = "cleanup_blocked"
+	// WebhookLifecycleOutcomeReconciliationRequired reports an ambiguous register call awaiting review before retry.
+	WebhookLifecycleOutcomeReconciliationRequired WebhookLifecycleOutcome = "reconciliation_required"
 	// WebhookLifecycleOutcomeNoop reports a claimed row that requires no provider action.
 	WebhookLifecycleOutcomeNoop WebhookLifecycleOutcome = "noop"
 )
@@ -102,6 +106,60 @@ type WebhookLifecycleOperationExecutor func(
 	operationID string,
 	params map[string]any,
 ) (statusCode int, body json.RawMessage, err error)
+
+// WebhookLifecycleHookRegisterRequest supplies Engine-owned inputs for a Manifest v2
+// webhook_register hook. CallbackURL, Events, and Scope are strictly Go-enforced.
+type WebhookLifecycleHookRegisterRequest struct {
+	Webhook           store.WorkspaceWebhook
+	Subscription      store.WebhookSubscription
+	CallbackURL       string
+	Events            []string
+	Scope             string
+	ChannelID         string
+	ChannelToken      string
+	SecretPaths       []string
+	SealRequested     bool
+	DispatchOperation WebhookLifecycleOperationExecutor
+}
+
+// WebhookLifecycleHookRegisterResult carries validated registration outputs and
+// extracted provider signing secrets kept strictly in Go memory for encrypted storage.
+type WebhookLifecycleHookRegisterResult struct {
+	RemoteID         string
+	ResourceID       string
+	ExpiresAt        *time.Time
+	ExtractedSecrets []string
+	StatusCode       int
+	Ambiguous        bool
+	ErrorCode        string
+}
+
+// WebhookLifecycleHookRemoveRequest supplies immutable subscription pins for a
+// Manifest v2 webhook_remove hook so later deployments cannot reinterpret an old subscription.
+type WebhookLifecycleHookRemoveRequest struct {
+	Webhook              store.WorkspaceWebhook
+	Subscription         store.WebhookSubscription
+	RegisteringAppID     uuid.UUID
+	RemoveHookEntryID    string
+	RemoteSubscriptionID string
+	DispatchOperation    WebhookLifecycleOperationExecutor
+}
+
+// WebhookLifecycleHookRemoveResult reports bounded teardown outcomes without raw provider payloads.
+type WebhookLifecycleHookRemoveResult struct {
+	StatusCode           int
+	Blocked              bool
+	CleanupBlockedReason string
+	ErrorCode            string
+}
+
+// LifecycleHookExecutor executes Manifest v2 `useWebhook` register and remove lifecycle hooks
+// inside the sandbox while keeping callback URLs, remote subscription IDs, and signing secrets
+// strictly enforced in Go.
+type LifecycleHookExecutor interface {
+	RegisterWebhookHook(ctx context.Context, req WebhookLifecycleHookRegisterRequest) (WebhookLifecycleHookRegisterResult, error)
+	RemoveWebhookHook(ctx context.Context, req WebhookLifecycleHookRemoveRequest) (WebhookLifecycleHookRemoveResult, error)
+}
 
 // WebhookLifecycleCoordinatorOption configures deterministic dependencies on WebhookLifecycleCoordinator.
 type WebhookLifecycleCoordinatorOption func(*WebhookLifecycleCoordinator)
@@ -127,6 +185,7 @@ type WebhookLifecycleCoordinator struct {
 	dispatcher        *engine.Dispatcher
 	authRefresh       *AuthRefreshCoordinator
 	operationExecutor WebhookLifecycleOperationExecutor
+	hookExecutor      LifecycleHookExecutor
 	now               func() time.Time
 	randomReader      io.Reader
 }
@@ -208,6 +267,22 @@ func WithWebhookLifecycleOperationExecutor(exec WebhookLifecycleOperationExecuto
 	return func(c *WebhookLifecycleCoordinator) {
 		c.operationExecutor = exec
 	}
+}
+
+// WithWebhookLifecycleHookExecutor wires the Manifest v2 useWebhook hook executor.
+func WithWebhookLifecycleHookExecutor(exec LifecycleHookExecutor) WebhookLifecycleCoordinatorOption {
+	return func(c *WebhookLifecycleCoordinator) {
+		c.hookExecutor = exec
+	}
+}
+
+// SetLifecycleHookExecutor attaches a Manifest v2 useWebhook hook executor after construction
+// to break startup dependency cycles cleanly without global mutable state.
+func (c *WebhookLifecycleCoordinator) SetLifecycleHookExecutor(exec LifecycleHookExecutor) {
+	if c == nil {
+		return
+	}
+	c.hookExecutor = exec
 }
 
 // WithWebhookLifecycleAuthRefresh injects a shared AuthRefreshCoordinator so connection-scoped
@@ -336,6 +411,15 @@ func (c *WebhookLifecycleCoordinator) handleInitialRegistration(
 		now:          now,
 	}
 
+	// Route app-owned useWebhook subscriptions exclusively through the sandboxed register hook;
+	// fail closed when no hook executor is wired so legacy contract execution never runs instead.
+	if hasAppRegisterHook(sub) {
+		if c.hookExecutor == nil {
+			return c.recordStepFailure(ctx, sub, 0, errors.New("webhook hook executor is unavailable"), "webhook_hook_executor_unavailable", now)
+		}
+		return c.handleAppHookRegistration(ctx, claim, lifecycle, channelID, channelToken, now)
+	}
+
 	// Execute prepare steps in declared order, skipping steps whose state keys are already populated
 	// so registration retries or reconnect resumes preserve previously captured cursors.
 	for _, step := range lifecycle.Prepare {
@@ -367,25 +451,12 @@ func (c *WebhookLifecycleCoordinator) handleInitialRegistration(
 		return c.recordStepFailure(ctx, sub, 0, err, "secret_encrypt_failed", now)
 	}
 
-	expiresAt, nextActionAt := computeSubscriptionSchedule(lifecycle.Renewal, extracted.expiresAt, now)
 	stateJSON, err := marshalSubscriptionState(evalCtx.state)
 	if err != nil {
 		return c.recordStepFailure(ctx, sub, 0, err, "state_encode_failed", now)
 	}
 
-	applied, commitErr := c.subStore.CompleteWebhookSubscriptionRegistration(
-		ctx, sub.ID, sub.LeaseOwner,
-		extracted.remoteID, extracted.resourceID, secretCiphertext, stateJSON,
-		expiresAt, nextActionAt, now,
-	)
-	if commitErr != nil {
-		return WebhookLifecycleResult{Outcome: WebhookLifecycleOutcomeTransientFailure, FailureCode: "registration_commit_failed"}, ErrWebhookLifecycleFailed
-	}
-	// Another replica reclaimed the lease before commit completed.
-	if !applied {
-		return WebhookLifecycleResult{Outcome: WebhookLifecycleOutcomeLeaseContended, FailureCode: "lease_contended"}, nil
-	}
-	return WebhookLifecycleResult{Outcome: WebhookLifecycleOutcomeRegistered}, nil
+	return c.commitSubscriptionRegistration(ctx, sub, lifecycle.Renewal, extracted.remoteID, extracted.resourceID, secretCiphertext, stateJSON, extracted.expiresAt, now)
 }
 
 // handleRenewal executes either in-place patch renewal or zero-downtime recreate rotation.
@@ -526,21 +597,25 @@ func (c *WebhookLifecycleCoordinator) handleRecreateRotation(
 	drainUntil := now.Add(time.Duration(graceSeconds) * time.Second)
 
 	replacement := store.WebhookSubscription{
-		WebhookID:        sub.WebhookID,
-		ServiceID:        sub.ServiceID,
-		ServiceVersionID: sub.ServiceVersionID,
-		BucketID:         sub.BucketID,
-		AuthConnectionID: sub.AuthConnectionID,
-		UserRef:          sub.UserRef,
-		Scope:            sub.Scope,
-		Status:           store.WebhookSubscriptionStatusActive,
-		ChannelID:        newChannelID,
-		RemoteID:         extracted.remoteID,
-		ResourceID:       extracted.resourceID,
-		SecretCiphertext: secretCiphertext,
-		State:            stateJSON,
-		ExpiresAt:        expiresAt,
-		NextActionAt:     nextActionAt,
+		WebhookID:              sub.WebhookID,
+		ServiceID:              sub.ServiceID,
+		ServiceVersionID:       sub.ServiceVersionID,
+		BucketID:               sub.BucketID,
+		AuthConnectionID:       sub.AuthConnectionID,
+		UserRef:                sub.UserRef,
+		Scope:                  sub.Scope,
+		Status:                 store.WebhookSubscriptionStatusActive,
+		ChannelID:              newChannelID,
+		RemoteID:               extracted.remoteID,
+		ResourceID:             extracted.resourceID,
+		SecretCiphertext:       secretCiphertext,
+		State:                  stateJSON,
+		ExpiresAt:              expiresAt,
+		NextActionAt:           nextActionAt,
+		RegisteringAppFamilyID: sub.RegisteringAppFamilyID,
+		RegisteringAppID:       sub.RegisteringAppID,
+		RegisterHookEntryID:    sub.RegisterHookEntryID,
+		RemoveHookEntryID:      sub.RemoveHookEntryID,
 	}
 
 	_, applied, rotateErr := c.subStore.RotateWebhookSubscription(ctx, sub.ID, sub.LeaseOwner, replacement, drainUntil, now)
@@ -563,6 +638,15 @@ func (c *WebhookLifecycleCoordinator) handleDraining(
 	now time.Time,
 ) (WebhookLifecycleResult, error) {
 	sub := claim.Subscription
+	// Route app-owned useWebhook subscriptions exclusively through their pinned registering_app_id
+	// and remove_hook_entry_id; fail closed when no hook executor is wired instead of marking stopped.
+	if hasAppRemoveHook(sub) {
+		if c.hookExecutor == nil {
+			failure, _ := c.recordDrainingFailure(ctx, sub, 0, errors.New("webhook hook executor is unavailable"), now)
+			return failure, ErrWebhookLifecycleFailed
+		}
+		return c.handleAppHookRemoval(ctx, claim, now)
+	}
 	// Only invoke remote unregister when the contract declares it and a remote channel was actually created.
 	if lifecycle.Unregister != nil && (strings.TrimSpace(sub.RemoteID) != "" || strings.TrimSpace(sub.ResourceID) != "") {
 		// If the owning OAuth connection was already deleted (ON DELETE SET NULL), no provider token remains
@@ -1698,6 +1782,294 @@ func requestedTTLSeconds(renewal *webhooklifecycle.RenewalConfig) int64 {
 		return renewal.RequestedTTLSeconds
 	}
 	return renewal.DefaultTTLSeconds
+}
+
+// hasAppRegisterHook reports whether the subscription carries immutable app-owned register hook pins.
+func hasAppRegisterHook(sub store.WebhookSubscription) bool {
+	return sub.RegisteringAppID != nil && *sub.RegisteringAppID != uuid.Nil &&
+		sub.RegisterHookEntryID != nil && strings.TrimSpace(*sub.RegisterHookEntryID) != ""
+}
+
+// hasAppRemoveHook reports whether the subscription carries immutable app-owned remove hook pins.
+func hasAppRemoveHook(sub store.WebhookSubscription) bool {
+	return sub.RegisteringAppID != nil && *sub.RegisteringAppID != uuid.Nil &&
+		sub.RemoveHookEntryID != nil && strings.TrimSpace(*sub.RemoveHookEntryID) != ""
+}
+
+// commitSubscriptionRegistration computes renewal timing and commits an active registration
+// under lease CAS so legacy and app-hook registration paths share identical commit invariants.
+func (c *WebhookLifecycleCoordinator) commitSubscriptionRegistration(
+	ctx context.Context,
+	sub store.WebhookSubscription,
+	renewal *webhooklifecycle.RenewalConfig,
+	remoteID, resourceID string,
+	secretCiphertext []byte,
+	stateJSON json.RawMessage,
+	extractedExpiry *time.Time,
+	now time.Time,
+) (WebhookLifecycleResult, error) {
+	expiresAt, nextActionAt := computeSubscriptionSchedule(renewal, extractedExpiry, now)
+	applied, commitErr := c.subStore.CompleteWebhookSubscriptionRegistration(
+		ctx, sub.ID, sub.LeaseOwner,
+		remoteID, resourceID, secretCiphertext, stateJSON,
+		expiresAt, nextActionAt, now,
+	)
+	// Surface storage failures as retryable transient failures without advancing state.
+	if commitErr != nil {
+		return WebhookLifecycleResult{Outcome: WebhookLifecycleOutcomeTransientFailure, FailureCode: "registration_commit_failed"}, ErrWebhookLifecycleFailed
+	}
+	// Another replica reclaimed the lease before commit completed.
+	if !applied {
+		return WebhookLifecycleResult{Outcome: WebhookLifecycleOutcomeLeaseContended, FailureCode: "lease_contended"}, nil
+	}
+	return WebhookLifecycleResult{Outcome: WebhookLifecycleOutcomeRegistered}, nil
+}
+
+// handleAppHookRegistration executes a Manifest v2 webhook_register hook with Engine-enforced
+// callback URL, event scope, and mandatory Go-side secret extraction and scrubbing.
+func (c *WebhookLifecycleCoordinator) handleAppHookRegistration(
+	ctx context.Context,
+	claim store.WebhookSubscriptionClaim,
+	lifecycle *webhooklifecycle.Config,
+	channelID, channelToken string,
+	now time.Time,
+) (WebhookLifecycleResult, error) {
+	sub := claim.Subscription
+	callbackURL := strings.TrimSpace(claim.Webhook.CallbackURL)
+	// Refuse to register without an Engine-owned callback URL so JS can never supply its own endpoint.
+	if callbackURL == "" {
+		return c.recordStepFailure(ctx, sub, 0, errors.New("callback URL is required"), "callback_url_missing", now)
+	}
+	var secretPaths []string
+	// Extract and scrub signing secrets in Go whenever the contract declares a secret path.
+	if lifecycle.Register.Extract != nil && strings.TrimSpace(lifecycle.Register.Extract.SigningSecretPath) != "" {
+		secretPaths = []string{strings.TrimSpace(lifecycle.Register.Extract.SigningSecretPath)}
+	}
+	// Keep SealRequested explicitly false; Engine never permits weakening Go-owned secret extraction.
+	res, err := c.hookExecutor.RegisterWebhookHook(ctx, WebhookLifecycleHookRegisterRequest{
+		Webhook:           claim.Webhook,
+		Subscription:      sub,
+		CallbackURL:       callbackURL,
+		Events:            managedWebhookEvents(claim.Webhook.ManagedConfig),
+		Scope:             string(sub.Scope),
+		ChannelID:         channelID,
+		ChannelToken:      channelToken,
+		SecretPaths:       secretPaths,
+		SealRequested:     false,
+		DispatchOperation: c.executeOperation,
+	})
+	// Flag ambiguous timeouts/transport failures during register so workers never blindly re-POST register.
+	if res.Ambiguous || (res.StatusCode == 0 && IsAmbiguousRegisterError(err)) {
+		code := strings.TrimSpace(res.ErrorCode)
+		if code == "" {
+			code = "register_outcome_ambiguous"
+		}
+		return c.recordAmbiguousRegistration(ctx, sub, code, now)
+	}
+	// Treat post-2xx failures (such as secret extraction errors) as reconciliation_required
+	// because the remote subscription already exists and retrying would create duplicates.
+	if err != nil {
+		code := strings.TrimSpace(res.ErrorCode)
+		if code == "" {
+			// Distinguish secret extraction/ambiguity failures explicitly for operator review.
+			switch {
+			case errors.Is(err, ErrWebhookSecretMissing):
+				code = "webhook_secret_missing"
+			case errors.Is(err, ErrWebhookSecretAmbiguous):
+				code = "webhook_secret_ambiguous"
+			}
+		}
+		if res.StatusCode >= 200 && res.StatusCode < 300 || errors.Is(err, ErrWebhookSecretMissing) || errors.Is(err, ErrWebhookSecretAmbiguous) {
+			if code == "" {
+				code = "register_post_commit_failed"
+			}
+			return c.recordAmbiguousRegistration(ctx, sub, code, now)
+		}
+		return c.recordStepFailure(ctx, sub, res.StatusCode, err, code, now)
+	}
+	// Missing remote_id after a successful register hook leaves remote state uncertain; pause for reconciliation.
+	if strings.TrimSpace(res.RemoteID) == "" {
+		return c.recordAmbiguousRegistration(ctx, sub, "register_remote_id_missing", now)
+	}
+	// Require a single extracted signing secret whenever the contract declares secret extraction;
+	// pause for reconciliation instead of blindly re-POSTing register.
+	signingSecret := ""
+	if len(secretPaths) > 0 {
+		if len(res.ExtractedSecrets) == 0 || strings.TrimSpace(res.ExtractedSecrets[0]) == "" {
+			return c.recordAmbiguousRegistration(ctx, sub, "webhook_secret_missing", now)
+		}
+		if len(res.ExtractedSecrets) > 1 {
+			return c.recordAmbiguousRegistration(ctx, sub, "webhook_secret_ambiguous", now)
+		}
+		signingSecret = res.ExtractedSecrets[0]
+	}
+	secretCiphertext, encErr := c.encryptRegistrationSecret(lifecycle, channelToken, signingSecret)
+	// Encryption failure after remote registration succeeded must not re-POST register automatically.
+	if encErr != nil {
+		return c.recordAmbiguousRegistration(ctx, sub, "secret_encrypt_failed", now)
+	}
+	stateJSON := sub.State
+	// Ensure persisted jsonb state is always a valid object.
+	if len(stateJSON) == 0 {
+		stateJSON = json.RawMessage("{}")
+	}
+	return c.commitSubscriptionRegistration(ctx, sub, lifecycle.Renewal, res.RemoteID, res.ResourceID, secretCiphertext, stateJSON, res.ExpiresAt, now)
+}
+
+// handleAppHookRemoval executes a Manifest v2 webhook_remove hook pinned strictly to the
+// subscription's original registering_app_id, remove_hook_entry_id, and remote_id.
+func (c *WebhookLifecycleCoordinator) handleAppHookRemoval(
+	ctx context.Context,
+	claim store.WebhookSubscriptionClaim,
+	now time.Time,
+) (WebhookLifecycleResult, error) {
+	sub := claim.Subscription
+	// Nothing remote exists to remove if initial registration never returned a remote_id.
+	if strings.TrimSpace(sub.RemoteID) == "" {
+		return c.finalizeStopped(ctx, sub, now)
+	}
+	// If the owning OAuth connection is already deleted, pause with cleanup_blocked_reason rather
+	// than granting silent cleanup privileges or spinning forever.
+	if sub.Scope == webhooklifecycle.ScopeConnection && (sub.AuthConnectionID == nil || *sub.AuthConnectionID == uuid.Nil) {
+		return c.recordCleanupBlocked(ctx, sub, "credential_revoked", "provider_unauthorized", now)
+	}
+	res, err := c.hookExecutor.RemoveWebhookHook(ctx, WebhookLifecycleHookRemoveRequest{
+		Webhook:              claim.Webhook,
+		Subscription:         sub,
+		RegisteringAppID:     *sub.RegisteringAppID,
+		RemoveHookEntryID:    strings.TrimSpace(*sub.RemoveHookEntryID),
+		RemoteSubscriptionID: strings.TrimSpace(sub.RemoteID),
+		DispatchOperation:    c.executeOperation,
+	})
+	var reconnectErr *ReconnectRequiredError
+	// Stop blind retries and record cleanup_blocked_reason whenever auth is revoked, expired, or denied (401/403).
+	if res.Blocked || res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden ||
+		errors.Is(err, errWebhookLifecycleConnectionMissing) || errors.As(err, &reconnectErr) {
+		reason := strings.TrimSpace(res.CleanupBlockedReason)
+		// Default to a bounded block reason when the hook executor did not supply one.
+		if reason == "" {
+			if res.StatusCode == http.StatusForbidden {
+				reason = "provider_forbidden"
+			} else {
+				reason = "credential_revoked"
+			}
+		}
+		code := strings.TrimSpace(res.ErrorCode)
+		// Derive a bounded failure code when the hook executor left it blank.
+		if code == "" {
+			code = classifyLifecycleFailureCode(res.StatusCode, err)
+		}
+		return c.recordCleanupBlocked(ctx, sub, reason, code, now)
+	}
+	// Treat 2xx, 404, and 410 as idempotent teardown completion.
+	if isUnregisterSuccess(res.StatusCode, err) {
+		return c.finalizeStopped(ctx, sub, now)
+	}
+	failure, _ := c.recordDrainingFailure(ctx, sub, res.StatusCode, err, now)
+	return failure, ErrWebhookLifecycleFailed
+}
+
+// recordParkedFailure persists a far-future paused failure under lease CAS using either the
+// dedicated app-lifecycle store method or the fallback WebhookSubscriptionStore transition,
+// preventing blind retry loops for cleanup-blocked and ambiguous-registration outcomes.
+func (c *WebhookLifecycleCoordinator) recordParkedFailure(
+	ctx context.Context,
+	sub store.WebhookSubscription,
+	fallbackStatus store.WebhookSubscriptionStatus,
+	code, writeFailCode string,
+	outcome WebhookLifecycleOutcome,
+	persist func(store.WebhookSubscriptionAppLifecycleStore) (bool, error),
+	logMessage string,
+	logAttrs []any,
+	now time.Time,
+) (WebhookLifecycleResult, error) {
+	var applied bool
+	var err error
+	// Prefer the specialized app-lifecycle store column writes when supported by the adapter.
+	if appStore, ok := c.db.(store.WebhookSubscriptionAppLifecycleStore); ok {
+		applied, err = persist(appStore)
+	} else {
+		applied, err = c.subStore.RecordWebhookSubscriptionFailure(
+			ctx, sub.ID, sub.LeaseOwner,
+			fallbackStatus,
+			code, farFutureWebhookLifecycleActionAt, now,
+		)
+	}
+	// Report persistence errors as transient failures so the lease can be retried cleanly.
+	if err != nil {
+		return WebhookLifecycleResult{Outcome: WebhookLifecycleOutcomeTransientFailure, FailureCode: writeFailCode}, ErrWebhookLifecycleFailed
+	}
+	// Another replica superseded this lease before the parked status could commit.
+	if !applied {
+		return WebhookLifecycleResult{Outcome: WebhookLifecycleOutcomeLeaseContended, FailureCode: "lease_contended"}, nil
+	}
+	slog.WarnContext(ctx, logMessage, logAttrs...)
+	return WebhookLifecycleResult{Outcome: outcome, FailureCode: code}, ErrWebhookLifecycleFailed
+}
+
+// recordCleanupBlocked pauses draining retries after credential revocation, persists
+// cleanup_blocked_reason, and emits a bounded secret-free warning event.
+func (c *WebhookLifecycleCoordinator) recordCleanupBlocked(
+	ctx context.Context,
+	sub store.WebhookSubscription,
+	reason, code string,
+	now time.Time,
+) (WebhookLifecycleResult, error) {
+	return c.recordParkedFailure(
+		ctx, sub, store.WebhookSubscriptionStatusDraining, code, "cleanup_blocked_write_failed",
+		WebhookLifecycleOutcomeCleanupBlocked,
+		func(appStore store.WebhookSubscriptionAppLifecycleStore) (bool, error) {
+			return appStore.RecordWebhookSubscriptionCleanupBlocked(ctx, sub.ID, sub.LeaseOwner, reason, code, now)
+		},
+		"Webhook subscription cleanup blocked; retries paused pending operator review",
+		[]any{
+			slog.String("subscription_id", sub.ID.String()),
+			slog.String("webhook_id", sub.WebhookID.String()),
+			slog.String("cleanup_blocked_reason", reason),
+			slog.String("failure_code", code),
+		},
+		now,
+	)
+}
+
+// recordAmbiguousRegistration pauses automatic register retries after an uncertain transport
+// or post-2xx failure so operators reconcile remote state instead of creating duplicate subscriptions.
+func (c *WebhookLifecycleCoordinator) recordAmbiguousRegistration(
+	ctx context.Context,
+	sub store.WebhookSubscription,
+	code string,
+	now time.Time,
+) (WebhookLifecycleResult, error) {
+	return c.recordParkedFailure(
+		ctx, sub, store.WebhookSubscriptionStatusRenewFailed, code, "ambiguous_register_write_failed",
+		WebhookLifecycleOutcomeReconciliationRequired,
+		func(appStore store.WebhookSubscriptionAppLifecycleStore) (bool, error) {
+			return appStore.RecordWebhookSubscriptionAmbiguousRegistration(ctx, sub.ID, sub.LeaseOwner, code, now)
+		},
+		"Webhook registration outcome ambiguous; automatic retries paused for reconciliation",
+		[]any{
+			slog.String("subscription_id", sub.ID.String()),
+			slog.String("webhook_id", sub.WebhookID.String()),
+			slog.String("failure_code", code),
+		},
+		now,
+	)
+}
+
+// IsAmbiguousRegisterError identifies transport timeouts, EOFs, and connection resets where a
+// remote register POST may have succeeded even though no HTTP response was received.
+func IsAmbiguousRegisterError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "eof") ||
+		strings.Contains(lower, "connection reset") ||
+		strings.Contains(lower, "broken pipe")
 }
 
 // recordWebhookLifecycleSpan attaches only bounded, secret-free attributes to the lifecycle span.

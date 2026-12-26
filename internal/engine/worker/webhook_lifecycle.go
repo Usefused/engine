@@ -68,11 +68,13 @@ type WebhookLifecycleSummary struct {
 	Stopped             int
 	TransientFailures   int
 	ReconnectRequired   int
-	ContractUnavailable int
-	LeaseContended      int
-	Noop                int
-	ExecutorFailures    int
-	Skipped             bool
+	ContractUnavailable    int
+	LeaseContended         int
+	CleanupBlocked         int
+	ReconciliationRequired int
+	Noop                   int
+	ExecutorFailures       int
+	Skipped                bool
 }
 
 // WebhookLifecycleWorker polls and reacts to wake signals for Engine-managed webhook subscriptions,
@@ -300,6 +302,8 @@ func (w *WebhookLifecycleWorker) runScheduledPass(ctx context.Context, trigger s
 			slog.Int("reconnect_required", summary.ReconnectRequired),
 			slog.Int("contract_unavailable", summary.ContractUnavailable),
 			slog.Int("lease_contended", summary.LeaseContended),
+			slog.Int("cleanup_blocked", summary.CleanupBlocked),
+			slog.Int("reconciliation_required", summary.ReconciliationRequired),
 			slog.Int("noop", summary.Noop),
 			slog.Int("executor_failure", summary.ExecutorFailures),
 		)
@@ -435,6 +439,10 @@ func classifyWebhookLifecycleOutcome(summary *WebhookLifecycleSummary, outcome s
 		summary.ContractUnavailable++
 	case sandbox.WebhookLifecycleOutcomeLeaseContended:
 		summary.LeaseContended++
+	case sandbox.WebhookLifecycleOutcomeCleanupBlocked:
+		summary.CleanupBlocked++
+	case sandbox.WebhookLifecycleOutcomeReconciliationRequired:
+		summary.ReconciliationRequired++
 	case sandbox.WebhookLifecycleOutcomeNoop:
 		summary.Noop++
 	default:
@@ -456,6 +464,8 @@ func collectWebhookLifecycleResults(results <-chan WebhookLifecycleSummary) Webh
 		total.ReconnectRequired += result.ReconnectRequired
 		total.ContractUnavailable += result.ContractUnavailable
 		total.LeaseContended += result.LeaseContended
+		total.CleanupBlocked += result.CleanupBlocked
+		total.ReconciliationRequired += result.ReconciliationRequired
 		total.Noop += result.Noop
 		total.ExecutorFailures += result.ExecutorFailures
 	}

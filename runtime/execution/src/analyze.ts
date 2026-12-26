@@ -806,6 +806,7 @@ function matchCallbackNode(
 // Find the AST callback node for a trigger or lifecycle registration at a known span.
 function findCallbackNode(span: SourceSpan, argIndex: number, hookKey: string | null, program: ts.Program): { sf: ts.SourceFile; body: ts.Node } | null {
   const sf = program.getSourceFile(toVirtualPath(span.file));
+  // Missing source files cannot supply a callback AST node for effect tracing.
   if (!sf) return null;
   let found: ts.Node | null = null;
   // Walk the source file until the exact registration span for this trigger or hook is found.
@@ -1163,7 +1164,8 @@ function analyzeTriggerEntries(
   const triggers: ManifestV2TriggerBinding[] = [];
   for (const trg of discovery.triggers) {
     const entryId = `entry_${trg.id}`;
-    const loc = findCallbackNode(trg.span, 2, null, index.program);
+    // Use the recorded callback index (2 for 3-arg form, 3 for 4-arg { id } options form).
+    const loc = findCallbackNode(trg.span, trg.callbackArgIndex, null, index.program);
     const trace = loc ? expandEntryEffects(entryId, loc.sf, loc.body, [], index) : emptyTrace(entryId);
     entryTraces[entryId] = trace;
     for (const opId of trace.transitiveOperationIds) usedOpIds.add(opId);
@@ -1184,9 +1186,9 @@ function analyzeLifecycleEntries(
 ): ManifestV2LifecycleBinding[] {
   const lifecycle: ManifestV2LifecycleBinding[] = [];
   for (const lc of discovery.lifecycle) {
-    if (lc.phase === "webhook_verify") continue;
     const svcMatch = findResolvedService(request.resolvedServices, lc.serviceRef);
     const entryId = `entry_lc_${lc.phase}_${lifecycle.length + 1}`;
+    // Locate the connect callback directly at arg 1, or the matching register/remove webhook hook property.
     const loc = lc.phase === "connect"
       ? findCallbackNode(lc.span, 1, null, index.program)
       : findCallbackNode(lc.span, 0, lc.phase === "webhook_register" ? "register" : "remove", index.program);

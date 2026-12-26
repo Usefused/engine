@@ -218,9 +218,35 @@ function findPinnedOp(service, operation) {
     return (op.service === service || slug === service) && op.operation.toLowerCase() === lowerOp;
   }) ?? null;
 }
+// Resolve an authored service reference or short slug to any matching pinned operation metadata.
+function findPinnedService(serviceRef) {
+  const exact = pinnedOperations.find((op) => op.service === serviceRef);
+  // Prefer an exact serviceKey match before matching short slugs so similarly named services do not collide.
+  if (exact) return exact;
+  return pinnedOperations.find((op) => {
+    const slug = op.service.slice(op.service.lastIndexOf("/") + 1);
+    return slug === serviceRef;
+  }) ?? null;
+}
+// Emit each pinned service once into the fallback services table and return its deterministic local ID.
+function ensureFallbackService(services, svcByKey, pinned) {
+  let svcLocalId = svcByKey.get(pinned.service);
+  // Reuse the assigned local ID when another operation or lifecycle hook targets the same pinned service.
+  if (!svcLocalId) {
+    svcLocalId = "svc_" + (svcByKey.size + 1);
+    svcByKey.set(pinned.service, svcLocalId);
+    services.push({
+      localId: svcLocalId,
+      serviceKey: pinned.service,
+      serviceId: pinned.serviceId,
+      serviceVersionId: pinned.serviceVersionId,
+      contractDigest: zeroDigest,
+    });
+  }
+  return svcLocalId;
+}
 // Build Manifest v2 native entry records and populate deduplicated fallback service/operation tables.
-function buildFallbackNativeEntries(services, operations) {
-  const svcByKey = new Map();
+function buildFallbackNativeEntries(services, operations, svcByKey = new Map()) {
   const opByPair = new Map();
   // Default to an empty map when the authored app declares no native entries.
   const nativeMap = appDef.nativeEntries || {};
@@ -242,19 +268,7 @@ function buildFallbackNativeEntries(services, operations) {
     const pinned = findPinnedOp(nat.service, nat.operation);
     // Leave unpinned native entries unbound so downstream manifest validation surfaces the missing target explicitly.
     if (!pinned) return rec;
-    let svcLocalId = svcByKey.get(pinned.service);
-    // Emit each pinned service once with a deterministic local ID shared across its operations.
-    if (!svcLocalId) {
-      svcLocalId = "svc_" + (svcByKey.size + 1);
-      svcByKey.set(pinned.service, svcLocalId);
-      services.push({
-        localId: svcLocalId,
-        serviceKey: pinned.service,
-        serviceId: pinned.serviceId,
-        serviceVersionId: pinned.serviceVersionId,
-        contractDigest: zeroDigest,
-      });
-    }
+    const svcLocalId = ensureFallbackService(services, svcByKey, pinned);
     const pair = pinned.service + "\\u0000" + pinned.operation;
     let opId = opByPair.get(pair);
     // Deduplicate operations per NUL-delimited service/operation pair so multiple entries reuse one op ID.
@@ -292,6 +306,113 @@ for (const item of nativeRuntimeSource) {
     };
   }
 }
+// Pass-through schema adapters satisfy executionappvm/qjswasm inspect+invoke rules for hook entries.
+const passThroughSchema = { parse: (v) => v };
+const triggerEntriesMap = appDef.triggerEntries || {};
+for (const entryId of Object.keys(triggerEntriesMap)) {
+  const trg = triggerEntriesMap[entryId];
+  // Register only valid trigger descriptors backed by a callable handler.
+  if (!trg || trg.kind !== "trigger" || typeof trg.handler !== "function") continue;
+  runtimeEntries[entryId] = {
+    kind: "trigger",
+    input: passThroughSchema,
+    output: passThroughSchema,
+    execute: async ({ input }) => trg.handler(input),
+  };
+}
+const lifecycleEntriesMap = appDef.lifecycleEntries || {};
+for (const entryId of Object.keys(lifecycleEntriesMap)) {
+  const lc = lifecycleEntriesMap[entryId];
+  // Register only valid lifecycle descriptors backed by a callable handler.
+  if (!lc || lc.kind !== "lifecycle" || typeof lc.handler !== "function") continue;
+  const isConnect = lc.phase === "connect";
+  runtimeEntries[entryId] = {
+    kind: "lifecycle",
+    input: passThroughSchema,
+    output: passThroughSchema,
+    // useConnect handlers receive an account view exposing reject(reason) for structured rejections.
+    execute: isConnect
+      ? async ({ input }) => {
+          const base = input && typeof input === "object" && !Array.isArray(input) ? input : {};
+          const account = { ...base, reject: (reason) => ({ rejected: true, reason: String(reason ?? "") }) };
+          return lc.handler(account);
+        }
+      : async ({ input }) => lc.handler(input),
+  };
+}
+// Build Manifest v2 entries and bindings for trigger/lifecycle hooks in the no-manifest fallback path.
+function buildFallbackHookArtifacts(services, svcByKey) {
+  const hookEntries = [];
+  const triggers = [];
+  const lifecycle = [];
+  for (const entryId of Object.keys(triggerEntriesMap)) {
+    const trg = triggerEntriesMap[entryId];
+    // Skip malformed or non-trigger descriptors so fallback manifest entries match runtime registration.
+    if (!trg || trg.kind !== "trigger") continue;
+    hookEntries.push({
+      id: entryId,
+      kind: "trigger",
+      handlerId: entryId,
+      inputSchema: { type: "object" },
+      outputSchema: { type: "object" },
+      idempotency: appDef.idempotency,
+      directOperationIds: [],
+      transitiveOperationIds: [],
+      calledAppExports: [],
+      approvedEntryCalls: [],
+      sourceSpan: fallbackSourceSpan,
+    });
+    triggers.push({
+      id: trg.id,
+      kind: "event",
+      sourceRef: trg.service,
+      eventName: trg.eventName,
+      handlerEntryId: entryId,
+      operationIds: [],
+    });
+  }
+  for (const entryId of Object.keys(lifecycleEntriesMap)) {
+    const lc = lifecycleEntriesMap[entryId];
+    // Skip malformed or non-lifecycle descriptors so fallback manifest entries match runtime registration.
+    if (!lc || lc.kind !== "lifecycle") continue;
+    let svcLocalId = svcByKey.get(lc.service);
+    // Reuse an already-bound fallback service or materialize one from pinnedOperations.
+    if (!svcLocalId) {
+      const svcMatch = services.find((s) => s.serviceKey === lc.service || s.localId === lc.service);
+      // Prefer an exact service entry already present before falling back to slug lookup in pinnedOperations.
+      if (svcMatch) {
+        svcLocalId = svcMatch.localId;
+      } else {
+        const pinnedSvc = findPinnedService(lc.service);
+        // Fail loudly when a fallback lifecycle hook targets a service with no pinned operation metadata.
+        if (!pinnedSvc) {
+          throw new Error("Lifecycle hook references unpinned service: " + lc.service);
+        }
+        svcLocalId = ensureFallbackService(services, svcByKey, pinnedSvc);
+      }
+    }
+    hookEntries.push({
+      id: entryId,
+      kind: "lifecycle",
+      handlerId: entryId,
+      inputSchema: { type: "object" },
+      outputSchema: { type: "object" },
+      idempotency: appDef.idempotency,
+      directOperationIds: [],
+      transitiveOperationIds: [],
+      calledAppExports: [],
+      approvedEntryCalls: [],
+      sourceSpan: fallbackSourceSpan,
+    });
+    lifecycle.push({
+      phase: lc.phase,
+      serviceLocalId: svcLocalId,
+      handlerEntryId: entryId,
+      operationIds: [],
+    });
+  }
+  return { hookEntries, triggers, lifecycle };
+}
 globalThis.FusedUnifiedApp = {
   name: appDef.name,
   version: appDef.version,
@@ -308,8 +429,8 @@ Object.defineProperty(globalThis, "FusedExecutionManifest", {
     if (prebuiltManifest) {
       const entries = prebuiltManifest.entries.map((item) => {
         const rt = runtimeEntries[item.id];
-        // Leave non-function (e.g., native) entries untouched because only function entries carry Zod schemas.
-        return rt && rt.kind !== "native" && rt.input && rt.output
+        // Leave non-function (native, trigger, lifecycle) entries untouched because only function entries carry Zod schemas.
+        return rt && rt.kind !== "native" && rt.kind !== "trigger" && rt.kind !== "lifecycle" && rt.input && rt.output
           ? { ...item, inputSchema: toPublicSchema(rt.input), outputSchema: toPublicSchema(rt.output) }
           : item;
       });
@@ -324,6 +445,7 @@ Object.defineProperty(globalThis, "FusedExecutionManifest", {
     }
     const services = [];
     const operations = [];
+    const svcByKey = new Map();
     const fnEntries = Object.keys(appDef.entries).map((entryId) => {
       const entry = appDef.entries[entryId];
       const rec = {
@@ -345,8 +467,9 @@ Object.defineProperty(globalThis, "FusedExecutionManifest", {
       applyEntryRecoveryFields(rec, entry);
       return rec;
     });
-    const nativeEntries = buildFallbackNativeEntries(services, operations);
-    const entries = [...fnEntries, ...nativeEntries];
+    const nativeEntries = buildFallbackNativeEntries(services, operations, svcByKey);
+    const { hookEntries, triggers, lifecycle } = buildFallbackHookArtifacts(services, svcByKey);
+    const entries = [...fnEntries, ...nativeEntries, ...hookEntries];
     const exportsObj = { ...appDef.exports };
     const delivery = {
       rest: true,
@@ -368,8 +491,8 @@ Object.defineProperty(globalThis, "FusedExecutionManifest", {
       apps: [],
       entries,
       exports: exportsObj,
-      triggers: [],
-      lifecycle: [],
+      triggers,
+      lifecycle,
       delivery,
     };
   },

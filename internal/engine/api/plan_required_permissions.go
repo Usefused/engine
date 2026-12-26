@@ -143,26 +143,38 @@ func extractManifestV2OperationGrantRequirements(raw json.RawMessage) (*UnifiedA
 	for _, op := range manifest.Operations {
 		opsByID[op.ID] = op
 	}
+	// Index trigger and lifecycle binding operationIds by handlerEntryId so separate per-hook
+	// grants are enforced even if a hand-crafted manifest omits them from the entry lists.
+	hookOpsByEntry := make(map[string][]string)
+	for _, trg := range manifest.Triggers {
+		if len(trg.OperationIDs) > 0 {
+			hookOpsByEntry[trg.HandlerEntryID] = append(hookOpsByEntry[trg.HandlerEntryID], trg.OperationIDs...)
+		}
+	}
+	for _, lc := range manifest.Lifecycle {
+		if len(lc.OperationIDs) > 0 {
+			hookOpsByEntry[lc.HandlerEntryID] = append(hookOpsByEntry[lc.HandlerEntryID], lc.OperationIDs...)
+		}
+	}
 	reqs := make([]store.OperationGrantRequirement, 0)
 	for _, entry := range manifest.Entries {
 		sourceSpan := formatManifestV2SourceSpan(entry.SourceSpan)
-		seen := make(map[string]struct{}, len(entry.DirectOperationIds)+len(entry.TransitiveOperationIds))
-		combined := make([]string, 0, len(entry.DirectOperationIds)+len(entry.TransitiveOperationIds))
-		for _, opID := range entry.DirectOperationIds {
-			// Deduplicate operations shared across direct and transitive lists for the same entry.
-			if _, ok := seen[opID]; !ok {
+		combined := unionEntryOps(entry)
+		// Merge trigger/lifecycle binding operationIds so hook-declared operations cannot bypass grants.
+		if extraOps := hookOpsByEntry[entry.ID]; len(extraOps) > 0 {
+			seen := make(map[string]struct{}, len(combined)+len(extraOps))
+			for _, opID := range combined {
 				seen[opID] = struct{}{}
-				combined = append(combined, opID)
 			}
-		}
-		for _, opID := range entry.TransitiveOperationIds {
-			// Union transitive calls so indirect dependencies receive independent grant checks.
-			if _, ok := seen[opID]; !ok {
-				seen[opID] = struct{}{}
-				combined = append(combined, opID)
+			for _, opID := range extraOps {
+				// Deduplicate hook-declared operations already present in the entry's direct/transitive sets.
+				if _, ok := seen[opID]; !ok {
+					seen[opID] = struct{}{}
+					combined = append(combined, opID)
+				}
 			}
+			sort.Strings(combined)
 		}
-		sort.Strings(combined)
 		for _, opID := range combined {
 			op, ok := opsByID[opID]
 			// Fail closed if an entry references an operation absent from the pinned table.

@@ -60,6 +60,20 @@ func doTestJSON(t *testing.T, client *http.Client, method, url, apiKey, bearer s
 	return resp.StatusCode, data
 }
 
+// promoteE2EApp promotes appID as the active traffic target using optimistic concurrency on
+// expectedActiveAppID and returns the raw HTTP response body for callers that inspect warnings.
+func promoteE2EApp(t *testing.T, client *http.Client, engineURL, apiKey, appID, expectedActiveAppID string) []byte {
+	t.Helper()
+	status, body := doTestJSON(t, client, http.MethodPost, engineURL+"/apps/"+appID+"/promote", apiKey, "", map[string]any{
+		"expected_active_app_id": expectedActiveAppID,
+	})
+	// Abort immediately when promotion fails so downstream routing checks never observe stale versions.
+	if status != http.StatusOK {
+		t.Fatalf("promote %s status=%d body=%s", appID, status, string(body))
+	}
+	return body
+}
+
 // testSlackRecorder mocks Slack POST /chat.postMessage and records every received payload safely.
 type testSlackRecorder struct {
 	server   *httptest.Server

@@ -20,14 +20,17 @@ import {
 } from "./aliases";
 import { lowerAuthPolicy, splitAndValidateHeaders, type LoweredAuthPolicy } from "./auth_headers";
 import {
+  CUSTOM_WEBHOOK_VERIFIER_MESSAGE,
   MAX_CACHE_TTL_MS,
   MAX_TIMEOUT_MS,
   SERVICE_REF_OWN_KEYS,
   SERVICE_REF_RESERVED_KEYS,
+  isValidTriggerId,
   parseDurationMs,
   validateCacheScope,
   validateRetryAttempts,
   validateStringList,
+  type LifecyclePhase,
   type ServiceSourceKind,
 } from "./services";
 import {
@@ -139,11 +142,13 @@ export interface DiscoveredTrigger {
   id: string;
   serviceRef: string;
   eventName: string;
+  /** Argument index of the handler callback (2 for 3-arg form, 3 for 4-arg options form). */
+  callbackArgIndex: number;
   span: SourceSpan;
 }
 
 export interface DiscoveredLifecycle {
-  phase: "connect" | "webhook_register" | "webhook_remove" | "webhook_verify";
+  phase: LifecyclePhase;
   serviceRef: string;
   span: SourceSpan;
 }
@@ -1611,13 +1616,48 @@ function discoverUseApp(source: ts.SourceFile, call: ts.CallExpression, state: D
   if (fields) state.apps.push({ localId: localName ?? fields.name, ...fields, span: spanOf(source, call) });
 }
 
-// Discover useEvent(service, eventName, handler) trigger declarations.
+// Extract and validate a static trigger id from the options literal of a 4-arg useEvent() call.
+function parseTriggerIdOption(source: ts.SourceFile, arg2: ts.Expression | undefined, call: ts.CallExpression, state: DiscoveryState): string | null {
+  const optsRes = arg2 ? evalStaticValue(arg2) : { ok: false as const };
+  const validObj = optsRes.ok && isPlainObject(optsRes.value);
+  const rawId = validObj ? (optsRes.value as Record<string, unknown>).id : undefined;
+  // Explicit trigger IDs must be static identifier-safe literals so Engine routing stays deterministic.
+  if (typeof rawId !== "string" || !isValidTriggerId(rawId)) {
+    state.diagnostics.push(diagAt(source, arg2 ?? call, "invalid_trigger_id", "useEvent options.id must be a static non-empty identifier"));
+    return null;
+  }
+  return rawId;
+}
+
+// Resolve trigger ID and handler callback index for 3-arg or 4-arg useEvent() calls.
+function resolveTriggerIdAndArgIndex(
+  source: ts.SourceFile,
+  call: ts.CallExpression,
+  state: DiscoveryState,
+): { id: string; callbackArgIndex: number } | null {
+  const arg2 = call.arguments[2] ? unwrapExpression(call.arguments[2]) : undefined;
+  const isOptsObject = arg2 !== undefined && ts.isObjectLiteralExpression(arg2);
+  // Default 3-arg form assigns a deterministic sequential ID and reads the handler at argument 2.
+  if (call.arguments.length < 4 && !isOptsObject) {
+    return { id: `trg_${state.triggers.length + 1}`, callbackArgIndex: 2 };
+  }
+  const id = parseTriggerIdOption(source, arg2, call, state);
+  return id ? { id, callbackArgIndex: 3 } : null;
+}
+
+// Discover useEvent(service, eventName, handler) and useEvent(service, eventName, { id }, handler) trigger declarations.
 function discoverUseEvent(source: ts.SourceFile, call: ts.CallExpression, state: DiscoveryState): void {
   const svcRef = resolveLifecycleServiceRef(source, call.arguments[0], "useEvent service", state).ref;
   const eventName = expectStaticString(source, call.arguments[1], "useEvent eventName", state);
-  // Skip incomplete triggers so downstream analysis only binds resolved service/event pairs.
-  if (!svcRef || !eventName) return;
-  state.triggers.push({ id: `trg_${state.triggers.length + 1}`, serviceRef: svcRef, eventName, span: spanOf(source, call) });
+  const spec = resolveTriggerIdAndArgIndex(source, call, state);
+  // Skip incomplete triggers so downstream analysis only binds resolved service/event/id tuples.
+  if (!svcRef || !eventName || !spec) return;
+  // Reject duplicate trigger IDs so event delivery routing and deduplication stay unambiguous.
+  if (state.triggers.some((t) => t.id === spec.id)) {
+    state.diagnostics.push(diagAt(source, call, "duplicate_trigger_id", `Duplicate useEvent trigger id "${spec.id}"`));
+    return;
+  }
+  state.triggers.push({ id: spec.id, serviceRef: svcRef, eventName, callbackArgIndex: spec.callbackArgIndex, span: spanOf(source, call) });
 }
 
 // Record top-level policy calls while letting inline useService policies track their own layer.
@@ -1645,12 +1685,15 @@ const SERVICES_HANDLERS: Readonly<Record<string, CallHandler>> = {
   timeout: (s, c, _b, st) => discoverTopLevelPolicy(s, c, "timeout", st),
   // Record Phase 5 connection lifecycle handlers when the feature gate allows them.
   useConnect: (s, c, _b, st) => {
+    // Skip registration when the Phase 5 useConnect feature gate is disabled.
     if (!checkFeatureGate(s, c, "useConnect", 5, st)) return;
     const svcRef = resolveLifecycleServiceRef(s, c.arguments[0], "lifecycle service", st).ref;
+    // Record the lifecycle hook only when the target service reference resolved cleanly.
     if (svcRef) st.lifecycle.push({ phase: "connect", serviceRef: svcRef, span: spanOf(s, c) });
   },
   // Record Phase 5 webhook lifecycle hooks when the feature gate allows them.
   useWebhook: (s, c, _b, st) => {
+    // Proceed only when the Phase 5 useWebhook feature gate is enabled.
     if (checkFeatureGate(s, c, "useWebhook", 5, st)) discoverUseWebhook(s, c, st);
   },
 };
@@ -1683,26 +1726,50 @@ function resolveLifecycleServiceRef(
   return { ref: expectStaticString(source, svcExpr, label, state), fromVar: false };
 }
 
-const WEBHOOK_PHASE_MAP = new Map<string, DiscoveredLifecycle["phase"]>([
+const WEBHOOK_PHASE_MAP = new Map<string, LifecyclePhase>([
   ["register", "webhook_register"],
   ["remove", "webhook_remove"],
-  ["verify", "webhook_verify"],
 ]);
 
-// Discover register, remove, and verify hooks inside a useWebhook(service, hooks) call.
+// Append matched webhook hooks ordered by canonical phase so Pass 1/2 IDs match runtime services.ts.
+function appendOrderedWebhookHooks(
+  matched: ReadonlyArray<{ phase: LifecyclePhase; span: SourceSpan }>,
+  svcRef: string,
+  state: DiscoveryState,
+): void {
+  // Emit webhook_register before webhook_remove to match services.ts iteration order and stabilize entry IDs.
+  for (const targetPhase of WEBHOOK_PHASE_MAP.values()) {
+    for (const item of matched) {
+      // Preserve declaration order only within each canonical phase bucket.
+      if (item.phase === targetPhase) {
+        state.lifecycle.push({ phase: item.phase, serviceRef: svcRef, span: item.span });
+      }
+    }
+  }
+}
+
+// Discover register and remove hooks inside a useWebhook(service, hooks) call, rejecting custom JS verify hooks.
 function discoverUseWebhook(source: ts.SourceFile, call: ts.CallExpression, state: DiscoveryState): void {
   const svcRef = resolveLifecycleServiceRef(source, call.arguments[0], "lifecycle service", state).ref;
   const hooks = call.arguments[1] ? unwrapExpression(call.arguments[1]) : undefined;
   // Require both a resolved service target and a static hooks object literal.
   if (!svcRef || !hooks || !ts.isObjectLiteralExpression(hooks)) return;
+  const matched: Array<{ phase: LifecyclePhase; span: SourceSpan }> = [];
   for (const prop of hooks.properties) {
     const key = prop.name ? staticPropertyName(prop.name) : null;
+    // Reject custom JS webhook signature verifiers; Engine owns verification via signature_policy.
+    if (key === "verify") {
+      state.diagnostics.push(diagAt(source, prop, "custom_webhook_verifier_forbidden", CUSTOM_WEBHOOK_VERIFIER_MESSAGE));
+      continue;
+    }
     // Use Map.get so inherited prototype keys like "toString" can never register a fake phase.
     const phase = key ? WEBHOOK_PHASE_MAP.get(key) : undefined;
+    // Retain only recognized lifecycle hook phases so unrelated helper properties are ignored.
     if (phase) {
-      state.lifecycle.push({ phase, serviceRef: svcRef, span: spanOf(source, prop) });
+      matched.push({ phase, span: spanOf(source, prop) });
     }
   }
+  appendOrderedWebhookHooks(matched, svcRef, state);
 }
 
 // Pass 1: Discover v2 project identity, service sources, refs, exports, policies, and diagnostics with ZERO disk access.

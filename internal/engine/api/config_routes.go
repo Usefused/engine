@@ -60,8 +60,8 @@ func MountConfigRoutes(r chi.Router, configStore store.ConfigRepository, s store
 		r.Put("/schedules", UnifiedAppSchedulesHandler(s, masterKey))
 		r.Delete("/schedules/{schedule_id}", UnifiedAppSchedulesHandler(s, masterKey))
 		// Traffic switching selects a retained ready version; it never resurrects a deleted version.
-		r.Get("/traffic", UnifiedAppTrafficHandler(s))
-		r.Post("/promote", UnifiedAppTrafficHandler(s))
+		r.Get("/traffic", UnifiedAppTrafficHandler(s, masterKey))
+		r.Post("/promote", UnifiedAppTrafficHandler(s, masterKey))
 		r.Post("/deprecate", DeprecateAppHandler(s))
 		r.Post("/undeprecate", UndeprecateAppHandler(s))
 		r.Delete("/", DeactivateAppHandler(s, proxy))

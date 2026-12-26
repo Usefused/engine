@@ -830,3 +830,144 @@ func (s *projectPlanTestStore) CheckOperationGrants(
 		}},
 	}, nil
 }
+
+// TestManifestV2HookOperationGrants verifies extractManifestV2OperationGrantRequirements emits
+// separate private per-hook operation grants for connect, webhook_register, webhook_remove, and trigger entries,
+// including operations declared only in binding operationIds lists.
+func TestManifestV2HookOperationGrants(t *testing.T) {
+	svcID, verID := uuid.NewString(), uuid.NewString()
+	epConnect, epReg, epRem, epTrig := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+	digest := "sha256:" + strings.Repeat("a", 64)
+	span := ManifestV2SourceSpan{File: "app.ts", Line: 1, Column: 1}
+	manifest := UnifiedAppManifestV2{
+		SchemaVersion: UnifiedAppManifestV2SchemaVersion,
+		App: ManifestV2AppMetadata{
+			Name: "hooks-app", Version: "1.0.0", SourceSetDigest: digest, CompilerRevision: "rev-1",
+		},
+		Services: []ManifestV2ServiceBinding{{
+			LocalID: "svc_a", ServiceKey: "@public/crm", ServiceID: svcID, ServiceVersionID: verID, ContractDigest: digest,
+		}},
+		Operations: []ManifestV2OperationPin{
+			{ID: "op_connect", ServiceLocalID: "svc_a", Service: "@public/crm", Operation: "VerifyAccount", StableKey: "rest:GET:/me", ServiceID: svcID, ServiceVersionID: verID, EndpointID: epConnect, Protocol: "rest", ContractDigest: digest},
+			{ID: "op_reg", ServiceLocalID: "svc_a", Service: "@public/crm", Operation: "CreateHook", StableKey: "rest:POST:/hooks", ServiceID: svcID, ServiceVersionID: verID, EndpointID: epReg, Protocol: "rest", ContractDigest: digest},
+			{ID: "op_rem", ServiceLocalID: "svc_a", Service: "@public/crm", Operation: "DeleteHook", StableKey: "rest:DELETE:/hooks", ServiceID: svcID, ServiceVersionID: verID, EndpointID: epRem, Protocol: "rest", ContractDigest: digest},
+			{ID: "op_trig", ServiceLocalID: "svc_a", Service: "@public/crm", Operation: "GetTicket", StableKey: "rest:GET:/tickets", ServiceID: svcID, ServiceVersionID: verID, EndpointID: epTrig, Protocol: "rest", ContractDigest: digest},
+		},
+		Apps: []ManifestV2AppDependency{},
+		Entries: []ManifestV2EntryDefinition{
+			{ID: "entry_lc_connect_1", Kind: "lifecycle", HandlerID: "entry_lc_connect_1", InputSchema: map[string]any{"type": "object"}, OutputSchema: map[string]any{"type": "object"}, Idempotency: "on", DirectOperationIds: []string{"op_connect"}, TransitiveOperationIds: []string{"op_connect"}, CalledAppExports: []string{}, ApprovedEntryCalls: []string{}, SourceSpan: span},
+			{ID: "entry_lc_webhook_register_2", Kind: "lifecycle", HandlerID: "entry_lc_webhook_register_2", InputSchema: map[string]any{"type": "object"}, OutputSchema: map[string]any{"type": "object"}, Idempotency: "on", DirectOperationIds: []string{"op_reg"}, TransitiveOperationIds: []string{"op_reg"}, CalledAppExports: []string{}, ApprovedEntryCalls: []string{}, SourceSpan: span},
+			// Intentionally leave Direct/Transitive empty on webhook_remove and trigger to confirm binding operationIds are still enforced.
+			{ID: "entry_lc_webhook_remove_3", Kind: "lifecycle", HandlerID: "entry_lc_webhook_remove_3", InputSchema: map[string]any{"type": "object"}, OutputSchema: map[string]any{"type": "object"}, Idempotency: "on", DirectOperationIds: []string{}, TransitiveOperationIds: []string{}, CalledAppExports: []string{}, ApprovedEntryCalls: []string{}, SourceSpan: span},
+			{ID: "entry_ticket_created", Kind: "trigger", HandlerID: "entry_ticket_created", InputSchema: map[string]any{"type": "object"}, OutputSchema: map[string]any{"type": "object"}, Idempotency: "on", DirectOperationIds: []string{}, TransitiveOperationIds: []string{}, CalledAppExports: []string{}, ApprovedEntryCalls: []string{}, SourceSpan: span},
+		},
+		Exports: map[string]string{},
+		Triggers: []ManifestV2TriggerBinding{
+			{ID: "ticket_created", Kind: "event", SourceRef: "@public/crm", EventName: "ticket.created", HandlerEntryID: "entry_ticket_created", OperationIDs: []string{"op_trig"}},
+		},
+		Lifecycle: []ManifestV2LifecycleBinding{
+			{Phase: "connect", ServiceLocalID: "svc_a", HandlerEntryID: "entry_lc_connect_1", OperationIDs: []string{"op_connect"}},
+			{Phase: "webhook_register", ServiceLocalID: "svc_a", HandlerEntryID: "entry_lc_webhook_register_2", OperationIDs: []string{"op_reg"}},
+			{Phase: "webhook_remove", ServiceLocalID: "svc_a", HandlerEntryID: "entry_lc_webhook_remove_3", OperationIDs: []string{"op_rem"}},
+		},
+		Delivery: ManifestV2DeliveryConfig{Rest: true, PublicContractDigest: digest},
+	}
+	raw, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, reqs, isV2, err := extractManifestV2OperationGrantRequirements(raw)
+	if err != nil || !isV2 {
+		t.Fatalf("extractManifestV2OperationGrantRequirements isV2=%v err=%v", isV2, err)
+	}
+	gotPairs := make(map[string]string, len(reqs))
+	for _, r := range reqs {
+		gotPairs[r.EntryID] = r.OperationID
+	}
+	wantPairs := map[string]string{
+		"entry_lc_connect_1":          "op_connect",
+		"entry_lc_webhook_register_2": "op_reg",
+		"entry_lc_webhook_remove_3":   "op_rem",
+		"entry_ticket_created":        "op_trig",
+	}
+	if len(reqs) != len(wantPairs) {
+		t.Fatalf("got %d grant requirements %+v, want %d", len(reqs), reqs, len(wantPairs))
+	}
+	for entryID, wantOp := range wantPairs {
+		if gotPairs[entryID] != wantOp {
+			t.Fatalf("entry %q got op %q, want %q", entryID, gotPairs[entryID], wantOp)
+		}
+	}
+}
+
+// TestTriggerIdentityChangesDiff verifies populateManifestComparisonDiff reports added, removed,
+// and remapped trigger IDs (on kind, scope, eventName, handlerEntryId, or sourceRef changes) across promoted versions.
+func TestTriggerIdentityChangesDiff(t *testing.T) {
+	base := &UnifiedAppManifestV2{
+		Triggers: []ManifestV2TriggerBinding{
+			{ID: "unchanged", Kind: "event", SourceRef: "svc_a", EventName: "a.created", HandlerEntryID: "entry_unchanged", OperationIDs: []string{}},
+			{ID: "removed_trg", Kind: "event", SourceRef: "svc_a", EventName: "a.deleted", HandlerEntryID: "entry_removed", OperationIDs: []string{}},
+			{ID: "remapped_event", Kind: "event", SourceRef: "svc_a", EventName: "ticket.opened", HandlerEntryID: "entry_ev", OperationIDs: []string{}},
+			{ID: "remapped_handler", Kind: "event", SourceRef: "svc_a", EventName: "order.paid", HandlerEntryID: "entry_old", OperationIDs: []string{}},
+			{ID: "remapped_source", Kind: "event", SourceRef: "svc_a", EventName: "user.sync", HandlerEntryID: "entry_src", OperationIDs: []string{}},
+			{ID: "remapped_kind", Kind: "event", SourceRef: "svc_a", EventName: "job.run", HandlerEntryID: "entry_kind", OperationIDs: []string{}},
+			{ID: "remapped_scope", Kind: "event", SourceRef: "svc_a", EventName: "acct.updated", Scope: "org:a", HandlerEntryID: "entry_scope", OperationIDs: []string{}},
+		},
+	}
+	cand := &UnifiedAppManifestV2{
+		Triggers: []ManifestV2TriggerBinding{
+			{ID: "unchanged", Kind: "event", SourceRef: "svc_a", EventName: "a.created", HandlerEntryID: "entry_unchanged", OperationIDs: []string{}},
+			{ID: "added_trg", Kind: "event", SourceRef: "svc_b", EventName: "b.created", HandlerEntryID: "entry_added", OperationIDs: []string{}},
+			{ID: "remapped_event", Kind: "event", SourceRef: "svc_a", EventName: "ticket.created", HandlerEntryID: "entry_ev", OperationIDs: []string{}},
+			{ID: "remapped_handler", Kind: "event", SourceRef: "svc_a", EventName: "order.paid", HandlerEntryID: "entry_new", OperationIDs: []string{}},
+			{ID: "remapped_source", Kind: "event", SourceRef: "svc_b", EventName: "user.sync", HandlerEntryID: "entry_src", OperationIDs: []string{}},
+			{ID: "remapped_kind", Kind: "schedule", SourceRef: "svc_a", EventName: "job.run", HandlerEntryID: "entry_kind", OperationIDs: []string{}},
+			{ID: "remapped_scope", Kind: "event", SourceRef: "svc_a", EventName: "acct.updated", Scope: "org:b", HandlerEntryID: "entry_scope", OperationIDs: []string{}},
+		},
+	}
+	diff := unifiedAppPlanDiff{
+		BackgroundAccess:       planBackgroundDiff{AddedTriggers: []string{}, RemovedTriggers: []string{}, AddedLifecycle: []string{}, RemovedLifecycle: []string{}},
+		TriggerIdentityChanges: []planTriggerIdentityChange{},
+	}
+	populateManifestComparisonDiff(&diff, base, cand)
+	if len(diff.TriggerIdentityChanges) != 7 {
+		t.Fatalf("got %d trigger identity changes %+v, want 7", len(diff.TriggerIdentityChanges), diff.TriggerIdentityChanges)
+	}
+	byID := make(map[string]planTriggerIdentityChange, len(diff.TriggerIdentityChanges))
+	for _, c := range diff.TriggerIdentityChanges {
+		byID[c.ID] = c
+	}
+	if _, ok := byID["unchanged"]; ok {
+		t.Fatalf("unchanged trigger appeared in trigger_identity_changes: %+v", byID["unchanged"])
+	}
+	if byID["added_trg"].Change != "added" || byID["added_trg"].NewEventName != "b.created" || byID["added_trg"].NewHandlerEntryID != "entry_added" {
+		t.Fatalf("unexpected added_trg diff: %+v", byID["added_trg"])
+	}
+	if byID["removed_trg"].Change != "removed" || byID["removed_trg"].PreviousEventName != "a.deleted" || byID["removed_trg"].PreviousHandlerEntryID != "entry_removed" {
+		t.Fatalf("unexpected removed_trg diff: %+v", byID["removed_trg"])
+	}
+	if byID["remapped_event"].Change != "remapped" || byID["remapped_event"].PreviousEventName != "ticket.opened" || byID["remapped_event"].NewEventName != "ticket.created" {
+		t.Fatalf("unexpected remapped_event diff: %+v", byID["remapped_event"])
+	}
+	if byID["remapped_handler"].Change != "remapped" || byID["remapped_handler"].PreviousHandlerEntryID != "entry_old" || byID["remapped_handler"].NewHandlerEntryID != "entry_new" {
+		t.Fatalf("unexpected remapped_handler diff: %+v", byID["remapped_handler"])
+	}
+	if byID["remapped_source"].Change != "remapped" || byID["remapped_source"].PreviousSourceRef != "svc_a" || byID["remapped_source"].NewSourceRef != "svc_b" {
+		t.Fatalf("unexpected remapped_source diff: %+v", byID["remapped_source"])
+	}
+	if byID["remapped_kind"].Change != "remapped" {
+		t.Fatalf("unexpected remapped_kind diff: %+v", byID["remapped_kind"])
+	}
+	if byID["remapped_scope"].Change != "remapped" {
+		t.Fatalf("unexpected remapped_scope diff: %+v", byID["remapped_scope"])
+	}
+
+	// Verify fresh-family path (nil baseline) reports all candidate triggers as added in sorted order.
+	fresh := computeTriggerIdentityChanges(nil, []ManifestV2TriggerBinding{
+		{ID: "trg_b", Kind: "event", SourceRef: "svc_b", EventName: "b.ev", HandlerEntryID: "entry_b"},
+		{ID: "trg_a", Kind: "event", SourceRef: "svc_a", EventName: "a.ev", HandlerEntryID: "entry_a"},
+	})
+	if len(fresh) != 2 || fresh[0].ID != "trg_a" || fresh[0].Change != "added" || fresh[1].ID != "trg_b" || fresh[1].Change != "added" {
+		t.Fatalf("unexpected fresh-family trigger identity changes: %+v", fresh)
+	}
+}

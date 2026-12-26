@@ -75,13 +75,18 @@ type WebhookSubscription struct {
 	AttemptCount          int
 	LastErrorCode         string
 	LastErrorAt           *time.Time
-	HydratePending        bool
-	HydrateLeaseOwner     string
-	HydrateLeaseExpiresAt *time.Time
-	SupersededBy          *uuid.UUID
-	DrainUntil            *time.Time
-	CreatedAt             time.Time
-	UpdatedAt             time.Time
+	HydratePending         bool
+	HydrateLeaseOwner      string
+	HydrateLeaseExpiresAt  *time.Time
+	RegisteringAppFamilyID *uuid.UUID
+	RegisteringAppID       *uuid.UUID
+	RegisterHookEntryID    *string
+	RemoveHookEntryID      *string
+	CleanupBlockedReason   *string
+	SupersededBy           *uuid.UUID
+	DrainUntil             *time.Time
+	CreatedAt              time.Time
+	UpdatedAt              time.Time
 }
 
 // WebhookSubscriptionClaim pairs a leased subscription with its owning workspace webhook row
@@ -134,7 +139,16 @@ type WebhookSubscriptionStore interface {
 	ListWebhookSubscriptionSummaries(ctx context.Context, webhookIDs []uuid.UUID) (map[uuid.UUID]WebhookSubscriptionSummary, error)
 }
 
+// WebhookSubscriptionAppLifecycleStore persists app-owned useWebhook hook outcomes
+// (blocked cleanup after credential revocation and ambiguous registration review flags)
+// without breaking existing WebhookSubscriptionStore adapters.
+type WebhookSubscriptionAppLifecycleStore interface {
+	RecordWebhookSubscriptionCleanupBlocked(ctx context.Context, id uuid.UUID, leaseOwner, reason, errorCode string, now time.Time) (bool, error)
+	RecordWebhookSubscriptionAmbiguousRegistration(ctx context.Context, id uuid.UUID, leaseOwner, errorCode string, now time.Time) (bool, error)
+}
+
 var _ WebhookSubscriptionStore = (*postgresStore)(nil)
+var _ WebhookSubscriptionAppLifecycleStore = (*postgresStore)(nil)
 
 const webhookSubscriptionColumns = `
 	id, webhook_id, service_id, service_version_id, bucket_id,
@@ -143,6 +157,7 @@ const webhookSubscriptionColumns = `
 	expires_at, next_action_at, lease_owner, lease_expires_at,
 	attempt_count, last_error_code, last_error_at,
 	hydrate_pending, hydrate_lease_owner, hydrate_lease_expires_at,
+	registering_app_family_id, registering_app_id, register_hook_entry_id, remove_hook_entry_id, cleanup_blocked_reason,
 	superseded_by, drain_until, created_at, updated_at`
 
 // prefixedWebhookSubscriptionColumns qualifies subscription columns for joined worker claim queries.
@@ -154,6 +169,7 @@ func prefixedWebhookSubscriptionColumns(alias string) string {
 		%s.expires_at, %s.next_action_at, %s.lease_owner, %s.lease_expires_at,
 		%s.attempt_count, %s.last_error_code, %s.last_error_at,
 		%s.hydrate_pending, %s.hydrate_lease_owner, %s.hydrate_lease_expires_at,
+		%s.registering_app_family_id, %s.registering_app_id, %s.register_hook_entry_id, %s.remove_hook_entry_id, %s.cleanup_blocked_reason,
 		%s.superseded_by, %s.drain_until, %s.created_at, %s.updated_at`,
 		alias, alias, alias, alias, alias,
 		alias, alias, alias, alias,
@@ -161,6 +177,7 @@ func prefixedWebhookSubscriptionColumns(alias string) string {
 		alias, alias, alias, alias,
 		alias, alias, alias,
 		alias, alias, alias,
+		alias, alias, alias, alias, alias,
 		alias, alias, alias, alias,
 	)
 }
@@ -228,11 +245,13 @@ func (s *postgresStore) UpsertPendingWebhookSubscription(ctx context.Context, su
 		INSERT INTO fused_webhook_lifecycle_subscriptions (
 			webhook_id, service_id, service_version_id, bucket_id,
 			auth_connection_id, user_ref, scope, status,
-			channel_id, state, next_action_at
+			channel_id, state, next_action_at,
+			registering_app_family_id, registering_app_id, register_hook_entry_id, remove_hook_entry_id, cleanup_blocked_reason
 		) VALUES (
 			$1, $2, $3, $4,
 			$5, $6, $7, 'pending',
-			$8, $9::jsonb, $10
+			$8, $9::jsonb, $10,
+			$11, $12, $13, $14, $15
 		)
 		ON CONFLICT (webhook_id, COALESCE(auth_connection_id, '00000000-0000-0000-0000-000000000000'::uuid))
 		WHERE webhook_id IS NOT NULL AND status IN ('pending', 'active', 'rotating', 'renew_failed', 'reconnect_required')
@@ -243,12 +262,19 @@ func (s *postgresStore) UpsertPendingWebhookSubscription(ctx context.Context, su
 				WHEN EXCLUDED.user_ref <> '' THEN EXCLUDED.user_ref
 				ELSE fused_webhook_lifecycle_subscriptions.user_ref
 			END,
+			-- Preserve original app-hook attribution once recorded so later deployments cannot reinterpret existing subscriptions.
+			registering_app_family_id = COALESCE(fused_webhook_lifecycle_subscriptions.registering_app_family_id, EXCLUDED.registering_app_family_id),
+			registering_app_id = COALESCE(fused_webhook_lifecycle_subscriptions.registering_app_id, EXCLUDED.registering_app_id),
+			register_hook_entry_id = COALESCE(fused_webhook_lifecycle_subscriptions.register_hook_entry_id, EXCLUDED.register_hook_entry_id),
+			remove_hook_entry_id = COALESCE(fused_webhook_lifecycle_subscriptions.remove_hook_entry_id, EXCLUDED.remove_hook_entry_id),
+			cleanup_blocked_reason = COALESCE(EXCLUDED.cleanup_blocked_reason, fused_webhook_lifecycle_subscriptions.cleanup_blocked_reason),
 			updated_at = NOW()
 		RETURNING ` + webhookSubscriptionColumns
 	row := s.db.QueryRow(ctx, query,
 		sub.WebhookID, sub.ServiceID, sub.ServiceVersionID, sub.BucketID,
 		sub.AuthConnectionID, sub.UserRef, string(sub.Scope),
 		sub.ChannelID, normalizeSubscriptionState(sub.State), sub.NextActionAt,
+		sub.RegisteringAppFamilyID, sub.RegisteringAppID, sub.RegisterHookEntryID, sub.RemoveHookEntryID, sub.CleanupBlockedReason,
 	)
 	saved, err := scanWebhookSubscription(row)
 	// Surface persistence failures without masking constraint errors.
@@ -610,20 +636,24 @@ func (s *postgresStore) RotateWebhookSubscription(ctx context.Context, oldID uui
 			auth_connection_id, user_ref, scope, status,
 			channel_id, remote_id, resource_id, secret_ciphertext, state,
 			expires_at, next_action_at, hydrate_pending,
+			registering_app_family_id, registering_app_id, register_hook_entry_id, remove_hook_entry_id,
 			created_at, updated_at
 		) VALUES (
 			$1, $2, $3, $4,
 			$5, $6, $7, 'active',
 			$8, $9, $10, $11, $12::jsonb,
 			$13, $14, $15,
-			$16, $16
+			$16, $17, $18, $19,
+			$20, $20
 		)
 		RETURNING `+webhookSubscriptionColumns,
 		replacement.WebhookID, replacement.ServiceID, replacement.ServiceVersionID, replacement.BucketID,
 		replacement.AuthConnectionID, replacement.UserRef, string(replacement.Scope),
 		replacement.ChannelID, replacement.RemoteID, replacement.ResourceID, replacement.SecretCiphertext,
 		normalizeSubscriptionState(replacement.State),
-		replacement.ExpiresAt, scheduledNext, carryHydratePending, now,
+		replacement.ExpiresAt, scheduledNext, carryHydratePending,
+		replacement.RegisteringAppFamilyID, replacement.RegisteringAppID, replacement.RegisterHookEntryID, replacement.RemoveHookEntryID,
+		now,
 	)
 	created, err := scanWebhookSubscription(row)
 	// Abort rotation if inserting the active replacement fails.
@@ -704,6 +734,67 @@ func (s *postgresStore) RecordWebhookSubscriptionFailure(ctx context.Context, id
 	// Propagate database errors distinctly from lost-lease CAS mismatches.
 	if err != nil {
 		return false, fmt.Errorf("RecordWebhookSubscriptionFailure: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// RecordWebhookSubscriptionCleanupBlocked records an auth-revocation cleanup block under lease CAS,
+// keeping status = draining while parking next_action_at in the far future to stop blind retries.
+func (s *postgresStore) RecordWebhookSubscriptionCleanupBlocked(ctx context.Context, id uuid.UUID, leaseOwner, reason, errorCode string, now time.Time) (bool, error) {
+	// Require explicit lease ownership and a non-empty block reason before pausing teardown retries.
+	if id == uuid.Nil || strings.TrimSpace(leaseOwner) == "" || strings.TrimSpace(reason) == "" {
+		return false, ErrInvalidWebhookSubscriptionClaim
+	}
+	tag, err := s.db.Exec(ctx, `
+		UPDATE fused_webhook_lifecycle_subscriptions
+		SET status = 'draining',
+			cleanup_blocked_reason = $3,
+			last_error_code = $4,
+			last_error_at = $5,
+			next_action_at = $6,
+			attempt_count = attempt_count + 1,
+			lease_owner = '',
+			lease_expires_at = NULL,
+			updated_at = $5
+		WHERE id = $1
+		  AND lease_owner = $2`,
+		id, leaseOwner, strings.TrimSpace(reason), errorCode, now, farFutureWebhookActionAt,
+	)
+	// Surface SQL errors distinctly from lost-lease CAS mismatches.
+	if err != nil {
+		return false, fmt.Errorf("RecordWebhookSubscriptionCleanupBlocked: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// RecordWebhookSubscriptionAmbiguousRegistration flags a subscription whose remote register call
+// ended ambiguously and parks next_action_at in the far future so workers never blindly re-POST register.
+func (s *postgresStore) RecordWebhookSubscriptionAmbiguousRegistration(ctx context.Context, id uuid.UUID, leaseOwner, errorCode string, now time.Time) (bool, error) {
+	// Require explicit lease ownership before pausing registration for operator reconciliation.
+	if id == uuid.Nil || strings.TrimSpace(leaseOwner) == "" {
+		return false, ErrInvalidWebhookSubscriptionClaim
+	}
+	// Default blank error codes to a bounded sentinel so operators always see why retries paused.
+	if strings.TrimSpace(errorCode) == "" {
+		errorCode = "register_outcome_ambiguous"
+	}
+	tag, err := s.db.Exec(ctx, `
+		UPDATE fused_webhook_lifecycle_subscriptions
+		SET status = 'renew_failed',
+			last_error_code = $3,
+			last_error_at = $4,
+			next_action_at = $5,
+			attempt_count = attempt_count + 1,
+			lease_owner = '',
+			lease_expires_at = NULL,
+			updated_at = $4
+		WHERE id = $1
+		  AND lease_owner = $2`,
+		id, leaseOwner, errorCode, now, farFutureWebhookActionAt,
+	)
+	// Surface SQL errors distinctly from lost-lease CAS mismatches.
+	if err != nil {
+		return false, fmt.Errorf("RecordWebhookSubscriptionAmbiguousRegistration: %w", err)
 	}
 	return tag.RowsAffected() == 1, nil
 }
@@ -885,6 +976,23 @@ func prefixedClaimWorkspaceWebhookColumns(subAlias, webhookAlias, workspaceAlias
 	)
 }
 
+// normalizeScannedWebhookSubscription converts nullable SQL columns and empty state bytes
+// into canonical Go fields shared by single-row and joined claim scanners.
+func normalizeScannedWebhookSubscription(sub *WebhookSubscription, webhookID *uuid.UUID, scopeText, statusText string, stateBytes []byte) {
+	// Map nullable webhook_id (orphaned draining rows after parent prune) to uuid.Nil.
+	if webhookID != nil {
+		sub.WebhookID = *webhookID
+	}
+	sub.Scope = webhooklifecycle.Scope(scopeText)
+	sub.Status = WebhookSubscriptionStatus(statusText)
+	// Preserve a canonical empty JSON object when PostgreSQL returns empty state bytes.
+	if len(stateBytes) == 0 {
+		sub.State = json.RawMessage("{}")
+	} else {
+		sub.State = json.RawMessage(stateBytes)
+	}
+}
+
 // scanWebhookSubscription decodes one row matching webhookSubscriptionColumns into a WebhookSubscription.
 func scanWebhookSubscription(row rowScanner) (WebhookSubscription, error) {
 	var sub WebhookSubscription
@@ -898,24 +1006,14 @@ func scanWebhookSubscription(row rowScanner) (WebhookSubscription, error) {
 		&sub.ExpiresAt, &sub.NextActionAt, &sub.LeaseOwner, &sub.LeaseExpiresAt,
 		&sub.AttemptCount, &sub.LastErrorCode, &sub.LastErrorAt,
 		&sub.HydratePending, &sub.HydrateLeaseOwner, &sub.HydrateLeaseExpiresAt,
+		&sub.RegisteringAppFamilyID, &sub.RegisteringAppID, &sub.RegisterHookEntryID, &sub.RemoveHookEntryID, &sub.CleanupBlockedReason,
 		&sub.SupersededBy, &sub.DrainUntil, &sub.CreatedAt, &sub.UpdatedAt,
 	)
 	// Return scan failures before normalizing decoded fields.
 	if err != nil {
 		return sub, err
 	}
-	// Map nullable webhook_id (orphaned draining rows after parent prune) to uuid.Nil.
-	if webhookID != nil {
-		sub.WebhookID = *webhookID
-	}
-	sub.Scope = webhooklifecycle.Scope(scopeText)
-	sub.Status = WebhookSubscriptionStatus(statusText)
-	// Preserve a canonical empty JSON object when PostgreSQL returns empty state bytes.
-	if len(stateBytes) == 0 {
-		sub.State = json.RawMessage("{}")
-	} else {
-		sub.State = json.RawMessage(stateBytes)
-	}
+	normalizeScannedWebhookSubscription(&sub, webhookID, scopeText, statusText, stateBytes)
 	return sub, nil
 }
 
@@ -933,6 +1031,7 @@ func scanWebhookClaimRow(row rowScanner) (WebhookSubscription, WorkspaceWebhook,
 		&sub.ExpiresAt, &sub.NextActionAt, &sub.LeaseOwner, &sub.LeaseExpiresAt,
 		&sub.AttemptCount, &sub.LastErrorCode, &sub.LastErrorAt,
 		&sub.HydratePending, &sub.HydrateLeaseOwner, &sub.HydrateLeaseExpiresAt,
+		&sub.RegisteringAppFamilyID, &sub.RegisteringAppID, &sub.RegisterHookEntryID, &sub.RemoveHookEntryID, &sub.CleanupBlockedReason,
 		&sub.SupersededBy, &sub.DrainUntil, &sub.CreatedAt, &sub.UpdatedAt,
 		&w.ID, &w.ServiceID, &w.ServiceVersionID,
 		&w.Label, &w.Slug,
@@ -948,18 +1047,7 @@ func scanWebhookClaimRow(row rowScanner) (WebhookSubscription, WorkspaceWebhook,
 	if err != nil {
 		return sub, w, err
 	}
-	// Map nullable webhook_id (orphaned draining rows after parent prune) to uuid.Nil.
-	if webhookID != nil {
-		sub.WebhookID = *webhookID
-	}
-	sub.Scope = webhooklifecycle.Scope(scopeText)
-	sub.Status = WebhookSubscriptionStatus(statusText)
-	// Preserve a canonical empty JSON object when PostgreSQL returns empty state bytes.
-	if len(stateBytes) == 0 {
-		sub.State = json.RawMessage("{}")
-	} else {
-		sub.State = json.RawMessage(stateBytes)
-	}
+	normalizeScannedWebhookSubscription(&sub, webhookID, scopeText, statusText, stateBytes)
 	return sub, w, decodeWorkspaceWebhookPolicies(signaturePolicy, lifecyclePolicy, managedConfig, nil, &w)
 }
 

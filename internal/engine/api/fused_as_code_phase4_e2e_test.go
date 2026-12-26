@@ -310,18 +310,6 @@ func planAndApplyPhase4App(t *testing.T, replica *phase4EngineReplica, apiKey, e
 	return familyID, appID, execToken
 }
 
-// promotePhase4App promotes appID to serve active traffic using optimistic concurrency on expectedActiveAppID.
-func promotePhase4App(t *testing.T, replica *phase4EngineReplica, apiKey, appID, expectedActiveAppID string) {
-	t.Helper()
-	status, body := doTestJSON(t, replica.client, http.MethodPost, replica.httpServer.URL+"/apps/"+appID+"/promote", apiKey, "", map[string]any{
-		"expected_active_app_id": expectedActiveAppID,
-	})
-	// Abort immediately if version promotion fails.
-	if status != http.StatusOK {
-		t.Fatalf("promote %s status=%d body=%s", appID, status, string(body))
-	}
-}
-
 // phase4ErrorCode extracts error.code from a standard Engine REST error JSON envelope.
 func phase4ErrorCode(body []byte) string {
 	var env struct {
@@ -718,7 +706,7 @@ func TestFusedAsCodePhase4E2E(t *testing.T) {
 
 	// Plan, apply, and promote p4-support@1.0.0 on Replica A.
 	supportFamilyID, supportV1AppID, supportToken := planAndApplyPhase4App(t, replicaA, ownerAPIKey, "fused/apps/support.ts", buildPhase4SupportV1Source())
-	promotePhase4App(t, replicaA, ownerAPIKey, supportV1AppID, "")
+	promoteE2EApp(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, supportV1AppID, "")
 	supportFamilyUUID := uuid.MustParse(supportFamilyID)
 	supportV1UUID := uuid.MustParse(supportV1AppID)
 
@@ -878,7 +866,7 @@ func TestFusedAsCodePhase4E2E(t *testing.T) {
 
 		// App-level "off" with function-level "required": function override must win.
 		offFamID, offAppID, offToken := planAndApplyPhase4App(t, replicaA, ownerAPIKey, "fused/apps/off-override.ts", buildPhase4AppOffOverrideSource())
-		promotePhase4App(t, replicaA, ownerAPIKey, offAppID, "")
+		promoteE2EApp(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, offAppID, "")
 		st, _, body, err = doPhase4Exec(ctx, replicaB.client, replicaB.httpServer.URL, offFamID, offToken, nil, map[string]any{
 			"operation": "mustHaveKey",
 			"input":     map[string]any{"channel": "incidents", "text": "override"},
@@ -1091,7 +1079,7 @@ func TestFusedAsCodePhase4E2E(t *testing.T) {
 
 		// Promote schema-compatible v2 (drops pingOff, keeps escalate with identical schema).
 		_, supportV2AppID, _ := planAndApplyPhase4App(t, replicaA, ownerAPIKey, "fused/apps/support.ts", buildPhase4SupportV2CompatSource())
-		promotePhase4App(t, replicaA, ownerAPIKey, supportV2AppID, supportV1AppID)
+		promoteE2EApp(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, supportV2AppID, supportV1AppID)
 
 		// Retry with v1 key must return original v1 outcome with 0 new Slack posts.
 		stReplay, hdrReplay, bodyReplay, err := doPhase4Exec(ctx, replicaB.client, replicaB.httpServer.URL, supportFamilyID, supportToken, map[string]string{
@@ -1132,7 +1120,7 @@ func TestFusedAsCodePhase4E2E(t *testing.T) {
 
 		// Promote schema-incompatible v3 (adds required severity field to escalate).
 		_, supportV3AppID, _ := planAndApplyPhase4App(t, replicaA, ownerAPIKey, "fused/apps/support.ts", buildPhase4SupportV3IncompatSource())
-		promotePhase4App(t, replicaA, ownerAPIKey, supportV3AppID, supportV2AppID)
+		promoteE2EApp(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, supportV3AppID, supportV2AppID)
 
 		// Retrying v1 key against incompatible v3 schema must return 409 idempotency_conflict without executing v3.
 		stIncomp, _, bodyIncomp, err := doPhase4Exec(ctx, replicaA.client, replicaA.httpServer.URL, supportFamilyID, supportToken, map[string]string{
@@ -1146,7 +1134,7 @@ func TestFusedAsCodePhase4E2E(t *testing.T) {
 		}
 
 		// Roll traffic back to v1 for subsequent recovery/edge tests.
-		promotePhase4App(t, replicaA, ownerAPIKey, supportV1AppID, supportV3AppID)
+		promoteE2EApp(t, replicaA.client, replicaA.httpServer.URL, ownerAPIKey, supportV1AppID, supportV3AppID)
 	})
 
 	// -------------------------------------------------------------------------

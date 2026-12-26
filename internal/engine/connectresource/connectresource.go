@@ -652,3 +652,31 @@ func discoveryTokenPlacement(metadata *fusedobject.ServiceMetadata, names []stri
 	}
 	return nil, nil
 }
+
+// DiscoveryTokenPlacement selects the consented scheme's OAuth token placement so
+// connect lifecycle hooks reuse the same token-delivery contract as standard discovery.
+func DiscoveryTokenPlacement(metadata *fusedobject.ServiceMetadata, authNames ...string) (*authrouting.OAuthTokenPlacement, error) {
+	return discoveryTokenPlacement(metadata, authNames)
+}
+
+// DiscoveryHTTPClient returns an HTTP client whose timeout and same-origin redirect
+// guard prevent provisional or discovery tokens from crossing authority boundaries.
+func DiscoveryHTTPClient(origin *url.URL) *http.Client {
+	return discoveryHTTPClient(origin)
+}
+
+// ResolveOperationURL resolves a pinned operation path against a validated service
+// base URL while preserving the transport boundary enforced by discovery.
+func ResolveOperationURL(baseURL, operationPath string) (string, error) {
+	return resolveOperationURL(baseURL, operationPath)
+}
+
+// DefaultTokenType supplies the standard OAuth Bearer fallback when a provider omits token_type.
+func DefaultTokenType(tokenType string) string {
+	return defaultTokenType(tokenType)
+}
+
+// IsLocalHost reports whether a hostname is a loopback exception permitted for plain HTTP tests/dev.
+func IsLocalHost(host string) bool {
+	return isLocalHost(host)
+}

@@ -828,6 +828,11 @@ func applyAppConfigPlanTx(ctx context.Context, tx pgx.Tx, params *ApplyAppConfig
 		if err := createUnifiedAppBundleTx(ctx, tx, *params.ExecutionBundle); err != nil {
 			return nil, err
 		}
+		// Materialize Manifest v2 trigger bindings atomically with the immutable bundle so multi-handler
+		// routing works immediately on promotion without requiring legacy webhook_attachment config.
+		if err := MaterializeUnifiedAppTriggersTx(ctx, tx, appID, params.Scope.AccountID, familyID, params.ExecutionBundle.Manifest); err != nil {
+			return nil, err
+		}
 		// Persist verified per-language v2 SDK artifacts atomically before promoting traffic.
 		if len(params.AppSDKArtifacts) > 0 {
 			stamped := make([]AppSDKArtifact, len(params.AppSDKArtifacts))

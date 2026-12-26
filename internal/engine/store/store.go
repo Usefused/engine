@@ -817,9 +817,14 @@ type ConnectSession struct {
 	ReturnURL                 string
 	ResourceInputJSON         []byte
 	RequestedScopes           []string
-	ExpiresAt                 time.Time
-	UsedAt                    *time.Time
-	CreatedAt                 time.Time
+	// Nullable Unified App connect lifecycle pins bind callback discovery to one exact
+	// promoted app version and Manifest v2 entry; workspace connections leave these unset.
+	AppFamilyID        *uuid.UUID
+	AppID              *uuid.UUID
+	ConnectHookEntryID string
+	ExpiresAt          time.Time
+	UsedAt             *time.Time
+	CreatedAt          time.Time
 }
 
 // ConnectInputSession is a one-time browser handoff used only when a caller

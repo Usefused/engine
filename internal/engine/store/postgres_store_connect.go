@@ -22,7 +22,8 @@ const authConnectionColumns = `
 const connectSessionColumns = `
 	id,  bucket_id, service_id, service_version_id, auth_type, auth_name,
 	credential_source_service_id, credential_source_auth_type, credential_source_auth_name, is_managed_auth, end_user_ref, state_hash,
-	nonce_hash, encrypted_dek, pkce_verifier, redirect_uri, created_by_app_id, return_url, resource_input, requested_scopes, expires_at, used_at, created_at`
+	nonce_hash, encrypted_dek, pkce_verifier, redirect_uri, created_by_app_id, return_url, resource_input, requested_scopes,
+	app_family_id, app_id, connect_hook_entry_id, expires_at, used_at, created_at`
 
 const connectInputSessionColumns = `
 	id, bucket_id, service_id, auth_type, auth_name,
@@ -450,9 +451,10 @@ func insertConnectSession(ctx context.Context, db connectQueryRower, session Con
 		INSERT INTO fused_connect_sessions (
 			id, bucket_id, service_id, service_version_id, auth_type, auth_name,
 			credential_source_service_id, credential_source_auth_type, credential_source_auth_name, is_managed_auth, end_user_ref, state_hash,
-			nonce_hash, encrypted_dek, pkce_verifier, redirect_uri, created_by_app_id, return_url, resource_input, requested_scopes, expires_at
+			nonce_hash, encrypted_dek, pkce_verifier, redirect_uri, created_by_app_id, return_url, resource_input, requested_scopes,
+			app_family_id, app_id, connect_hook_entry_id, expires_at
 			)
-			SELECT $1, b.id, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+			SELECT $1, b.id, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24
 			FROM fused_buckets b
 			WHERE b.id = $2
 			RETURNING ` + connectSessionColumns
@@ -460,7 +462,8 @@ func insertConnectSession(ctx context.Context, db connectQueryRower, session Con
 		session.ID, session.BucketID, session.ServiceID, session.ServiceVersionID, session.AuthType, session.AuthName,
 		session.CredentialSourceServiceID, session.CredentialSourceAuthType, session.CredentialSourceAuthName, session.ManagedAuth, session.EndUserRef,
 		session.StateHash, session.NonceHash, session.EncryptedDEK, session.EncryptedPKCEVerifier, session.RedirectURI,
-		nullableUUID(session.CreatedByAppID), session.ReturnURL, jsonObjectBytes(session.ResourceInputJSON), session.RequestedScopes, session.ExpiresAt,
+		nullableUUID(session.CreatedByAppID), session.ReturnURL, jsonObjectBytes(session.ResourceInputJSON), session.RequestedScopes,
+		nullableUUIDPtr(session.AppFamilyID), nullableUUIDPtr(session.AppID), nullableText(session.ConnectHookEntryID), session.ExpiresAt,
 	))
 }
 
@@ -691,15 +694,25 @@ func collectAuthConnections(rows rowsScanner) ([]AuthConnection, error) {
 func scanConnectSession(row rowScanner) (*ConnectSession, error) {
 	var session ConnectSession
 	var createdBy *uuid.UUID
+	var appFamilyID, appID *uuid.UUID
+	var connectHookEntryID *string
 	err := row.Scan(
 		&session.ID, &session.BucketID, &session.ServiceID, &session.ServiceVersionID, &session.AuthType, &session.AuthName,
 		&session.CredentialSourceServiceID, &session.CredentialSourceAuthType, &session.CredentialSourceAuthName, &session.ManagedAuth, &session.EndUserRef,
 		&session.StateHash, &session.NonceHash, &session.EncryptedDEK, &session.EncryptedPKCEVerifier, &session.RedirectURI, &createdBy,
-		&session.ReturnURL, &session.ResourceInputJSON, &session.RequestedScopes, &session.ExpiresAt, &session.UsedAt, &session.CreatedAt,
+		&session.ReturnURL, &session.ResourceInputJSON, &session.RequestedScopes,
+		&appFamilyID, &appID, &connectHookEntryID, &session.ExpiresAt, &session.UsedAt, &session.CreatedAt,
 	)
 	// Direct browser sessions may be initiated without an app version.
 	if createdBy != nil {
 		session.CreatedByAppID = *createdBy
+	}
+	// Preserve nil UUID pointers so workspace connections without lifecycle hooks stay distinguishable.
+	session.AppFamilyID = appFamilyID
+	session.AppID = appID
+	// Collapse NULL hook entry IDs to the empty string sentinel used by session callers.
+	if connectHookEntryID != nil {
+		session.ConnectHookEntryID = *connectHookEntryID
 	}
 	return &session, err
 }
@@ -849,6 +862,15 @@ func nullableUUIDPtr(id *uuid.UUID) any {
 		return nil
 	}
 	return *id
+}
+
+// nullableText stores empty optional strings as SQL NULL so unset lifecycle bindings remain unambiguous.
+func nullableText(value string) any {
+	// Treat blank strings as absent rather than persisting meaningless empty hook IDs.
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	return value
 }
 
 func jsonObjectBytes(value []byte) []byte {

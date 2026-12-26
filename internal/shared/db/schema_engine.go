@@ -513,6 +513,12 @@ func engineSchemaQueries() []string {
 		// browser redirect so the callback (which only has this persisted
 		// session, not the original auth.ref string) resolves the same way.
 		`ALTER TABLE fused_connect_sessions ADD COLUMN IF NOT EXISTS is_managed_auth boolean NOT NULL DEFAULT false;`,
+		// Nullable Unified App lifecycle hook pins bind one connect session to an exact
+		// promoted app version and Manifest v2 connect entry without altering standalone
+		// workspace connections.
+		`ALTER TABLE fused_connect_sessions ADD COLUMN IF NOT EXISTS app_family_id uuid;`,
+		`ALTER TABLE fused_connect_sessions ADD COLUMN IF NOT EXISTS app_id uuid;`,
+		`ALTER TABLE fused_connect_sessions ADD COLUMN IF NOT EXISTS connect_hook_entry_id text;`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_connect_sessions_state_hash
 			ON fused_connect_sessions(state_hash);`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_connect_sessions_expires
@@ -1831,6 +1837,38 @@ func engineSchemaQueries() []string {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_webhook_deliveries_expiry
 			ON fused_unified_app_webhook_deliveries(expires_at);`,
+		// Materialized Manifest v2 trigger bindings enable multi-handler routing without legacy webhook_attachment state.
+		`CREATE TABLE IF NOT EXISTS fused_unified_app_triggers (
+			app_id             uuid NOT NULL REFERENCES fused_apps(app_id) ON DELETE CASCADE,
+			trigger_id         text NOT NULL,
+			account_id         uuid NOT NULL,
+			app_family_id      uuid NOT NULL,
+			kind               text NOT NULL DEFAULT 'event',
+			service_id         uuid,
+			service_version_id uuid,
+			event_name         text NOT NULL DEFAULT '',
+			scope              text NOT NULL DEFAULT '',
+			handler_entry_id   text NOT NULL,
+			operation_ids      jsonb NOT NULL DEFAULT '[]'::jsonb,
+			created_at         timestamptz NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (app_id, trigger_id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_triggers_lookup
+			ON fused_unified_app_triggers (app_family_id, service_id, event_name);`,
+		// Per-trigger delivery fences isolate deduplication across multiple handlers and survive version promotion.
+		`CREATE TABLE IF NOT EXISTS fused_unified_app_trigger_deliveries (
+			account_id             uuid NOT NULL,
+			app_family_id          uuid NOT NULL,
+			trigger_id             text NOT NULL,
+			source_registration_id uuid NOT NULL,
+			event_id               text NOT NULL,
+			execution_id           uuid NOT NULL,
+			created_at             timestamptz NOT NULL DEFAULT NOW(),
+			expires_at             timestamptz NOT NULL,
+			PRIMARY KEY (app_family_id, trigger_id, source_registration_id, event_id)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_trigger_deliveries_expires
+			ON fused_unified_app_trigger_deliveries (expires_at);`,
 		// A deployed app has one authored execute contract, so this pre-release column must not split its result identity.
 		`ALTER TABLE fused_unified_app_results DROP COLUMN IF EXISTS capability;`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_results_scope
@@ -2430,6 +2468,12 @@ func managedAuthBrokerSchemaQueries() []string {
 			hydrate_pending          boolean NOT NULL DEFAULT false,
 			hydrate_lease_owner      text NOT NULL DEFAULT '',
 			hydrate_lease_expires_at timestamptz,
+			-- App-owned useWebhook hook attribution and blocked-cleanup state (nullable for legacy contract subscriptions).
+			registering_app_family_id uuid,
+			registering_app_id        uuid,
+			register_hook_entry_id    text,
+			remove_hook_entry_id      text,
+			cleanup_blocked_reason    text,
 			-- Zero-downtime recreate rotation tracking.
 			superseded_by            uuid REFERENCES fused_webhook_lifecycle_subscriptions(id) ON DELETE SET NULL,
 			drain_until              timestamptz,
@@ -2438,6 +2482,12 @@ func managedAuthBrokerSchemaQueries() []string {
 		);`,
 		// Existing databases created before hydrate_lease_owner was added gain the isolated hydration lease column.
 		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS hydrate_lease_owner text NOT NULL DEFAULT '';`,
+		// Existing databases gain app-owned useWebhook hook attribution and blocked-cleanup diagnostics idempotently.
+		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS registering_app_family_id uuid;`,
+		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS registering_app_id uuid;`,
+		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS register_hook_entry_id text;`,
+		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS remove_hook_entry_id text;`,
+		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS cleanup_blocked_reason text;`,
 		// Existing databases gain teardown snapshot columns and switch webhook_id to nullable ON DELETE SET NULL
 		// so pruning a parent workspace webhook never cascade-deletes active remote subscriptions before unregister.
 		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS teardown_lifecycle_policy jsonb;`,

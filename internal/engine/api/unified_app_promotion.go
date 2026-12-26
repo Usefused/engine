@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
@@ -14,8 +16,23 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 )
 
+// SchedulePromotionWarning describes one enabled schedule automatically disabled after a promotion
+// removed its target entry or broke compatibility with its saved input schema.
+type SchedulePromotionWarning struct {
+	ScheduleID string `json:"schedule_id"`
+	Name       string `json:"name"`
+	EntryID    string `json:"entry_id,omitempty"`
+	Reason     string `json:"reason"`
+	Message    string `json:"message"`
+}
+
 // UnifiedAppTrafficHandler shares traffic discovery and explicit promotion between UI and CLI.
-func UnifiedAppTrafficHandler(s store.Store) http.HandlerFunc {
+func UnifiedAppTrafficHandler(s store.Store, masterKeys ...[]byte) http.HandlerFunc {
+	var masterKey []byte
+	// Accept the master key optionally so older callers and tests without schedule validation keep compiling.
+	if len(masterKeys) > 0 {
+		masterKey = masterKeys[0]
+	}
 	// Every request rechecks actor authority before reading or changing the family target.
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, span := otel.Tracer("engine").Start(r.Context(), "engine.unified_app.traffic")
@@ -49,6 +66,7 @@ func UnifiedAppTrafficHandler(s store.Store) http.HandlerFunc {
 			writeAppLifecycleError(w, span, err)
 			return
 		}
+		var scheduleWarnings []SchedulePromotionWarning
 		// Reads never activate a version, including a family with no current target.
 		if r.Method == http.MethodPost {
 			expected, decodeErr := decodeUnifiedAppPromotion(w, r)
@@ -67,10 +85,103 @@ func UnifiedAppTrafficHandler(s store.Store) http.HandlerFunc {
 				sandbox.TerminateMCPSessionsForApp(target.String())
 			}
 			target = app.AppID
+			// Validate enabled schedules against the newly promoted version and disable incompatible ones.
+			scheduleWarnings = validateSchedulesAfterPromotion(ctx, s, actor.AccountID, app.AppFamilyID, app.AppID, masterKey)
 		}
 		span.SetAttributes(attribute.String("app.id", app.AppID.String()), attribute.String("app.family_id", app.AppFamilyID.String()), attribute.String("outcome", "succeeded"))
-		writeJSON(w, map[string]string{"app_family_id": app.AppFamilyID.String(), "active_app_id": optionalUUIDString(target)})
+		response := map[string]any{
+			"app_family_id": app.AppFamilyID.String(),
+			"active_app_id": optionalUUIDString(target),
+		}
+		// Include schedule_warnings only when at least one schedule was disabled by this promotion.
+		if len(scheduleWarnings) > 0 {
+			response["schedule_warnings"] = scheduleWarnings
+		}
+		writeJSON(w, response)
 	}
+}
+
+// validateSchedulesAfterPromotion inspects every enabled schedule for familyID against the newly
+// promoted appID's Manifest v2 entries and InputSchema, optimistically disabling incompatible rows.
+func validateSchedulesAfterPromotion(ctx context.Context, s store.Store, accountID, familyID, appID uuid.UUID, masterKey []byte) []SchedulePromotionWarning {
+	// Skip schedule validation when the Engine master key was not supplied by older test wiring.
+	if len(masterKey) == 0 {
+		return nil
+	}
+	scheduleStore, ok := s.(store.UnifiedAppScheduleStore)
+	if !ok {
+		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: schedule store unavailable", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
+		return nil
+	}
+	bundleStore, ok := s.(store.UnifiedAppBundleStore)
+	if !ok {
+		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: bundle store unavailable", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
+		return nil
+	}
+	disabler, hasDisabler := s.(store.UnifiedAppScheduleDisabler)
+	if !hasDisabler {
+		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: schedule disabler unavailable", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
+		return nil
+	}
+	bundle, err := bundleStore.GetUnifiedAppBundle(ctx, appID)
+	// Emit a bounded warning without failing an already-committed promotion when bundle loading fails.
+	if err != nil || bundle == nil {
+		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: bundle unavailable", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
+		return nil
+	}
+	manifest, err := ParseUnifiedAppManifestV2(bundle.Manifest)
+	// Emit a bounded warning when the promoted bundle lacks a parseable Manifest v2 document.
+	if err != nil || manifest == nil {
+		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: manifest invalid", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
+		return nil
+	}
+	schedules, err := scheduleStore.ListUnifiedAppSchedules(ctx, accountID, familyID, masterKey)
+	// Log a bounded warning rather than failing silently when schedule discovery errors.
+	if err != nil {
+		slog.WarnContext(ctx, "Skipping post-promotion schedule validation: schedule list failed", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()))
+		return nil
+	}
+	var warnings []SchedulePromotionWarning
+	for _, sched := range schedules {
+		// Leave already-disabled schedules untouched so operators only see warnings for runs stopped by this promotion.
+		if !sched.Enabled {
+			continue
+		}
+		entry := resolveScheduleManifestEntry(manifest, sched.EntryID)
+		// Disable schedules whose target entry no longer exists on the promoted version.
+		if entry == nil {
+			// Log bounded diagnostics on disable failure without failing an already-committed promotion.
+			if _, disableErr := disabler.DisableIncompatibleUnifiedAppSchedule(ctx, accountID, familyID, sched.ID, sched.Revision); disableErr != nil {
+				slog.WarnContext(ctx, "Failed to disable incompatible schedule after promotion", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()), slog.String("schedule_id", sched.ID.String()))
+			} else {
+				warnings = append(warnings, SchedulePromotionWarning{
+					ScheduleID: sched.ID.String(),
+					Name:       sched.Name,
+					EntryID:    sched.EntryID,
+					Reason:     "entry_removed",
+					Message:    "Schedule was disabled because its target entry no longer exists in the promoted version",
+				})
+			}
+			continue
+		}
+		rawSchema, marshalErr := json.Marshal(entry.InputSchema)
+		// Disable schedules whose saved input can no longer be validated against or no longer satisfies the new schema.
+		if marshalErr != nil || validateScheduleSchema(rawSchema, sched.Input) != nil {
+			// Log bounded diagnostics on disable failure without failing an already-committed promotion.
+			if _, disableErr := disabler.DisableIncompatibleUnifiedAppSchedule(ctx, accountID, familyID, sched.ID, sched.Revision); disableErr != nil {
+				slog.WarnContext(ctx, "Failed to disable incompatible schedule after promotion", slog.String("app_family_id", familyID.String()), slog.String("app_id", appID.String()), slog.String("schedule_id", sched.ID.String()))
+			} else {
+				warnings = append(warnings, SchedulePromotionWarning{
+					ScheduleID: sched.ID.String(),
+					Name:       sched.Name,
+					EntryID:    sched.EntryID,
+					Reason:     "input_schema_incompatible",
+					Message:    "Schedule was disabled because its saved input does not match the promoted version's input schema",
+				})
+			}
+		}
+	}
+	return warnings
 }
 
 // decodeUnifiedAppPromotion requires the exact target observed by the caller before changing traffic.

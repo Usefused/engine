@@ -30,9 +30,11 @@ type capabilityRunSpec struct {
 	mode               string
 	transport          string
 	sourceExecutionID  *uuid.UUID
-	idempotencyKeyHash string
-	webhookEventID     string
-	schedule           *store.UnifiedAppSchedule
+	idempotencyKeyHash   string
+	webhookEventID       string
+	triggerID            string
+	sourceRegistrationID uuid.UUID
+	schedule             *store.UnifiedAppSchedule
 }
 
 type admittedCapabilityRun struct {
@@ -283,6 +285,10 @@ func reserveCapabilityRun(ctx context.Context, results store.ExecutionResultStor
 		}
 		created, err := repository.ReserveScheduledExecution(ctx, *spec.schedule, record)
 		return id, "", created, err
+	}
+	// Automatic v2 triggers reserve per-(family, trigger, registration, event) ownership across handlers and promotions.
+	if spec.triggerID != "" && spec.sourceRegistrationID != uuid.Nil && spec.webhookEventID != "" {
+		return reserveTriggerCapabilityRun(ctx, results, spec.triggerID, spec.sourceRegistrationID, record)
 	}
 	// Automatic deliveries reserve their event and result atomically across replicas and promoted versions.
 	if spec.webhookEventID != "" {

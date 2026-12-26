@@ -19,6 +19,12 @@ type UnifiedAppPromotionStore interface {
 	PromoteUnifiedAppVersion(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
 }
 
+// UnifiedAppScheduleDisabler pauses an enabled schedule optimistically after a promotion
+// renders its target entry or saved input schema incompatible.
+type UnifiedAppScheduleDisabler interface {
+	DisableIncompatibleUnifiedAppSchedule(ctx context.Context, accountID, familyID, scheduleID uuid.UUID, expectedRevision int64) (bool, error)
+}
+
 // UnifiedAppTrafficTarget reads deployment state without inferring it from version order or status.
 func (s *postgresStore) UnifiedAppTrafficTarget(ctx context.Context, familyID uuid.UUID) (uuid.UUID, error) {
 	var target uuid.UUID
@@ -104,4 +110,38 @@ func (s *cachedStore) PromoteUnifiedAppVersion(ctx context.Context, familyID, ap
 		return fmt.Errorf("Unified App promotion store unavailable")
 	}
 	return repository.PromoteUnifiedAppVersion(ctx, familyID, appID, expected)
+}
+
+// DisableIncompatibleUnifiedAppSchedule pauses an enabled schedule whose target entry or
+// saved input fails validation against a newly promoted version, guarded by optimistic revision.
+func (s *postgresStore) DisableIncompatibleUnifiedAppSchedule(ctx context.Context, accountID, familyID, scheduleID uuid.UUID, expectedRevision int64) (bool, error) {
+	// Reject invalid identities or revisions before touching the schedule table.
+	if accountID == uuid.Nil || familyID == uuid.Nil || scheduleID == uuid.Nil || expectedRevision < 1 {
+		return false, nil
+	}
+	tag, err := s.db.Exec(ctx, `
+		UPDATE fused_unified_app_schedules
+		SET enabled = false,
+		    revision = revision + 1
+		WHERE id = $1
+		  AND account_id = $2
+		  AND app_family_id = $3
+		  AND revision = $4
+		  AND enabled = true`,
+		scheduleID, accountID, familyID, expectedRevision,
+	)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// DisableIncompatibleUnifiedAppSchedule bypasses caches so schedule disabling uses authoritative state.
+func (s *cachedStore) DisableIncompatibleUnifiedAppSchedule(ctx context.Context, accountID, familyID, scheduleID uuid.UUID, expectedRevision int64) (bool, error) {
+	repository, ok := s.Store.(UnifiedAppScheduleDisabler)
+	// Fail explicitly when the underlying store lacks optimistic schedule disabling support.
+	if !ok {
+		return false, fmt.Errorf("Unified App schedule disabler unavailable")
+	}
+	return repository.DisableIncompatibleUnifiedAppSchedule(ctx, accountID, familyID, scheduleID, expectedRevision)
 }

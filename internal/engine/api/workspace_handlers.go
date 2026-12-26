@@ -58,6 +58,12 @@ type ServiceVerifier interface {
 // Workspace membership lives in the Engine's own DB. Proxying it to the Registry would
 // serve stale or wrong data; the Engine is the authoritative source here.
 func WorkspaceHandler(s store.Store, verifier ServiceVerifier, masterKey []byte, tokenRevoker AppTokenRevoker, managedConnect *managedauthclient.ConnectClient, redirectURIs ...string) http.Handler {
+	return WorkspaceHandlerWithOptions(s, verifier, masterKey, tokenRevoker, managedConnect, redirectURIs, nil)
+}
+
+// WorkspaceHandlerWithOptions mounts the /workspace subtree with optional callback hooks
+// while preserving the existing WorkspaceHandler signature for callers and tests.
+func WorkspaceHandlerWithOptions(s store.Store, verifier ServiceVerifier, masterKey []byte, tokenRevoker AppTokenRevoker, managedConnect *managedauthclient.ConnectClient, redirectURIs []string, callbackOpts []ConnectCallbackOption) http.Handler {
 	r := chi.NewRouter()
 	redirectURI := firstRedirectURI(redirectURIs)
 	r.Post("/services", addServiceHandler(s, verifier))
@@ -91,7 +97,7 @@ func WorkspaceHandler(s store.Store, verifier ServiceVerifier, masterKey []byte,
 	r.Post("/connect/input", ConnectInputSubmitHandler(s, verifier, masterKey, managedConnect, redirectURI))
 	r.Delete("/buckets/{bucket_id}/auth/connections/{connection_id}", DeleteAuthConnectionHandler(s))
 	// Callback exchange uses the URI pinned in the session, never mutable process configuration.
-	r.Get("/connect/callback", ConnectCallbackHandler(s, verifier, masterKey, managedConnect))
+	r.Get("/connect/callback", ConnectCallbackHandler(s, verifier, masterKey, managedConnect, callbackOpts...))
 
 	r.Put("/secrets", UpsertSecretHandler(s, masterKey))
 	r.Put("/secrets/bulk", UpsertSecretsHandler(s, masterKey))

@@ -30,6 +30,9 @@ type cachedStore struct {
 var _ AuthConnectionRefreshStore = (*cachedStore)(nil)
 var _ SDKGenerationBuildStore = (*cachedStore)(nil)
 var _ WebhookSubscriptionStore = (*cachedStore)(nil)
+var _ WebhookSubscriptionAppLifecycleStore = (*cachedStore)(nil)
+var _ UnifiedAppTriggerStore = (*cachedStore)(nil)
+var _ UnifiedAppScheduleDisabler = (*cachedStore)(nil)
 
 // AppRuntimeInvalidator terminates volatile consumers holding one exact immutable app authorization.
 type AppRuntimeInvalidator interface {
@@ -1027,6 +1030,26 @@ func (s *cachedStore) RecordWebhookSubscriptionFailure(ctx context.Context, id u
 		return false, err
 	}
 	return delegate.RecordWebhookSubscriptionFailure(ctx, id, leaseOwner, nextStatus, errorCode, nextActionAt, now)
+}
+
+// RecordWebhookSubscriptionCleanupBlocked forwards blocked-cleanup recording directly to Postgres.
+func (s *cachedStore) RecordWebhookSubscriptionCleanupBlocked(ctx context.Context, id uuid.UUID, leaseOwner, reason, errorCode string, now time.Time) (bool, error) {
+	delegate, ok := s.Store.(WebhookSubscriptionAppLifecycleStore)
+	// Fail explicitly when the underlying store lacks app-hook lifecycle persistence.
+	if !ok {
+		return false, errors.New("webhook subscription app lifecycle store unavailable")
+	}
+	return delegate.RecordWebhookSubscriptionCleanupBlocked(ctx, id, leaseOwner, reason, errorCode, now)
+}
+
+// RecordWebhookSubscriptionAmbiguousRegistration forwards ambiguous registration flagging directly to Postgres.
+func (s *cachedStore) RecordWebhookSubscriptionAmbiguousRegistration(ctx context.Context, id uuid.UUID, leaseOwner, errorCode string, now time.Time) (bool, error) {
+	delegate, ok := s.Store.(WebhookSubscriptionAppLifecycleStore)
+	// Fail explicitly when the underlying store lacks app-hook lifecycle persistence.
+	if !ok {
+		return false, errors.New("webhook subscription app lifecycle store unavailable")
+	}
+	return delegate.RecordWebhookSubscriptionAmbiguousRegistration(ctx, id, leaseOwner, errorCode, now)
 }
 
 // FlagWebhookSubscriptionHydratePending forwards post-ping hydration enqueue directly to Postgres.

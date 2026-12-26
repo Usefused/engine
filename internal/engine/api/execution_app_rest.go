@@ -279,50 +279,73 @@ func (s *EngineGRPCServer) findUnifiedAppBundleForOperation(ctx context.Context,
 	return bundle, resolved, true, nil
 }
 
-// loadVerifiedUnifiedAppBundle fetches one bundle, verifies source/digest binding, and validates its schemaVersion header.
+// loadVerifiedUnifiedAppBundle fetches one Manifest v2 bundle via the shared store verifier,
+// falling back to missingUnifiedAppBundle so legacy raw execute remains available for non-bundled SDKs.
 func (s *EngineGRPCServer) loadVerifiedUnifiedAppBundle(ctx context.Context, appID uuid.UUID) (*store.UnifiedAppBundle, int, bool, *restExecutionError) {
-	bundles, ok := s.store.(store.UnifiedAppBundleStore)
-	// Without bundle storage, ordinary SDK versions can still run raw operations.
-	if !ok {
-		_, _, found, reqErr := s.missingUnifiedAppBundle(ctx, appID)
-		return nil, 0, found, reqErr
+	bundle, manifest, found, reqErr := findVerifiedUnifiedAppBundleFromStore(ctx, s.store, appID)
+	// Preserve digest, version-header, and strict Manifest v2 validation errors without falling through.
+	if reqErr != nil {
+		return nil, 0, true, reqErr
 	}
-	bundle, err := bundles.GetUnifiedAppBundle(ctx, appID)
-	// A planned but unattached bundle may never fall through to an unrelated raw execute operation.
-	if errors.Is(err, store.ErrUnifiedAppBundleNotFound) {
-		_, _, found, reqErr := s.missingUnifiedAppBundle(ctx, appID)
-		return nil, 0, found, reqErr
+	// Delegate absent storage or bundle rows to missingUnifiedAppBundle so raw execute stays allowed when unbundled.
+	if !found {
+		_, _, missingFound, missingErr := s.missingUnifiedAppBundle(ctx, appID)
+		return nil, 0, missingFound, missingErr
 	}
-	if err != nil {
-		return nil, 0, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable")
-	}
-	app, err := s.store.GetApp(ctx, appID)
-	// A bundle attached to the wrong source identity cannot gain execution authority.
-	if err != nil || app == nil || app.SourceHash != bundle.SourceHash || app.BundleDigest != store.UnifiedAppBundleDigest([]byte(bundle.BundleJS)) {
-		return nil, 0, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
-	}
-	version, err := parseUnifiedAppManifestVersionHeader(bundle.Manifest)
-	// Malformed or oversized version headers fail closed before any execution record or provider call.
-	if err != nil {
-		return nil, 0, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
-	}
-	return bundle, version, true, nil
+	return bundle, manifest.SchemaVersion, true, nil
 }
 
-// findUnifiedAppBundle loads and validates a Manifest v2 bundle pinned to the exact app version.
-func (s *EngineGRPCServer) findUnifiedAppBundle(ctx context.Context, appID uuid.UUID) (*store.UnifiedAppBundle, *UnifiedAppManifestV2, bool, *restExecutionError) {
-	bundle, version, found, requestErr := s.loadVerifiedUnifiedAppBundle(ctx, appID)
-	if requestErr != nil || !found {
-		return nil, nil, found, requestErr
+// findVerifiedUnifiedAppBundleFromStore loads, digest-verifies, and strictly decodes a Manifest v2 bundle
+// pinned to appID so HTTP start admission and runtime executors share one integrity check.
+func findVerifiedUnifiedAppBundleFromStore(ctx context.Context, s store.Store, appID uuid.UUID) (*store.UnifiedAppBundle, *UnifiedAppManifestV2, bool, *restExecutionError) {
+	bundles, ok := s.(store.UnifiedAppBundleStore)
+	// Return not-found without error so legacy execute callers can apply missingUnifiedAppBundle while hook callers fail closed.
+	if !ok {
+		return nil, nil, false, nil
+	}
+	bundle, err := bundles.GetUnifiedAppBundle(ctx, appID)
+	// Absent rows stay distinguishable so callers can decide whether raw execution is allowed.
+	if errors.Is(err, store.ErrUnifiedAppBundleNotFound) {
+		return nil, nil, false, nil
+	}
+	// Propagate storage outages distinctly from missing bundles so callers fail closed.
+	if err != nil {
+		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_unavailable", "unified app bundle is unavailable")
+	}
+	app, err := s.GetApp(ctx, appID)
+	// A bundle attached to the wrong source identity or digest cannot gain execution authority.
+	if err != nil || app == nil || app.SourceHash != bundle.SourceHash || app.BundleDigest != store.UnifiedAppBundleDigest([]byte(bundle.BundleJS)) {
+		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
+	}
+	version, err := parseUnifiedAppManifestVersionHeader(bundle.Manifest)
+	// Malformed or oversized version headers fail closed before any execution or provider call.
+	if err != nil {
+		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
 	}
 	// Only Manifest v2 bundles are admitted.
 	if version != UnifiedAppManifestV2SchemaVersion {
 		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle must use Manifest v2")
 	}
 	manifest, err := ParseUnifiedAppManifestV2(bundle.Manifest)
-	// Corrupt descriptors fail closed before any execution record or provider call.
+	// Corrupt descriptors fail closed before any execution or provider call.
 	if err != nil {
 		return nil, nil, true, newRESTExecutionError(http.StatusServiceUnavailable, "bundle_invalid", "unified app bundle is invalid")
+	}
+	return bundle, manifest, true, nil
+}
+
+// findUnifiedAppBundle loads and validates a Manifest v2 bundle pinned to the exact app version,
+// retaining missingUnifiedAppBundle fallback for legacy raw execute.
+func (s *EngineGRPCServer) findUnifiedAppBundle(ctx context.Context, appID uuid.UUID) (*store.UnifiedAppBundle, *UnifiedAppManifestV2, bool, *restExecutionError) {
+	bundle, manifest, found, requestErr := findVerifiedUnifiedAppBundleFromStore(ctx, s.store, appID)
+	// Preserve integrity and Manifest v2 validation errors before checking legacy unbundled fallback.
+	if requestErr != nil {
+		return nil, nil, true, requestErr
+	}
+	// Confirm whether an absent bundle permits legacy raw execute or indicates a planned-but-unattached version.
+	if !found {
+		_, _, missingFound, missingErr := s.missingUnifiedAppBundle(ctx, appID)
+		return nil, nil, missingFound, missingErr
 	}
 	return bundle, manifest, true, nil
 }

@@ -10,6 +10,7 @@ import (
 // coverage tests, so adding a native REST endpoint without a policy fails CI.
 func registerNativeRESTControlRoutes(r chi.Router, deps engineRouterDeps) {
 	enginePublicGRPCURL := ""
+	// Populate the public gRPC URL only when startup supplied Engine configuration (omitted in route-coverage tests).
 	if deps.cfg != nil {
 		enginePublicGRPCURL = deps.cfg.Engine.PublicGRPCURL
 	}
@@ -21,6 +22,16 @@ func registerNativeRESTControlRoutes(r chi.Router, deps engineRouterDeps) {
 	r.Get("/audit/export", api.AuditExportHandler(deps.engineStore))
 	// CLI and console share the same authenticated registration and grant endpoints.
 	api.MountAgentControlRoutes(r, deps.engineStore)
-	r.Mount("/workspace", api.WorkspaceHandler(deps.engineStore, deps.registryClient, deps.masterKey, deps.appTokenRevoker, deps.managedAuthConnectClient, deps.connectRedirectURI))
+	var callbackOpts []api.ConnectCallbackOption
+	// Wire the Unified App connect lifecycle hook runner only when startup provided an execution server.
+	if deps.connectHookRunner != nil {
+		callbackOpts = append(callbackOpts, api.WithConnectHookRunner(deps.connectHookRunner))
+	}
+	var redirectURIs []string
+	// Allowlist the Engine callback URL only when OAuth redirect configuration is supplied.
+	if deps.connectRedirectURI != "" {
+		redirectURIs = append(redirectURIs, deps.connectRedirectURI)
+	}
+	r.Mount("/workspace", api.WorkspaceHandlerWithOptions(deps.engineStore, deps.registryClient, deps.masterKey, deps.appTokenRevoker, deps.managedAuthConnectClient, redirectURIs, callbackOpts))
 	api.MountConfigRoutes(r, deps.configStore, deps.engineStore, deps.registryClient, deps.registryProxy, deps.registryClient, deps.masterKey, enginePublicGRPCURL, deps.controlAuth)
 }

@@ -77,18 +77,48 @@ func (s *EngineGRPCServer) runUnifiedWebhookWorker(ctx context.Context, worker *
 }
 
 // reconcileUnifiedWebhookReceivers uses one authoritative snapshot and preserves existing consumers on storage failure.
+// Materialized v2 trigger targets are discovered FIRST so legacy webhook_attachment reconciliation never
+// overwrites their consumer filters and causes 5-second filter ping-pong.
 func (s *EngineGRPCServer) reconcileUnifiedWebhookReceivers(ctx context.Context, repository store.UnifiedAppWebhookStore, receivers map[uuid.UUID]unifiedWebhookReceiver, running *sync.WaitGroup) {
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	desired := make(map[uuid.UUID]struct{})
+	triggerFamilies := make(map[uuid.UUID]struct{})
+	// Discover promoted v2 apps with materialized fused_unified_app_triggers first so they own their family consumer.
+	if triggerStore, ok := repository.(store.UnifiedAppTriggerStore); ok {
+		triggerTargets, err := triggerStore.ListUnifiedAppTriggerTargets(readCtx)
+		// Preserve existing consumers on discovery failure so v2 families cannot fall back to legacy filters.
+		if err != nil {
+			slog.WarnContext(ctx, "Unified App trigger discovery failed")
+			return
+		}
+		for _, trgTarget := range triggerTargets {
+			// Record every v2 trigger family unconditionally so legacy webhook_attachment reconciliation stays skipped.
+			triggerFamilies[trgTarget.FamilyID] = struct{}{}
+			// Only keep the family in desired when it has routable subjects so zero-subject targets retire stale pullers immediately.
+			if len(unifiedTriggerSubjects(trgTarget)) == 0 {
+				continue
+			}
+			desired[trgTarget.FamilyID] = struct{}{}
+			s.reconcileUnifiedTriggerReceiver(ctx, repository, trgTarget, receivers, running)
+		}
+		// Keep expired trigger delivery cleanup non-fatal so transient pruning errors do not disrupt active receivers.
+		if _, err := triggerStore.DeleteExpiredUnifiedAppTriggerDeliveries(readCtx, time.Now(), 500); err != nil {
+			slog.WarnContext(ctx, "Unified App trigger delivery cleanup failed")
+		}
+	}
 	targets, err := repository.ListUnifiedAppWebhookTargets(readCtx)
 	// Logging only a fixed diagnostic avoids leaking config, payload, or transport error contents.
 	if err != nil {
 		slog.WarnContext(ctx, "Unified App webhook discovery failed")
 		return
 	}
-	desired := make(map[uuid.UUID]struct{}, len(targets))
 	// All desired targets came from one joined snapshot, so discovery avoids per-app config reads.
 	for _, target := range targets {
+		// Skip legacy reconciliation for any family that already has materialized v2 triggers.
+		if _, hasV2Triggers := triggerFamilies[target.FamilyID]; hasV2Triggers {
+			continue
+		}
 		desired[target.FamilyID] = struct{}{}
 		s.reconcileUnifiedWebhookReceiver(ctx, repository, target, receivers, running)
 	}
@@ -106,39 +136,82 @@ func (s *EngineGRPCServer) reconcileUnifiedWebhookReceivers(ctx context.Context,
 	}
 }
 
-// reconcileUnifiedWebhookReceiver updates filters on promotion and restarts failed local fetch loops without resetting cursors.
-func (s *EngineGRPCServer) reconcileUnifiedWebhookReceiver(ctx context.Context, repository store.UnifiedAppWebhookStore, target store.UnifiedAppWebhookTarget, receivers map[uuid.UUID]unifiedWebhookReceiver, running *sync.WaitGroup) {
-	previous, exists := receivers[target.FamilyID]
+// reconcileFamilyWebhookReceiver reconciles one family's durable JetStream consumer filters and
+// local pull loop, shared by both Manifest v2 trigger targets and legacy webhook_attachment targets.
+func (s *EngineGRPCServer) reconcileFamilyWebhookReceiver(
+	ctx context.Context,
+	repository store.UnifiedAppWebhookStore,
+	familyID, appID uuid.UUID,
+	ensureConsumer func() (string, error),
+	label string,
+	receivers map[uuid.UUID]unifiedWebhookReceiver,
+	running *sync.WaitGroup,
+) {
+	previous, exists := receivers[familyID]
 	// Recheck broker filters even for a healthy puller: a racing peer must not leave stale version filters behind.
-	if exists && previous.appID == target.AppID && unifiedWebhookReceiverRunning(previous) {
+	if exists && previous.appID == appID && unifiedWebhookReceiverRunning(previous) {
 		// Reconciliation repairs shared broker drift without resetting this replica's durable cursor.
-		if _, err := s.ensureUnifiedWebhookConsumer(target); err != nil {
-			slog.WarnContext(ctx, "Unified App webhook filter reconciliation failed", "app_family_id", target.FamilyID)
+		if _, err := ensureConsumer(); err != nil {
+			slog.WarnContext(ctx, "Unified App "+label+" filter reconciliation failed", "app_family_id", familyID)
 		}
 		return
 	}
 	// Replacing local fetchers leaves the family durable intact and lets admitted runs finish under their pinned identity.
 	if exists {
 		previous.cancel()
-		delete(receivers, target.FamilyID)
+		delete(receivers, familyID)
 	}
-	subscription, err := s.subscribeUnifiedWebhook(target)
+	name, err := ensureConsumer()
 	// A failed broker update retries at the next bounded reconciliation pass.
 	if err != nil {
-		slog.WarnContext(ctx, "Unified App webhook subscription failed", "app_family_id", target.FamilyID)
+		slog.WarnContext(ctx, "Unified App "+label+" subscription failed", "app_family_id", familyID)
+		return
+	}
+	subscription, err := s.natsClient.JS.PullSubscribe("", name, nats.Bind("WEBHOOKS", name), nats.ManualAck())
+	// Retry binding on the next pass if JetStream rejects the pull subscription.
+	if err != nil {
+		slog.WarnContext(ctx, "Unified App "+label+" pull subscribe failed", "app_family_id", familyID)
 		return
 	}
 	receiverCtx, cancel := context.WithCancel(ctx)
-	receiver := unifiedWebhookReceiver{appID: target.AppID, cancel: cancel, done: make(chan struct{})}
-	receivers[target.FamilyID] = receiver
+	receiver := unifiedWebhookReceiver{appID: appID, cancel: cancel, done: make(chan struct{})}
+	receivers[familyID] = receiver
 	running.Add(1)
 	// The goroutine owns its subscription and reports completion so reconciliation can recover broken connections.
 	go func() {
 		defer running.Done()
 		defer close(receiver.done)
 		defer subscription.Unsubscribe()
-		s.pullUnifiedWebhooks(ctx, receiverCtx, repository, target.FamilyID, subscription)
+		s.pullUnifiedWebhooks(ctx, receiverCtx, repository, familyID, subscription)
 	}()
+}
+
+// reconcileUnifiedTriggerReceiver subscribes a promoted v2 family using subjects derived from its
+// materialized trigger rows so apps without legacy webhook_attachment receive events automatically.
+func (s *EngineGRPCServer) reconcileUnifiedTriggerReceiver(ctx context.Context, repository store.UnifiedAppWebhookStore, target store.UnifiedAppTriggerTarget, receivers map[uuid.UUID]unifiedWebhookReceiver, running *sync.WaitGroup) {
+	subjects := unifiedTriggerSubjects(target)
+	// Skip families whose triggers produce no routable provider subjects so JetStream never gets an empty filter.
+	if len(subjects) == 0 {
+		return
+	}
+	s.reconcileFamilyWebhookReceiver(
+		ctx, repository, target.FamilyID, target.AppID,
+		func() (string, error) {
+			return s.ensureUnifiedConsumerSubjects(target.FamilyID, target.CreatedAt, subjects)
+		},
+		"trigger", receivers, running,
+	)
+}
+
+// reconcileUnifiedWebhookReceiver updates filters on promotion and restarts failed local fetch loops without resetting cursors.
+func (s *EngineGRPCServer) reconcileUnifiedWebhookReceiver(ctx context.Context, repository store.UnifiedAppWebhookStore, target store.UnifiedAppWebhookTarget, receivers map[uuid.UUID]unifiedWebhookReceiver, running *sync.WaitGroup) {
+	s.reconcileFamilyWebhookReceiver(
+		ctx, repository, target.FamilyID, target.AppID,
+		func() (string, error) {
+			return s.ensureUnifiedWebhookConsumer(target)
+		},
+		"webhook", receivers, running,
+	)
 }
 
 // unifiedWebhookReceiverRunning distinguishes an idle healthy puller from a closed subscription needing recovery.
@@ -177,7 +250,16 @@ func (s *EngineGRPCServer) ensureUnifiedWebhookConsumer(target store.UnifiedAppW
 	if len(subjects) == 0 {
 		return "", errors.New("unified app has no selected webhook subjects")
 	}
-	name := unifiedWebhookConsumerName(target.FamilyID)
+	return s.ensureUnifiedConsumerSubjects(target.FamilyID, target.CreatedAt, subjects)
+}
+
+// ensureUnifiedConsumerSubjects creates or updates the shared durable family consumer for an explicit subject set.
+func (s *EngineGRPCServer) ensureUnifiedConsumerSubjects(familyID uuid.UUID, startAt time.Time, subjects []string) (string, error) {
+	// NATS treats an empty FilterSubjects slice as a wildcard for every subject, so fail closed.
+	if len(subjects) == 0 {
+		return "", errors.New("unified app has no selected webhook subjects")
+	}
+	name := unifiedWebhookConsumerName(familyID)
 	js := s.natsClient.JS
 	info, err := js.ConsumerInfo("WEBHOOKS", name)
 	// First deployment starts at publication time, including events arriving before discovery finishes.
@@ -187,7 +269,7 @@ func (s *EngineGRPCServer) ensureUnifiedWebhookConsumer(target store.UnifiedAppW
 			AckWait: 2 * time.Minute, MaxAckPending: 32, MaxDeliver: webhookBrokerMaxDeliver,
 			// Retired families release broker state after retained stream messages and delivery fences expire.
 			InactiveThreshold: 32 * 24 * time.Hour,
-			DeliverPolicy:     nats.DeliverByStartTimePolicy, OptStartTime: &target.CreatedAt,
+			DeliverPolicy:     nats.DeliverByStartTimePolicy, OptStartTime: &startAt,
 		})
 	} else if err == nil && !reflect.DeepEqual(info.Config.FilterSubjects, subjects) {
 		// Preserve start position and acknowledgement state while replacing the promoted version's filters.

@@ -304,9 +304,11 @@ func runEngine(cmd *cobra.Command) {
 		slog.ErrorContext(ctx, "Bridge event delivery initialization failed", "error", err)
 		return
 	}
+	var webhookHookExecutor sandbox.LifecycleHookExecutor
 	r := buildEngineRouter(engineRouterDeps{
 		bridgeHost:               bridgeHost,
 		workers:                  &engineWorkers,
+		onLifecycleHookExecutor:  func(exec sandbox.LifecycleHookExecutor) { webhookHookExecutor = exec },
 		ctx:                      ctx,
 		cfg:                      cfg,
 		natsClient:               natsClient,
@@ -339,7 +341,7 @@ func runEngine(cmd *cobra.Command) {
 	// Managed webhook lifecycle and hydration workers start after InitSandbox wires NATS
 	// and before HTTP listeners accept webhook applies, OAuth callbacks, or provider pings.
 	webhookLifecycleWorker, webhookHydrateWorker, err := startWebhookLifecycleWorkers(
-		ctx, engineStore, masterKey, rateLimits, authRefreshCoordinator,
+		ctx, engineStore, masterKey, rateLimits, authRefreshCoordinator, webhookHookExecutor,
 	)
 	// Invalid worker configuration must fail startup rather than leaving managed subscriptions silently idle.
 	if err != nil {
@@ -808,6 +810,7 @@ func startWebhookLifecycleWorkers(
 	masterKey []byte,
 	rateLimits store.ProviderRateLimitStore,
 	authRefreshCoordinator *sandbox.AuthRefreshCoordinator,
+	hookExecutors ...sandbox.LifecycleHookExecutor,
 ) (*worker.WebhookLifecycleWorker, *worker.WebhookHydrateWorker, error) {
 	subStore, ok := engineStore.(store.WebhookSubscriptionStore)
 	// Non-Postgres or minimal stores log a clear warning instead of panicking at boot.
@@ -831,6 +834,10 @@ func startWebhookLifecycleWorkers(
 		sandbox.WithWebhookLifecycleAuthRefresh(authRefreshCoordinator),
 		sandbox.WithWebhookLifecycleDispatcher(dispatcher),
 	)
+	// Attach the Manifest v2 useWebhook hook executor when provided by the router builder.
+	if len(hookExecutors) > 0 && hookExecutors[0] != nil {
+		coordinator.SetLifecycleHookExecutor(hookExecutors[0])
+	}
 	lifecycleWorker, err := worker.NewWebhookLifecycleWorker(subStore, coordinator, worker.WebhookLifecycleOptions{})
 	// Surface invalid lifecycle worker options immediately instead of running partially wired.
 	if err != nil {
@@ -1266,6 +1273,8 @@ type engineRouterDeps struct {
 	managedAuthClient        *managedauthclient.Service
 	managedAuthConnectClient *managedauthclient.ConnectClient
 	managedWebhookBroker     *webhookrelay.Broker
+	connectHookRunner        api.ConnectHookRunner
+	onLifecycleHookExecutor  func(sandbox.LifecycleHookExecutor)
 }
 
 // probeExecutionWorkerReadiness reports actual isolation availability even on optional-worker installations.
@@ -1333,6 +1342,25 @@ func buildEngineRouter(deps engineRouterDeps) chi.Router {
 		managedauthclient.MountRoutes(r, deps.managedAuthClient)
 	}
 
+	// One server instance owns REST, MCP, and connect-hook Unified App execution so all
+	// paths share the same worker pool, physical runtime, and bundle verification.
+	executionServer := api.NewEngineGRPCServer(
+		deps.engineStore, deps.registryClient, deps.masterKey, deps.configStore, deps.natsClient, deps.tokenValidator, deps.managedAuthConnectClient, deps.connectRedirectURI,
+	)
+	executionServer.ConfigureBridgeHost(deps.bridgeHost)
+	// Config.Load has already validated this policy; pass the same resolved YAML to every HTTP/MCP app adapter.
+	if err := executionServer.ConfigureUnifiedAppAdmission(deps.cfg.Engine.UnifiedApps); err != nil {
+		// Invalid embedded startup wiring must never leave an executor silently using different limits.
+		slog.Error("FATAL: Failed to configure Unified App admission", "error", err)
+		panic(err)
+	}
+	// Expose connect lifecycle hook execution to /workspace/connect/callback without global mutable state.
+	deps.connectHookRunner = executionServer
+	// Expose Manifest v2 useWebhook hook execution to the lifecycle coordinator without cyclic imports.
+	if deps.onLifecycleHookExecutor != nil {
+		deps.onLifecycleHookExecutor(executionServer)
+	}
+
 	// Exact Engine-owned control routes must be registered before Registry
 	// prefix mounts so /sdks/{app_id}/download resolves locally while generation
 	// and job-stream routes under /sdks continue through the Registry proxy.
@@ -1372,18 +1400,6 @@ func buildEngineRouter(deps engineRouterDeps) chi.Router {
 	// Ingress retains bounded encrypted evidence separately from ordinary execution receipts.
 	sandbox.SetWebhookDiagnosticsStore(deps.engineStore, deps.masterKey)
 
-	// One server instance owns REST and MCP Unified adapters so both call the
-	// same preflight, scheduler, physical runtime, and token validator.
-	executionServer := api.NewEngineGRPCServer(
-		deps.engineStore, deps.registryClient, deps.masterKey, deps.configStore, deps.natsClient, deps.tokenValidator, deps.managedAuthConnectClient, deps.connectRedirectURI,
-	)
-	executionServer.ConfigureBridgeHost(deps.bridgeHost)
-	// Config.Load has already validated this policy; pass the same resolved YAML to every HTTP/MCP app adapter.
-	if err := executionServer.ConfigureUnifiedAppAdmission(deps.cfg.Engine.UnifiedApps); err != nil {
-		// Invalid embedded startup wiring must never leave an executor silently using different limits.
-		slog.Error("FATAL: Failed to configure Unified App admission", "error", err)
-		panic(err)
-	}
 	// Production startup keeps promoted Unified Apps resident only while their plan permits it.
 	if deps.ctx != nil {
 		executionServer.StartUnifiedAppWarmReconciler(deps.ctx)
