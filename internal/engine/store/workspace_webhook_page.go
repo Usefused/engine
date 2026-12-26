@@ -49,7 +49,8 @@ func (s *postgresStore) ListAuthorizedWorkspaceWebhookPage(ctx context.Context, 
 		return nil, 0, nil
 	}
 	rows, err := s.db.Query(ctx, `SELECT w.id, w.service_id, COALESCE(s.service_name, ''), COALESCE(s.service_slug, ''),
-	 w.label, w.slug, w.callback_url, w.relay_config, w.secret_bucket_id, w.secret_ref, w.created_at`+authorizedWebhookFromSQL+`
+	 w.label, w.slug, w.callback_url, w.relay_config, w.secret_bucket_id, w.secret_ref, w.created_at,
+	 w.lifecycle_policy, w.managed_config, w.managed_bucket_id`+authorizedWebhookFromSQL+`
 	 ORDER BY s.service_name, w.service_id, w.label, w.id LIMIT $6 OFFSET $7`, scope.All, scope.IDs, filter.ServiceID, filter.Search, filter.Slug, limit, offset)
 	// Storage failures are surfaced instead of presenting a misleading empty catalogue.
 	if err != nil {
@@ -60,10 +61,16 @@ func (s *postgresStore) ListAuthorizedWorkspaceWebhookPage(ctx context.Context, 
 	// Only projection inputs are read; verification policy and provider credentials are unnecessary here.
 	for rows.Next() {
 		var item WorkspaceWebhookListing
+		var lifecyclePolicy, managedConfig []byte
 		// An invalid row must fail the page rather than silently omit a registration.
 		if err := rows.Scan(&item.ID, &item.ServiceID, &item.ServiceName, &item.ServiceRef, &item.Label, &item.Slug,
-			&item.CallbackURL, &item.RelayConfig, &item.SecretBucketID, &item.SecretRef, &item.CreatedAt); err != nil {
+			&item.CallbackURL, &item.RelayConfig, &item.SecretBucketID, &item.SecretRef, &item.CreatedAt,
+			&lifecyclePolicy, &managedConfig, &item.ManagedBucketID); err != nil {
 			return nil, 0, fmt.Errorf("scan authorized webhook: %w", err)
+		}
+		// Decode nullable managed lifecycle metadata so callers can classify lifecycle_mode without extra queries.
+		if err := decodeWorkspaceWebhookPolicies(nil, lifecyclePolicy, managedConfig, nil, &item.WorkspaceWebhook); err != nil {
+			return nil, 0, fmt.Errorf("decode authorized webhook lifecycle: %w", err)
 		}
 		items = append(items, item)
 	}

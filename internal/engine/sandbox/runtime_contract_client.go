@@ -266,6 +266,7 @@ const runtimeContractServiceFields = `
 		auth_key_name
 		signature_header
 		verification_headers
+		lifecycle
 	}
 	documentation
 `

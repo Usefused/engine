@@ -6,10 +6,19 @@ import { useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
 import { hasAnyPermission, hasWorkspacePermission } from "~/lib/current-actor-access";
 import { Select } from "~/components/forms/Select";
 import { webhookListings } from "~/lib/webhook-discovery-api";
-import { webhookDetailPath, type WebhookCatalogueItem } from "~/lib/webhook-discovery-contract";
+import { webhookDetailPath, webhookStatusBadges, type WebhookBadgeTone, type WebhookCatalogueItem } from "~/lib/webhook-discovery-contract";
 
-// Keep catalogue headers and rows aligned, including at intermediate desktop widths.
-const catalogueColumns = "md:grid-cols-[minmax(0,1fr)_10rem_7rem_1rem] md:gap-x-4 md:px-6";
+// Keep catalogue headers and rows aligned while accommodating compact managed lifecycle status pills.
+const catalogueColumns = "md:grid-cols-[minmax(0,1fr)_minmax(12rem,18rem)_7rem_1rem] md:gap-x-4 md:px-6";
+
+// Align lifecycle pill colors with existing Fused catalogue surface and alert tokens.
+const badgeToneClasses: Record<WebhookBadgeTone, string> = {
+  emerald: "border border-emerald-200 bg-emerald-50 text-emerald-700",
+  amber: "border border-amber-200 bg-amber-50 text-amber-800",
+  red: "border border-red-200 bg-red-50 text-red-700",
+  slate: "bg-slate-100 text-slate-600",
+  subtle: "border border-slate-200 bg-white text-slate-500",
+};
 
 /** Gives webhook pages a clear browser identity distinct from service detail routes. */
 export const meta = () => [{ title: "Webhooks - Fused" }];
@@ -129,8 +138,8 @@ function RegistrationList({ items }: { items: WebhookCatalogueItem[] }) {
 function RegistrationRow({ item }: { item: WebhookCatalogueItem }) {
   // Older registrations can still identify their service by display name.
   const service = item.service_ref || item.service_name;
-  // Managed receivers use their connection for delivery; only direct verification uses a signing secret.
-  const status = item.delivery_mode === "managed" ? "Managed delivery" : item.signature === "set" ? "Signing secret set" : "No signing secret";
+  // Derive compact lifecycle and verification badges without exposing secrets or raw config.
+  const badges = webhookStatusBadges(item);
   // Legacy registrations can lack a timestamp; avoid implying a creation date in that case.
   const created = item.created_at ? new Date(item.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "";
   return <li className="min-w-0">
@@ -142,8 +151,12 @@ function RegistrationRow({ item }: { item: WebhookCatalogueItem }) {
           <span title={service} className="block truncate text-xs leading-5 text-slate-500">{service}</span>
         </div>
       </div>
-      <div className="col-start-1 row-start-2 pl-11 md:col-start-2 md:row-start-1 md:pl-0">
-        <span className="inline-flex rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600">{status}</span>
+      <div className="col-start-1 row-start-2 flex flex-wrap items-center gap-1.5 pl-11 md:col-start-2 md:row-start-1 md:pl-0">
+        {badges.map((badge) => (
+          <span key={badge.label} className={`inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium ${badgeToneClasses[badge.tone]}`}>
+            {badge.label}
+          </span>
+        ))}
       </div>
       {/* Creation is secondary on narrow screens; the detail page retains the timestamp. */}
       {created && <time dateTime={item.created_at} className="hidden text-slate-500 md:col-start-3 md:row-start-1 md:block"><span className="sr-only">Created </span>{created}</time>}

@@ -6,9 +6,10 @@ import { AppDetailBody, AppDetailSection } from "~/components/apps/AppDetailBody
 import { PageBackLink } from "~/components/layout/PageBackLink";
 import { CopyValue } from "~/components/CopyValue";
 import { WebhookSigningSecret } from "~/components/webhooks/WebhookSigningSecret";
+import { WebhookManagedLifecycle } from "~/components/webhooks/WebhookManagedLifecycle";
 import { WebhookRegistrationAnalytics, WebhookRegistrationEvents } from "~/components/webhooks/WebhookRegistrationActivity";
 import { hasResourcePermission, hasWorkspacePermission } from "~/lib/current-actor-access";
-import { copyableWebhookURL, type WebhookListing } from "~/lib/webhook-discovery-contract";
+import { copyableWebhookURL, parseWebhookLifecycleMode, type WebhookListing } from "~/lib/webhook-discovery-contract";
 import { webhookDetails } from "~/lib/webhook-detail-api";
 import { canReadWebhookActivity, selectedWebhookTab, webhookDetailTabs, type WebhookEventStatus } from "~/lib/webhook-detail";
 
@@ -87,11 +88,12 @@ function WebhookDetailView({ item, onReload }: { item: WebhookListing; onReload:
   </>;
 }
 
-/** Displays the exact provider destination while retaining useful guidance for managed and legacy registrations. */
+/** Displays the exact provider destination while retaining useful guidance for managed, relay, and manual registrations. */
 function WebhookReceivingURL({ item }: { item: WebhookListing }) {
   const url = copyableWebhookURL(item);
-  // Managed receivers use their connection for delivery and have no provider URL to copy.
-  if (item.delivery_mode === "managed") return <p className="text-sm text-slate-600">Events arrive through your managed connection. No provider URL is needed.</p>;
+  const lifecycleMode = parseWebhookLifecycleMode(item.lifecycle_mode, item.delivery_mode);
+  // Relay receivers pull from their broker and have no provider URL to copy.
+  if (item.delivery_mode === "managed" || lifecycleMode === "relay") return <p className="text-sm text-slate-600">Events arrive through your relay connection. No provider URL is needed.</p>;
   // A legacy direct registration can expose its path before the Engine public URL is configured.
   if (!url) return <div className="space-y-2">
     <p className="text-sm text-slate-600">Configure the Engine public URL to display a provider-ready address.</p>
@@ -99,18 +101,26 @@ function WebhookReceivingURL({ item }: { item: WebhookListing }) {
   </div>;
   return <div className="space-y-2">
     <CopyValue value={url} label="webhook URL" className="[&_code]:whitespace-normal [&_code]:[overflow-wrap:anywhere]" />
-    <p className="text-sm text-slate-600">Paste this URL into your provider’s webhook settings.</p>
+    {/* Managed lifecycle webhooks are registered automatically by Fused instead of manual paste-in setup. */}
+    <p className="text-sm text-slate-600">
+      {lifecycleMode === "managed"
+        ? "Fused registers this receiving URL automatically with the provider."
+        : "Paste this URL into your provider’s webhook settings."}
+    </p>
   </div>;
 }
 
-// Both setup cards use the same frame and allow controls to wrap at narrow widths.
+// Setup and lifecycle cards use the same frame and allow controls to wrap at narrow widths.
 const setupCard = "min-w-0 rounded-xl border border-slate-200 bg-white p-4 sm:p-5";
 
-/** Gives the receiving address and verification their own cards at any panel width. */
+/** Gives managed lifecycle health, receiving address, and verification their own cards at any panel width. */
 function WebhookOverview({ item, created, canManage, onReload }: { item: WebhookListing; created: boolean; canManage: boolean; onReload: () => void }) {
+  const lifecycleMode = parseWebhookLifecycleMode(item.lifecycle_mode, item.delivery_mode);
   return <div className="@container min-w-0 space-y-4">
     {/* The creation flow lands here so the confirmed provider destination is immediately available. */}
     {created && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">Webhook created.</p>}
+    {/* Only Engine-managed lifecycle registrations expose remote subscription health and renewal telemetry. */}
+    {lifecycleMode === "managed" && <WebhookManagedLifecycle subscriptions={item.subscriptions} className={setupCard} />}
     <div className="grid min-w-0 gap-4 @3xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       <AppDetailSection title="Receiving URL" className={setupCard}>
         <WebhookReceivingURL item={item} />

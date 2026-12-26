@@ -18,6 +18,7 @@ import (
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/secretref"
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
+	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -40,8 +41,9 @@ type webhookConfigDocument struct {
 }
 
 type webhookConfigServiceDoc struct {
-	Relay  *webhookrelay.Config `json:"relay,omitempty"`
-	Secret string               `json:"secret,omitempty"`
+	Relay   *webhookrelay.Config     `json:"relay,omitempty"`
+	Secret  string                   `json:"secret,omitempty"`
+	Managed *webhookConfigManagedDoc `json:"managed,omitempty"`
 }
 
 // webhookResolvedService is one service's fully-resolved registration
@@ -49,6 +51,7 @@ type webhookConfigServiceDoc struct {
 // reused by every step after -- never re-queried per step.
 type webhookResolvedService struct {
 	Relay            *webhookrelay.Config
+	Managed          *webhookConfigManagedDoc
 	ServiceID        uuid.UUID
 	ServiceVersionID uuid.UUID
 	Version          string
@@ -229,6 +232,10 @@ func validateWebhookConfigDocument(doc webhookConfigDocument) error {
 		if err := validateWebhookRelayConfig(svcDoc); err != nil {
 			return err
 		}
+		// Reject malformed managed blocks and managed+relay combinations before hitting storage.
+		if err := validateWebhookManagedDocument(doc.Name, svcName, svcDoc); err != nil {
+			return err
+		}
 		if strings.TrimSpace(svcDoc.Secret) == "" {
 			continue
 		}
@@ -269,14 +276,23 @@ func createWebhookConfigPlan(ctx context.Context, configStore store.ConfigReposi
 	if err := ensureWebhookNameAvailable(ctx, s, call.request.ConfigKey, call.document.Name, resolved); err != nil {
 		return nil, nil, err
 	}
-	// The default registration is reachable at the predictable
-	// /webhook/svc/{service} URL, so each service must resolve to a signed
-	// contract. This consults the resolved auth shape (not the document), so
-	// structured signature_policy services whose secret_ref lives inside the
-	// imported policy are not wrongly rejected.
-	if call.document.Name == store.DefaultWebhookLabel {
-		if err := ensureDefaultWebhookSigned(ctx, s, verifier, call.document, resolved); err != nil {
+	// Fetch service metadata once at plan time when verifying default-label signedness
+	// or validating managed webhook lifecycle contracts, inputs, and callback URLs.
+	if call.document.Name == store.DefaultWebhookLabel || hasManagedWebhookService(resolved) {
+		shapes, err := resolveWebhookAuthShapes(ctx, s, verifier, resolved, sortedWebhookServiceNames(resolved))
+		if err != nil {
 			return nil, nil, err
+		}
+		// Validate every managed service against its resolved lifecycle contract and public callback origin.
+		if err := validateManagedWebhookPlanShapes(ctx, call.document, resolved, shapes); err != nil {
+			return nil, nil, err
+		}
+		// The default registration is reachable at the predictable /webhook/svc/{service} URL,
+		// so each service must resolve to a signed or channel-token-verified contract.
+		if call.document.Name == store.DefaultWebhookLabel {
+			if err := ensureDefaultWebhookSignedWithShapes(call.document.Name, resolved, shapes); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	desiredState, requiredPermissions, requiredCount, err := webhookPlanPermissionSnapshot(ctx, s, current, call.document, resolved)
@@ -302,11 +318,19 @@ func createWebhookConfigPlan(ctx context.Context, configStore store.ConfigReposi
 	return plan, map[string]any{"create_webhook": current == nil, "services": sortedWebhookServiceNames(resolved)}, nil
 }
 
+// webhookPlanPermissionSnapshot computes the canonical desired state and required bucket/service permissions for planning.
 func webhookPlanPermissionSnapshot(ctx context.Context, s store.Store, current *store.ConfigState, document webhookConfigDocument, resolved map[string]webhookResolvedService) (json.RawMessage, json.RawMessage, int, error) {
-	_, secretBuckets, err := resolveWebhookSecretBindings(ctx, s, document.Name, resolved, sortedWebhookServiceNames(resolved))
+	names := sortedWebhookServiceNames(resolved)
+	_, secretBuckets, err := resolveWebhookSecretBindings(ctx, s, document.Name, resolved, names)
 	if err != nil {
 		return nil, nil, 0, err
 	}
+	// Resolve managed.bucket references so required_permissions enforces bucket.use on managed buckets too.
+	_, managedBuckets, err := resolveWebhookManagedBuckets(ctx, s, document.Name, resolved, names)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	allBuckets := mergeUniqueWebhookBuckets(secretBuckets, managedBuckets)
 	desiredState, err := json.Marshal(document)
 	if err != nil {
 		return nil, nil, 0, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to canonicalize webhook config"}
@@ -315,7 +339,7 @@ func webhookPlanPermissionSnapshot(ctx context.Context, s store.Store, current *
 	for serviceName, service := range resolved {
 		serviceNames[service.ServiceID] = serviceName
 	}
-	required, count, err := configPlanRequiredPermissionsWithBuckets(ctx, s, current, serviceNames, secretBuckets, document.Name, "webhook")
+	required, count, err := configPlanRequiredPermissionsWithBuckets(ctx, s, current, serviceNames, allBuckets, document.Name, "webhook")
 	if err != nil {
 		return nil, nil, 0, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to compute required permissions"}
 	}
@@ -337,7 +361,7 @@ func executeWebhookConfigApply(ctx context.Context, configStore store.ConfigRepo
 	if err != nil {
 		return webhookConfigApplyResult{}, withWorkspaceConfigErrorMetadata(err, "apply_admission", call.planID.String(), "not_committed")
 	}
-	return commitWebhookConfigApply(ctx, configStore, call, plan, doc.Name, names, registrations, serviceIDs)
+	return commitWebhookConfigApply(ctx, configStore, s, call, plan, doc.Name, names, registrations, serviceIDs)
 }
 
 func loadResolvedWebhookApply(ctx context.Context, configStore store.ConfigRepository, s store.Store, registryClient sandbox.RegistryClient, call sdkApplyCall) (*store.ConfigPlan, webhookConfigDocument, map[string]webhookResolvedService, error) {
@@ -359,7 +383,7 @@ func loadResolvedWebhookApply(ctx context.Context, configStore store.ConfigRepos
 	return plan, doc, resolved, nil
 }
 
-// prepareWebhookRegistrations preserves atomic desired-config application for local and remote sources.
+// prepareWebhookRegistrations preserves atomic desired-config application for local, remote, and managed sources.
 func prepareWebhookRegistrations(ctx context.Context, s store.Store, verifier ServiceVerifier, configKey string, requiredPermissions json.RawMessage, doc webhookConfigDocument, resolved map[string]webhookResolvedService, names []string) ([]store.WorkspaceWebhook, []uuid.UUID, error) {
 	registrations := make([]store.WorkspaceWebhook, 0, len(names))
 	keepServiceIDs := make([]uuid.UUID, 0, len(names))
@@ -368,8 +392,13 @@ func prepareWebhookRegistrations(ctx context.Context, s store.Store, verifier Se
 	if err != nil {
 		return nil, nil, err
 	}
-	// Registration preparation must fail before any partial apply.
-	if err := validateWebhookSecretBindingPermissions(requiredPermissions, secretBindings); err != nil {
+	managedBuckets, _, err := resolveWebhookManagedBuckets(ctx, s, doc.Name, resolved, names)
+	// Missing managed buckets must abort before any partial apply.
+	if err != nil {
+		return nil, nil, err
+	}
+	// Verify both secret/relay and managed bucket bindings still match the reviewed plan permissions.
+	if err := validateWebhookBucketBindingPermissions(requiredPermissions, secretBindings, managedBuckets); err != nil {
 		return nil, nil, err
 	}
 	authShapes, err := resolveWebhookAuthShapes(ctx, s, verifier, resolved, names)
@@ -383,7 +412,13 @@ func prepareWebhookRegistrations(ctx context.Context, s store.Store, verifier Se
 		keepServiceIDs = append(keepServiceIDs, r.ServiceID)
 		shape := authShapes[name]
 		binding := secretBindings[name]
-		registration, err := prepareRelayAwareWebhookRegistration(ctx, r, doc, binding, shape, configKey)
+		var registration store.WorkspaceWebhook
+		// Managed services build lifecycle-backed rows; manual and relay services keep their existing path.
+		if r.Managed != nil {
+			registration, err = prepareManagedWebhookRegistration(ctx, name, r, doc, binding, managedBuckets[name], shape, configKey)
+		} else {
+			registration, err = prepareRelayAwareWebhookRegistration(ctx, r, doc, binding, shape, configKey)
+		}
 		// A failed registration cannot leave an incomplete reconciliation batch.
 		if err != nil {
 			return nil, nil, err
@@ -548,32 +583,49 @@ func parseWebhookSecretRefs(label string, resolved map[string]webhookResolvedSer
 type webhookAuthShape struct {
 	Auth                fusedobject.IncomingWebhookConfig
 	EventExtractionPath string
+	AuthConfigs         fusedobject.AuthConfigs
 }
 
 // ensureDefaultWebhookSigned rejects a default registration whose resolved auth
 // shape has no signature verification, since its predictable URL would accept
 // unsigned payloads. It uses the resolved shape rather than the document so
-// structured signature_policy services (secret_ref inside the policy) pass.
+// structured signature_policy and managed channel_token/signing_secret_path
+// services pass.
 func ensureDefaultWebhookSigned(ctx context.Context, s store.Store, verifier ServiceVerifier, doc webhookConfigDocument, resolved map[string]webhookResolvedService) error {
 	names := sortedWebhookServiceNames(resolved)
 	shapes, err := resolveWebhookAuthShapes(ctx, s, verifier, resolved, names)
 	if err != nil {
 		return err
 	}
-	for _, name := range names {
+	return ensureDefaultWebhookSignedWithShapes(doc.Name, resolved, shapes)
+}
+
+// ensureDefaultWebhookSignedWithShapes verifies each default-label service resolves to an authenticated ingress path.
+func ensureDefaultWebhookSignedWithShapes(docName string, resolved map[string]webhookResolvedService, shapes map[string]webhookAuthShape) error {
+	for _, name := range sortedWebhookServiceNames(resolved) {
 		if !incomingWebhookConfigVerifiesSignature(shapes[name].Auth) {
-			return fmt.Errorf("default webhook config %q service %q declares no inbound webhook signature; a predictable URL must be signature-verified", doc.Name, name)
+			return fmt.Errorf("default webhook config %q service %q declares no inbound webhook signature; a predictable URL must be signature-verified", docName, name)
 		}
 	}
 	return nil
 }
 
 // incomingWebhookConfigVerifiesSignature mirrors the runtime ingress gate: a
-// registration verifies signatures when it has a structured policy or a
+// registration verifies signatures when it has a structured policy, a managed
+// lifecycle with channel_token or register-returned signing secret, or a
 // non-"none" legacy auth type.
 func incomingWebhookConfigVerifiesSignature(auth fusedobject.IncomingWebhookConfig) bool {
 	if auth.SignaturePolicy != nil {
 		return true
+	}
+	// Managed lifecycle contracts authenticating via per-channel tokens or register-returned signing secrets satisfy signedness.
+	if auth.Lifecycle != nil {
+		if auth.Lifecycle.Verify != nil && auth.Lifecycle.Verify.Mode == webhooklifecycle.VerifyChannelToken {
+			return true
+		}
+		if auth.Lifecycle.Register.Extract != nil && strings.TrimSpace(auth.Lifecycle.Register.Extract.SigningSecretPath) != "" {
+			return true
+		}
 	}
 	return strings.TrimSpace(auth.AuthType) != "" && auth.AuthType != "none"
 }
@@ -611,6 +663,7 @@ func resolveWebhookAuthShapes(ctx context.Context, s store.Store, verifier Servi
 			return nil, fmt.Errorf("fetch webhook auth shape for service %s: metadata missing", refs[i].ServiceID)
 		}
 		shape.EventExtractionPath = serviceMetadata.EventExtractionPath
+		shape.AuthConfigs = serviceMetadata.AuthConfigs
 		if serviceMetadata.IncomingWebhookConfig != nil {
 			shape.Auth = *serviceMetadata.IncomingWebhookConfig
 		}
@@ -650,7 +703,8 @@ func applyWebhookPolicyOverride(shape *webhookAuthShape, override *store.Workspa
 	}
 }
 
-func commitWebhookConfigApply(ctx context.Context, configStore store.ConfigRepository, call sdkApplyCall, plan *store.ConfigPlan, name string, names []string, registrations []store.WorkspaceWebhook, keepServiceIDs []uuid.UUID) (webhookConfigApplyResult, error) {
+// commitWebhookConfigApply atomically persists webhook registrations and reconciles managed lifecycle subscriptions.
+func commitWebhookConfigApply(ctx context.Context, configStore store.ConfigRepository, s store.Store, call sdkApplyCall, plan *store.ConfigPlan, name string, names []string, registrations []store.WorkspaceWebhook, keepServiceIDs []uuid.UUID) (webhookConfigApplyResult, error) {
 	result, err := configStore.ApplyWebhookConfigPlan(ctx, store.ApplyWebhookConfigPlanParams{
 		Plan: store.ApplyConfigPlanParams{
 			State: store.UpsertConfigStateParams{
@@ -676,6 +730,8 @@ func commitWebhookConfigApply(ctx context.Context, configStore store.ConfigRepos
 	if len(result.Registrations) != len(names) {
 		return webhookConfigApplyResult{}, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "webhook apply returned an incomplete result", phase: "response_projection", operationID: call.planID.String(), commitState: "committed"}
 	}
+	// Reconcile pending, backfilled, and draining remote lifecycle subscriptions after commit.
+	reconcileAppliedWebhookSubscriptions(ctx, s, result.Registrations, result.PrunedWebhookIDs)
 	applied := make([]appliedWorkspaceWebhook, 0, len(result.Registrations))
 	for i, saved := range result.Registrations {
 		emitWebhookAppliedSpan(ctx, saved)
@@ -756,7 +812,7 @@ func buildResolvedWebhookServices(doc webhookConfigDocument, keys []string, serv
 		}
 		resolved[name] = webhookResolvedService{
 			ServiceID: activation.ServiceID, ServiceVersionID: version.ServiceVersionID,
-			Version: version.Version, Secret: svcDoc.Secret, Relay: svcDoc.Relay,
+			Version: version.Version, Secret: svcDoc.Secret, Relay: svcDoc.Relay, Managed: svcDoc.Managed,
 		}
 	}
 	return resolved, nil
@@ -794,12 +850,17 @@ func sortedWebhookDocumentServiceKeys(doc webhookConfigDocument) []string {
 	return keys
 }
 
+// workspaceWebhookServicesByKey resolves authored service keys to locally
+// activated workspace services, preferring exact name/slug matches before
+// falling back to unambiguous case-insensitive or unscoped slug aliases.
 func workspaceWebhookServicesByKey(activations []store.WorkspaceService, keys []string) map[string]store.WorkspaceService {
 	wanted := make(map[string]struct{}, len(keys))
+	// Record every requested key so exact matches can be indexed in one pass.
 	for _, key := range keys {
 		wanted[key] = struct{}{}
 	}
 	resolved := make(map[string]store.WorkspaceService, len(keys))
+	// Exact service-name and canonical-slug matches always take priority over normalized aliases.
 	for _, activation := range activations {
 		if _, ok := wanted[activation.ServiceName]; ok {
 			resolved[activation.ServiceName] = activation
@@ -808,7 +869,63 @@ func workspaceWebhookServicesByKey(activations []store.WorkspaceService, keys []
 			resolved[activation.ServiceSlug] = activation
 		}
 	}
+	aliasIndex, ambiguous := buildWorkspaceWebhookServiceAliasIndex(activations)
+	// Resolve remaining keys only when an alias maps unambiguously to one activated service identity.
+	for _, key := range keys {
+		if _, already := resolved[key]; already {
+			continue
+		}
+		normalized := strings.ToLower(strings.TrimSpace(key))
+		if normalized == "" || ambiguous[normalized] {
+			continue
+		}
+		if activation, ok := aliasIndex[normalized]; ok {
+			resolved[key] = activation
+		}
+	}
 	return resolved
+}
+
+// buildWorkspaceWebhookServiceAliasIndex builds a lowercase lookup table of
+// non-exact service aliases (name, slug, and trailing unscoped slug segment)
+// while tracking any alias claimed by two distinct service IDs.
+func buildWorkspaceWebhookServiceAliasIndex(activations []store.WorkspaceService) (map[string]store.WorkspaceService, map[string]bool) {
+	index := make(map[string]store.WorkspaceService, len(activations)*3)
+	ambiguous := make(map[string]bool)
+	// Register each candidate alias while failing closed when two distinct services share one.
+	for _, activation := range activations {
+		for _, alias := range workspaceWebhookServiceAliases(activation) {
+			if ambiguous[alias] {
+				continue
+			}
+			if existing, exists := index[alias]; exists && existing.ServiceID != activation.ServiceID {
+				delete(index, alias)
+				ambiguous[alias] = true
+				continue
+			}
+			index[alias] = activation
+		}
+	}
+	return index, ambiguous
+}
+
+// workspaceWebhookServiceAliases returns normalized lowercase lookup keys for
+// one activated workspace service, including the unscoped trailing segment of
+// scoped Registry slugs like "@org/stripe".
+func workspaceWebhookServiceAliases(activation store.WorkspaceService) []string {
+	aliases := make([]string, 0, 3)
+	// Lowercase display name handles case mismatches such as "stripe" vs "Stripe".
+	if name := strings.ToLower(strings.TrimSpace(activation.ServiceName)); name != "" {
+		aliases = append(aliases, name)
+	}
+	// Lowercase full slug and its unscoped suffix handle "@org/service" vs "service".
+	if slug := strings.ToLower(strings.TrimSpace(activation.ServiceSlug)); slug != "" {
+		aliases = append(aliases, slug)
+		if slash := strings.LastIndex(slug, "/"); slash >= 0 && slash < len(slug)-1 {
+			aliases = append(aliases, slug[slash+1:])
+		}
+	}
+	return aliases
 }
 
 // ensureWebhookServicesHaveEvents prevents creating webhook registrations for services whose active contract declares no webhook events.

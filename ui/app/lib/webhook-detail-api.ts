@@ -1,5 +1,5 @@
 import { api, type WebhookAnalyticsSummary, type WebhookEventEntry } from "./api";
-import type { WebhookListing } from "./webhook-discovery-contract";
+import { normalizeWebhookRegistration, type WebhookListing } from "./webhook-discovery-contract";
 import { webhookDateBound, type WebhookEventStatus } from "./webhook-detail";
 
 export interface RegistrationAnalytics extends WebhookAnalyticsSummary {
@@ -20,7 +20,8 @@ export interface WebhookActivityInput {
 
 export const WEBHOOK_DETAIL_QUERY = `query WebhookRegistration($serviceId: String!, $slug: String!) {
   workspaceWebhook(service_id: $serviceId, slug: $slug) {
-    id service_id service_name service_ref label slug callback_url delivery_mode signature created_at
+    id service_id service_name service_ref label slug callback_url delivery_mode signature created_at lifecycle_mode
+    subscriptions { active pending rotating renew_failed reconnect_required draining next_renew_at last_error_code }
     signing_secret { bucket_id key_name }
   }
 }`;
@@ -46,7 +47,8 @@ function requestSignal(signal?: AbortSignal): AbortSignal {
 /** Reads one exact route without searching registration labels or walking discovery pages. */
 export async function webhookDetails(serviceId: string, slug: string, signal?: AbortSignal): Promise<WebhookListing | null> {
   const data = await api.mcpGraphql<{ workspaceWebhook: WebhookListing | null }>(WEBHOOK_DETAIL_QUERY, { serviceId, slug }, { signal: requestSignal(signal) });
-  return data.workspaceWebhook;
+  // Preserve genuine absence as null while normalizing lifecycle defaults for present registrations.
+  return data.workspaceWebhook ? normalizeWebhookRegistration(data.workspaceWebhook) : null;
 }
 
 /** Validates exact identity before any reporting request, so missing IDs cannot broaden the scope. */

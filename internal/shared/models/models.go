@@ -20,6 +20,7 @@ import (
 	"github.com/Usefused/engine/internal/shared/schemaref"
 	"github.com/Usefused/engine/internal/shared/serverrouting"
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
+	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
 	"github.com/Usefused/engine/internal/shared/workflowcontract"
 	"github.com/google/uuid"
 	"github.com/pgvector/pgvector-go"
@@ -906,12 +907,13 @@ const (
 )
 
 type IncomingWebhookConfig struct {
-	AuthType            string                  `json:"auth_type"`               // "none", "static_token", "hmac_signature", "signature_header"
-	AuthLocation        string                  `json:"auth_location,omitempty"` // "header", "query"
-	AuthKeyName         string                  `json:"auth_key_name,omitempty"`
-	SignatureHeader     string                  `json:"signature_header,omitempty"`
-	VerificationHeaders []string                `json:"verification_headers,omitempty"` // For signature_header: all required headers for PKI verification
-	SignaturePolicy     *signaturepolicy.Config `json:"signature_policy,omitempty"`
+	AuthType            string                   `json:"auth_type"`               // "none", "static_token", "hmac_signature", "signature_header"
+	AuthLocation        string                   `json:"auth_location,omitempty"` // "header", "query"
+	AuthKeyName         string                   `json:"auth_key_name,omitempty"`
+	SignatureHeader     string                   `json:"signature_header,omitempty"`
+	VerificationHeaders []string                 `json:"verification_headers,omitempty"` // For signature_header: all required headers for PKI verification
+	SignaturePolicy     *signaturepolicy.Config  `json:"signature_policy,omitempty"`
+	Lifecycle           *webhooklifecycle.Config `json:"lifecycle,omitempty" yaml:"lifecycle,omitempty"`
 }
 
 type RateLimitConfig = ratelimitpolicy.Config

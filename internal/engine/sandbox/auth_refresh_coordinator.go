@@ -462,9 +462,23 @@ func (c *AuthRefreshCoordinator) markClaimReconnectRequired(ctx context.Context,
 	connection.RefreshState = reconnectRequiredCode
 	connection.LastFailureCode = failureCode
 	connection.LastFailureAt = &now
+	// Pause managed webhook subscriptions attached to this connection so keep-alive stops retrying a revoked grant.
+	c.pauseConnectionWebhookSubscriptions(ctx, connection.ID, failureCode, now)
 	// The persisted reconnect decision remains authoritative when event delivery is temporarily unavailable.
 	_ = authevent.Publish(ctx, authevent.NewReconnectRequired(connection, failureCode, now))
 	return authRefreshAttempt{connection: &connection, result: AuthRefreshResult{Outcome: AuthRefreshOutcomeReconnectRequired, FailureCode: failureCode}}
+}
+
+// pauseConnectionWebhookSubscriptions best-effort marks managed webhook subscriptions
+// for a connection entering reconnect_required so renewal workers pause until re-consent.
+func (c *AuthRefreshCoordinator) pauseConnectionWebhookSubscriptions(ctx context.Context, connectionID uuid.UUID, failureCode string, now time.Time) {
+	subStore, ok := c.db.(store.WebhookSubscriptionStore)
+	// Skip cleanly when the composed store does not support managed webhook subscriptions.
+	if !ok || connectionID == uuid.Nil {
+		return
+	}
+	// Propagation is best-effort so OAuth reconnect persistence remains authoritative even on transient DB errors.
+	_, _ = subStore.MarkConnectionWebhookSubscriptionsReconnectRequired(ctx, connectionID, failureCode, now)
 }
 
 // releaseClaim persists only a stable failure code and retry boundary before

@@ -1696,7 +1696,7 @@
       "file": "app/lib/webhook-detail-api.ts",
       "call": 1,
       "variant": 1,
-      "document": "query WebhookRegistration($serviceId: String!, $slug: String!) {\n  workspaceWebhook(service_id: $serviceId, slug: $slug) {\n    id service_id service_name service_ref label slug callback_url delivery_mode signature created_at\n    signing_secret { bucket_id key_name }\n  }\n}"
+      "document": "query WebhookRegistration($serviceId: String!, $slug: String!) {\n  workspaceWebhook(service_id: $serviceId, slug: $slug) {\n    id service_id service_name service_ref label slug callback_url delivery_mode signature created_at lifecycle_mode\n    subscriptions { active pending rotating renew_failed reconnect_required draining next_renew_at last_error_code }\n    signing_secret { bucket_id key_name }\n  }\n}"
     },
     {
       "endpoint": "engine",
@@ -1717,7 +1717,7 @@
       "file": "app/lib/webhook-discovery-api.ts",
       "call": 1,
       "variant": 1,
-      "document": "query WorkspaceWebhookPage($limit: Int, $offset: Int, $serviceId: String, $search: String) {\n  workspaceWebhookPage(limit: $limit, offset: $offset, service_id: $serviceId, search: $search) {\n    total\n    items { id service_id service_name service_ref label slug delivery_mode signature created_at }\n  }\n}"
+      "document": "query WorkspaceWebhookPage($limit: Int, $offset: Int, $serviceId: String, $search: String) {\n  workspaceWebhookPage(limit: $limit, offset: $offset, service_id: $serviceId, search: $search) {\n    total\n    items {\n      id service_id service_name service_ref label slug delivery_mode signature created_at lifecycle_mode\n      subscriptions { active pending rotating renew_failed reconnect_required draining next_renew_at last_error_code }\n    }\n  }\n}"
     },
     {
       "endpoint": "registry",

@@ -2015,6 +2015,8 @@ func deleteAuthConnectionGraphQLField(s store.Store) *graphql.Field {
 			ctx, span := otel.Tracer("engine").Start(p.Context, "engine.graphql.auth_connections.delete")
 			defer span.End()
 			span.SetAttributes(connectBucketAdminAttrs("auth_connection.delete", call, connectionID)...)
+			// Drain managed webhook subscriptions before deleting the connection (auth_connection_id uses ON DELETE SET NULL).
+			drainConnectionWebhookSubscriptionsOnDisconnect(ctx, s, call.bucketID, connectionID, time.Now().UTC())
 			if err := s.DeleteAuthConnection(ctx, call.bucketID, connectionID); err != nil {
 				if errors.Is(err, store.ErrAuthConnectionNotFound) {
 					return nil, fmt.Errorf("auth connection not found")
