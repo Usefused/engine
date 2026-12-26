@@ -850,12 +850,17 @@ func sortedWebhookDocumentServiceKeys(doc webhookConfigDocument) []string {
 	return keys
 }
 
+// workspaceWebhookServicesByKey resolves authored service keys to locally
+// activated workspace services, preferring exact name/slug matches before
+// falling back to unambiguous case-insensitive or unscoped slug aliases.
 func workspaceWebhookServicesByKey(activations []store.WorkspaceService, keys []string) map[string]store.WorkspaceService {
 	wanted := make(map[string]struct{}, len(keys))
+	// Record every requested key so exact matches can be indexed in one pass.
 	for _, key := range keys {
 		wanted[key] = struct{}{}
 	}
 	resolved := make(map[string]store.WorkspaceService, len(keys))
+	// Exact service-name and canonical-slug matches always take priority over normalized aliases.
 	for _, activation := range activations {
 		if _, ok := wanted[activation.ServiceName]; ok {
 			resolved[activation.ServiceName] = activation
@@ -864,7 +869,63 @@ func workspaceWebhookServicesByKey(activations []store.WorkspaceService, keys []
 			resolved[activation.ServiceSlug] = activation
 		}
 	}
+	aliasIndex, ambiguous := buildWorkspaceWebhookServiceAliasIndex(activations)
+	// Resolve remaining keys only when an alias maps unambiguously to one activated service identity.
+	for _, key := range keys {
+		if _, already := resolved[key]; already {
+			continue
+		}
+		normalized := strings.ToLower(strings.TrimSpace(key))
+		if normalized == "" || ambiguous[normalized] {
+			continue
+		}
+		if activation, ok := aliasIndex[normalized]; ok {
+			resolved[key] = activation
+		}
+	}
 	return resolved
+}
+
+// buildWorkspaceWebhookServiceAliasIndex builds a lowercase lookup table of
+// non-exact service aliases (name, slug, and trailing unscoped slug segment)
+// while tracking any alias claimed by two distinct service IDs.
+func buildWorkspaceWebhookServiceAliasIndex(activations []store.WorkspaceService) (map[string]store.WorkspaceService, map[string]bool) {
+	index := make(map[string]store.WorkspaceService, len(activations)*3)
+	ambiguous := make(map[string]bool)
+	// Register each candidate alias while failing closed when two distinct services share one.
+	for _, activation := range activations {
+		for _, alias := range workspaceWebhookServiceAliases(activation) {
+			if ambiguous[alias] {
+				continue
+			}
+			if existing, exists := index[alias]; exists && existing.ServiceID != activation.ServiceID {
+				delete(index, alias)
+				ambiguous[alias] = true
+				continue
+			}
+			index[alias] = activation
+		}
+	}
+	return index, ambiguous
+}
+
+// workspaceWebhookServiceAliases returns normalized lowercase lookup keys for
+// one activated workspace service, including the unscoped trailing segment of
+// scoped Registry slugs like "@org/stripe".
+func workspaceWebhookServiceAliases(activation store.WorkspaceService) []string {
+	aliases := make([]string, 0, 3)
+	// Lowercase display name handles case mismatches such as "stripe" vs "Stripe".
+	if name := strings.ToLower(strings.TrimSpace(activation.ServiceName)); name != "" {
+		aliases = append(aliases, name)
+	}
+	// Lowercase full slug and its unscoped suffix handle "@org/service" vs "service".
+	if slug := strings.ToLower(strings.TrimSpace(activation.ServiceSlug)); slug != "" {
+		aliases = append(aliases, slug)
+		if slash := strings.LastIndex(slug, "/"); slash >= 0 && slash < len(slug)-1 {
+			aliases = append(aliases, slug[slash+1:])
+		}
+	}
+	return aliases
 }
 
 // ensureWebhookServicesHaveEvents prevents creating webhook registrations for services whose active contract declares no webhook events.

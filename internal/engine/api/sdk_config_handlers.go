@@ -875,12 +875,38 @@ func validateWebhookAttachmentCoverage(ctx context.Context, configStore store.Co
 			registeredIDs[activation.ServiceID] = true
 		}
 	}
+	var missing []string
+	missingIDs := make([]uuid.UUID, 0, len(unresolved))
+	missingByName := make(map[string]uuid.UUID, len(unresolved))
+	// Partition unresolved keys into unknown identities (immediate failure) and
+	// resolved identities that may still be owned by this webhook attachment in persisted registrations.
 	for _, svcName := range unresolved {
 		activation, resolved := byAlias[svcName]
-		// Missing identity or a different service must fail closed instead of silently losing inbound delivery.
-		if !resolved || !registeredIDs[activation.ServiceID] {
+		// Missing identity must fail closed instead of silently losing inbound delivery.
+		if !resolved {
 			return workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf(
 				"service %s selects webhooks but webhook attachment %q does not register it", svcName, name)}
+		}
+		if registeredIDs[activation.ServiceID] {
+			continue
+		}
+		missing = append(missing, svcName)
+		missingIDs = append(missingIDs, activation.ServiceID)
+		missingByName[svcName] = activation.ServiceID
+	}
+	// If desired_state keys used a Registry-resolved alias not matched locally, verify committed registration ownership.
+	if len(missingIDs) > 0 {
+		owners, ownerErr := s.WorkspaceWebhookOwnersByLabel(ctx, missingIDs, name)
+		if ownerErr != nil {
+			return workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to verify webhook attachment registrations"}
+		}
+		expectedConfigKey := "webhook:" + name
+		// Require an explicit ownership match in persisted registrations before admitting the service.
+		for _, svcName := range missing {
+			if owners[missingByName[svcName]] != expectedConfigKey {
+				return workspaceConfigHTTPError{status: http.StatusBadRequest, message: fmt.Sprintf(
+					"service %s selects webhooks but webhook attachment %q does not register it", svcName, name)}
+			}
 		}
 	}
 	return nil
@@ -2989,7 +3015,14 @@ func executeSDKConfigApply(
 	// Failed generation may release its lease only when the external outcome is known.
 	if err != nil {
 		leaseGuard.releasable = sdkGenerationFailureReleasable(applyCtx, proxy, result)
-		return sdkGenerationResult{}, withWorkspaceConfigErrorMetadata(err, "registry_generation", call.planID.String(), "unknown")
+		phase := "registry_generation"
+		commitState := "unknown"
+		// Validation failures before any Registry generation request prove no remote package or local app version committed.
+		if !result.registryGenerationAttempted {
+			phase = "apply_validation"
+			commitState = "not_committed"
+		}
+		return sdkGenerationResult{}, withWorkspaceConfigErrorMetadata(err, phase, call.planID.String(), commitState)
 	}
 	applyCtx, scopeSpan := otel.Tracer("engine").Start(applyCtx, "engine.sdk_scope.persist")
 	defer scopeSpan.End()

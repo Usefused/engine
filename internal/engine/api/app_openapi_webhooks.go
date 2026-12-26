@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/models"
@@ -92,8 +94,14 @@ func loadPhysicalAppOpenAPIWebhooks(
 				description = d
 			}
 		}
+		serviceID := ""
+		// Emit the stable Registry service UUID when the selection pins one so Direct Connect clients can subscribe without OAuth.
+		if selection.ServiceID != uuid.Nil {
+			serviceID = selection.ServiceID.String()
+		}
 		webhooks = append(webhooks, appOpenAPIWebhook{
 			key:         key,
+			serviceID:   serviceID,
 			serviceName: serviceName,
 			eventName:   eventName,
 			method:      method,
@@ -278,6 +286,10 @@ func openAPIWebhooksMap(webhooks []appOpenAPIWebhook) map[string]any {
 				"200": map[string]any{"description": "Webhook received"},
 			},
 			"x-fused-event": wh.eventName,
+		}
+		// Include the stable Registry service UUID alongside the display name for non-OAuth webhook subscribers.
+		if wh.serviceID != "" {
+			op["x-fused-service-id"] = wh.serviceID
 		}
 		if wh.serviceName != "" {
 			op["x-fused-service"] = wh.serviceName

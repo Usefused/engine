@@ -20,6 +20,7 @@ import (
 
 type appOpenAPIWebhook struct {
 	key         string
+	serviceID   string
 	serviceName string
 	eventName   string
 	method      string
