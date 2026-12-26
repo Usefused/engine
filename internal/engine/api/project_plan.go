@@ -588,7 +588,14 @@ func planUnifiedAppProject(
 		return nil, err
 	}
 	// Validate strict Manifest v2 rules on Engine before evaluating grants or bundling.
-	if _, err := ParseUnifiedAppManifestV2(analysis.Manifest); err != nil {
+	parsedManifest, err := ParseUnifiedAppManifestV2(analysis.Manifest)
+	if err != nil {
+		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	// Reject stepRecovery: true (or snapshot: true) on unsupported SOAP, SSE, or paginated calls,
+	// and surface explicit warnings when stepRecovery is disabled.
+	planWarnings, err := checkStepRecoveryEligibility(parsedManifest, resolvedServices)
+	if err != nil {
 		return nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
 	}
 
@@ -656,7 +663,7 @@ func planUnifiedAppProject(
 	}
 
 	// Persist reviewed plan payload with project envelope and sealed compiler artifact.
-	plan, err := persistProjectPlan(ctx, configStore, s, actor, owner, configKey, currentState, req, manifest, analysis, bundle, inspectedManifest, svcSelections, contractBindings, appBindings, approvalRev, sdkLanguages, defaultEngineURL)
+	plan, err := persistProjectPlan(ctx, configStore, s, actor, owner, configKey, currentState, req, manifest, analysis, bundle, inspectedManifest, svcSelections, contractBindings, appBindings, approvalRev, sdkLanguages, defaultEngineURL, planWarnings)
 	if err != nil {
 		return nil, err
 	}
@@ -673,6 +680,7 @@ func planUnifiedAppProject(
 		"bundle_digest":        bundle.BundleDigest,
 		"diff":                 diff,
 		"diagnostics":          analysis.Diagnostics,
+		"warnings":             planWarnings,
 		"summary": map[string]any{
 			"name":          manifest.App.Name,
 			"version":       manifest.App.Version,
@@ -1017,6 +1025,11 @@ func resolveProjectServices(
 				EndpointID:     m.Endpoint.ID.String(),
 				Protocol:       "rest",
 				ContractDigest: digest,
+				ProtocolMeta: map[string]any{
+					"method":    m.Endpoint.Method,
+					"sse":       endpointDeclaresSSE(m.Endpoint),
+					"paginated": m.Endpoint.Pagination != nil,
+				},
 			})
 			opNames = append(opNames, m.Endpoint.Name)
 			endpointIDs = append(endpointIDs, m.Endpoint.ID)
@@ -1615,6 +1628,7 @@ func persistProjectPlan(
 	approvalRev int64,
 	sdkLanguages []string,
 	defaultEngineURL string,
+	planWarnings []map[string]any,
 ) (*store.ConfigPlan, error) {
 	bucketName := strings.TrimSpace(req.Bucket)
 	var bucket store.Bucket
@@ -1747,6 +1761,13 @@ func persistProjectPlan(
 	if err := preflightConfigOwnership(ctx, s, actor, owner, existingConfigResourceID(currentState), reqPerms); err != nil {
 		return nil, err
 	}
+	warningsBytes := []byte("[]")
+	// Persist non-empty eligibility warnings on the durable plan record for review before apply.
+	if len(planWarnings) > 0 {
+		if encoded, err := json.Marshal(planWarnings); err == nil {
+			warningsBytes = encoded
+		}
+	}
 	return configStore.CreateConfigPlan(ctx, store.CreateConfigPlanParams{
 		ConfigKey:           configKey,
 		ConfigType:          store.ConfigTypeUnifiedApp,
@@ -1758,11 +1779,95 @@ func persistProjectPlan(
 		DesiredState:        desiredBytes,
 		ResolvedPayload:     resolvedBytes,
 		Blockers:            []byte("[]"),
-		Warnings:            []byte("[]"),
+		Warnings:            warningsBytes,
 		RequiredPermissions: reqPerms,
 		CreatedBy:           actor.AccountID,
 		SupersedeExisting:   true,
 	})
+}
+
+// endpointDeclaresSSE reports whether any response representation on ep streams text/event-stream.
+func endpointDeclaresSSE(ep fusedobject.Endpoint) bool {
+	for _, resp := range ep.Responses {
+		for _, rep := range resp.Representations {
+			if strings.Contains(strings.ToLower(rep.MediaType), "text/event-stream") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkStepRecoveryEligibility rejects stepRecovery: true (or snapshot: true) on
+// function entries referencing SOAP, SSE/streaming, paginated operations, or nested
+// app calls, and emits warnings when stepRecovery is disabled.
+func checkStepRecoveryEligibility(manifest *UnifiedAppManifestV2, resolvedServices []resolvedServiceContract) ([]map[string]any, error) {
+	warnings := make([]map[string]any, 0)
+	if manifest == nil {
+		return warnings, nil
+	}
+	// Index resolved operation contracts by endpoint ID for direct lookup.
+	opsByEndpoint := make(map[string]resolvedOperationContract)
+	for _, svc := range resolvedServices {
+		for _, op := range svc.Operations {
+			if op.EndpointID != "" {
+				opsByEndpoint[op.EndpointID] = op
+			}
+		}
+	}
+	manifestOps := indexOperationsByID(manifest.Operations)
+	for _, entry := range manifest.Entries {
+		if entry.Kind != "function" {
+			continue
+		}
+		// Warn operators only when step recovery is disabled and snapshots are not enabled;
+		// snapshot: true with stepRecovery: false must still run the rejection checks below.
+		if !entry.Snapshot && entry.StepRecovery != nil && !*entry.StepRecovery {
+			message := fmt.Sprintf("Entry %q explicitly disables step recovery; automatic restart after failure is not guaranteed.", entry.ID)
+			// Surface nested app exports in the warning so operators know recovery may be unavailable due to unsupported nested calls.
+			if len(entry.CalledAppExports) > 0 {
+				message = fmt.Sprintf("Entry %q disables step recovery because it calls nested app exports (%s); automatic restart after failure is not guaranteed.", entry.ID, strings.Join(entry.CalledAppExports, ", "))
+			}
+			warnings = append(warnings, map[string]any{
+				"code":     "step_recovery_disabled",
+				"entry_id": entry.ID,
+				"message":  message,
+			})
+			continue
+		}
+		recoveryEnabled := entry.Snapshot || (entry.StepRecovery != nil && *entry.StepRecovery)
+		if !recoveryEnabled {
+			continue
+		}
+		// Reject explicit step recovery or snapshots on functions invoking nested apps because nested runs are not step-checkpointed.
+		if len(entry.CalledAppExports) > 0 {
+			return nil, fmt.Errorf("entry %q enables step recovery but calls nested app exports (%s)", entry.ID, strings.Join(entry.CalledAppExports, ", "))
+		}
+		for _, opID := range unionEntryOps(entry) {
+			pin, ok := manifestOps[opID]
+			if !ok {
+				continue
+			}
+			op, hasOp := opsByEndpoint[pin.EndpointID]
+			if !hasOp {
+				continue
+			}
+			method, _ := op.ProtocolMeta["method"].(string)
+			isSSE, _ := op.ProtocolMeta["sse"].(bool)
+			isPaginated, _ := op.ProtocolMeta["paginated"].(bool)
+			// Reject SOAP, streaming SSE, and auto-paginated operations under step recovery.
+			if strings.EqualFold(method, "SOAP") || strings.EqualFold(op.Protocol, "soap") {
+				return nil, fmt.Errorf("entry %q enables step recovery but calls SOAP operation %q", entry.ID, pin.Operation)
+			}
+			if isSSE {
+				return nil, fmt.Errorf("entry %q enables step recovery but calls streaming SSE operation %q", entry.ID, pin.Operation)
+			}
+			if isPaginated {
+				return nil, fmt.Errorf("entry %q enables step recovery but calls paginated operation %q", entry.ID, pin.Operation)
+			}
+		}
+	}
+	return warnings, nil
 }
 
 // reconcileManifestPublicContractDigest preserves the canonical Pass 2 analyzed

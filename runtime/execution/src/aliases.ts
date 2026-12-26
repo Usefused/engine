@@ -41,6 +41,40 @@ export const PROTECTED_HEADERS = new Set([
 export const RECOVERY_MODES = new Set(["manual", "automatic"]);
 export const RECOVERY_MAX_ATTEMPTS = 10;
 export const RECOVERY_MAX_BACKOFF_SECONDS = 300;
+// Default per-step automatic recovery bounds shared across runtime, Pass 1 discovery, and bundle lowering.
+export const DEFAULT_RECOVERY_MAX_ATTEMPTS = 3;
+export const DEFAULT_RECOVERY_BACKOFF_SECONDS = 5;
+export const DEFAULT_STEP_RECOVERY_POLICY = Object.freeze({
+  mode: "automatic" as const,
+  maxAttempts: DEFAULT_RECOVERY_MAX_ATTEMPTS,
+  backoffSeconds: DEFAULT_RECOVERY_BACKOFF_SECONDS,
+});
+
+// Resolve whether automatic per-step recovery is enabled from snapshot, explicit stepRecovery, and recovery presence.
+export function resolveStepRecoveryFlag(
+  snapshot: boolean | undefined,
+  stepRecovery: boolean | undefined,
+  hasRecovery: boolean,
+): boolean {
+  // Explicit manual snapshot mode (snapshot: false with a recovery block) opts out of default automatic step recovery.
+  const manualSnapshot = snapshot === false && hasRecovery;
+  // Honor explicit author overrides before falling back to the manual-snapshot opt-out rule.
+  return stepRecovery ?? !manualSnapshot;
+}
+
+// Copy normalized stepRecovery, snapshot, and recovery fields onto an emitted Manifest v2 entry record.
+export function applyEntryRecoveryFields<R>(
+  target: { stepRecovery?: boolean; snapshot?: boolean; recovery?: R },
+  source: { stepRecovery?: boolean; snapshot?: boolean; recovery?: R },
+): void {
+  // Emit stepRecovery explicitly when present so Engine distinguishes defaults from legacy omitted manifests.
+  if (source.stepRecovery !== undefined) target.stepRecovery = source.stepRecovery;
+  // Preserve explicit snapshot: true when active, or explicit snapshot: false when stepRecovery is disabled.
+  if (source.snapshot) target.snapshot = true;
+  else if (source.stepRecovery === false) target.snapshot = false;
+  // Attach validated recovery policy only when declared or lowered.
+  if (source.recovery) target.recovery = source.recovery;
+}
 
 // Runtime facade member names reserved alongside prototype and JS control names for operation aliases.
 export const RUNTIME_FACADE_NAMES = ["fetch", "callApp", "callBridge", "db", "forUserRef", "forServiceUserRefs"];

@@ -166,7 +166,7 @@ func (s *EngineGRPCServer) handleCapabilityAttempts(w http.ResponseWriter, r *ht
 		writeRESTExecutionError(w, requestErr)
 		return
 	}
-	scope, _, requestErr := s.authenticateRESTEndpoint(r, endpoint)
+	scope, identity, requestErr := s.authenticateRESTEndpoint(r, endpoint)
 	// Token expiry and revocation are enforced on every history request.
 	if requestErr != nil {
 		writeRESTExecutionError(w, requestErr)
@@ -178,7 +178,7 @@ func (s *EngineGRPCServer) handleCapabilityAttempts(w http.ResponseWriter, r *ht
 		writeRESTExecutionError(w, newRESTExecutionError(404, "execution_not_found", "execution not found"))
 		return
 	}
-	record, requestErr := s.authorizedEndpointExecutionResult(r.Context(), r, scope, endpoint, id)
+	record, requestErr := s.authorizedEndpointExecutionResult(r.Context(), r, scope, identity, endpoint, id)
 	// A family token alone does not grant access to another invocation's history.
 	if requestErr != nil {
 		writeRESTExecutionError(w, requestErr)
@@ -231,7 +231,7 @@ func (s *EngineGRPCServer) runRecoveryRecord(ctx context.Context, repository sto
 	if err != nil {
 		return
 	}
-	identity := auth.RuntimeIdentity{AccountID: projection.AccountID, AppFamilyID: projection.AppFamilyID, AppID: projection.AppID, AppVersion: projection.Version, TokenID: projection.TokenID, Kind: projection.Kind, Status: projection.AppStatus, TokenPolicy: projection.TokenPolicy, BindingMode: projection.BindingMode}
+	identity := auth.RuntimeIdentity{AccountID: projection.AccountID, AppFamilyID: projection.AppFamilyID, AppID: projection.AppID, AppVersion: projection.Version, TokenID: projection.TokenID, PrincipalID: projection.PrincipalID, Kind: projection.Kind, Status: projection.AppStatus, TokenPolicy: projection.TokenPolicy, BindingMode: projection.BindingMode}
 	// Management-triggered attempts have already been reserved and must not consume another attempt.
 	if record.Status == "queued" {
 		state, err := repository.GetExecutionRecovery(attemptCtx, record.AccountID, record.AppID, record.ID)

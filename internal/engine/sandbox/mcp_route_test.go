@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"net/http"
 	"testing"
 	"time"
 
@@ -92,14 +93,14 @@ func TestMCPStableRouteSessionSurvivesPromotion(t *testing.T) {
 	t.Cleanup(func() {
 		globalMCPRouteResolver, globalTokenValidator = previousResolver, previousValidator
 	})
-	familyID, oldAppID, newAppID, tokenID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	familyID, oldAppID, newAppID, tokenID, principalID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	token := "family-token"
 	resolver := &mcpRouteResolverStub{target: &store.MCPRouteTarget{AppFamilyID: familyID, AppID: newAppID, Stable: true}}
 	globalMCPRouteResolver = resolver
-	globalTokenValidator = &streamableTokenValidator{token: token, tokenID: tokenID}
+	globalTokenValidator = &streamableTokenValidator{token: token, tokenID: tokenID, principalID: principalID}
 	sess := &mcpSession{
 		appID: oldAppID.String(), routeID: familyID.String(), sessionID: uuid.NewString(),
-		tokenID: tokenID, protocolVersion: "2025-06-18", transport: mcpStreamableTransport,
+		tokenID: tokenID, principalID: principalID, protocolVersion: "2025-06-18", transport: mcpStreamableTransport,
 		token: token, idleTimer: time.AfterFunc(time.Hour, func() {}),
 	}
 	mcpSessions.Lock()
@@ -119,15 +120,15 @@ func TestMCPStableRouteSessionSurvivesPromotion(t *testing.T) {
 func TestMCPUnifiedAppSessionRejectsPromotion(t *testing.T) {
 	previousResolver, previousValidator := globalMCPRouteResolver, globalTokenValidator
 	t.Cleanup(func() { globalMCPRouteResolver, globalTokenValidator = previousResolver, previousValidator })
-	familyID, oldAppID, newAppID, tokenID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	familyID, oldAppID, newAppID, tokenID, principalID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	resolver := &mcpRouteResolverStub{target: &store.MCPRouteTarget{AppFamilyID: familyID, AppID: newAppID, Stable: true}}
 	globalMCPRouteResolver = resolver
 	globalTokenValidator = &mcpModernTokenValidator{token: "family-token", identity: auth.RuntimeIdentity{
-		AppID: oldAppID, TokenID: tokenID, Kind: store.AppKindUnifiedApp, HostedMCP: true,
+		AppID: oldAppID, TokenID: tokenID, PrincipalID: principalID, Kind: store.AppKindUnifiedApp, HostedMCP: true,
 	}}
 	sess := &mcpSession{
 		appID: oldAppID.String(), routeID: familyID.String(), sessionID: uuid.NewString(),
-		tokenID: tokenID, protocolVersion: "2025-06-18", transport: mcpStreamableTransport,
+		tokenID: tokenID, principalID: principalID, protocolVersion: "2025-06-18", transport: mcpStreamableTransport,
 		token: "family-token", idleTimer: time.AfterFunc(time.Hour, func() {}),
 	}
 	mcpSessions.Lock()
@@ -138,5 +139,40 @@ func TestMCPUnifiedAppSessionRejectsPromotion(t *testing.T) {
 	// The family token remains valid, but the prior exact version no longer receives requests.
 	if err == nil || status != 401 || resolver.calls != 1 {
 		t.Fatalf("old Unified App MCP session status=%d resolver calls=%d error=%v", status, resolver.calls, err)
+	}
+}
+
+// TestMCPStreamableSessionRejectsPrincipalMismatchOrZero verifies streamable authentication
+// enforces non-nil principal equality matching /mcp/call.
+func TestMCPStreamableSessionRejectsPrincipalMismatchOrZero(t *testing.T) {
+	previousValidator := globalTokenValidator
+	t.Cleanup(func() { globalTokenValidator = previousValidator })
+	appID, tokenID := uuid.New(), uuid.New()
+	boundPrincipal := uuid.New()
+	// Verify both mismatched and zero-principal identities are rejected with 401.
+	for _, tc := range []struct {
+		name           string
+		sessionPrincip uuid.UUID
+		tokenPrincip   uuid.UUID
+	}{
+		{name: "different principal", sessionPrincip: boundPrincipal, tokenPrincip: uuid.New()},
+		{name: "zero principal", sessionPrincip: uuid.Nil, tokenPrincip: uuid.Nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			globalTokenValidator = &streamableTokenValidator{token: "live-token", tokenID: tokenID, principalID: tc.tokenPrincip}
+			sess := &mcpSession{
+				appID: appID.String(), routeID: appID.String(), sessionID: uuid.NewString(),
+				tokenID: tokenID, principalID: tc.sessionPrincip, protocolVersion: "2025-06-18",
+				transport: mcpStreamableTransport, token: "live-token", idleTimer: time.AfterFunc(time.Hour, func() {}),
+			}
+			mcpSessions.Lock()
+			mcpSessions.m[sess.sessionID] = sess
+			mcpSessions.Unlock()
+			t.Cleanup(func() { terminateMCPSession(sess.sessionID, "test_cleanup") })
+			_, status, err := authenticateMCPStreamableSession(context.Background(), sess.routeID, sess.token, sess.sessionID, sess.protocolVersion)
+			if err == nil || status != http.StatusUnauthorized {
+				t.Fatalf("status = %d, err = %v, want 401", status, err)
+			}
+		})
 	}
 }

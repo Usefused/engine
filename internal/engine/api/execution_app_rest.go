@@ -72,12 +72,9 @@ func (s *EngineGRPCServer) tryUnifiedAppRun(writer http.ResponseWriter, request 
 		writeCapabilityError(writer, span, requestErr)
 		return true
 	}
-	// A schema-bound client must never run a promoted replacement between selection and dispatch.
-	if requestErr = validateUnifiedAppExpectedVersion(decoded.ExpectedAppID, identity.AppID); requestErr != nil {
-		writeCapabilityError(writer, span, requestErr)
-		return true
-	}
-	idempotencyKey, requestErr := restIdempotencyKey(request)
+	// Parse bounded Idempotency-Key BEFORE checking expected_app_id or current-version schema rules
+	// so retries of an earlier version always locate and replay their original fence.
+	rawKey, keyHash, requestErr := parseOptionalAppRequestIdempotencyKey(request)
 	// Reject malformed or unbounded idempotency headers before dispatching any work.
 	if requestErr != nil {
 		writeCapabilityError(writer, span, requestErr)
@@ -89,7 +86,21 @@ func (s *EngineGRPCServer) tryUnifiedAppRun(writer http.ResponseWriter, request 
 		writeCapabilityError(writer, span, requestErr)
 		return true
 	}
-	result, requestErr := s.dispatchUnifiedAppEntry(ctx, identity, scope.Version, bundle, resolvedEntry, decoded, canonical, idempotencyKey, models.EngineExecutionTransportREST, wait, requested)
+	// Coordinate fused_app_requests fencing for keyed "on"/"required" entries.
+	if handled, fencedResult, fencedErr := s.executeUnifiedAppWithRequestFence(writer, request.WithContext(ctx), appRequestAdmissionContext{
+		scope: scope, identity: identity, bundle: bundle, resolvedEntry: resolvedEntry,
+		decoded: decoded, canonical: canonical, rawKey: rawKey, keyHash: keyHash,
+		wait: wait, waitRequested: requested,
+	}); handled {
+		writeCapabilityRun(writer, span, fencedResult, fencedErr)
+		return true
+	}
+	// A schema-bound client must never run a promoted replacement between selection and dispatch.
+	if requestErr = validateUnifiedAppExpectedVersion(decoded.ExpectedAppID, identity.AppID); requestErr != nil {
+		writeCapabilityError(writer, span, requestErr)
+		return true
+	}
+	result, requestErr := s.dispatchUnifiedAppEntry(ctx, identity, scope.Version, bundle, resolvedEntry, decoded, canonical, rawKey, models.EngineExecutionTransportREST, wait, requested)
 	writeCapabilityRun(writer, span, result, requestErr)
 	return true
 }

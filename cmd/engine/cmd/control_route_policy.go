@@ -105,8 +105,9 @@ var dynamicControlRequirements = map[string]dynamicRequirementKind{
 	// Source export additionally enforces app.manage in its handler.
 	http.MethodGet + " /apps/{app_id}/config":    dynamicAppAccess,
 	http.MethodGet + " /sdks/{app_id}/download":  dynamicAppAccess,
-	http.MethodPost + " /workspace/app-tokens":   dynamicAppTokenAccess,
-	http.MethodDelete + " /workspace/app-tokens": dynamicAppTokenAccess,
+	http.MethodPost + " /workspace/app-tokens":        dynamicAppTokenAccess,
+	http.MethodPost + " /workspace/app-tokens/rotate": dynamicAppTokenAccess,
+	http.MethodDelete + " /workspace/app-tokens":      dynamicAppTokenAccess,
 }
 
 // These endpoints need a valid current identity but deliberately have no RBAC
@@ -204,6 +205,14 @@ var controlRESTPolicies = []controlRoutePolicy{
 	{http.MethodDelete, "/workspace/services/{service_id}", false, []routeRequirement{
 		pathRequirement(accesscontrol.PermissionServiceManage, accesscontrol.ResourceService, "service_id"),
 	}},
+	// Cross-repo published service extensions expose immutable versioned defaults;
+	// publishing requires catalogue.manage and listing requires catalogue.read.
+	{http.MethodPost, "/services/publish", false, []routeRequirement{
+		workspaceRequirement(accesscontrol.PermissionCatalogueManage),
+	}},
+	{http.MethodGet, "/services/published", false, []routeRequirement{
+		workspaceRequirement(accesscontrol.PermissionCatalogueRead),
+	}},
 	{http.MethodPost, "/workspace/services", false, nil},
 	{http.MethodGet, "/workspace/connect-branding", false, []routeRequirement{
 		workspaceRequirement(accesscontrol.PermissionWorkspaceRead),
@@ -252,6 +261,8 @@ var controlRESTPolicies = []controlRoutePolicy{
 	{http.MethodPut, "/workspace/secrets/bulk", false, nil},
 	{http.MethodDelete, "/workspace/secrets", false, nil},
 	{http.MethodPost, workspaceAppTokensPath, false, nil},
+	// Token rotation shares the family-scoped dynamic policy declared in dynamicControlRequirements.
+	{http.MethodPost, workspaceAppTokensPath + "/rotate", false, nil},
 	{http.MethodDelete, workspaceAppTokensPath, false, nil},
 
 	{http.MethodPost, "/workspace/config/plan", false, []routeRequirement{
@@ -270,6 +281,10 @@ var controlRESTPolicies = []controlRoutePolicy{
 	// Manual recovery mutations use the normal control-plane audit boundary.
 	{http.MethodGet, "/apps/{app_id}/executions/{execution_id}/attempts", false, nil},
 	{http.MethodPost, "/apps/{app_id}/executions/{execution_id}/rerun", false, nil},
+	// Audited operator reconciliation requires explicit Unified App management on the family.
+	{http.MethodPost, "/apps/{family_id}/requests/{request_id}/reconcile", false, []routeRequirement{
+		pathRequirement(accesscontrol.PermissionAppUnifiedAppManage, accesscontrol.ResourceApp, "family_id"),
+	}},
 	// Message-only reads remain subject to app visibility and execution-history authorization.
 	{http.MethodGet, "/apps/{app_id}/executions/{execution_id}/failure", false, nil},
 	// Explicitly admit these routes to authorization and mutation auditing.

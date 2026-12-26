@@ -22,11 +22,23 @@ func (s *postgresStore) RecoverStaleExecutionResults(ctx context.Context, before
 		return 0, ErrExecutionResultInvalid
 	}
 	// Crash completion uses the same retention policy as an ordinary terminal result.
+	// Abandoned running runs (or a fence already marked running before StartExecutionResult
+	// committed) become indeterminate/unresolved with expires_at=NULL so a write fence is never released.
 	tag, err := s.db.Exec(ctx, `WITH abandoned AS (
-		SELECT id FROM fused_unified_app_results
+		SELECT id, status AS previous_status FROM fused_unified_app_results
 		WHERE status IN ('queued','running') AND updated_at<$1
 AND NOT EXISTS(SELECT 1 FROM fused_unified_app_recovery c WHERE c.execution_id=fused_unified_app_results.id AND c.current AND (c.ready OR c.lease_until>clock_timestamp()))
 		ORDER BY updated_at, id LIMIT $2 FOR UPDATE SKIP LOCKED
+	), fenced_requests AS (
+		UPDATE fused_app_requests req SET
+			status=CASE WHEN req.status='running' OR abandoned.previous_status='running' THEN 'unresolved' ELSE 'failed' END,
+			error_code=CASE WHEN req.status='running' OR abandoned.previous_status='running' THEN 'execution_interrupted' ELSE 'runtime_unavailable' END,
+			error_message='capability execution did not complete successfully',
+			updated_at=NOW(),
+			completed_at=CASE WHEN req.status='running' OR abandoned.previous_status='running' THEN req.completed_at ELSE NOW() END,
+			expires_at=CASE WHEN req.status='running' OR abandoned.previous_status='running' THEN NULL ELSE NOW()+INTERVAL '24 hours' END
+		FROM abandoned
+		WHERE req.execution_id=abandoned.id AND req.status IN ('queued','running')
 	)
 	UPDATE fused_unified_app_results result SET
 		status=CASE WHEN result.status='running' THEN 'indeterminate' ELSE 'failed' END,

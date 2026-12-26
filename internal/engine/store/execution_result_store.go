@@ -48,6 +48,8 @@ type ExecutionResult struct {
 	EntryID              string                   `json:"entryId,omitempty"`
 	PublicOperation      string                   `json:"publicOperation,omitempty"`
 	AppTokenID           uuid.UUID                `json:"-"`
+	// PrincipalID binds durable results to the stable caller principal so token rotation survives reads.
+	PrincipalID          uuid.UUID                `json:"-"`
 	ReadHandleHash       string                   `json:"-"`
 	IdempotencyKeyHash   string                   `json:"-"`
 	Status               string                   `json:"status"`
@@ -233,11 +235,11 @@ func (s *postgresStore) CreateExecutionResult(ctx context.Context, record Execut
 	}
 	// Each attempt owns a fresh terminal document; durable snapshots use separate recovery storage.
 	_, err = s.db.Exec(ctx, `INSERT INTO fused_unified_app_results
-		(id, account_id, app_family_id, app_id, app_version, entry_id, public_operation, app_token_id, read_handle_hash, idempotency_key_hash, status, input, data, source_execution_id, mode, source_webhook_event_id, source_schedule_id, runtime_bucket_id, recovery_origin)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NULLIF($10,''),'queued',$11,'null'::jsonb,$12,$13,NULLIF($14,''),$15,$16,$17)`,
+		(id, account_id, app_family_id, app_id, app_version, entry_id, public_operation, app_token_id, principal_id, read_handle_hash, idempotency_key_hash, status, input, data, source_execution_id, mode, source_webhook_event_id, source_schedule_id, runtime_bucket_id, recovery_origin)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,'00000000-0000-0000-0000-000000000000'::uuid),$10,NULLIF($11,''),'queued',$12,'null'::jsonb,$13,$14,NULLIF($15,''),$16,$17,$18)`,
 		record.ID, record.AccountID, record.AppFamilyID, record.AppID, record.AppVersion,
 		record.EntryID, record.PublicOperation,
-		record.AppTokenID, record.ReadHandleHash, record.IdempotencyKeyHash, input, record.SourceExecutionID, record.Mode, record.SourceWebhookEventID, record.SourceScheduleID, record.BucketID, record.RecoveryOrigin)
+		record.AppTokenID, record.PrincipalID, record.ReadHandleHash, record.IdempotencyKeyHash, input, record.SourceExecutionID, record.Mode, record.SourceWebhookEventID, record.SourceScheduleID, record.BucketID, record.RecoveryOrigin)
 	return err
 }
 
@@ -352,7 +354,7 @@ func scanExecutionResult(row pgx.Row) (*ExecutionResult, error) {
 	var input, output, data []byte
 	err := row.Scan(&record.ID, &record.AccountID, &record.AppFamilyID, &record.AppID, &record.AppVersion,
 		&record.EntryID, &record.PublicOperation,
-		&record.AppTokenID, &record.ReadHandleHash, &record.Status,
+		&record.AppTokenID, &record.PrincipalID, &record.ReadHandleHash, &record.Status,
 		&input, &output, &data, &record.ErrorCode, &record.ErrorMessage,
 		&record.SourceExecutionID, &record.Mode, &record.CreatedAt, &record.UpdatedAt, &record.CompletedAt, &record.ExpiresAt, &record.SourceWebhookEventID, &record.SourceScheduleID, &record.BucketID, &record.RecoveryOrigin)
 	// A partial row cannot be exposed as a valid retained result.
@@ -365,7 +367,7 @@ func scanExecutionResult(row pgx.Row) (*ExecutionResult, error) {
 
 const executionResultColumns = `id, account_id, app_family_id, app_id, app_version,
 	COALESCE(entry_id,''), COALESCE(public_operation,''),
-	app_token_id, read_handle_hash, status, input, output, data, error_code, error_message,
+	app_token_id, COALESCE(principal_id,'00000000-0000-0000-0000-000000000000'::uuid), read_handle_hash, status, input, output, data, error_code, error_message,
 	source_execution_id, mode, created_at, updated_at, completed_at, expires_at, COALESCE(source_webhook_event_id,''), source_schedule_id, runtime_bucket_id, recovery_origin`
 
 const executionSearchColumns = `id, app_id, app_version, COALESCE(entry_id,''), COALESCE(public_operation,''), status, output, data,
@@ -551,10 +553,22 @@ func (s *postgresStore) DeleteExpiredExecutionResults(ctx context.Context, befor
 	if limit < 1 || limit > 1000 {
 		return 0, ErrExecutionResultInvalid
 	}
-	tag, err := s.db.Exec(ctx, `DELETE FROM fused_unified_app_results WHERE id IN (
-		SELECT id FROM fused_unified_app_results
-		WHERE expires_at IS NOT NULL AND expires_at<LEAST($1,NOW())
-		ORDER BY expires_at, id LIMIT $2
+	// Protect results still pinned by active/unresolved app requests or pending/unresolved step checkpoints.
+	tag, err := s.db.Exec(ctx, `DELETE FROM fused_unified_app_results r WHERE r.id IN (
+		SELECT id FROM fused_unified_app_results result
+		WHERE result.expires_at IS NOT NULL AND result.expires_at<LEAST($1,NOW())
+		  AND NOT EXISTS (
+			SELECT 1 FROM fused_app_requests req
+			WHERE req.execution_id=result.id AND req.status IN ('queued','running','unresolved')
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM fused_unified_app_steps step
+			LEFT JOIN fused_unified_app_recovery rec ON rec.execution_id=result.id
+			WHERE step.app_id=result.app_id
+			  AND step.run_id=COALESCE(rec.run_id, result.id)
+			  AND step.status IN ('pending','unresolved')
+		  )
+		ORDER BY result.expires_at, result.id LIMIT $2
 	)`, before, limit)
 	if err != nil {
 		return 0, err

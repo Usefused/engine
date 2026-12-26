@@ -33,6 +33,7 @@ var (
 	ErrAppDeactivated                 = errors.New("app is deactivated")
 	ErrAppDeliveryModeMismatch        = errors.New("app delivery mode is immutable")
 	ErrAppTokenNotFound               = errors.New("app token not found")
+	ErrAppTokenNotRotatable           = errors.New("app token cannot be rotated manually")
 	ErrAppTokenNameConflict           = errors.New("a token with this name already exists for this app")
 	ErrAppTokenBindingInvalid         = errors.New("app token binding is invalid or unavailable")
 	ErrAppTombstoneExists             = errors.New("app version was deactivated and cannot be reused")
@@ -208,9 +209,11 @@ type EngineInstallationStore interface {
 // Hashes stay inside persistence and authorization paths because list callers
 // need only operational metadata, not credential material.
 type AppTokenMetadata struct {
-	ID          uuid.UUID
-	AppFamilyID uuid.UUID
-	Name        string
+	ID                 uuid.UUID
+	AppFamilyID        uuid.UUID
+	PrincipalID        uuid.UUID
+	RotatedFromTokenID *uuid.UUID
+	Name               string
 	AppTokenPolicy
 	BindingMode          AppTokenBindingMode
 	Status               AppTokenStatus
@@ -240,6 +243,8 @@ type AppTokenRevocation struct {
 type AppTokenIssue struct {
 	ID                   uuid.UUID
 	AppFamilyID          uuid.UUID
+	PrincipalID          uuid.UUID
+	RotatedFromTokenID   *uuid.UUID
 	TokenHash            string
 	Name                 string
 	Policy               AppTokenPolicy
@@ -247,6 +252,26 @@ type AppTokenIssue struct {
 	Bindings             []AppTokenBindingRequest
 	IssuedBySubjectID    *uuid.UUID
 	IssuedByCredentialID *uuid.UUID
+}
+
+// AppTokenRotateRequest carries the server-generated replacement identity and
+// target token selectors for an atomic principal-preserving rotation.
+type AppTokenRotateRequest struct {
+	AccountID            uuid.UUID
+	AppFamilyID          uuid.UUID
+	CurrentName          string
+	NewID                uuid.UUID
+	NewName              string
+	NewTokenHash         string
+	IssuedBySubjectID    *uuid.UUID
+	IssuedByCredentialID *uuid.UUID
+}
+
+// AppTokenRotation returns both the retired credential identity for cache and
+// session invalidation and the secret-free metadata of the replacement token.
+type AppTokenRotation struct {
+	OldToken AppTokenRevocation
+	NewToken *AppTokenMetadata
 }
 
 // AppTokenBindingRequest names a connected-user grant without exposing its
@@ -338,6 +363,7 @@ type AuthProjection struct {
 	AppFamilyID  uuid.UUID
 	AppID        uuid.UUID
 	TokenID      uuid.UUID
+	PrincipalID  uuid.UUID
 	Version      string
 	Kind         AppKind
 	// HostedMCP is bound to the exact authorized version, never inferred from the request transport.
@@ -922,6 +948,7 @@ type Store interface {
 
 	// Family tokens
 	CreateAppToken(ctx context.Context, issue AppTokenIssue) (*AppTokenMetadata, error)
+	RotateAppToken(ctx context.Context, req AppTokenRotateRequest) (*AppTokenRotation, error)
 	ListAppTokens(ctx context.Context, appFamilyID uuid.UUID) ([]AppTokenMetadata, error)
 	RevokeAppToken(ctx context.Context, appFamilyID uuid.UUID, name string) (*AppTokenRevocation, error)
 	ExpireAppTokens(ctx context.Context, limit int) (int, error)

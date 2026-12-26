@@ -236,6 +236,80 @@ func TestApplyConfigPlanRejectsInvalidKindBeforePersistence(t *testing.T) {
 	}
 }
 
+type recordingTokenRotator struct {
+	req      store.AppTokenRotateRequest
+	rotation *store.AppTokenRotation
+	err      error
+}
+
+// RotateAppToken captures the rotation request and returns the configured result.
+func (r *recordingTokenRotator) RotateAppToken(_ context.Context, req store.AppTokenRotateRequest) (*store.AppTokenRotation, error) {
+	r.req = req
+	return r.rotation, r.err
+}
+
+type recordingTokenInvalidator struct {
+	calls       int
+	revocations []store.AppTokenRevocation
+	err         error
+}
+
+// InvalidateRevocation records retired token revocations forwarded after commit.
+func (i *recordingTokenInvalidator) InvalidateRevocation(_ context.Context, revocation store.AppTokenRevocation) error {
+	i.calls++
+	i.revocations = append(i.revocations, revocation)
+	return i.err
+}
+
+// TestRotateTokenPropagatesInvalidationForOldToken proves RotateToken persists only a
+// hashed replacement and immediately notifies the invalidation fanout for the old token.
+func TestRotateTokenPropagatesInvalidationForOldToken(t *testing.T) {
+	recorder := recordLifecycleSpans(t)
+	accountID, familyID, oldID, principalID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	rotator := &recordingTokenRotator{
+		rotation: &store.AppTokenRotation{
+			OldToken: store.AppTokenRevocation{TokenID: oldID, AppFamilyID: familyID, RevokedAt: time.Now().UTC()},
+			NewToken: &store.AppTokenMetadata{
+				ID: uuid.New(), AppFamilyID: familyID, PrincipalID: principalID,
+				RotatedFromTokenID: &oldID, Name: "agent",
+			},
+		},
+	}
+	propagator := &recordingTokenInvalidator{}
+	plaintext, rotation, err := New(nil).RotateToken(context.Background(), rotator, propagator, RotateTokenParams{
+		AccountID: accountID, AppFamilyID: familyID, CurrentName: "agent",
+	})
+	if err != nil {
+		t.Fatalf("RotateToken: %v", err)
+	}
+	if rotation != rotator.rotation || rotator.req.NewTokenHash != auth.HashToken(plaintext) || rotator.req.NewTokenHash == plaintext {
+		t.Fatal("RotateToken did not preserve the one-time plaintext boundary")
+	}
+	if propagator.calls != 1 || propagator.revocations[0].TokenID != oldID {
+		t.Fatalf("propagator calls/tokens = %d/%+v, want 1/%s", propagator.calls, propagator.revocations, oldID)
+	}
+	attributes := requireLifecycleSpanAttributes(t, recorder.Ended(), "engine.applifecycle.rotate_token")
+	if attributes["outcome"] != "rotated" || attributes["app.family_id"] != familyID.String() {
+		t.Fatalf("unexpected rotate span attributes: %#v", attributes)
+	}
+	assertNoAttributeFragments(t, attributes, "hash", "plaintext")
+}
+
+// TestRotateTokenSkipsInvalidationOnPersistenceFailure proves failed rotations never
+// evict or publish invalidations for the still-active credential.
+func TestRotateTokenSkipsInvalidationOnPersistenceFailure(t *testing.T) {
+	rotator := &recordingTokenRotator{err: store.ErrAppTokenNotFound}
+	propagator := &recordingTokenInvalidator{}
+	if _, _, err := New(nil).RotateToken(context.Background(), rotator, propagator, RotateTokenParams{
+		AccountID: uuid.New(), AppFamilyID: uuid.New(), CurrentName: "missing",
+	}); !errors.Is(err, store.ErrAppTokenNotFound) {
+		t.Fatalf("error = %v, want ErrAppTokenNotFound", err)
+	}
+	if propagator.calls != 0 {
+		t.Fatalf("propagator called %d times on failed rotation", propagator.calls)
+	}
+}
+
 func spanAttributes(values []attribute.KeyValue) map[string]string {
 	result := make(map[string]string, len(values))
 	for _, value := range values {

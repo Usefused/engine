@@ -183,3 +183,61 @@ func assertExecutionHTTPApply(t *testing.T, response *httptest.ResponseRecorder,
 		t.Fatal("apply did not bind the compiled artifact to an app ID")
 	}
 }
+
+// TestValidateCompiledExecutionPinsV2ChecksIdempotencyAndStepRecovery ensures QuickJS inspection
+// cannot downgrade entry idempotency or alter optional stepRecovery flags.
+func TestValidateCompiledExecutionPinsV2ChecksIdempotencyAndStepRecovery(t *testing.T) {
+	boolPtr := func(v bool) *bool { return &v }
+	svcID, verID, epID := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	baseRaw := makeTestManifestV2(t, testManifestV2Options{
+		Operations: []ManifestV2OperationPin{
+			{ID: "op_1", ServiceLocalID: "svc_a", Service: "svc", Operation: "write", ServiceID: svcID, ServiceVersionID: verID, EndpointID: epID},
+		},
+	})
+	analyzed, err := ParseUnifiedAppManifestV2(baseRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	analyzed.Entries[0].Idempotency = "required"
+	analyzed.Entries[0].StepRecovery = boolPtr(true)
+	analyzed.Entries[0].Snapshot = true
+	analyzed.Entries[0].Recovery = &ManifestV2RecoveryPolicy{Mode: "automatic", MaxAttempts: 3, BackoffSeconds: 5}
+	analyzedJSON, _ := json.Marshal(analyzed)
+	admitted := []compilerBundleSelection{{Service: "svc", Operation: "write", ServiceID: svcID, ServiceVersionID: verID, EndpointID: epID}}
+	// Identical idempotency and stepRecovery must be admitted cleanly.
+	if err := validateCompiledExecutionPinsV2(analyzedJSON, admitted, analyzed); err != nil {
+		t.Fatalf("matching manifest rejected: %v", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(m *UnifiedAppManifestV2)
+	}{
+		{"idempotency downgraded to on", func(m *UnifiedAppManifestV2) { m.Entries[0].Idempotency = "on" }},
+		{"idempotency downgraded to off", func(m *UnifiedAppManifestV2) { m.Entries[0].Idempotency = "off" }},
+		{"stepRecovery omitted", func(m *UnifiedAppManifestV2) { m.Entries[0].StepRecovery = nil }},
+		{"stepRecovery flipped to false", func(m *UnifiedAppManifestV2) { m.Entries[0].StepRecovery = boolPtr(false) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			copyM := *analyzed
+			copyM.Entries = append([]ManifestV2EntryDefinition(nil), analyzed.Entries...)
+			tc.mutate(&copyM)
+			raw, _ := json.Marshal(copyM)
+			// Any downgrade in idempotency or stepRecovery must fail closed with an error.
+			if err := validateCompiledExecutionPinsV2(raw, admitted, analyzed); err == nil {
+				t.Fatalf("tampered %s was accepted", tc.name)
+			}
+		})
+	}
+	// Distinguishing nil from *false must also hold when the baseline omits stepRecovery.
+	nilBaseline := *analyzed
+	nilBaseline.Entries = append([]ManifestV2EntryDefinition(nil), analyzed.Entries...)
+	nilBaseline.Entries[0].StepRecovery = nil
+	falseCopy := nilBaseline
+	falseCopy.Entries = append([]ManifestV2EntryDefinition(nil), nilBaseline.Entries...)
+	falseCopy.Entries[0].StepRecovery = boolPtr(false)
+	falseRaw, _ := json.Marshal(falseCopy)
+	if err := validateCompiledExecutionPinsV2(falseRaw, admitted, &nilBaseline); err == nil {
+		t.Fatal("nil vs false stepRecovery mismatch was accepted")
+	}
+}

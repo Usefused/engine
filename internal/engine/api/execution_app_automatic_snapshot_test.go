@@ -129,23 +129,29 @@ func assertAutomaticSnapshotResult(t *testing.T, fixture mcpOperationPostgresFix
 func TestAutomaticSnapshotKeys(t *testing.T) {
 	run := uuid.New()
 	host := &executionCapabilityHost{snapshotRunID: run}
-	key, err := host.providerIdempotencyKey(capabilityHostFetchRequest{}, 1)
+	key, err := host.localStepKey(capabilityHostFetchRequest{}, 1)
 	recoveryAPIMust(t, err)
-	// Snapshot-disabled apps must never receive synthetic provider keys.
+	// Snapshot-disabled apps must never receive synthetic local checkpoint keys.
 	if key != "" {
 		t.Fatal("disabled snapshot generated a key")
 	}
 	host.automaticSnapshot = true
-	first, err := host.providerIdempotencyKey(capabilityHostFetchRequest{}, 1)
+	first, err := host.localStepKey(capabilityHostFetchRequest{}, 1)
 	recoveryAPIMust(t, err)
 	host.executionID = uuid.New()
-	repeated, err := host.providerIdempotencyKey(capabilityHostFetchRequest{}, 1)
+	repeated, err := host.localStepKey(capabilityHostFetchRequest{}, 1)
 	recoveryAPIMust(t, err)
-	second, err := host.providerIdempotencyKey(capabilityHostFetchRequest{}, 2)
+	second, err := host.localStepKey(capabilityHostFetchRequest{}, 2)
 	recoveryAPIMust(t, err)
-	// Attempt replacement preserves identity; identical intentional calls keep distinct ordinals.
+	// Attempt replacement preserves local step identity; identical intentional calls keep distinct ordinals.
 	if first != repeated || first == second || first != fmt.Sprintf("fused:run:%s:call:1", run) {
 		t.Fatalf("keys=%q %q %q", first, repeated, second)
+	}
+	// Synthetic local step keys must NEVER be emitted as outbound provider Idempotency-Key headers.
+	provKey, err := host.providerIdempotencyKey(capabilityHostFetchRequest{}, 1)
+	recoveryAPIMust(t, err)
+	if provKey != "" {
+		t.Fatalf("expected empty outbound provider key when none was authored, got %q", provKey)
 	}
 	explicit, err := host.providerIdempotencyKey(capabilityHostFetchRequest{IdempotencyKey: "order-123"}, 1)
 	recoveryAPIMust(t, err)

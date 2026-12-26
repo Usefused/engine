@@ -121,9 +121,13 @@ func validateCompiledExecutionPinsV2(inspectedRaw json.RawMessage, admitted []co
 		if wantEntry.Kind == "native" && wantEntry.NativeOperationID == "" {
 			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app native entry %q is missing nativeOperationId", wantEntry.ID)}
 		}
-		// Preserve snapshot mode and recovery policy exactly so durability guarantees cannot be downgraded.
-		if gotEntry.Snapshot != wantEntry.Snapshot || !sameRecoveryPolicy(gotEntry.Recovery, wantEntry.Recovery) {
+		// Preserve snapshot mode, stepRecovery opt-in/out, and recovery policy exactly so durability guarantees cannot be downgraded.
+		if gotEntry.Snapshot != wantEntry.Snapshot || !sameOptionalBool(gotEntry.StepRecovery, wantEntry.StepRecovery) || !sameRecoveryPolicy(gotEntry.Recovery, wantEntry.Recovery) {
 			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app bundle altered entry %q durability policy", wantEntry.ID)}
+		}
+		// Preserve entry idempotency mode so QuickJS inspection/bundling cannot weaken replay guarantees.
+		if gotEntry.Idempotency != wantEntry.Idempotency {
+			return workspaceConfigHTTPError{status: 503, message: fmt.Sprintf("unified app bundle altered entry %q idempotency policy", wantEntry.ID)}
 		}
 	}
 	// Verify public exports map matches Pass 2 analysis identically.
@@ -157,6 +161,15 @@ func sameSDKDelivery(a, b *ManifestV2SDKDeliveryConfig) bool {
 		return a == nil && b == nil
 	}
 	return sameSortedStrings(a.Languages, b.Languages)
+}
+
+// sameOptionalBool compares optional boolean pointers identically (nil vs *false vs *true).
+func sameOptionalBool(a, b *bool) bool {
+	// Distinguish omitted (nil) from explicit false/true so defaults and opt-outs cannot drift.
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
 }
 
 // sameRecoveryPolicy compares optional recovery policies field-by-field.

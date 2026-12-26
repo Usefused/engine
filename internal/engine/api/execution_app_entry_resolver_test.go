@@ -297,3 +297,50 @@ func TestCleanupDeactivatedAppRuntimeAlwaysTerminatesMCPSessions(t *testing.T) {
 		t.Fatal("expected cleanupDeactivatedAppRuntime to terminate the live MCP session for a generated SDK")
 	}
 }
+
+// TestBuildSyntheticTriggerRunSpecDeterministicPrincipalID verifies Engine-issued trigger
+// identities are non-nil, deterministic for identical inputs, and distinct across transport or entry ID.
+func TestBuildSyntheticTriggerRunSpecDeterministicPrincipalID(t *testing.T) {
+	raw := makeTestManifestV2(t, testManifestV2Options{
+		ExportPath: "public.run",
+		EntryID:    "entry_alpha",
+	})
+	manifest, err := ParseUnifiedAppManifestV2(raw)
+	// Fixture manifest must satisfy v2 validation before synthesizing trigger identities.
+	if err != nil {
+		t.Fatalf("ParseUnifiedAppManifestV2: %v", err)
+	}
+	entryA := manifest.Entries[0]
+	entryB := entryA
+	entryB.ID = "entry_beta"
+
+	accountID, familyID, appID := uuid.New(), uuid.New(), uuid.New()
+	bundle := &store.UnifiedAppBundle{AppID: appID, Manifest: raw}
+
+	specA1 := buildSyntheticTriggerRunSpec(accountID, familyID, appID, "1.0.0", bundle, manifest, &entryA, nil, json.RawMessage(`{}`), "webhook")
+	specA2 := buildSyntheticTriggerRunSpec(accountID, familyID, appID, "1.0.0", bundle, manifest, &entryA, nil, json.RawMessage(`{}`), "webhook")
+	specSchedule := buildSyntheticTriggerRunSpec(accountID, familyID, appID, "1.0.0", bundle, manifest, &entryA, nil, json.RawMessage(`{}`), "schedule")
+	specEntryB := buildSyntheticTriggerRunSpec(accountID, familyID, appID, "1.0.0", bundle, manifest, &entryB, nil, json.RawMessage(`{}`), "webhook")
+
+	// Default stepRecovery: true requires a non-nil Engine-issued principal on background triggers.
+	if specA1.identity.PrincipalID == uuid.Nil {
+		t.Fatal("synthetic trigger PrincipalID must be non-nil")
+	}
+	// Identical trigger tuples must derive the same principal so retries and checkpoints stay aligned.
+	if specA1.identity.PrincipalID != specA2.identity.PrincipalID {
+		t.Fatalf("synthetic trigger PrincipalID not deterministic: %v != %v", specA1.identity.PrincipalID, specA2.identity.PrincipalID)
+	}
+	// Distinct transports must isolate trigger principals even when targeting the same entry.
+	if specA1.identity.PrincipalID == specSchedule.identity.PrincipalID {
+		t.Fatalf("webhook and schedule triggers collided on PrincipalID %v", specA1.identity.PrincipalID)
+	}
+	// Distinct entries in the same app family and transport must not share a principal.
+	if specA1.identity.PrincipalID == specEntryB.identity.PrincipalID {
+		t.Fatalf("entry_alpha and entry_beta collided on PrincipalID %v", specA1.identity.PrincipalID)
+	}
+	// Match the exact Engine namespace derivation contract for fused:trigger identities.
+	want := uuid.NewSHA1(uuid.NameSpaceOID, []byte("fused:trigger:"+familyID.String()+":webhook:entry_alpha"))
+	if specA1.identity.PrincipalID != want {
+		t.Fatalf("PrincipalID = %v, want %v", specA1.identity.PrincipalID, want)
+	}
+}

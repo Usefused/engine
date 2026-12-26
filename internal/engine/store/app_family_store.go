@@ -797,19 +797,78 @@ func (s *postgresStore) UndeprecateApp(ctx context.Context, appID uuid.UUID) err
 	return nil
 }
 
+// DeactivateAppVersion atomically tombstones and hard-deletes an active or
+// deprecated immutable version while protecting any version still referenced by
+// queued/running runs, queued/running/unresolved app requests, or pending/unresolved
+// step checkpoints. Locking fused_apps FOR UPDATE inside one transaction before
+// checking protected work and guarding the tombstone/delete CTE eliminates TOCTOU races.
 func (s *postgresStore) DeactivateAppVersion(ctx context.Context, appID, deactivatedBy uuid.UUID) error {
 	ctx, span := otel.Tracer("engine").Start(ctx, "engine.store.app.deactivate")
 	defer span.End()
 	span.SetAttributes(attribute.String("app.id", appID.String()))
 
-	// Tombstone, config-state removal, and scope deletion share one statement so
-	// a failed destructive action cannot leave an executable app half-deactivated.
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("deactivate app: begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock the immutable app row first so concurrent work admission cannot race
+	// past the protected-work check before tombstone/delete completes.
+	var lockedID uuid.UUID
+	err = tx.QueryRow(ctx, `
+		SELECT app_id
+		FROM fused_apps
+		WHERE app_id = $1 AND status IN ('active', 'deprecated')
+		FOR UPDATE`, appID).Scan(&lockedID)
+	// Missing or already-deactivated versions report ErrAppNotFound before checking child tables.
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrAppNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("deactivate app: lock app: %w", err)
+	}
+
+	// Block deactivation while active runs, unresolved app requests, or pending/unresolved
+	// step checkpoints still depend on this immutable version's code and fences.
+	var hasProtectedWork bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM fused_unified_app_results
+			WHERE app_id = $1 AND status IN ('queued', 'running')
+			UNION ALL
+			SELECT 1 FROM fused_app_requests
+			WHERE original_app_id = $1 AND status IN ('queued', 'running', 'unresolved')
+			UNION ALL
+			SELECT 1 FROM fused_unified_app_steps
+			WHERE app_id = $1 AND status IN ('pending', 'unresolved')
+		)`, appID).Scan(&hasProtectedWork); err != nil {
+		return fmt.Errorf("deactivate app: check protected work: %w", err)
+	}
+	// Reject deactivation without committing a tombstone when durable work still references this version.
+	if hasProtectedWork {
+		return ErrAppVersionActiveWork
+	}
+
+	// Tombstone, config-state removal, and scope deletion share one statement with an
+	// inline NOT EXISTS guard so a failed destructive action or racing writer cannot
+	// leave an executable app half-deactivated.
 	var deletedID uuid.UUID
-	err := s.db.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		WITH selected AS (
 			SELECT app_id, app_family_id, account_id, version, source_hash, config_key
 			FROM fused_apps
 			WHERE app_id = $1 AND status IN ('active', 'deprecated')
+			  AND NOT EXISTS (
+				SELECT 1 FROM fused_unified_app_results
+				WHERE app_id = $1 AND status IN ('queued', 'running')
+				UNION ALL
+				SELECT 1 FROM fused_app_requests
+				WHERE original_app_id = $1 AND status IN ('queued', 'running', 'unresolved')
+				UNION ALL
+				SELECT 1 FROM fused_unified_app_steps
+				WHERE app_id = $1 AND status IN ('pending', 'unresolved')
+			  )
 			FOR UPDATE
 		), tombstoned AS (
 			INSERT INTO fused_app_tombstones
@@ -843,11 +902,15 @@ func (s *postgresStore) DeactivateAppVersion(ctx context.Context, appID, deactiv
 		)
 		SELECT app_id FROM removed_app
 	`, appID, deactivatedBy).Scan(&deletedID)
+	// Because the app row was locked above, no deleted row means protected work appeared concurrently.
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrAppNotFound
+		return ErrAppVersionActiveWork
 	}
 	if err != nil {
 		return fmt.Errorf("deactivate app: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("deactivate app: commit: %w", err)
 	}
 	return nil
 }
@@ -863,7 +926,7 @@ func (s *postgresStore) AuthorizeApp(ctx context.Context, appID uuid.UUID, token
 	err := s.db.QueryRow(ctx, `
 		WITH matched AS (
 			SELECT a.account_id, f.app_family_id, a.app_id, a.version, f.kind, a.hosted_mcp, a.status,
-			       t.id AS token_id, t.allow_all, t.allowed_operations, t.expires_at,
+			       t.id AS token_id, t.principal_id, t.allow_all, t.allowed_operations, t.expires_at,
 			       t.binding_mode, COALESCE(oauth.token_family_id, '00000000-0000-0000-0000-000000000000'::uuid) AS oauth_grant_id
 			FROM fused_apps a
 			JOIN fused_app_families f
@@ -883,12 +946,12 @@ func (s *postgresStore) AuthorizeApp(ctx context.Context, appID uuid.UUID, token
 			WHERE token.id = matched.token_id
 			RETURNING token.id
 		)
-		SELECT account_id, app_family_id, app_id, token_id, version, kind, hosted_mcp, status,
+		SELECT account_id, app_family_id, app_id, token_id, principal_id, version, kind, hosted_mcp, status,
 		       allow_all, allowed_operations, expires_at, binding_mode, oauth_grant_id
 		FROM matched
 		WHERE EXISTS (SELECT 1 FROM touched)
 	`, appID, tokenHash).Scan(
-		&proj.AccountID, &proj.AppFamilyID, &proj.AppID, &proj.TokenID, &proj.Version, &proj.Kind, &proj.HostedMCP, &proj.AppStatus,
+		&proj.AccountID, &proj.AppFamilyID, &proj.AppID, &proj.TokenID, &proj.PrincipalID, &proj.Version, &proj.Kind, &proj.HostedMCP, &proj.AppStatus,
 		&proj.TokenPolicy.AllowAll, &proj.TokenPolicy.AllowedOperations, &proj.TokenPolicy.ExpiresAt,
 		&proj.BindingMode, &proj.OAuthGrantID,
 	)

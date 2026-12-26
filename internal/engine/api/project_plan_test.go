@@ -521,10 +521,94 @@ func TestPersistProjectPlanRequiresBucketForServiceCalls(t *testing.T) {
 		1,
 		nil,
 		"",
+		nil,
 	)
 	var httpErr workspaceConfigHTTPError
 	if !errors.As(err, &httpErr) || httpErr.status != http.StatusBadRequest {
 		t.Fatalf("persistProjectPlan err = %v, want 400 Bad Request", err)
+	}
+}
+
+// TestCheckStepRecoveryEligibilityNestedAppCalls verifies plan-time rejection for
+// explicit stepRecovery/snapshot on nested app callers and warning details on downgrades.
+func TestCheckStepRecoveryEligibilityNestedAppCalls(t *testing.T) {
+	// Return a heap-allocated bool pointer for optional Manifest v2 stepRecovery fields.
+	boolPtr := func(v bool) *bool { return &v }
+	// Explicit stepRecovery: true or snapshot: true with nested app calls must fail at plan time.
+	for _, tc := range []struct {
+		name  string
+		entry ManifestV2EntryDefinition
+	}{
+		{
+			name: "explicit stepRecovery true with CalledAppExports",
+			entry: ManifestV2EntryDefinition{
+				ID:               "entry_nested_step",
+				Kind:             "function",
+				StepRecovery:     boolPtr(true),
+				CalledAppExports: []string{"dir.lookup"},
+			},
+		},
+		{
+			name: "explicit snapshot true with CalledAppExports",
+			entry: ManifestV2EntryDefinition{
+				ID:               "entry_nested_snap",
+				Kind:             "function",
+				Snapshot:         true,
+				CalledAppExports: []string{"dir.lookup"},
+			},
+		},
+		{
+			name: "stepRecovery false with snapshot true and CalledAppExports",
+			entry: ManifestV2EntryDefinition{
+				ID:               "entry_nested_false_snap",
+				Kind:             "function",
+				StepRecovery:     boolPtr(false),
+				Snapshot:         true,
+				CalledAppExports: []string{"dir.lookup"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := &UnifiedAppManifestV2{Entries: []ManifestV2EntryDefinition{tc.entry}}
+			_, err := checkStepRecoveryEligibility(manifest, nil)
+			if err == nil || !strings.Contains(err.Error(), "nested app exports") || !strings.Contains(err.Error(), "dir.lookup") {
+				t.Fatalf("checkStepRecoveryEligibility(%s) err = %v, want error mentioning nested app exports and dir.lookup", tc.name, err)
+			}
+		})
+	}
+
+	// Implicit downgrade with CalledAppExports emits step_recovery_disabled noting nested app calls.
+	downgraded := &UnifiedAppManifestV2{
+		Entries: []ManifestV2EntryDefinition{
+			{
+				ID:               "entry_downgraded",
+				Kind:             "function",
+				StepRecovery:     boolPtr(false),
+				Snapshot:         false,
+				CalledAppExports: []string{"dir.lookup"},
+			},
+			{
+				ID:           "entry_manual_off",
+				Kind:         "function",
+				StepRecovery: boolPtr(false),
+				Snapshot:     false,
+			},
+		},
+	}
+	warnings, err := checkStepRecoveryEligibility(downgraded, nil)
+	if err != nil {
+		t.Fatalf("unexpected error for disabled entries: %v", err)
+	}
+	if len(warnings) != 2 {
+		t.Fatalf("got %d warnings, want 2: %+v", len(warnings), warnings)
+	}
+	nestedMsg, _ := warnings[0]["message"].(string)
+	if warnings[0]["code"] != "step_recovery_disabled" || !strings.Contains(nestedMsg, "nested app exports") || !strings.Contains(nestedMsg, "dir.lookup") {
+		t.Fatalf("unexpected nested downgrade warning: %+v", warnings[0])
+	}
+	manualMsg, _ := warnings[1]["message"].(string)
+	if warnings[1]["code"] != "step_recovery_disabled" || !strings.Contains(manualMsg, "explicitly disables") {
+		t.Fatalf("unexpected explicit opt-out warning: %+v", warnings[1])
 	}
 }
 

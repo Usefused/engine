@@ -16,6 +16,8 @@ func registerNativeRESTControlRoutes(r chi.Router, deps engineRouterDeps) {
 	// Recovery controls share native family authorization and the scheduler's durable queue.
 	r.Get("/apps/{app_id}/executions/{execution_id}/attempts", api.UnifiedAppRecoveryControlHandler(deps.engineStore))
 	r.Post("/apps/{app_id}/executions/{execution_id}/rerun", api.UnifiedAppRecoveryControlHandler(deps.engineStore))
+	// Audited operator reconciliation resolves unresolved app request write fences.
+	r.Post("/apps/{family_id}/requests/{request_id}/reconcile", api.UnifiedAppRequestReconcileHandler(deps.engineStore))
 	r.Get("/audit/export", api.AuditExportHandler(deps.engineStore))
 	// CLI and console share the same authenticated registration and grant endpoints.
 	api.MountAgentControlRoutes(r, deps.engineStore)

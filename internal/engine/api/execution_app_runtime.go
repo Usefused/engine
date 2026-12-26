@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -53,11 +54,14 @@ type executionCapabilityHost struct {
 	automaticSnapshot bool
 	snapshotRunID     uuid.UUID
 	recovery          store.ExecutionRecoveryStore
+	stepStore         store.UnifiedAppStepStore
+	masterKey         []byte
 	snapshotMu        sync.Mutex
 	cancelAttempt     context.CancelFunc
 	apps              *EngineGRPCServer
 	runtime           *sandbox.EngineGRPCServer
 	identity          auth.RuntimeIdentity
+	bucketID          *uuid.UUID
 	executionID       uuid.UUID
 	entryID           string
 	publicOperation   string
@@ -111,7 +115,7 @@ func parseUnifiedAppManifestVersionHeader(raw []byte) (int, error) {
 	return parseRawSchemaVersion(raw)
 }
 
-// validateUnifiedAppManifestV2Only validates strictly Manifest v2 documents and rejects legacy schemaVersion 1.
+// validateUnifiedAppManifestAnyVersion validates strictly Manifest v2 documents and rejects legacy schemaVersion 1.
 func validateUnifiedAppManifestAnyVersion(raw []byte) (int, error) {
 	version, err := parseUnifiedAppManifestVersionHeader(raw)
 	// Abort dispatch on invalid JSON, duplicate keys, or oversized manifests.
@@ -262,8 +266,13 @@ func (host *executionCapabilityHost) fetchWorkspaceOperation(ctx context.Context
 		ordinal = callNumber
 	}
 	ctx = executionevent.WithUnifiedChild(ctx, host.executionID, fmt.Sprintf("call_%d", ordinal), "forward")
-	key, err := host.providerIdempotencyKey(request, ordinal)
+	providerKey, err := host.providerIdempotencyKey(request, ordinal)
 	// Invalid authored keys cannot dispatch or alias another call's retained response.
+	if err != nil {
+		return nil, err
+	}
+	stepKey, err := host.localStepKey(request, ordinal)
+	// A missing run identity cannot silently degrade checkpointed calls.
 	if err != nil {
 		return nil, err
 	}
@@ -275,15 +284,145 @@ func (host *executionCapabilityHost) fetchWorkspaceOperation(ctx context.Context
 	if _, hasInvocation := internalEntryInvocationFromContext(ctx); !hasInvocation {
 		return nil, errors.New("missing trusted entry invocation context")
 	}
+	// Check durable step checkpoint BEFORE dispatching to the provider when step recovery is active.
+	if host.stepStore != nil && host.snapshotRunID != uuid.Nil {
+		return host.executeCheckpointedWorkspaceOperation(ctx, ordinal, binding, request, selectors, pagination, providerKey, stepKey)
+	}
 	result, callErr := host.runtime.ExecuteCapabilityWorkspaceOperation(ctx, host.identity, sandbox.CapabilityWorkspaceOperationRequest{
 		Binding: binding, Input: request.Input, Selectors: selectors, Pagination: pagination,
-		IdempotencyKey: key,
+		IdempotencyKey: providerKey, StepCheckpointKey: stepKey,
 	})
 	// A caught provider/checkpoint error cannot turn an uncertain automatic attempt into success.
 	if host.automaticSnapshot && callErr != nil {
 		host.cancelAttempt()
 	}
 	return result, callErr
+}
+
+// computeStepRequestFingerprint builds the canonical SHA-256 fingerprint for one
+// outbound step comparing service, version, endpoint, args, and routing identity.
+func computeStepRequestFingerprint(
+	binding sandbox.ExactOperationBinding,
+	args map[string]any,
+	selectors sandbox.PhysicalExecutionSelectors,
+	bucketID *uuid.UUID,
+) (string, error) {
+	bucket := ""
+	// Encode only explicit nonzero bucket overrides so default routing fingerprints stay canonical.
+	if bucketID != nil && *bucketID != uuid.Nil {
+		bucket = bucketID.String()
+	}
+	return canonicalSHA256Hex(struct {
+		ServiceID        uuid.UUID                          `json:"service_id"`
+		ServiceVersionID uuid.UUID                          `json:"service_version_id"`
+		EndpointID       uuid.UUID                          `json:"endpoint_id"`
+		Args             map[string]any                     `json:"args"`
+		Selectors        sandbox.PhysicalExecutionSelectors `json:"selectors"`
+		BucketID         string                             `json:"bucket_id,omitempty"`
+	}{
+		ServiceID:        binding.ServiceID,
+		ServiceVersionID: binding.ServiceVersionID,
+		EndpointID:       binding.EndpointID,
+		Args:             args,
+		Selectors:        selectors,
+		BucketID:         bucket,
+	})
+}
+
+// executeCheckpointedWorkspaceOperation replays matching saved steps in authored
+// ordinal order, rejects any divergence with step_replay_diverged (never falling
+// through to the live provider), and pins unknown outcomes as unresolved.
+func (host *executionCapabilityHost) executeCheckpointedWorkspaceOperation(
+	ctx context.Context,
+	ordinal int,
+	binding sandbox.ExactOperationBinding,
+	request capabilityHostFetchRequest,
+	selectors sandbox.PhysicalExecutionSelectors,
+	pagination *engine.PaginationIntent,
+	providerKey, stepKey string,
+) (json.RawMessage, error) {
+	// Include the execution's active runtime bucket so step replay cannot cross credential scopes.
+	fp, err := computeStepRequestFingerprint(binding, request.Input, selectors, host.bucketID)
+	if err != nil {
+		return nil, err
+	}
+	var tokenPtr *uuid.UUID
+	// Record audit token attribution only when a concrete token ID is bound.
+	if host.identity.TokenID != uuid.Nil {
+		tid := host.identity.TokenID
+		tokenPtr = &tid
+	}
+	var provKeyPtr *string
+	// Persist only explicit non-synthetic provider idempotency keys.
+	if providerKey != "" {
+		pk := providerKey
+		provKeyPtr = &pk
+	}
+	step := store.UnifiedAppStep{
+		AppID:                  host.identity.AppID,
+		RunID:                  host.snapshotRunID,
+		EntryID:                host.entryID,
+		CallOrdinal:            ordinal,
+		AccountID:              host.identity.AccountID,
+		CallerPrincipalID:      host.identity.PrincipalID,
+		AppTokenID:             tokenPtr,
+		ServiceID:              binding.ServiceID,
+		ServiceVersionID:       binding.ServiceVersionID,
+		EndpointID:             binding.EndpointID,
+		RequestFingerprint:     fp,
+		ProviderIdempotencyKey: provKeyPtr,
+	}
+	existing, created, err := host.stepStore.ReserveUnifiedAppStep(ctx, step, host.masterKey)
+	// Fail closed if the step checkpoint cannot be reserved before outbound dispatch.
+	if err != nil {
+		return nil, err
+	}
+	// Existing step: verify exact identity & args BEFORE consuming or rejecting.
+	if !created {
+		if existing.ServiceID != binding.ServiceID ||
+			existing.ServiceVersionID != binding.ServiceVersionID ||
+			existing.EndpointID != binding.EndpointID ||
+			existing.RequestFingerprint != fp {
+			return nil, errors.New("step_replay_diverged: saved step does not match current call")
+		}
+		// Never repeat a write whose outcome is pending or unresolved.
+		if existing.Status == "unresolved" || existing.Status == "pending" {
+			return nil, errors.New("idempotency_unresolved: previous step outcome is unresolved")
+		}
+		// Replay previously sealed successful responses directly without contacting the provider.
+		if existing.Status == "succeeded" {
+			return existing.Response, nil
+		}
+		return nil, errors.New("step_replay_failed: " + existing.ErrorMessage)
+	}
+	result, callErr := host.runtime.ExecuteCapabilityWorkspaceOperation(ctx, host.identity, sandbox.CapabilityWorkspaceOperationRequest{
+		Binding: binding, Input: request.Input, Selectors: selectors, Pagination: pagination,
+		IdempotencyKey: providerKey, StepCheckpointKey: stepKey,
+	})
+	finishCtx := context.WithoutCancel(ctx)
+	if callErr != nil {
+		// Timeout or cancellation after dispatch leaves the provider outcome unknown.
+		if ctx.Err() != nil || errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, context.Canceled) {
+			if markErr := host.stepStore.MarkUnifiedAppStepUnresolved(finishCtx, step.AppID, step.RunID, step.EntryID, step.CallOrdinal, "execution_interrupted", callErr.Error()); markErr != nil {
+				slog.ErrorContext(ctx, "Failed to mark unified app step unresolved", slog.String("app_id", step.AppID.String()), slog.String("run_id", step.RunID.String()), slog.Int("call_ordinal", step.CallOrdinal), slog.Any("error", markErr))
+			}
+		} else {
+			// Definite provider rejection fails the step; keep step pending if persistence fails so retries stay blocked.
+			if completeErr := host.stepStore.CompleteUnifiedAppStep(finishCtx, step.AppID, step.RunID, step.EntryID, step.CallOrdinal, "failed", 0, "", nil, "provider_error", callErr.Error(), host.masterKey); completeErr != nil {
+				slog.ErrorContext(ctx, "Failed to persist failed unified app step", slog.String("app_id", step.AppID.String()), slog.String("run_id", step.RunID.String()), slog.Int("call_ordinal", step.CallOrdinal), slog.Any("error", completeErr))
+			}
+		}
+		// Cancel automatic snapshot attempts on any error so caught failures cannot masquerade as success.
+		if host.automaticSnapshot {
+			host.cancelAttempt()
+		}
+		return nil, callErr
+	}
+	// If saving the succeeded checkpoint fails, log loudly; the row remains pending so retries stay fail-closed.
+	if completeErr := host.stepStore.CompleteUnifiedAppStep(finishCtx, step.AppID, step.RunID, step.EntryID, step.CallOrdinal, "succeeded", http.StatusOK, "json", result, "", "", host.masterKey); completeErr != nil {
+		slog.ErrorContext(ctx, "Failed to persist succeeded unified app step", slog.String("app_id", step.AppID.String()), slog.String("run_id", step.RunID.String()), slog.Int("call_ordinal", step.CallOrdinal), slog.Any("error", completeErr))
+	}
+	return result, nil
 }
 
 // decodeCapabilityWorkspaceRequest admits named provider input without caller-controlled routing fields.

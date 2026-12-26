@@ -20,6 +20,9 @@ export type AppExecutionStatus = 'queued' | 'running' | 'succeeded' | 'failed' |
 /** Execution provenance mode recorded by Engine for each attempt. */
 export type AppExecutionMode = 'live' | 'replay' | 'rerun';
 
+/** Tuneable client-side Idempotency-Key allocation policy for an operation call. */
+export type AppIdempotencyMode = 'on' | 'off' | 'required';
+
 /** Bounded error body returned inside Engine execution and HTTP error envelopes. */
 export interface AppExecutionErrorBody {
   code: string;
@@ -86,6 +89,10 @@ export interface AppHttpCallOptions extends Omit<OperationOptions, 'selector'> {
   expectedAppId?: string;
   selector?: HttpSelector;
   signal?: AbortSignal;
+  /** Caller opt-out for automatic Idempotency-Key generation; rejected without an explicit key when mode is "required". */
+  idempotency?: boolean;
+  /** Per-operation key allocation policy ("on" | "off" | "required"); defaults to "on" when omitted. */
+  idempotencyMode?: AppIdempotencyMode;
 }
 
 /** Metadata carried by AppHttpError for structured error handling without raw body leaks. */
@@ -177,6 +184,35 @@ function generateIdempotencyKey(): string {
   return globalThis.crypto.randomUUID();
 }
 
+/** Resolve whether to send an explicit, auto-generated, or omitted Idempotency-Key for one logical call. */
+function resolveIdempotencyKey(callOptions: AppHttpCallOptions): string | undefined {
+  const mode = callOptions.idempotencyMode ?? 'on';
+  // Reject unknown policy strings before dispatching any request.
+  if (mode !== 'on' && mode !== 'off' && mode !== 'required') {
+    throw new Error('Invalid Fused idempotencyMode');
+  }
+  // Reject non-boolean opt-out values so callers cannot accidentally bypass required idempotency.
+  if (callOptions.idempotency !== undefined && typeof callOptions.idempotency !== 'boolean') {
+    throw new Error('Invalid Fused idempotency option');
+  }
+  // An explicit caller-supplied key always takes precedence and is sent across every mode.
+  if (callOptions.idempotencyKey !== undefined) {
+    return validateIdempotencyKey(callOptions.idempotencyKey);
+  }
+  // Caller opt-out skips auto-generation on "on"/"off", while failing loudly when the operation requires a key.
+  if (callOptions.idempotency === false) {
+    if (mode === 'required') {
+      throw new Error('Idempotency key is required for this operation');
+    }
+    return undefined;
+  }
+  // Operations declared "off" omit Idempotency-Key unless the caller supplied one explicitly.
+  if (mode === 'off') {
+    return undefined;
+  }
+  return validateIdempotencyKey(generateIdempotencyKey());
+}
+
 /** Convert camelCase selector fields into Engine's snake_case REST contract. */
 function serializeSelector(selector: HttpSelector | undefined): Record<string, string> | undefined {
   // Leave selector omitted when absent so Engine preserves app-configured routing.
@@ -260,7 +296,7 @@ function isAbortError(error: unknown, signal: AbortSignal | undefined): boolean 
 function normalizeReceipt<TOutput>(
   payload: Record<string, unknown>,
   fallbackOperation: string,
-  fallbackIdempotencyKey: string,
+  fallbackIdempotencyKey?: string,
 ): AppExecutionReceipt<TOutput> {
   const status = readOptionalString(payload, 'status');
   // A 2xx response without a status cannot be treated as a valid v2 receipt.
@@ -268,6 +304,8 @@ function normalizeReceipt<TOutput>(
     throw new Error('Execution receipt missing status field');
   }
   const error = readErrorBody(payload.error);
+  // Treat an empty server-echoed key as absent so it never masks the client-resolved fallback key.
+  const resolvedIdempotencyKey = readOptionalString(payload, 'idempotencyKey') || fallbackIdempotencyKey;
   const receipt: AppExecutionReceipt<TOutput> = {
     operation: readOptionalString(payload, 'operation') ?? fallbackOperation,
     appFamilyId: readOptionalString(payload, 'appFamilyId') ?? '',
@@ -276,8 +314,9 @@ function normalizeReceipt<TOutput>(
     status: status as AppExecutionStatus,
     mode: (readOptionalString(payload, 'mode') ?? 'live') as AppExecutionMode,
     createdAt: readOptionalString(payload, 'createdAt') ?? '',
-    idempotencyKey: readOptionalString(payload, 'idempotencyKey') ?? fallbackIdempotencyKey,
   };
+  // Only populate idempotencyKey when either the server or the client resolved a key for this call.
+  if (resolvedIdempotencyKey !== undefined) receipt.idempotencyKey = resolvedIdempotencyKey;
   // Preserve optional receipt fields only when present on the server envelope.
   if ('output' in payload && payload.output !== undefined) receipt.output = payload.output as TOutput;
   if (error !== undefined) receipt.error = error;
@@ -396,7 +435,7 @@ export class AppHttpTransport implements Transport {
     const bucketId = validateOptionalUuid(callOptions.bucketId ?? this.defaultBucketId, 'Invalid Fused bucketId');
     const selector = serializeSelector(callOptions.selector ?? this.defaultSelector);
     const pagination = serializePagination(callOptions.pagination ?? this.defaultPagination);
-    const idempotencyKey = validateIdempotencyKey(callOptions.idempotencyKey ?? generateIdempotencyKey());
+    const idempotencyKey = resolveIdempotencyKey(callOptions);
 
     // Omit undefined optional fields because Engine rejects explicit null values.
     const bodyFields: Record<string, unknown> = {
@@ -412,15 +451,20 @@ export class AppHttpTransport implements Transport {
     const token = validateToken(rawToken, 'A valid Fused execution token is required');
     callOptions.signal?.throwIfAborted();
 
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    };
+    // Omit Idempotency-Key when policy disables it or the caller explicitly opts out.
+    if (idempotencyKey !== undefined) {
+      headers['Idempotency-Key'] = idempotencyKey;
+    }
+
     let response: FetchResponseLike;
     try {
       response = await this.fetchImpl(this.endpointUrl, {
         method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          'Idempotency-Key': idempotencyKey,
-        },
+        headers,
         body,
         ...(callOptions.signal === undefined ? {} : { signal: callOptions.signal }),
       });
@@ -463,6 +507,8 @@ export class AppHttpTransport implements Transport {
         typeof record.status === 'string' && record.status
           ? normalizeReceipt<unknown>(record, validatedOperation, idempotencyKey)
           : undefined;
+      // Prefer a non-empty server-echoed idempotencyKey before falling back to the client-resolved key.
+      const resolvedErrorKey = readOptionalString(record, 'idempotencyKey') || idempotencyKey;
       throw new AppHttpError({
         status: response.status,
         code: errorBody?.code ?? fallbackCode,
@@ -470,7 +516,7 @@ export class AppHttpTransport implements Transport {
         executionId: readOptionalString(record, 'executionId') || undefined,
         appFamilyId: readOptionalString(record, 'appFamilyId') || undefined,
         version: readOptionalString(record, 'version') || undefined,
-        idempotencyKey,
+        idempotencyKey: resolvedErrorKey,
         envelope,
         details: errorBody?.details,
       });

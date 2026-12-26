@@ -101,9 +101,14 @@ func (s *EngineGRPCServer) runAdmittedCapability(ctx context.Context, spec capab
 		spec.PublicOperation = admitted.publicOperation
 	}
 	host := &executionCapabilityHost{
-		apps: s, runtime: s.runtime, identity: spec.identity,
+		apps: s, runtime: s.runtime, identity: spec.identity, bucketID: spec.bucketID,
 		executionID: admitted.id, entryID: admitted.entryID, publicOperation: admitted.publicOperation,
 		bindings: admitted.bindings, automaticSnapshot: spec.manifest.Snapshot, snapshotRunID: runID,
+		masterKey: s.masterKey,
+	}
+	// Wire durable per-step checkpoint storage when available so step replay and divergence detection stay active.
+	if steps, ok := s.store.(store.UnifiedAppStepStore); ok {
+		host.stepStore = steps
 	}
 	s.prepareAttemptHost(spec, host, cancelAttempt)
 	// Buffering the JSON document keeps the final state and output in one terminal SQL update.
@@ -258,7 +263,8 @@ func reserveCapabilityRun(ctx context.Context, results store.ExecutionResultStor
 		ID:       id, AccountID: spec.identity.AccountID, AppFamilyID: spec.identity.AppFamilyID,
 		AppID: spec.identity.AppID, AppVersion: spec.version,
 		EntryID: spec.EntryID, PublicOperation: spec.PublicOperation,
-		AppTokenID: spec.identity.TokenID, ReadHandleHash: readHash, RecoveryOrigin: spec.identity.RecoveryOrigin,
+		AppTokenID: spec.identity.TokenID, PrincipalID: spec.identity.PrincipalID,
+		ReadHandleHash: readHash, RecoveryOrigin: spec.identity.RecoveryOrigin,
 		IdempotencyKeyHash: spec.idempotencyKeyHash, Status: "queued", Input: spec.input,
 		Mode: spec.mode, SourceExecutionID: spec.sourceExecutionID,
 		SourceWebhookEventID: spec.webhookEventID,

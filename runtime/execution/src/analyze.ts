@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import ts from "typescript";
-import { compareUtf8, computePublicContractDigest, operationAliases, operationIdentifier } from "./aliases";
+import { applyEntryRecoveryFields, compareUtf8, computePublicContractDigest, operationAliases, operationIdentifier } from "./aliases";
 export { computePublicContractDigest };
 import { parseGraphQLDocument, type GraphQLDocumentSummary } from "./graphql_ast";
 import {
@@ -1135,8 +1135,20 @@ function toManifestFunctionEntry(
   };
   if (fn.description !== undefined) entry.description = fn.description;
   if (fn.searchable.length > 0) entry.searchable = fn.searchable;
-  if (fn.snapshot) entry.snapshot = true;
-  if (fn.recovery) entry.recovery = fn.recovery;
+  // Nested app calls are ineligible for implicit automatic step recovery, so downgrade defaulted entries
+  // while preserving explicit author stepRecovery: true / snapshot: true for plan-time rejection.
+  if (!fn.stepRecoveryExplicit && trace.calledAppExports.length > 0 && fn.stepRecovery === true) {
+    // Retain an authored recovery policy if supplied, omitting only the auto-synthesized default policy.
+    const downgraded = {
+      stepRecovery: false,
+      snapshot: false,
+      recovery: fn.recoveryExplicit ? fn.recovery : undefined,
+    };
+    applyEntryRecoveryFields(entry, downgraded);
+    return entry;
+  }
+  // Share recovery/snapshot emission rules with the runtime bundle fallback entry builder.
+  applyEntryRecoveryFields(entry, fn);
   return entry;
 }
 

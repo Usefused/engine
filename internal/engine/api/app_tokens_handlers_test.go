@@ -25,9 +25,55 @@ type appTokenHandlerStore struct {
 	createdIssue    store.AppTokenIssue
 	createCalls     int
 	createErr       error
+	rotateReq       store.AppTokenRotateRequest
+	rotateCalls     int
+	rotateErr       error
+	rotateOldID     uuid.UUID
+	rotatePrincipal uuid.UUID
 	revokedFamilyID uuid.UUID
 	revokedName     string
 	revokeCalls     int
+}
+
+type appTokenPropagatorStub struct {
+	appTokenHandlerStore
+	invalidated []store.AppTokenRevocation
+}
+
+// InvalidateRevocation records committed revocations forwarded by RotateAppTokenHandler.
+func (s *appTokenPropagatorStub) InvalidateRevocation(_ context.Context, revocation store.AppTokenRevocation) error {
+	s.invalidated = append(s.invalidated, revocation)
+	return nil
+}
+
+// RotateAppToken captures the rotation request and returns a principal-preserving result.
+func (s *appTokenHandlerStore) RotateAppToken(_ context.Context, req store.AppTokenRotateRequest) (*store.AppTokenRotation, error) {
+	s.rotateReq = req
+	s.rotateCalls++
+	if s.rotateErr != nil {
+		return nil, s.rotateErr
+	}
+	oldID := s.rotateOldID
+	if oldID == uuid.Nil {
+		oldID = uuid.New()
+	}
+	principalID := s.rotatePrincipal
+	if principalID == uuid.Nil {
+		principalID = uuid.New()
+	}
+	newName := req.NewName
+	if strings.TrimSpace(newName) == "" {
+		newName = req.CurrentName
+	}
+	return &store.AppTokenRotation{
+		OldToken: store.AppTokenRevocation{TokenID: oldID, AppFamilyID: req.AppFamilyID, RevokedAt: time.Now().UTC()},
+		NewToken: &store.AppTokenMetadata{
+			ID: req.NewID, AppFamilyID: req.AppFamilyID, PrincipalID: principalID,
+			RotatedFromTokenID: &oldID, Name: newName,
+			AppTokenPolicy: store.AppTokenPolicy{AllowAll: true},
+			BindingMode:    store.AppTokenBindingDynamic, CreatedAt: time.Now().UTC(),
+		},
+	}, nil
 }
 
 func (s *appTokenHandlerStore) CreateAppToken(_ context.Context, issue store.AppTokenIssue) (*store.AppTokenMetadata, error) {
@@ -307,5 +353,99 @@ func TestTokenMutationFailureTelemetryIsBounded(t *testing.T) {
 	}
 	if got := ended[0].Status().Description; got != "failed" {
 		t.Fatalf("status description = %q, want failed", got)
+	}
+}
+
+// TestRotateAppTokenHandlerPreservesPrincipalAndInvalidatesOldToken verifies response headers,
+// one-time plaintext/hash separation, and post-commit invalidation forwarding.
+func TestRotateAppTokenHandlerPreservesPrincipalAndInvalidatesOldToken(t *testing.T) {
+	familyID, accountID, oldID, principalID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	propagator := &appTokenPropagatorStub{
+		appTokenHandlerStore: appTokenHandlerStore{rotateOldID: oldID, rotatePrincipal: principalID},
+	}
+	request := httptest.NewRequest(http.MethodPost, "/workspace/app-tokens/rotate?app_family_id="+familyID.String(), strings.NewReader(`{"name":"agent"}`))
+	request = controlTestRequest(request, accountID)
+	response := httptest.NewRecorder()
+
+	RotateAppTokenHandler(&propagator.appTokenHandlerStore, propagator).ServeHTTP(response, request)
+
+	assertTokenResponseHeaders(t, response)
+	var payload struct {
+		ID                 uuid.UUID  `json:"id"`
+		PrincipalID        uuid.UUID  `json:"principal_id"`
+		RotatedFromTokenID *uuid.UUID `json:"rotated_from_token_id"`
+		Token              string     `json:"token"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode rotate response: %v", err)
+	}
+	if payload.PrincipalID != principalID || payload.RotatedFromTokenID == nil || *payload.RotatedFromTokenID != oldID {
+		t.Fatalf("rotate response identity = %+v", payload)
+	}
+	digest := sha256.Sum256([]byte(payload.Token))
+	hash := hex.EncodeToString(digest[:])
+	if propagator.rotateReq.NewTokenHash != hash || strings.Contains(response.Body.String(), hash) {
+		t.Fatal("rotate handler did not preserve one-time plaintext/hash boundary")
+	}
+	if len(propagator.invalidated) != 1 || propagator.invalidated[0].TokenID != oldID {
+		t.Fatalf("invalidated = %+v, want old token %s", propagator.invalidated, oldID)
+	}
+}
+
+// TestRotateAppTokenHandlerRejectsSpoofedFieldsAndMapsErrors verifies strict JSON decoding
+// blocks caller-supplied principal_id or policy widening and maps domain errors cleanly.
+func TestRotateAppTokenHandlerRejectsSpoofedFieldsAndMapsErrors(t *testing.T) {
+	for _, body := range []string{
+		`{"name":"agent","principal_id":"` + uuid.NewString() + `"}`,
+		`{"name":"agent","allow":["*"]}`,
+		`{"name":"   "}`,
+	} {
+		repo := &appTokenPropagatorStub{}
+		req := controlTestRequest(httptest.NewRequest(http.MethodPost, "/workspace/app-tokens/rotate?app_family_id="+uuid.NewString(), strings.NewReader(body)), uuid.New())
+		rec := httptest.NewRecorder()
+		RotateAppTokenHandler(&repo.appTokenHandlerStore, repo).ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest || repo.rotateCalls != 0 {
+			t.Fatalf("body %s -> status %d calls %d, want 400/0", body, rec.Code, repo.rotateCalls)
+		}
+	}
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{
+		{store.ErrAppTokenNotFound, http.StatusNotFound},
+		{store.ErrAppTokenNotRotatable, http.StatusConflict},
+		{store.ErrAppTokenNameConflict, http.StatusConflict},
+	} {
+		repo := &appTokenPropagatorStub{appTokenHandlerStore: appTokenHandlerStore{rotateErr: tc.err}}
+		req := controlTestRequest(httptest.NewRequest(http.MethodPost, "/workspace/app-tokens/rotate?app_family_id="+uuid.NewString(), strings.NewReader(`{"name":"agent"}`)), uuid.New())
+		rec := httptest.NewRecorder()
+		RotateAppTokenHandler(&repo.appTokenHandlerStore, repo).ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("err %v -> status %d, want %d", tc.err, rec.Code, tc.want)
+		}
+	}
+}
+
+// TestRotateAppTokenHandlerFailsClosedWithoutPropagator verifies nil or miswired revokers that
+// cannot propagate invalidations stop rotation before committing.
+func TestRotateAppTokenHandlerFailsClosedWithoutPropagator(t *testing.T) {
+	// Exercise both nil and non-propagating revokers so rotation always fails closed without committing.
+	for _, tc := range []struct {
+		name    string
+		revoker func(repo *appTokenHandlerStore) AppTokenRevoker
+	}{
+		{name: "nil revoker", revoker: func(*appTokenHandlerStore) AppTokenRevoker { return nil }},
+		{name: "non-propagating revoker", revoker: func(repo *appTokenHandlerStore) AppTokenRevoker { return repo }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &appTokenHandlerStore{}
+			req := controlTestRequest(httptest.NewRequest(http.MethodPost, "/workspace/app-tokens/rotate?app_family_id="+uuid.NewString(), strings.NewReader(`{"name":"agent"}`)), uuid.New())
+			rec := httptest.NewRecorder()
+			RotateAppTokenHandler(repo, tc.revoker(repo)).ServeHTTP(rec, req)
+			// Rotation must abort before mutating storage and report not_committed to callers.
+			if rec.Code != http.StatusInternalServerError || repo.rotateCalls != 0 || !strings.Contains(rec.Body.String(), `"not_committed"`) {
+				t.Fatalf("%s -> status %d calls %d body %s, want 500/0/not_committed", tc.name, rec.Code, repo.rotateCalls, rec.Body.String())
+			}
+		})
 	}
 }

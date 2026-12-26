@@ -190,6 +190,7 @@ type ManifestV2EntryDefinition struct {
 	Idempotency            string                    `json:"idempotency"`
 	Recovery               *ManifestV2RecoveryPolicy `json:"recovery,omitempty"`
 	Snapshot               bool                      `json:"snapshot,omitempty"`
+	StepRecovery           *bool                     `json:"stepRecovery,omitempty"`
 	DirectOperationIds     []string                  `json:"directOperationIds"`
 	TransitiveOperationIds []string                  `json:"transitiveOperationIds"`
 	CalledAppExports       []string                  `json:"calledAppExports"`
@@ -656,8 +657,8 @@ func checkRawEntryOptionals(raw json.RawMessage) error {
 		if err != nil {
 			return err
 		}
-		// Reject explicit null on optional objects, arrays, boolean snapshot, and prose description ("" remains valid).
-		if err := rejectRawNullKeys(obj, field, "recovery", "searchable", "dataCapabilities", "snapshot", "description"); err != nil {
+		// Reject explicit null on optional objects, arrays, boolean snapshot/stepRecovery, and prose description ("" remains valid).
+		if err := rejectRawNullKeys(obj, field, "recovery", "searchable", "dataCapabilities", "snapshot", "stepRecovery", "description"); err != nil {
 			return err
 		}
 		if err := checkRawOptionalNonEmptyStrings(obj, field, "handlerId", "nativeOperationId"); err != nil {

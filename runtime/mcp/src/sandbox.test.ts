@@ -83,7 +83,73 @@ describe("runExecute -- call() wiring", () => {
       callImpl,
     );
     expect(resultValue(outcome)).toEqual({ ok: true });
-    expect(callImpl).toHaveBeenCalledWith(testCallOptions, "test.op", { x: 1 }, expect.any(AbortSignal), undefined);
+    expect(callImpl).toHaveBeenCalledWith(
+      testCallOptions,
+      "test.op",
+      { x: 1 },
+      expect.any(AbortSignal),
+      { idempotencyKey: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i) },
+    );
+  });
+
+  /** Every call() inside one script gets a distinct UUIDv4 child key, rejects key reuse, and never auto-retries. */
+  it("allocates distinct child idempotency keys per call and rejects reuse without retrying", async () => {
+    const seenKeys: string[] = [];
+    const callImpl = vi.fn().mockImplementation(async (_opts, _op, _params, _sig, opts) => {
+      seenKeys.push(opts.idempotencyKey);
+      return { ok: true };
+    });
+    const outcome = await runExecute(
+      'await call("first.op", { a: 1 }); await call("second.op", { b: 2 }); return true;',
+      testCallOptions,
+      new SessionState(),
+      undefined,
+      callImpl,
+    );
+    expect(resultValue(outcome)).toBe(true);
+    expect(seenKeys).toHaveLength(2);
+    expect(seenKeys[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+    expect(seenKeys[1]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+    expect(seenKeys[0]).not.toBe(seenKeys[1]);
+
+    // Explicit caller keys pass through and reusing the same key inside one script fails before the second dispatch.
+    const dupImpl = vi.fn().mockResolvedValue({ ok: true });
+    const dupOutcome = errorValue(
+      await runExecute(
+        'await call("first.op", {}, { idempotencyKey: "dup-key-1" }); await call("second.op", {}, { idempotencyKey: "dup-key-1" });',
+        testCallOptions,
+        new SessionState(),
+        undefined,
+        dupImpl,
+      ),
+    );
+    expect(dupOutcome.code).toBe("MCP_CALL_OPTIONS_INVALID");
+    expect(dupImpl).toHaveBeenCalledTimes(1);
+    expect(dupImpl.mock.calls[0]![4]).toEqual({ idempotencyKey: "dup-key-1" });
+
+    // Non-string idempotencyKey and unknown options use targeted hints rather than pagination-only guidance.
+    const badKeyType = errorValue(
+      await runExecute('return await call("mutate.op", {}, { idempotencyKey: 123 });', testCallOptions, new SessionState()),
+    );
+    expect(badKeyType.code).toBe("MCP_CALL_OPTIONS_INVALID");
+    expect(badKeyType.message).toMatch(/idempotencyKey/i);
+    expect(badKeyType.message).not.toMatch(/caller_bound_supported/);
+
+    const unknownOpt = errorValue(
+      await runExecute('return await call("mutate.op", {}, { bogus: true });', testCallOptions, new SessionState()),
+    );
+    expect(unknownOpt.code).toBe("MCP_CALL_OPTIONS_INVALID");
+    expect(unknownOpt.message).toMatch(/supported controls/i);
+    expect(unknownOpt.message).not.toMatch(/caller_bound_supported/);
+
+    // Ambiguous transport failures must never retry call() or re-run the MCP script.
+    const fetchMock = vi.fn().mockRejectedValue(new Error("socket hang up"));
+    vi.stubGlobal("fetch", fetchMock);
+    const ambiguous = errorValue(
+      await runExecute('return await call("mutate.op", { amount: 100 });', testCallOptions, new SessionState()),
+    );
+    expect(ambiguous.code).toBe("MCP_BRIDGE_UNAVAILABLE");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   /** Physical pagination options reach the Engine separately while malformed controls stop before transport. */
@@ -103,7 +169,7 @@ describe("runExecute -- call() wiring", () => {
       "gmail.users.messages.list",
       { userId: "me", maxResults: 1 },
       expect.any(AbortSignal),
-      { pagination: { maxPages: 1 } },
+      { pagination: { maxPages: 1 }, idempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/i) },
     );
 
     const engineBound = await runExecute(
@@ -120,23 +186,23 @@ describe("runExecute -- call() wiring", () => {
       "test.op",
       {},
       expect.any(AbortSignal),
-      { pagination: { maxPages: 1001 } },
+      { pagination: { maxPages: 1001 }, idempotencyKey: expect.stringMatching(/^[0-9a-f-]{36}$/i) },
     );
 
-    const invalid = [
-      "null",
-      "{}",
-      '{pagination:{maxPages:0}}',
-      '{pagination:{maxPages:1.5}}',
-      '{pagination:{max_pages:1}}',
-      '{pagination:{maxPages:1},unknown:true}',
+    const invalid: Array<{ options: string; expectedHint: string }> = [
+      { options: "null", expectedHint: "search_docs exact operationId detail" },
+      { options: "{}", expectedHint: "supported controls" },
+      { options: "{pagination:{maxPages:0}}", expectedHint: "search_docs exact operationId detail" },
+      { options: "{pagination:{maxPages:1.5}}", expectedHint: "search_docs exact operationId detail" },
+      { options: "{pagination:{max_pages:1}}", expectedHint: "search_docs exact operationId detail" },
+      { options: "{pagination:{maxPages:1},unknown:true}", expectedHint: "supported controls" },
     ];
-    for (const options of invalid) {
+    for (const { options, expectedHint } of invalid) {
       // Every rejected shape must fail before another Engine bridge call begins.
       const outcome = await runExecute(`return await call("test.op", {}, ${options});`, testCallOptions, session, undefined, callImpl);
       const failure = JSON.parse(outcome.text);
       expect(failure.code).toMatch(/MCP_CALL_(OPTIONS|PAGINATION)_INVALID/);
-      expect(failure.message).toContain("search_docs exact operationId detail");
+      expect(failure.message).toContain(expectedHint);
       expect(failure).toMatchObject({ recovery_action: "correct_execute_arguments", execute_request: "correct_arguments", provider_execution: "not_started", automatic_replay: false });
     }
     expect(callImpl).toHaveBeenCalledTimes(2);

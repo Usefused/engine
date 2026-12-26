@@ -1,5 +1,5 @@
 import vm from "node:vm";
-import { BridgeAuthAction, bridgeAuthActionForError, bridgeRecoveryForError, CallClientOptions, PhysicalCallOptions, remoteCall } from "./callClient.js";
+import { createValidatedDispatchOptions, BridgeAuthAction, bridgeAuthActionForError, bridgeRecoveryForError, CallClientOptions, PhysicalCallOptions, remoteCall } from "./callClient.js";
 import { SerializedJsonOutput, serializeBoundedJson } from "./outputLimits.js";
 import { DeliveredResult, EXECUTE_ERROR_OUTPUT_POLICY, isResultReference, RetainedResults } from "./retainedResults.js";
 import { executeOutputBudget, EXECUTE_INLINE_BYTES } from "./resultBudget.js";
@@ -23,6 +23,8 @@ export const DEFAULT_EXECUTE_LIMITS: ExecuteLimits = {
 const SERIALIZATION_TIMEOUT = Symbol("serialization timeout");
 
 const PHYSICAL_PAGINATION_CORRECTION = "Use {pagination:{maxPages:N}} only when search_docs exact operationId detail reports pagination.caller_bound_supported=true for this operation; otherwise omit the third argument and use call(operationId, params). Never reuse another operation's bound.";
+const PHYSICAL_OPTIONS_CORRECTION = "Pass a non-empty options object containing only supported controls: pagination ({maxPages:N}) and/or idempotencyKey (non-empty string, max 256 bytes, no spaces).";
+const IDEMPOTENCY_KEY_CORRECTION = "Provide idempotencyKey as a unique non-empty printable UTF-8 string without spaces (max 256 bytes), or omit it to auto-generate a UUIDv4.";
 
 /** Exposes only admitted text so no caller can accidentally serialize an untrusted result again. */
 export interface ExecuteOutcome extends DeliveredResult {
@@ -292,18 +294,26 @@ function describeError(err: unknown): string {
  */
 function buildBoundCall(callOptions: CallClientOptions, maxCalls: number, callImpl: CallImpl, invocation: Invocation, callHistory: CallExecutionHistory) {
   let callCount = 0;
+  // Track every child key allocated in this script so no two calls ever share an idempotency_key.
+  const usedIdempotencyKeys = new Set<string>();
   // Observe fire-and-forget rejections as well; callers still receive the original rejected promise.
   return (operationId: string, params: Record<string, unknown> = {}, rawOptions?: unknown): Promise<unknown> => {
     // Keep validation inside a promise so call() consistently supports await/catch.
     const pending = (async () => {
       invocation.assertActive();
       const physicalOptions = physicalCallOptions(rawOptions);
+      // Allocate and validate before incrementing bridge_calls_started so invalid/duplicate keys fail as not_started.
+      const dispatchOptions = createValidatedDispatchOptions(
+        physicalOptions?.idempotencyKey,
+        usedIdempotencyKeys,
+        physicalOptions?.pagination,
+      );
       callCount++;
       // Only admitted calls consume transport resources, regardless of script error handling.
       if (callCount > maxCalls) throw new Error(`call() limit exceeded (max ${maxCalls} per execute invocation)`);
       // Starting the trusted transport is enough to make any sibling error's aggregate provider outcome uncertain.
       callHistory.bridge_calls_started = Math.min(callHistory.bridge_calls_started + 1, maxCalls);
-      const result = await invocation.wait(callImpl(callOptions, operationId, params, invocation.signal, physicalOptions));
+      const result = await invocation.wait(callImpl(callOptions, operationId, params, invocation.signal, dispatchOptions));
       invocation.assertActive();
       // Only a fully received success counts as completed; timeouts and caught bridge errors stay uncertain.
       callHistory.bridge_calls_completed++;
@@ -317,23 +327,38 @@ function buildBoundCall(callOptions: CallClientOptions, maxCalls: number, callIm
 
 /** physicalCallOptions rejects ambiguous controls before any provider transport is acquired. */
 function physicalCallOptions(value: unknown): PhysicalCallOptions | undefined {
-  // Absence retains the operation's reviewed automatic pagination policy.
+  // Absence retains the operation's reviewed automatic pagination policy and auto-allocates a child key.
   if (value === undefined) return undefined;
-  // A single named control prevents provider inputs or future options from being silently ignored.
-  if (!isPlainRecord(value) || Object.keys(value).length !== 1 || !("pagination" in value)) {
+  // Reject non-objects and empty option bags so unknown or typoed controls never pass silently.
+  if (!isPlainRecord(value)) {
     throw new Error(`MCP_CALL_OPTIONS_INVALID: ${PHYSICAL_PAGINATION_CORRECTION}`);
   }
-  const pagination = value.pagination;
-  // The nested shape stays distinct from provider page-size parameters such as Gmail maxResults.
-  if (!isPlainRecord(pagination) || Object.keys(pagination).length !== 1 || !("maxPages" in pagination)) {
-    throw new Error(`MCP_CALL_PAGINATION_INVALID: pagination must contain only maxPages. ${PHYSICAL_PAGINATION_CORRECTION}`);
+  const keys = Object.keys(value);
+  if (keys.length === 0 || keys.some((key) => key !== "pagination" && key !== "idempotencyKey")) {
+    throw new Error(`MCP_CALL_OPTIONS_INVALID: ${PHYSICAL_OPTIONS_CORRECTION}`);
   }
-  const maxPages = pagination.maxPages;
-  // Exact integer admission avoids coercing model-authored values into a different execution intent.
-  if (typeof maxPages !== "number" || !Number.isSafeInteger(maxPages) || maxPages < 1) {
-    throw new Error(`MCP_CALL_PAGINATION_INVALID: maxPages must be a positive safe integer. ${PHYSICAL_PAGINATION_CORRECTION}`);
+  const resolved: PhysicalCallOptions = {};
+  if ("pagination" in value) {
+    const pagination = value.pagination;
+    // The nested shape stays distinct from provider page-size parameters such as Gmail maxResults.
+    if (!isPlainRecord(pagination) || Object.keys(pagination).length !== 1 || !("maxPages" in pagination)) {
+      throw new Error(`MCP_CALL_PAGINATION_INVALID: pagination must contain only maxPages. ${PHYSICAL_PAGINATION_CORRECTION}`);
+    }
+    const maxPages = pagination.maxPages;
+    // Exact integer admission avoids coercing model-authored values into a different execution intent.
+    if (typeof maxPages !== "number" || !Number.isSafeInteger(maxPages) || maxPages < 1) {
+      throw new Error(`MCP_CALL_PAGINATION_INVALID: maxPages must be a positive safe integer. ${PHYSICAL_PAGINATION_CORRECTION}`);
+    }
+    resolved.pagination = { maxPages };
   }
-  return { pagination: { maxPages } };
+  // Forward caller-supplied idempotencyKey for validation and per-script uniqueness enforcement.
+  if ("idempotencyKey" in value) {
+    if (typeof value.idempotencyKey !== "string") {
+      throw new Error(`MCP_CALL_OPTIONS_INVALID: idempotencyKey must be a string. ${IDEMPOTENCY_KEY_CORRECTION}`);
+    }
+    resolved.idempotencyKey = value.idempotencyKey;
+  }
+  return resolved;
 }
 
 /** isPlainRecord excludes null and arrays while accepting objects created inside the VM realm. */

@@ -9,6 +9,7 @@ import {
   type FetchLike,
   type FetchResponseLike,
 } from '../src/http.js';
+import { CONTROL_OR_SPACE_PATTERN, validateBoundedString } from '../src/validation.js';
 
 const APP_FAMILY_ID = '11111111-2222-4333-8444-555555555555';
 const EXPECTED_APP_ID = '22222222-3333-4444-8555-666666666666';
@@ -601,4 +602,142 @@ test('built dist/src/http.js and dist/src/validation.js are edge-pure with zero 
     assert.doesNotMatch(source, /\bBuffer\b/, relativePath);
     assert.doesNotMatch(source, /\bprocess\b/, relativePath);
   }
+});
+
+// Tuneable idempotencyMode ("on" | "off" | "required") and caller opt-out control header allocation and error metadata.
+test('supports tuneable idempotencyMode and caller idempotency opt-out', async () => {
+  const mock = mockFetch(() => jsonResponse(200, sampleReceipt()));
+  const client = createAppHttpClient({
+    engineUrl: 'https://engine.example.com',
+    familyId: APP_FAMILY_ID,
+    token: 'static-token',
+    fetch: mock.fetch,
+  });
+
+  // Explicit mode "on" auto-generates a distinct UUIDv4 key per logical call.
+  const firstOn = await client.invokeWithReceipt('op', {}, { idempotencyMode: 'on' });
+  const secondOn = await client.invokeWithReceipt('op', {}, { idempotencyMode: 'on' });
+  assert.match(firstOn.idempotencyKey ?? '', /^[0-9a-f-]{36}$/i);
+  assert.match(secondOn.idempotencyKey ?? '', /^[0-9a-f-]{36}$/i);
+  assert.notEqual(firstOn.idempotencyKey, secondOn.idempotencyKey);
+  assert.equal(mock.calls[0]!.headers['Idempotency-Key'], firstOn.idempotencyKey);
+  assert.equal(mock.calls[1]!.headers['Idempotency-Key'], secondOn.idempotencyKey);
+
+  // Caller opt-out on mode "on" omits Idempotency-Key from both header and receipt.
+  const optedOut = await client.invokeWithReceipt('op', {}, { idempotencyMode: 'on', idempotency: false });
+  assert.equal('Idempotency-Key' in mock.calls[2]!.headers, false);
+  assert.equal(optedOut.idempotencyKey, undefined);
+
+  // Mode "off" omits Idempotency-Key unless the caller supplies an explicit key.
+  const offReceipt = await client.invokeWithReceipt('op', {}, { idempotencyMode: 'off' });
+  assert.equal('Idempotency-Key' in mock.calls[3]!.headers, false);
+  assert.equal(offReceipt.idempotencyKey, undefined);
+
+  const offWithExplicit = await client.invokeWithReceipt(
+    'op',
+    {},
+    { idempotencyMode: 'off', idempotencyKey: 'explicit-off-1' },
+  );
+  assert.equal(mock.calls[4]!.headers['Idempotency-Key'], 'explicit-off-1');
+  assert.equal(offWithExplicit.idempotencyKey, 'explicit-off-1');
+
+  // Mode "required" rejects caller opt-out without an explicit key before hitting fetch.
+  const callsBeforeReject = mock.calls.length;
+  await assert.rejects(
+    client.invoke('op', {}, { idempotencyMode: 'required', idempotency: false }),
+    /idempotency key is required/i,
+  );
+  assert.equal(mock.calls.length, callsBeforeReject);
+
+  // Mode "required" still auto-generates when caller does not opt out, and honors explicit key even with idempotency: false.
+  const reqAuto = await client.invokeWithReceipt('op', {}, { idempotencyMode: 'required' });
+  assert.match(reqAuto.idempotencyKey ?? '', /^[0-9a-f-]{36}$/i);
+  const reqExplicit = await client.invokeWithReceipt(
+    'op',
+    {},
+    { idempotencyMode: 'required', idempotency: false, idempotencyKey: 'explicit-req-1' },
+  );
+  assert.equal(reqExplicit.idempotencyKey, 'explicit-req-1');
+  assert.equal(mock.calls[mock.calls.length - 1]!.headers['Idempotency-Key'], 'explicit-req-1');
+
+  // Invalid mode or non-boolean opt-out fails loudly before network dispatch.
+  const callsBeforeInvalid = mock.calls.length;
+  await assert.rejects(
+    client.invoke('op', {}, { idempotencyMode: 'invalid' as 'on' }),
+    /idempotencyMode/i,
+  );
+  await assert.rejects(
+    client.invoke('op', {}, { idempotency: 'false' as unknown as boolean }),
+    /idempotency option/i,
+  );
+  assert.equal(mock.calls.length, callsBeforeInvalid);
+
+  // Error envelopes on mode "off" leave AppHttpError.idempotencyKey undefined rather than inventing a key.
+  const errClient = createAppHttpClient({
+    engineUrl: 'https://engine.example.com',
+    familyId: APP_FAMILY_ID,
+    token: 'static-token',
+    fetch: async () => jsonResponse(500, { error: { code: 'boom', message: 'Boom' } }),
+  });
+  await assert.rejects(
+    errClient.invoke('op', {}, { idempotencyMode: 'off' }),
+    (error: unknown) => error instanceof AppHttpError && error.idempotencyKey === undefined,
+  );
+
+  // Empty server-echoed idempotencyKey never masks the client fallback key on 2xx or non-2xx responses.
+  const emptyEchoClient = createAppHttpClient({
+    engineUrl: 'https://engine.example.com',
+    familyId: APP_FAMILY_ID,
+    token: 'static-token',
+    fetch: async () => jsonResponse(200, sampleReceipt({ idempotencyKey: '' })),
+  });
+  const emptyEchoReceipt = await emptyEchoClient.invokeWithReceipt('op', {}, { idempotencyKey: 'fallback-2xx' });
+  assert.equal(emptyEchoReceipt.idempotencyKey, 'fallback-2xx');
+
+  // Non-2xx responses prefer a non-empty server-echoed key and fall back when the echoed key is blank.
+  const serverKeyErrClient = createAppHttpClient({
+    engineUrl: 'https://engine.example.com',
+    familyId: APP_FAMILY_ID,
+    token: 'static-token',
+    fetch: async () => jsonResponse(500, { idempotencyKey: 'server-err-key', error: { code: 'boom', message: 'Boom' } }),
+  });
+  await assert.rejects(
+    serverKeyErrClient.invoke('op', {}, { idempotencyKey: 'client-err-key' }),
+    (error: unknown) => error instanceof AppHttpError && error.idempotencyKey === 'server-err-key',
+  );
+  const blankKeyErrClient = createAppHttpClient({
+    engineUrl: 'https://engine.example.com',
+    familyId: APP_FAMILY_ID,
+    token: 'static-token',
+    fetch: async () => jsonResponse(500, { idempotencyKey: '', error: { code: 'boom', message: 'Boom' } }),
+  });
+  await assert.rejects(
+    blankKeyErrClient.invoke('op', {}, { idempotencyKey: 'client-fallback-err' }),
+    (error: unknown) => error instanceof AppHttpError && error.idempotencyKey === 'client-fallback-err',
+  );
+
+  // validateBoundedString guards against non-string runtime values before regex or UTF-8 checks.
+  assert.throws(
+    () => validateBoundedString(123 as unknown as string, 256, CONTROL_OR_SPACE_PATTERN, 'Invalid key'),
+    /Invalid key/,
+  );
+});
+
+// Ambiguous network failures never trigger hidden automatic retries inside AppHttpTransport.
+test('performs zero hidden retries on network errors', async () => {
+  let attempts = 0;
+  const client = createAppHttpClient({
+    engineUrl: 'https://engine.example.com',
+    familyId: APP_FAMILY_ID,
+    token: 'static-token',
+    fetch: async () => {
+      attempts++;
+      throw new TypeError('socket hang up');
+    },
+  });
+  await assert.rejects(
+    client.invoke('op', {}, { idempotencyMode: 'on' }),
+    (error: unknown) => error instanceof AppHttpError && error.code === 'network_error',
+  );
+  assert.equal(attempts, 1);
 });

@@ -57,6 +57,7 @@ type AppSDKArtifactOperation struct {
 	EntryID      string          `json:"entry_id,omitempty"`
 	Summary      string          `json:"summary,omitempty"`
 	Description  string          `json:"description,omitempty"`
+	Idempotency  string          `json:"idempotency,omitempty"`
 	InputSchema  json.RawMessage `json:"input_schema"`
 	OutputSchema json.RawMessage `json:"output_schema"`
 }

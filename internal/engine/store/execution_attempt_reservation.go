@@ -108,7 +108,19 @@ func (s *postgresStore) replaceExecutionAttempt(ctx context.Context, request Exe
 	if err != nil {
 		return nil, err
 	}
-	next := ExecutionResult{ID: uuid.New(), AccountID: previous.AccountID, AppFamilyID: previous.AppFamilyID, AppID: previous.AppID, AppVersion: previous.AppVersion, AppTokenID: request.TokenID, ReadHandleHash: previous.ReadHandleHash, IdempotencyKeyHash: request.KeyHash, Status: "queued", Input: previous.Input, Mode: "rerun", SourceExecutionID: &previous.ID, SourceScheduleID: previous.SourceScheduleID, SourceWebhookEventID: previous.SourceWebhookEventID, BucketID: previous.BucketID, RecoveryOrigin: previous.RecoveryOrigin}
+	// Preserve EntryID, PublicOperation, and PrincipalID across attempts so recovery
+	// keeps targeting the original contract and principal authorization survives retries.
+	next := ExecutionResult{
+		ID: uuid.New(), AccountID: previous.AccountID, AppFamilyID: previous.AppFamilyID,
+		AppID: previous.AppID, AppVersion: previous.AppVersion,
+		EntryID: previous.EntryID, PublicOperation: previous.PublicOperation,
+		AppTokenID: request.TokenID, PrincipalID: previous.PrincipalID,
+		ReadHandleHash: previous.ReadHandleHash, IdempotencyKeyHash: request.KeyHash,
+		Status: "queued", Input: previous.Input, Mode: "rerun",
+		SourceExecutionID: &previous.ID, SourceScheduleID: previous.SourceScheduleID,
+		SourceWebhookEventID: previous.SourceWebhookEventID, BucketID: previous.BucketID,
+		RecoveryOrigin: previous.RecoveryOrigin,
+	}
 	// A fresh direct target token replaces delegation; automatic attempts retain their original chain.
 	if request.TokenID != previous.AppTokenID {
 		next.RecoveryOrigin = nil

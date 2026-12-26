@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -243,9 +244,9 @@ func (t *teeResponseStream) Send(chunk []byte) error {
 	if !t.cacheable {
 		return t.inner.Send(chunk)
 	}
-	// A bounded buffer cannot exhaust Engine memory on an unexpected provider response.
+	// Wrap ErrPhysicalResponseTooLarge so REST admission maps >16 MiB payloads to 502 response_too_large.
 	if t.buf.Len()+len(chunk) > 16<<20 {
-		return errors.New("idempotent response exceeds 16 MiB")
+		return fmt.Errorf("%w: idempotent response exceeds 16 MiB", ErrPhysicalResponseTooLarge)
 	}
 	_, err := t.buf.Write(chunk)
 	return err

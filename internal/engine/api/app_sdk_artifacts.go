@@ -84,6 +84,7 @@ func buildPublicAppSDKArtifactOperations(manifest *UnifiedAppManifestV2) ([]mode
 			ExportPath:   exportPath,
 			Summary:      entry.Description,
 			Description:  entry.Description,
+			Idempotency:  entry.Idempotency,
 			InputSchema:  inSchema,
 			OutputSchema: outSchema,
 		})

@@ -3,13 +3,13 @@ package api
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
 
+	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/canonicaljson"
 	"github.com/go-chi/chi/v5"
@@ -95,7 +95,7 @@ func (s *EngineGRPCServer) handleExecutionResultGet(writer http.ResponseWriter, 
 		writeRESTExecutionError(writer, requestErr)
 		return
 	}
-	identityScope, _, requestErr := s.authenticateRESTEndpoint(request.WithContext(ctx), appID)
+	identityScope, identity, requestErr := s.authenticateRESTEndpoint(request.WithContext(ctx), appID)
 	if requestErr != nil {
 		writeRESTExecutionError(writer, requestErr)
 		return
@@ -105,7 +105,7 @@ func (s *EngineGRPCServer) handleExecutionResultGet(writer http.ResponseWriter, 
 		writeRESTExecutionError(writer, newRESTExecutionError(http.StatusBadRequest, "invalid_request", "execution_id must be a UUID"))
 		return
 	}
-	record, requestErr := s.authorizedEndpointExecutionResult(ctx, request, identityScope, appID, executionID)
+	record, requestErr := s.authorizedEndpointExecutionResult(ctx, request, identityScope, identity, appID, executionID)
 	if requestErr != nil {
 		writeRESTExecutionError(writer, requestErr)
 		return
@@ -113,26 +113,28 @@ func (s *EngineGRPCServer) handleExecutionResultGet(writer http.ResponseWriter, 
 	writeRESTExecutionJSON(writer, http.StatusOK, publicExecutionResult(record))
 }
 
-// authorizedExecutionResult combines an exact-app lookup with the caller-held read credential.
-func (s *EngineGRPCServer) authorizedExecutionResult(ctx context.Context, request *http.Request, accountID, appID, executionID uuid.UUID) (*store.ExecutionResult, *restExecutionError) {
+// authorizedExecutionResult combines an exact-app lookup with the caller-held read credential
+// and enforces live principal and operation scope authorization.
+func (s *EngineGRPCServer) authorizedExecutionResult(ctx context.Context, request *http.Request, identity auth.RuntimeIdentity, accountID, appID, executionID uuid.UUID) (*store.ExecutionResult, *restExecutionError) {
 	hash, valid := executionReadHandleDigest(request)
 	// Missing and malformed handles reveal no execution existence.
 	if !valid {
 		return nil, newRESTExecutionError(http.StatusNotFound, "execution_not_found", "execution not found")
 	}
 	repository, ok := s.store.(store.ExecutionResultStore)
+	// Fail closed if the underlying store lacks durable execution result lookups.
 	if !ok {
 		return nil, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "execution results are unavailable")
 	}
 	record, err := repository.GetExecutionResult(ctx, accountID, appID, executionID)
-	// Missing results and mismatched handles share the same response to avoid ID enumeration.
-	if errors.Is(err, store.ErrExecutionResultNotFound) || (err == nil && subtle.ConstantTimeCompare([]byte(hash), []byte(record.ReadHandleHash)) != 1) {
+	// Missing records share a single not-found response to avoid ID enumeration.
+	if errors.Is(err, store.ErrExecutionResultNotFound) {
 		return nil, newRESTExecutionError(http.StatusNotFound, "execution_not_found", "execution not found")
 	}
 	if err != nil {
 		return nil, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "execution results are unavailable")
 	}
-	return record, nil
+	return s.authorizeLoadedExecutionResult(ctx, identity, appID, record, hash)
 }
 
 // executionSearchRequest reads one bounded first-page query from URL parameters.
@@ -245,6 +247,7 @@ func (s *EngineGRPCServer) handleExecutionResultSearch(writer http.ResponseWrite
 // searchExecutionResults loads the immutable bundle policy before delegating predicates to SQL.
 func (s *EngineGRPCServer) searchExecutionResults(ctx context.Context, accountID, appID uuid.UUID, where map[string]json.RawMessage, limit int) ([]store.ExecutionResult, *restExecutionError) {
 	results, ok := s.store.(store.ExecutionResultStore)
+	// Fail closed if the underlying store lacks durable execution result search.
 	if !ok {
 		return nil, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "execution results are unavailable")
 	}

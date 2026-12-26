@@ -23,6 +23,13 @@ type unifiedAppCleanupStore interface {
 	DeleteExpiredExecutionResults(context.Context, time.Time, int) (int64, error)
 }
 
+// appRequestCleanupStore is an optional extension implemented by Postgres-backed stores
+// to sweep expired read handles and terminal fused_app_requests rows.
+type appRequestCleanupStore interface {
+	DeleteExpiredExecutionReadHandles(context.Context, time.Time, int) (int64, error)
+	DeleteExpiredAppRequests(context.Context, time.Time, int) (int64, error)
+}
+
 // UnifiedAppCleanupWorker finalizes abandoned work and removes expired result and replay rows.
 type UnifiedAppCleanupWorker struct {
 	lifecycle *workerLifecycle
@@ -103,6 +110,20 @@ func cleanupUnifiedAppPass(parent context.Context, repository unifiedAppCleanupS
 		span.SetStatus(codes.Error, "result_cleanup_failed")
 		slog.ErrorContext(ctx, "Failed to delete expired capability results", slog.String("error_code", "result_cleanup_failed"))
 		return
+	}
+	// Sweep expired read handles and terminal request fences when supported by the backing store.
+	// Failures here are intentionally non-fatal so independent sweeps still complete and backlog retries next pass.
+	if reqStore, ok := repository.(appRequestCleanupStore); ok {
+		// Read-handle sweep errors are logged and tagged without aborting the app-request sweep below.
+		if _, err := cleanupUnifiedAppBatches(ctx, now, reqStore.DeleteExpiredExecutionReadHandles); err != nil && ctx.Err() == nil {
+			span.SetStatus(codes.Error, "read_handle_cleanup_failed")
+			slog.ErrorContext(ctx, "Failed to delete expired execution read handles", slog.String("error_code", "read_handle_cleanup_failed"))
+		}
+		// Terminal request sweep errors are logged and tagged without dropping span metrics for prior sweeps.
+		if _, err := cleanupUnifiedAppBatches(ctx, now, reqStore.DeleteExpiredAppRequests); err != nil && ctx.Err() == nil {
+			span.SetStatus(codes.Error, "app_request_cleanup_failed")
+			slog.ErrorContext(ctx, "Failed to delete expired app requests", slog.String("error_code", "app_request_cleanup_failed"))
+		}
 	}
 	span.SetAttributes(attribute.Int64("unified_app.results_recovered", recovered), attribute.Int64("unified_app.evidence_deleted", evidenceDeleted), attribute.Int64("unified_app.results_deleted", resultsDeleted))
 }

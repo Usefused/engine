@@ -47,7 +47,8 @@ type mcpSession struct {
 	sessionID           string
 	modernStateHandle   string // Explicit 2026 tool state is separate from the child bridge identity.
 	tokenID             uuid.UUID
-	protocolVersion     string // Guarded by activityMu once the session is registered and negotiation can race termination.
+	principalID         uuid.UUID // Caller principal bound at session establishment for durable request scoping.
+	protocolVersion     string    // Guarded by activityMu once the session is registered and negotiation can race termination.
 	transport           string
 	suppressLifecycle   bool // Disposable modern metadata calls must not inflate user-visible session history.
 	cmd                 *exec.Cmd

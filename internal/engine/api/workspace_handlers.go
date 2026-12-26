@@ -98,6 +98,7 @@ func WorkspaceHandler(s store.Store, verifier ServiceVerifier, masterKey []byte,
 	r.Delete("/secrets", DeleteSecretHandler(s))
 
 	r.Post(appTokensRoute, GenerateAppTokenHandler(s))
+	r.Post(appTokensRoute+"/rotate", RotateAppTokenHandler(s, tokenRevoker))
 	r.Delete(appTokensRoute, RevokeAppTokenHandler(tokenRevoker))
 
 	return r

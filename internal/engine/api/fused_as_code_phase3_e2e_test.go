@@ -274,6 +274,9 @@ export default app("support", { version: %q, team: "incident-ops", bucket: "supp
   const jira = useService("jira");
   useService("slack");
   const escalate = useFunction({
+    // Opt out of automatic step recovery because jira.getIssue carries cursor pagination metadata
+    // to exercise --max-pages, which plan-time checkStepRecoveryEligibility rejects when enabled.
+    stepRecovery: false,
     input: z.object({ issueKey: z.string(), channel: z.string() }),
     output: z.object({ key: z.string(), summary: z.string(), slackTs: z.string() }),
     async execute({ input }) {
@@ -292,12 +295,12 @@ export default app("support", { version: %q, team: "incident-ops", bucket: "supp
 `, version, description)
 }
 
-// planAndApplyPhase3App submits a v2 project envelope to /unified-app-config/plan and /apply,
-// returning the decoded apply payload along with HTTP status so negative tests can inspect failures.
-func planAndApplyPhase3App(t *testing.T, client *http.Client, engineURL, apiKey string, source string) (int, map[string]any, []byte) {
+// planAndApplyPhase3App submits a v2 project envelope at entryPath to /unified-app-config/plan
+// and /apply, returning the decoded apply payload along with HTTP status so negative tests can inspect failures.
+func planAndApplyPhase3App(t *testing.T, client *http.Client, engineURL, apiKey, entryPath, source string) (int, map[string]any, []byte) {
 	t.Helper()
-	env := buildPhase3ProjectEnvelope("fused/apps/support.ts", map[string]string{
-		"fused/apps/support.ts": source,
+	env := buildPhase3ProjectEnvelope(entryPath, map[string]string{
+		entryPath: source,
 	})
 	// Omit config_key so the planner derives canonical version-qualified keys (unified_app:support:<version>).
 	planStatus, planBody := doTestJSON(t, client, http.MethodPost, engineURL+"/unified-app-config/plan", apiKey, "", map[string]any{
@@ -790,7 +793,7 @@ func TestFusedAsCodePhase3E2E(t *testing.T) {
 
 	// --- Step 1: Author, plan, apply, and promote Support App v1.0.0 (TS + Python + Go + MCP) ---
 	v1Source := buildPhase3SupportAppSource("1.0.0", "Support operations and escalations v1.")
-	applyStatus, applyResp, applyBody := planAndApplyPhase3App(t, httpClient, engineURL, ownerAPIKey, v1Source)
+	applyStatus, applyResp, applyBody := planAndApplyPhase3App(t, httpClient, engineURL, ownerAPIKey, "fused/apps/support.ts", v1Source)
 	if applyStatus != http.StatusOK {
 		t.Fatalf("v1.0.0 apply status=%d body=%s", applyStatus, string(applyBody))
 	}
@@ -832,7 +835,7 @@ func TestFusedAsCodePhase3E2E(t *testing.T) {
 	// Simulate Registry failure for Python on v1.5.0; apply must fail and keep v1.0.0 active.
 	proxy.failLang.Store("python")
 	v15Source := buildPhase3SupportAppSource("1.5.0", "Broken language build should abort before promotion.")
-	failStatus, _, failBody := planAndApplyPhase3App(t, httpClient, engineURL, ownerAPIKey, v15Source)
+	failStatus, _, failBody := planAndApplyPhase3App(t, httpClient, engineURL, ownerAPIKey, "fused/apps/support.ts", v15Source)
 	proxy.failLang.Store("")
 	if failStatus < 400 {
 		t.Fatalf("expected v1.5.0 apply to fail on simulated Python error, got %d body=%s", failStatus, string(failBody))
@@ -1223,7 +1226,7 @@ func mustMarshal(t *testing.T, v any) []byte {
 
 	// --- Step 6: Promote Support App v2.0.0 and confirm existing v1 MCP session returns 401 ---
 	v2Source := buildPhase3SupportAppSource("2.0.0", "Support operations and escalations v2.")
-	v2Status, v2Resp, v2Body := planAndApplyPhase3App(t, httpClient, engineURL, ownerAPIKey, v2Source)
+	v2Status, v2Resp, v2Body := planAndApplyPhase3App(t, httpClient, engineURL, ownerAPIKey, "fused/apps/support.ts", v2Source)
 	if v2Status != http.StatusOK {
 		t.Fatalf("v2.0.0 apply status=%d body=%s", v2Status, string(v2Body))
 	}

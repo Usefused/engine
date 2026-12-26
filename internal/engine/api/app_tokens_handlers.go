@@ -34,6 +34,13 @@ type TokenBindingPayload struct {
 	ResourceID  *uuid.UUID `json:"resource_id"`
 }
 
+// TokenRotatePayload accepts only target and optional replacement labels so
+// callers can never supply a principal_id or widen policy during rotation.
+type TokenRotatePayload struct {
+	Name    string `json:"name"`
+	NewName string `json:"new_name,omitempty"`
+}
+
 type AppTokenRevoker interface {
 	RevokeAppToken(context.Context, uuid.UUID, string) (*store.AppTokenRevocation, error)
 }
@@ -222,6 +229,117 @@ func RevokeAppTokenHandler(revoker AppTokenRevoker) http.HandlerFunc {
 		span.SetAttributes(attribute.String("outcome", string(applifecycle.OutcomeRevoked)))
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// RotateAppTokenHandler rotates one active manual token atomically, preserving
+// its caller principal and invalidating the retired credential via JetStream fanout.
+func RotateAppTokenHandler(s store.Store, revoker AppTokenRevoker) http.HandlerFunc {
+	// The request owns the one-time replacement plaintext and safe rotation span.
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, span := otel.Tracer("engine").Start(r.Context(), "engine.api.app_tokens.rotate")
+		defer span.End()
+		ctx = contextWithControlMutationTelemetryRecorded(ctx)
+
+		accountID, err := controlActorAccount(ctx)
+		// Token rotation requires an authenticated control-plane actor.
+		if err != nil {
+			recordTokenMutationError(span, applifecycle.OutcomeUnauthorized)
+			writeControlAPIMutationError(w, ctx, http.StatusUnauthorized, "authentication_required", "Authentication is required to rotate an app token.", "Log in or provide a valid Fused credential.", "app_token_rotation", "", "not_committed", "")
+			return
+		}
+		setTokenMutationActor(span, ctx)
+
+		familyID, err := uuid.Parse(r.URL.Query().Get("app_family_id"))
+		// Rotation requires an exact app family UUID.
+		if err != nil {
+			recordTokenMutationError(span, applifecycle.OutcomeInvalid)
+			writeControlAPIMutationError(w, ctx, http.StatusBadRequest, "invalid_app_family_id", "The SDK or MCP ID is not a valid UUID.", "Use the SDK ID or MCP ID shown by the corresponding list command.", "app_token_rotation", "", "not_committed", "")
+			return
+		}
+
+		var payload TokenRotatePayload
+		// Strict decoding rejects caller-supplied principal_id, policy, or binding fields.
+		if err := decodeOneStrictJSON(r.Body, &payload); err != nil {
+			recordTokenMutationError(span, applifecycle.OutcomeInvalid)
+			writeControlAPIMutationError(w, ctx, http.StatusBadRequest, "invalid_app_token_request", "The app token rotation request body is invalid.", "Provide only name and optional new_name.", "app_token_rotation", "", "not_committed", "")
+			return
+		}
+		currentName := strings.TrimSpace(payload.Name)
+		// Current token name is mandatory to identify the active credential being rotated.
+		if currentName == "" {
+			recordTokenMutationError(span, applifecycle.OutcomeInvalid)
+			writeControlAPIMutationError(w, ctx, http.StatusBadRequest, "app_token_name_required", "The token name is required.", "Choose a token name from the SDK or MCP token list.", "app_token_rotation", "", "not_committed", "")
+			return
+		}
+
+		actor, _ := accesscontrol.ActorFromContext(ctx)
+		span.SetAttributes(attribute.String("app.family_id", familyID.String()))
+		// Fail closed when revoker is nil or cannot propagate retired-token invalidations to replicas.
+		propagator, ok := revoker.(applifecycle.TokenInvalidationPropagator)
+		// Reject missing or miswired revokers before committing rotation so retired credentials cannot linger across replicas.
+		if !ok {
+			recordTokenMutationError(span, applifecycle.OutcomeFailed)
+			slog.ErrorContext(ctx, "app token revoker does not implement invalidation propagation", slog.String("error_code", "token_invalidation_propagator_missing"))
+			writeControlAPIMutationError(w, ctx, http.StatusInternalServerError, "app_token_rotate_failed", "The Engine could not rotate the app token.", "Verify Engine token invalidation wiring and retry.", "app_token_rotation", "", "not_committed", "")
+			return
+		}
+
+		tokenVal, rotation, err := applifecycle.New(s).RotateToken(ctx, s, propagator, applifecycle.RotateTokenParams{
+			AccountID:            accountID,
+			AppFamilyID:          familyID,
+			CurrentName:          currentName,
+			NewName:              payload.NewName,
+			IssuedBySubjectID:    optionalActorID(actor.SubjectID),
+			IssuedByCredentialID: optionalActorID(actor.CredentialID),
+		})
+		// Failed rotation never returns plaintext or leaks internal store details.
+		if err != nil {
+			writeAppTokenRotationError(w, ctx, span, err)
+			return
+		}
+		span.SetAttributes(attribute.String("outcome", string(applifecycle.OutcomeRotated)))
+
+		tok := rotation.NewToken
+		setOneTimeSecretResponseHeaders(w)
+		w.Header().Set("Content-Type", "application/json")
+		writeJSON(w, map[string]any{
+			"id":                    tok.ID,
+			"app_family_id":         tok.AppFamilyID,
+			"principal_id":          tok.PrincipalID,
+			"rotated_from_token_id": tok.RotatedFromTokenID,
+			"name":                  tok.Name,
+			"allow":                 projectTokenAllow(tok.AllowAll, tok.AllowedOperations),
+			"expires_at":            tok.ExpiresAt,
+			"binding_mode":          tok.BindingMode,
+			"token":                 tokenVal, // ONLY RETURNED ONCE!
+			"created_at":            tok.CreatedAt,
+		})
+	}
+}
+
+// writeAppTokenRotationError maps reviewed rotation errors to stable HTTP responses without leaking SQL details.
+func writeAppTokenRotationError(w http.ResponseWriter, ctx context.Context, span trace.Span, err error) {
+	// Missing, expired, archived, or cross-account targets collapse to 404.
+	if errors.Is(err, store.ErrAppTokenNotFound) {
+		recordTokenMutationError(span, applifecycle.OutcomeInvalid)
+		writeControlAPIMutationError(w, ctx, http.StatusNotFound, "app_token_not_found", "The selected app token was not found.", "Refresh the SDK or MCP token list before retrying.", "app_token_rotation", "", "not_committed", "")
+		return
+	}
+	// OAuth-backed tokens must rotate via their OAuth refresh grant rather than manual rotation.
+	if errors.Is(err, store.ErrAppTokenNotRotatable) {
+		recordTokenMutationError(span, applifecycle.OutcomeConflict)
+		writeControlAPIMutationError(w, ctx, http.StatusConflict, "app_token_not_rotatable", "OAuth-backed app tokens cannot be rotated manually.", "Use the OAuth refresh token flow for this credential.", "app_token_rotation", "", "not_committed", "")
+		return
+	}
+	// Replacement name colliding with a different live token fails atomically with 409.
+	if errors.Is(err, store.ErrAppTokenNameConflict) {
+		recordTokenMutationError(span, applifecycle.OutcomeConflict)
+		writeControlAPIMutationError(w, ctx, http.StatusConflict, "app_token_name_conflict", "A token with the requested new name already exists for this app.", "Choose a different new_name or omit it to rotate in place.", "app_token_rotation", "", "not_committed", "")
+		return
+	}
+	recordTokenMutationError(span, applifecycle.OutcomeFailed)
+	slog.ErrorContext(ctx, "failed to rotate app token", slog.String("error_code", "token_rotate_failed"))
+	writeControlAPIMutationError(w, ctx, http.StatusInternalServerError, "app_token_rotate_failed", "The Engine could not rotate the app token.", "Inspect the current app token list before retrying, and use the request or trace ID to check Engine logs.", "app_token_rotation", "", "unknown", "")
 }
 
 func tokenExpiryDuration(seconds *int64) (*time.Duration, error) {

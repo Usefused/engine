@@ -106,8 +106,8 @@ func mcpCallHandler(w http.ResponseWriter, r *http.Request) {
 	// Re-validate bearer token and active Unified App traffic target on every /mcp/call
 	// so revoked tokens stop immediately and post-promotion sessions must reconnect.
 	identity, err := validateMCPToken(callCtx, sess.appID, sess.token)
-	// Enforce strict token ID equality matching authenticateMCPStreamableSession.
-	if err != nil || identity.TokenID != sess.tokenID {
+	// Enforce strict token ID and non-nil caller principal equality matching authenticateMCPStreamableSession.
+	if err != nil || identity.TokenID != sess.tokenID || identity.PrincipalID == uuid.Nil || identity.PrincipalID != sess.principalID {
 		writeMCPCallResult(w, http.StatusUnauthorized, mcpCallResponse{Error: "MCP session authorization expired or revoked; reconnect the MCP client", Code: "MCP_AUTH_INVALID"})
 		return
 	}

@@ -31,6 +31,7 @@ import (
 type streamableTokenValidator struct {
 	token         string
 	tokenID       uuid.UUID
+	principalID   uuid.UUID
 	expectedAppID uuid.UUID
 	lastAppID     uuid.UUID
 	kind          store.AppKind
@@ -56,7 +57,7 @@ func (validator *streamableTokenValidator) Validate(_ context.Context, appID uui
 		kind = store.AppKindMCP
 	}
 	return auth.RuntimeIdentity{
-		AppID: appID, TokenID: validator.tokenID, Kind: kind, HostedMCP: validator.hostedMCP,
+		AppID: appID, TokenID: validator.tokenID, PrincipalID: validator.principalID, Kind: kind, HostedMCP: validator.hostedMCP,
 		TokenPolicy: store.AppTokenPolicy{AllowAll: true},
 	}, nil
 }
@@ -379,7 +380,7 @@ func TestMCPStreamableSessionContractEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	validator := &streamableTokenValidator{token: token, tokenID: tokenID, expectedAppID: appID}
+	validator := &streamableTokenValidator{token: token, tokenID: tokenID, principalID: uuid.New(), expectedAppID: appID}
 	resolver := &mcpRouteResolverStub{target: &store.MCPRouteTarget{AppFamilyID: familyID, AppID: appID, Stable: true}}
 	globalTokenValidator, globalMCPRouteResolver = validator, resolver
 	globalObjectCache = &streamableSessionCache{richMockCache: &richMockCache{scopeJSON: scopeJSON}}
@@ -466,7 +467,7 @@ func TestMCPStableFamilyURLRoutesNewSessionsToPromotedVersion(t *testing.T) {
 	localConfig := *cfg
 	localConfig.Sandbox.ToolCallTimeoutSeconds = 10
 	token, tokenID := "stable-family-url-token", uuid.New()
-	validator := &streamableTokenValidator{token: token, tokenID: tokenID}
+	validator := &streamableTokenValidator{token: token, tokenID: tokenID, principalID: uuid.New()}
 	globalTokenValidator, globalMCPRouteResolver = validator, runtimeStore
 	globalObjectCache = &streamableSessionCache{richMockCache: &richMockCache{scopeJSON: []byte("[]")}}
 	globalEnginePort, cfg = "1", &localConfig
@@ -868,11 +869,12 @@ func TestWriteErrorEscapesJSON(t *testing.T) {
 func installStreamableSessionTestState(t *testing.T) (*mcpSession, *streamableWriteBuffer, string) {
 	t.Helper()
 	previousValidator, previousCache := globalTokenValidator, globalObjectCache
-	token, tokenID, input := "execution-token", uuid.New(), &streamableWriteBuffer{}
-	globalTokenValidator = &streamableTokenValidator{token: token, tokenID: tokenID}
+	token, tokenID, principalID, input := "execution-token", uuid.New(), uuid.New(), &streamableWriteBuffer{}
+	// Populate matching non-nil principal IDs so streamable session revalidation enforces strict binding.
+	globalTokenValidator = &streamableTokenValidator{token: token, tokenID: tokenID, principalID: principalID}
 	globalObjectCache = nil
 	sess := &mcpSession{
-		appID: uuid.NewString(), sessionID: uuid.NewString(), tokenID: tokenID,
+		appID: uuid.NewString(), sessionID: uuid.NewString(), tokenID: tokenID, principalID: principalID,
 		protocolVersion: "2025-06-18", transport: mcpStreamableTransport,
 		token: token, stdin: input, responses: make(chan string, 2), serverNotifications: make(chan string, maxMCPServerNotifications),
 		authActions:     make(chan struct{}, maxPendingMCPAuthCorrelations),

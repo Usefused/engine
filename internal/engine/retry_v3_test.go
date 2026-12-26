@@ -365,3 +365,26 @@ func TestSSERetryV3ClassifiesTransportAndRetries(t *testing.T) {
 		t.Fatalf("SSE retry = status %d attempts %d error %v", status, attempts, err)
 	}
 }
+
+// TestRecordRetryRequestBlocksRepeatedSyntheticHeader verifies a synthetic internal
+// step key in a secondary repeated Idempotency-Key header still blocks unsafe retries.
+func TestRecordRetryRequestBlocksRepeatedSyntheticHeader(t *testing.T) {
+	rules := retryV3Rules()
+	capture := newRetryAttemptCapture(rules)
+	ctx := context.WithValue(context.Background(), retryAttemptCaptureKey{}, capture)
+	req := &http.Request{Method: http.MethodPost, Header: make(http.Header), Body: http.NoBody}
+	req.Header.Add("Idempotency-Key", "explicit-client-key")
+	req.Header.Add("Idempotency-Key", SyntheticStepKeyPrefix+"abc:call:1")
+	recordRetryRequest(ctx, req)
+	if capture.requestHeaders["Idempotency-Key"] {
+		t.Fatal("expected requestHeaders[Idempotency-Key] to be false when repeated header is synthetic")
+	}
+	if !capture.syntheticIdempotencyHeaders["Idempotency-Key"] {
+		t.Fatal("expected syntheticIdempotencyHeaders[Idempotency-Key] to be true")
+	}
+	// Unsafe POST write rule must reject retry when synthetic flag is set.
+	obj := &models.IntegrationObject{Method: http.MethodPost, OperationKind: "mutation"}
+	if safeRetryReplay(obj, rules[2].Predicates, capture) {
+		t.Fatal("expected safeRetryReplay to block unsafe POST with repeated synthetic header")
+	}
+}

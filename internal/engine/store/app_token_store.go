@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/google/uuid"
@@ -37,6 +38,10 @@ func (s *postgresStore) CreateAppToken(ctx context.Context, issue AppTokenIssue)
 		span.SetAttributes(attribute.String("outcome", "invalid"))
 		return nil, err
 	}
+	// Newly issued manual tokens always receive a fresh caller principal, even when
+	// reusing the name of a previously revoked or expired credential.
+	issue.PrincipalID = uuid.New()
+	issue.RotatedFromTokenID = nil
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("create app token transaction: %w", err)
@@ -121,6 +126,11 @@ func validServiceSlugReference(reference string) bool {
 }
 
 func createAppTokenTx(ctx context.Context, tx pgx.Tx, issue AppTokenIssue) (*AppTokenMetadata, error) {
+	// Internal callers such as OAuth token exchange pass TokenFamilyID explicitly;
+	// mint a fresh principal only when none was provided.
+	if issue.PrincipalID == uuid.Nil {
+		issue.PrincipalID = uuid.New()
+	}
 	metadata, err := insertAppTokenHistory(ctx, tx, issue)
 	if err != nil {
 		return nil, err
@@ -143,16 +153,17 @@ func insertAppTokenHistory(ctx context.Context, tx pgx.Tx, issue AppTokenIssue) 
 	// the secret-free metadata DTO exposes absence as its empty string value.
 	err := tx.QueryRow(ctx, `
 		INSERT INTO fused_app_token_history
-			(id, app_family_id, name, allow_all, allowed_operations, expires_at,
+			(id, app_family_id, principal_id, rotated_from_token_id, name, allow_all, allowed_operations, expires_at,
 			 binding_mode, issued_by_subject_id, issued_by_credential_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-		RETURNING id, app_family_id, name, allow_all, allowed_operations, expires_at,
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		RETURNING id, app_family_id, principal_id, rotated_from_token_id, name, allow_all, allowed_operations, expires_at,
 		          binding_mode, status, issued_by_subject_id, issued_by_credential_id,
 		          terminated_at, COALESCE(termination_reason, ''), created_at
-	`, issue.ID, issue.AppFamilyID, issue.Name, issue.Policy.AllowAll,
+	`, issue.ID, issue.AppFamilyID, issue.PrincipalID, issue.RotatedFromTokenID, issue.Name, issue.Policy.AllowAll,
 		nonNilStrings(issue.Policy.AllowedOperations), issue.Policy.ExpiresAt, issue.BindingMode,
 		issue.IssuedBySubjectID, issue.IssuedByCredentialID).Scan(
-		&token.ID, &token.AppFamilyID, &token.Name, &token.AllowAll,
+		&token.ID, &token.AppFamilyID, &token.PrincipalID, &token.RotatedFromTokenID,
+		&token.Name, &token.AllowAll,
 		&token.AllowedOperations, &token.ExpiresAt, &token.BindingMode,
 		&token.Status, &token.IssuedBySubjectID, &token.IssuedByCredentialID,
 		&token.TerminatedAt, &token.TerminationReason, &token.CreatedAt,
@@ -178,10 +189,10 @@ func insertActiveAppToken(ctx context.Context, tx pgx.Tx, issue AppTokenIssue) e
 	}
 	result, err := tx.Exec(ctx, `
 		INSERT INTO fused_app_tokens
-			(id, app_family_id, token_hash, name, allow_all, allowed_operations, expires_at, binding_mode)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			(id, app_family_id, principal_id, token_hash, name, allow_all, allowed_operations, expires_at, binding_mode)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (app_family_id, name) DO NOTHING
-	`, issue.ID, issue.AppFamilyID, issue.TokenHash, issue.Name, issue.Policy.AllowAll,
+	`, issue.ID, issue.AppFamilyID, issue.PrincipalID, issue.TokenHash, issue.Name, issue.Policy.AllowAll,
 		nonNilStrings(issue.Policy.AllowedOperations), issue.Policy.ExpiresAt, issue.BindingMode)
 	// Other database failures must not be misreported as a duplicate name.
 	if err != nil {
@@ -283,7 +294,8 @@ func (s *postgresStore) ListAppTokens(ctx context.Context, appFamilyID uuid.UUID
 			JOIN family_tokens token ON token.id = session.app_token_id
 			GROUP BY session.app_token_id
 		)
-		SELECT history.id, history.app_family_id, history.name, history.allow_all,
+		SELECT history.id, history.app_family_id, history.principal_id, history.rotated_from_token_id,
+		       history.name, history.allow_all,
 		       history.allowed_operations, history.expires_at, history.binding_mode,
 		       CASE WHEN history.status = 'active' AND history.expires_at <= NOW()
 		            THEN 'expired' ELSE history.status END,
@@ -315,7 +327,8 @@ func scanAppTokenMetadataRows(rows pgx.Rows) ([]AppTokenMetadata, error) {
 	for rows.Next() {
 		var token AppTokenMetadata
 		if err := rows.Scan(
-			&token.ID, &token.AppFamilyID, &token.Name, &token.AllowAll,
+			&token.ID, &token.AppFamilyID, &token.PrincipalID, &token.RotatedFromTokenID,
+			&token.Name, &token.AllowAll,
 			&token.AllowedOperations, &token.ExpiresAt, &token.BindingMode,
 			&token.Status, &token.IssuedBySubjectID, &token.IssuedByCredentialID,
 			&token.LastUsedAt, &token.ExecutionCount, &token.SessionCount,
@@ -359,32 +372,23 @@ func revokeAppTokenTx(ctx context.Context, tx pgx.Tx, appFamilyID uuid.UUID, nam
 	}
 	actor, _ := accesscontrol.ActorFromContext(ctx)
 	var revocation AppTokenRevocation
+	// Lock the active row by family and name before retiring it through the shared termination CTE.
 	err := tx.QueryRow(ctx, `
-		WITH target AS (
-			SELECT id, app_family_id FROM fused_app_tokens
-			WHERE app_family_id = $1 AND name = $2 FOR UPDATE
-		), retained AS (
-			UPDATE fused_app_token_history history
-			SET status = 'revoked', terminated_at = clock_timestamp(),
-			    termination_reason = 'revoked', terminated_by_subject_id = $3,
-			    terminated_by_credential_id = $4
-			FROM target WHERE history.id = target.id
-			RETURNING history.id, history.app_family_id, history.terminated_at
-		), deleted AS (
-			DELETE FROM fused_app_tokens active USING target
-			WHERE active.id = target.id RETURNING active.id
-		)
-		SELECT retained.id, retained.app_family_id, retained.terminated_at
-		FROM retained WHERE EXISTS (SELECT 1 FROM deleted)
-	`, appFamilyID, name, nullableUUID(actor.SubjectID), nullableUUID(actor.CredentialID)).Scan(
-		&revocation.TokenID, &revocation.AppFamilyID, &revocation.RevokedAt,
-	)
+		SELECT id, app_family_id FROM fused_app_tokens
+		WHERE app_family_id = $1 AND name = $2 FOR UPDATE
+	`, appFamilyID, name).Scan(&revocation.TokenID, &revocation.AppFamilyID)
+	// Missing rows indicate the token was never created or already terminated.
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrAppTokenNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("revoke app token: %w", err)
+		return nil, fmt.Errorf("lock app token for revocation: %w", err)
 	}
+	revokedAt, err := terminateAppTokenTx(ctx, tx, revocation.TokenID, "revoked", optionalUUIDPointer(actor.SubjectID), optionalUUIDPointer(actor.CredentialID))
+	if err != nil {
+		return nil, err
+	}
+	revocation.RevokedAt = revokedAt
 	issue := AppTokenIssue{
 		ID: revocation.TokenID, AppFamilyID: revocation.AppFamilyID,
 		IssuedBySubjectID:    optionalUUIDPointer(actor.SubjectID),
@@ -474,4 +478,259 @@ func (s *postgresStore) ExpireAppTokens(ctx context.Context, limit int) (int, er
 		return 0, fmt.Errorf("expire app tokens: %w", err)
 	}
 	return expiredCount, nil
+}
+
+// rotatableAppToken snapshots an active token and its runtime pointers before deletion frees its name slot.
+type rotatableAppToken struct {
+	id                     uuid.UUID
+	appFamilyID            uuid.UUID
+	principalID            uuid.UUID
+	policy                 AppTokenPolicy
+	bindingMode            AppTokenBindingMode
+	oauthTokenID           *uuid.UUID
+	runtimeAppID           *uuid.UUID
+	runtimeClientID        *uuid.UUID
+	runtimeDefaultBucketID *uuid.UUID
+}
+
+// RotateAppToken atomically replaces an active manual token with a new credential
+// carrying forward its caller principal, policy, and fixed connection bindings.
+func (s *postgresStore) RotateAppToken(ctx context.Context, req AppTokenRotateRequest) (*AppTokenRotation, error) {
+	ctx, span := otel.Tracer("engine").Start(ctx, "engine.store.app_token.rotate")
+	defer span.End()
+	span.SetAttributes(attribute.String("app.family_id", req.AppFamilyID.String()))
+	// Reject incomplete identifiers before opening a database transaction.
+	if err := validateAppTokenRotateRequest(&req); err != nil {
+		span.SetAttributes(attribute.String("outcome", "invalid"))
+		return nil, err
+	}
+	tx, err := s.db.Begin(ctx)
+	// Transaction initialization failures must not report a rotation outcome.
+	if err != nil {
+		return nil, fmt.Errorf("rotate app token transaction: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	rotation, err := rotateAppTokenTx(ctx, tx, req)
+	// Roll back so the old credential remains untouched on any failure or name conflict.
+	if err != nil {
+		span.SetAttributes(attribute.String("outcome", "failed"))
+		return nil, err
+	}
+	// Commit makes the termination and replacement simultaneously visible.
+	if err := tx.Commit(ctx); err != nil {
+		span.SetAttributes(attribute.String("outcome", "failed"))
+		return nil, fmt.Errorf("commit app token rotation: %w", err)
+	}
+	span.SetAttributes(attribute.String("outcome", "rotated"))
+	return rotation, nil
+}
+
+// validateAppTokenRotateRequest normalizes the optional replacement name and checks required identifiers.
+func validateAppTokenRotateRequest(req *AppTokenRotateRequest) error {
+	req.CurrentName = strings.TrimSpace(req.CurrentName)
+	req.NewName = strings.TrimSpace(req.NewName)
+	// Default to rotating in place under the existing token label when no replacement name is supplied.
+	if req.NewName == "" {
+		req.NewName = req.CurrentName
+	}
+	// Scope, target name, and replacement credential identity are all mandatory.
+	if req.AccountID == uuid.Nil || req.AppFamilyID == uuid.Nil || req.NewID == uuid.Nil {
+		return errors.New("app token rotation identity is required")
+	}
+	// Empty credential hashes or names cannot produce a usable replacement token.
+	if req.CurrentName == "" || strings.TrimSpace(req.NewTokenHash) == "" {
+		return errors.New("app token rotation credential and name are required")
+	}
+	return nil
+}
+
+// rotateAppTokenTx executes the full read-terminate-insert-copy-audit sequence inside one transaction.
+func rotateAppTokenTx(ctx context.Context, tx pgx.Tx, req AppTokenRotateRequest) (*AppTokenRotation, error) {
+	oldToken, err := loadRotatableAppToken(ctx, tx, req.AccountID, req.AppFamilyID, req.CurrentName)
+	// Abort before mutating history if the target is missing, expired, archived, or cross-account.
+	if err != nil {
+		return nil, err
+	}
+	// OAuth-backed MCP tokens rotate exclusively through RFC 6749 refresh rotation.
+	if oldToken.oauthTokenID != nil {
+		return nil, ErrAppTokenNotRotatable
+	}
+	// Snapshot fixed bindings before deleting the old active row triggers cascade removal.
+	bindings, err := loadAppTokenBindingRows(ctx, tx, oldToken.id)
+	if err != nil {
+		return nil, err
+	}
+	rotatedFrom := oldToken.id
+	issue := AppTokenIssue{
+		ID:                   req.NewID,
+		AppFamilyID:          oldToken.appFamilyID,
+		PrincipalID:          oldToken.principalID,
+		RotatedFromTokenID:   &rotatedFrom,
+		TokenHash:            req.NewTokenHash,
+		Name:                 req.NewName,
+		Policy:               oldToken.policy,
+		BindingMode:          oldToken.bindingMode,
+		IssuedBySubjectID:    req.IssuedBySubjectID,
+		IssuedByCredentialID: req.IssuedByCredentialID,
+	}
+	newMeta, err := insertAppTokenHistory(ctx, tx, issue)
+	if err != nil {
+		return nil, err
+	}
+	rotatedAt, err := markAppTokenRotated(ctx, tx, oldToken.id, req.IssuedBySubjectID, req.IssuedByCredentialID)
+	if err != nil {
+		return nil, err
+	}
+	// Delete the old active row before inserting so in-place rotation can reuse the same name.
+	if err := insertActiveAppToken(ctx, tx, issue); err != nil {
+		return nil, err
+	}
+	// Preserve runtime client/app/bucket pointers when rotating a runtime-scoped token.
+	if err := copyAppTokenRuntimeColumns(ctx, tx, oldToken, issue.ID); err != nil {
+		return nil, err
+	}
+	if err := copyAppTokenBindings(ctx, tx, issue.ID, bindings); err != nil {
+		return nil, err
+	}
+	if err := auditAppTokenMutation(ctx, tx, issue, "app.token.rotate", len(bindings)); err != nil {
+		return nil, err
+	}
+	return &AppTokenRotation{
+		OldToken: AppTokenRevocation{
+			TokenID:     oldToken.id,
+			AppFamilyID: oldToken.appFamilyID,
+			RevokedAt:   rotatedAt,
+		},
+		NewToken: newMeta,
+	}, nil
+}
+
+// loadRotatableAppToken locks one active, non-expired token matching account, family, and name.
+func loadRotatableAppToken(ctx context.Context, tx pgx.Tx, accountID, appFamilyID uuid.UUID, name string) (*rotatableAppToken, error) {
+	var token rotatableAppToken
+	err := tx.QueryRow(ctx, `
+		SELECT t.id, t.app_family_id, t.principal_id,
+		       t.allow_all, t.allowed_operations, t.expires_at, t.binding_mode,
+		       t.oauth_token_id, t.runtime_app_id, t.runtime_client_id, t.runtime_default_bucket_id
+		FROM fused_app_tokens t
+		JOIN fused_app_families f
+		  ON f.app_family_id = t.app_family_id
+		WHERE f.account_id = $1
+		  AND f.archived_at IS NULL
+		  AND t.app_family_id = $2
+		  AND t.name = $3
+		  AND (t.expires_at IS NULL OR t.expires_at > NOW())
+		FOR UPDATE OF t
+	`, accountID, appFamilyID, name).Scan(
+		&token.id, &token.appFamilyID, &token.principalID,
+		&token.policy.AllowAll, &token.policy.AllowedOperations, &token.policy.ExpiresAt, &token.bindingMode,
+		&token.oauthTokenID, &token.runtimeAppID, &token.runtimeClientID, &token.runtimeDefaultBucketID,
+	)
+	// Missing, expired, archived, and cross-account targets collapse to not found.
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrAppTokenNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load rotatable app token: %w", err)
+	}
+	return &token, nil
+}
+
+// loadAppTokenBindingRows reads exact resolved connection bindings before rotation deletes the parent row.
+func loadAppTokenBindingRows(ctx context.Context, tx pgx.Tx, tokenID uuid.UUID) ([]AppTokenBinding, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT token_id, service_id, auth_name, auth_connection_id, resource_id
+		FROM fused_app_token_bindings
+		WHERE token_id = $1
+		ORDER BY service_id, auth_name
+	`, tokenID)
+	if err != nil {
+		return nil, fmt.Errorf("load app token bindings for rotation: %w", err)
+	}
+	defer rows.Close()
+	bindings := make([]AppTokenBinding, 0)
+	for rows.Next() {
+		var binding AppTokenBinding
+		if err := rows.Scan(&binding.TokenID, &binding.ServiceID, &binding.AuthName, &binding.AuthConnectionID, &binding.ResourceID); err != nil {
+			return nil, fmt.Errorf("scan app token binding for rotation: %w", err)
+		}
+		bindings = append(bindings, binding)
+	}
+	return bindings, rows.Err()
+}
+
+// terminateAppTokenTx atomically records the terminal history reason and deletes the active row
+// so manual revocation and rotation enforce one retirement invariant.
+func terminateAppTokenTx(ctx context.Context, tx pgx.Tx, tokenID uuid.UUID, reason string, actorSubjectID, actorCredentialID *uuid.UUID) (time.Time, error) {
+	// Restrict callers to the terminal reasons permitted by fused_app_token_history.
+	if reason != "revoked" && reason != "rotated" {
+		return time.Time{}, fmt.Errorf("invalid app token termination reason: %q", reason)
+	}
+	var terminatedAt time.Time
+	err := tx.QueryRow(ctx, `
+		WITH retained AS (
+			UPDATE fused_app_token_history
+			SET status = 'revoked', terminated_at = clock_timestamp(),
+			    termination_reason = $2, terminated_by_subject_id = $3,
+			    terminated_by_credential_id = $4
+			WHERE id = $1
+			RETURNING terminated_at
+		), deleted AS (
+			DELETE FROM fused_app_tokens
+			WHERE id = $1
+			RETURNING id
+		)
+		SELECT retained.terminated_at
+		FROM retained
+		WHERE EXISTS (SELECT 1 FROM deleted)
+	`, tokenID, reason, actorSubjectID, actorCredentialID).Scan(&terminatedAt)
+	// A missing active row means the token was concurrently revoked or expired.
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, ErrAppTokenNotFound
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("terminate app token (%s): %w", reason, err)
+	}
+	return terminatedAt, nil
+}
+
+// markAppTokenRotated retires the previous active token and records its termination reason as 'rotated'.
+func markAppTokenRotated(ctx context.Context, tx pgx.Tx, tokenID uuid.UUID, actorSubjectID, actorCredentialID *uuid.UUID) (time.Time, error) {
+	return terminateAppTokenTx(ctx, tx, tokenID, "rotated", actorSubjectID, actorCredentialID)
+}
+
+// copyAppTokenRuntimeColumns preserves optional runtime scope columns on the rotated active row.
+func copyAppTokenRuntimeColumns(ctx context.Context, tx pgx.Tx, oldToken *rotatableAppToken, newTokenID uuid.UUID) error {
+	// Skip the extra write for ordinary tokens carrying no runtime scope pointers.
+	if oldToken.runtimeAppID == nil && oldToken.runtimeClientID == nil && oldToken.runtimeDefaultBucketID == nil {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+		UPDATE fused_app_tokens
+		SET runtime_app_id = $2, runtime_client_id = $3, runtime_default_bucket_id = $4
+		WHERE id = $1
+	`, newTokenID, oldToken.runtimeAppID, oldToken.runtimeClientID, oldToken.runtimeDefaultBucketID)
+	if err != nil {
+		return fmt.Errorf("copy app token runtime columns: %w", err)
+	}
+	return nil
+}
+
+// copyAppTokenBindings attaches the exact previously resolved connection bindings to the replacement token.
+func copyAppTokenBindings(ctx context.Context, tx pgx.Tx, newTokenID uuid.UUID, bindings []AppTokenBinding) error {
+	// Dynamic tokens carry no fixed bindings to reattach.
+	if len(bindings) == 0 {
+		return nil
+	}
+	for _, binding := range bindings {
+		_, err := tx.Exec(ctx, `
+			INSERT INTO fused_app_token_bindings
+				(token_id, service_id, auth_name, auth_connection_id, resource_id)
+			VALUES ($1, $2, $3, $4, $5)
+		`, newTokenID, binding.ServiceID, binding.AuthName, binding.AuthConnectionID, binding.ResourceID)
+		if err != nil {
+			return fmt.Errorf("copy app token binding: %w", err)
+		}
+	}
+	return nil
 }

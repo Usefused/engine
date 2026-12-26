@@ -37,7 +37,7 @@ const OP_KEYS = new Set(["id", "serviceLocalId", "service", "operation", "stable
 const APP_DEP_KEYS = new Set(["localId", "name", "targetFamilyId", "versionConstraint", "contractDigest", "calledExports"]);
 const RECOVERY_KEYS = new Set(["mode", "maxAttempts", "backoffSeconds"]);
 const SPAN_KEYS = new Set(["file", "line", "column"]);
-const ENTRY_KEYS = new Set(["id", "kind", "handlerId", "nativeOperationId", "inputSchema", "outputSchema", "description", "searchable", "idempotency", "recovery", "snapshot", "directOperationIds", "transitiveOperationIds", "calledAppExports", "approvedEntryCalls", "sourceSpan", "dataCapabilities"]);
+const ENTRY_KEYS = new Set(["id", "kind", "handlerId", "nativeOperationId", "inputSchema", "outputSchema", "description", "searchable", "idempotency", "recovery", "snapshot", "stepRecovery", "directOperationIds", "transitiveOperationIds", "calledAppExports", "approvedEntryCalls", "sourceSpan", "dataCapabilities"]);
 const TRIGGER_KEYS = new Set(["id", "kind", "sourceRef", "eventName", "scope", "handlerEntryId", "operationIds"]);
 const LIFECYCLE_KEYS = new Set(["phase", "serviceLocalId", "handlerEntryId", "operationIds"]);
 const DELIVERY_KEYS = new Set(["rest", "mcp", "sdk", "publicContractDigest"]);
@@ -116,6 +116,7 @@ export interface ManifestV2EntryDefinition {
   idempotency: "on" | "off" | "required";
   recovery?: ManifestV2RecoveryPolicy;
   snapshot?: boolean;
+  stepRecovery?: boolean;
   directOperationIds: string[];
   transitiveOperationIds: string[];
   calledAppExports: string[];
@@ -627,6 +628,8 @@ function validateApps(raw: unknown): Set<string> {
 function validateRecoveryAndSnapshot(entry: Record<string, unknown>, field: string): void {
   // Reject non-boolean snapshot flags (including explicit null) before checking recovery coupling.
   if (hasOwn(entry, "snapshot") && typeof entry.snapshot !== "boolean") fail("invalid_field", `${field}.snapshot`, "expected boolean");
+  // Reject non-boolean stepRecovery flags (including explicit null) so replay policy stays explicit.
+  if (hasOwn(entry, "stepRecovery") && typeof entry.stepRecovery !== "boolean") fail("invalid_field", `${field}.stepRecovery`, "expected boolean");
   // Snapshots cannot safely replay without an explicit recovery policy.
   if (entry.snapshot === true && !hasOwn(entry, "recovery")) fail("snapshot_without_recovery", `${field}.snapshot`, "snapshot requires recovery");
   // Omitted recovery is allowed when snapshot is false or absent.

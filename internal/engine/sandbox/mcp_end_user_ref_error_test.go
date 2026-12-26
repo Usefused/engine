@@ -128,14 +128,15 @@ func TestMCPCallHandlerReturnsEndUserRefRequired(t *testing.T) {
 	cache.securityRequirements = requirements
 	globalSecretResolver = &mockSecretResolver{}
 	identity := auth.RuntimeIdentity{
-		AccountID: uuid.New(), AppFamilyID: uuid.New(), TokenID: uuid.New(), AppVersion: "1.0.0",
+		AccountID: uuid.New(), AppFamilyID: uuid.New(), TokenID: uuid.New(), PrincipalID: uuid.New(), AppVersion: "1.0.0",
 		Kind: store.AppKindMCP, Status: store.AppStatusActive, BindingMode: store.AppTokenBindingDynamic,
 		TokenPolicy: store.AppTokenPolicy{AllowAll: true},
 	}
 	globalTokenValidator = &mcpDynamicTokenValidator{identity: identity}
-	// Bind the synthetic session's token ID to the replacement dynamic validator identity.
+	// Bind the synthetic session's token and caller principal IDs to the replacement dynamic validator identity.
 	mcpSessions.Lock()
 	mcpSessions.m[sessionID].tokenID = identity.TokenID
+	mcpSessions.m[sessionID].principalID = identity.PrincipalID
 	mcpSessions.Unlock()
 	withEntitlement(t, models.RuntimeEntitlement{MaxSandboxConcurrency: models.IntPtr(5)})
 	activeExecutions.Delete(identity.AccountID)

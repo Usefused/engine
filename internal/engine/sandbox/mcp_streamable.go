@@ -274,7 +274,7 @@ func startMCPRuntimeSession(ctx context.Context, routeID, appID, token, protocol
 	}
 	sess := &mcpSession{
 		clientMetadata: metadata,
-		appID:          appID, routeID: routeID, sessionID: sessionID, tokenID: identity.TokenID, oauthGrantID: identity.OAuthGrantID,
+		appID:          appID, routeID: routeID, sessionID: sessionID, tokenID: identity.TokenID, principalID: identity.PrincipalID, oauthGrantID: identity.OAuthGrantID,
 		protocolVersion: protocolVersion, transport: transport, suppressLifecycle: suppressLifecycle, urlElicitation: urlElicitation,
 		cmd: cmd, stdin: stdin, cancel: cancel, responses: make(chan string, 32),
 		serverNotifications: make(chan string, maxMCPServerNotifications),
@@ -583,7 +583,8 @@ func authenticateMCPStreamableSession(ctx context.Context, routeID, token, sessi
 		return nil, status, err
 	}
 	identity, err := validateMCPToken(ctx, sess.appID, token)
-	if err != nil || identity.TokenID != sess.tokenID {
+	// Enforce strict token ID and non-nil caller principal equality matching mcpCallHandler.
+	if err != nil || identity.TokenID != sess.tokenID || identity.PrincipalID == uuid.Nil || identity.PrincipalID != sess.principalID {
 		return nil, http.StatusUnauthorized, errors.New("invalid token")
 	}
 	// Negotiated state is read under the same lock used by initialization and lifecycle publication.

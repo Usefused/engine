@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -249,6 +251,9 @@ export default app("greeter-e2e", { version: "` + version + `", team: "platform"
 	validator := auth.NewTokenValidator(baseStore)
 	cache := sandbox.NewLocalObjectCache(baseStore)
 	sandbox.InitSandbox(chi.NewRouter(), nil, &config.Config{}, cache, validator, nil, nil, nil, sandbox.NewSecretResolver(baseStore, masterKey), nil, "", nil)
+	// Wire durable idempotency storage so default step recovery can checkpoint outbound calls.
+	sandbox.SetIdempotencyStore(baseStore)
+	t.Cleanup(func() { sandbox.SetIdempotencyStore(nil) })
 	server := NewEngineGRPCServer(baseStore, nil, masterKey, nil, nil, validator, nil)
 	t.Cleanup(server.capabilityWorkerManager().Close)
 
@@ -260,11 +265,26 @@ export default app("greeter-e2e", { version: "` + version + `", team: "platform"
 	if err != nil {
 		t.Fatalf("resolveUnifiedAppEntry: %v", err)
 	}
+	// Mint a real app token so default recovery origin verification can authorize the execution.
+	tokenID := uuid.New()
+	tokenHashSum := sha256.Sum256([]byte("project-plan-e2e-token-" + tokenID.String()))
+	issuedToken, err := baseStore.CreateAppToken(ctx, store.AppTokenIssue{
+		ID:          tokenID,
+		AppFamilyID: family2,
+		TokenHash:   hex.EncodeToString(tokenHashSum[:]),
+		Name:        "e2e-invoke",
+		Policy:      store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{"greeting.say"}},
+		BindingMode: store.AppTokenBindingDynamic,
+	})
+	if err != nil {
+		t.Fatalf("CreateAppToken: %v", err)
+	}
 	identity := auth.RuntimeIdentity{
 		AccountID:   accountID,
 		AppFamilyID: family2,
 		AppID:       app2,
-		TokenID:     uuid.New(),
+		TokenID:     issuedToken.ID,
+		PrincipalID: issuedToken.PrincipalID,
 		AppVersion:  "2.0.0",
 		Kind:        store.AppKindUnifiedApp,
 		Status:      store.AppStatusActive,

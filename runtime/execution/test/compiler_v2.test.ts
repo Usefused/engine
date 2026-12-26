@@ -963,4 +963,366 @@ test("no-manifest fallback bundle emits valid Manifest v2 for native-only and mi
   assert.equal(nativeManifest.entries.length, 1);
   assert.equal(nativeManifest.entries[0].kind, "native");
   assert.equal(nativeManifest.exports["getIssue"], "entry_getIssue");
+  assert.equal(nativeManifest.entries[0].stepRecovery, undefined);
+});
+
+// Verify useFunction emits invalid_idempotency on bogus literals instead of silently ignoring them.
+test("discoverProject rejects invalid useFunction idempotency and non-boolean stepRecovery", () => {
+  const bogusIdemp = discoverProject({
+    files: {
+      "app.ts": `
+        import * as z from "zod/mini";
+        import { app, useFunction } from "@fused/unified-app";
+        export default app("bad-idemp", { version: "1.0.0" }, () => ({
+          run: useFunction({
+            idempotency: "bogus" as "on",
+            input: z.object({}),
+            output: z.object({ ok: z.boolean() }),
+            execute: () => ({ ok: true }),
+          }),
+        }));
+      `,
+    },
+  });
+  assert.ok(bogusIdemp.diagnostics.some((d) => d.code === "invalid_idempotency"));
+
+  const badStep = discoverProject({
+    files: {
+      "app.ts": `
+        import * as z from "zod/mini";
+        import { app, useFunction } from "@fused/unified-app";
+        export default app("bad-step", { version: "1.0.0" }, () => ({
+          run: useFunction({
+            stepRecovery: "yes" as unknown as boolean,
+            input: z.object({}),
+            output: z.object({ ok: z.boolean() }),
+            execute: () => ({ ok: true }),
+          }),
+        }));
+      `,
+    },
+  });
+  assert.ok(badStep.diagnostics.some((d) => d.code === "invalid_recovery"));
+  assert.throws(() => useFunction({
+    stepRecovery: "yes" as unknown as boolean,
+    input: z.object({}),
+    output: z.object({}),
+    execute: () => ({}),
+  }), /stepRecovery/);
+});
+
+// Verify runtime useFunction() defaults stepRecovery to true with bounded automatic recovery and supports opt-outs.
+test("useFunction runtime lowers stepRecovery defaults, overrides, manual snapshot opt-out, and explicit false", () => {
+  const built = app("recovery-defaults", { version: "1.0.0" }, () => ({
+    autoDefault: useFunction({
+      input: z.object({}),
+      output: z.object({ ok: z.boolean() }),
+      execute: () => ({ ok: true }),
+    }),
+    withOverride: useFunction({
+      recovery: { maxAttempts: 5 },
+      input: z.object({}),
+      output: z.object({ ok: z.boolean() }),
+      execute: () => ({ ok: true }),
+    }),
+    manualSnapshot: useFunction({
+      snapshot: false,
+      recovery: { mode: "manual", maxAttempts: 2, backoffSeconds: 10 },
+      input: z.object({}),
+      output: z.object({ ok: z.boolean() }),
+      execute: () => ({ ok: true }),
+    }),
+    disabled: useFunction({
+      stepRecovery: false,
+      input: z.object({}),
+      output: z.object({ ok: z.boolean() }),
+      execute: () => ({ ok: true }),
+    }),
+  }));
+  const def = built.entries[built.exports.autoDefault];
+  assert.equal(def.stepRecovery, true);
+  assert.equal(def.snapshot, true);
+  assert.deepEqual(def.recovery, { mode: "automatic", maxAttempts: 3, backoffSeconds: 5 });
+
+  const override = built.entries[built.exports.withOverride];
+  assert.equal(override.stepRecovery, true);
+  assert.equal(override.snapshot, true);
+  assert.deepEqual(override.recovery, { mode: "automatic", maxAttempts: 5, backoffSeconds: 5 });
+
+  const manual = built.entries[built.exports.manualSnapshot];
+  assert.equal(manual.stepRecovery, false);
+  assert.equal(manual.snapshot, false);
+  assert.deepEqual(manual.recovery, { mode: "manual", maxAttempts: 2, backoffSeconds: 10 });
+
+  const disabled = built.entries[built.exports.disabled];
+  assert.equal(disabled.stepRecovery, false);
+  assert.equal(disabled.snapshot, false);
+  assert.equal(disabled.recovery, undefined);
+});
+
+// Verify analyzeProject and bundle fallback manifests lower stepRecovery identically and exclude native entries.
+test("analyzeProject and bundle preserve stepRecovery lowering for function entries only", async () => {
+  const files = {
+    "app.ts": `
+      import * as z from "zod/mini";
+      import { app, useFunction } from "@fused/unified-app";
+      import { useService } from "@fused/services";
+      export default app("step-recovery-v2", { version: "1.0.0" }, () => {
+        const jira = useService("@public/jira");
+        const autoFn = useFunction({
+          input: z.object({}),
+          output: z.object({ ok: z.boolean() }),
+          execute: () => ({ ok: true }),
+        });
+        const overrideFn = useFunction({
+          recovery: { maxAttempts: 4 },
+          input: z.object({}),
+          output: z.object({ ok: z.boolean() }),
+          execute: () => ({ ok: true }),
+        });
+        const manualFn = useFunction({
+          snapshot: false,
+          recovery: { mode: "manual", maxAttempts: 2, backoffSeconds: 8 },
+          input: z.object({}),
+          output: z.object({ ok: z.boolean() }),
+          execute: () => ({ ok: true }),
+        });
+        const offFn = useFunction({
+          stepRecovery: false,
+          input: z.object({}),
+          output: z.object({ ok: z.boolean() }),
+          execute: () => ({ ok: true }),
+        });
+        return { autoFn, overrideFn, manualFn, offFn, getIssue: jira.getIssue };
+      });
+    `,
+  };
+  const analyzed = analyzeProject({ files, resolvedServices: [jiraService()] });
+  assert.deepEqual(analyzed.diagnostics, []);
+  const byId = new Map(analyzed.manifest.entries.map((entry) => [entry.id, entry]));
+  assert.equal(byId.get("entry_autoFn")?.stepRecovery, true);
+  assert.equal(byId.get("entry_autoFn")?.snapshot, true);
+  assert.deepEqual(byId.get("entry_autoFn")?.recovery, { mode: "automatic", maxAttempts: 3, backoffSeconds: 5 });
+  assert.deepEqual(byId.get("entry_overrideFn")?.recovery, { mode: "automatic", maxAttempts: 4, backoffSeconds: 5 });
+  assert.equal(byId.get("entry_manualFn")?.stepRecovery, false);
+  assert.equal(byId.get("entry_manualFn")?.snapshot, false);
+  assert.equal(byId.get("entry_offFn")?.stepRecovery, false);
+  assert.equal(byId.get("entry_offFn")?.snapshot, false);
+  assert.equal(byId.get("entry_getIssue")?.stepRecovery, undefined);
+
+  const bundle = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: analyzed.admittedOperations,
+  });
+  const vmApp = executeBundleInVm(bundle.code, createMockHost(() => ({})));
+  const vmManifest = validateManifestV2(JSON.parse(JSON.stringify(vmApp.manifest)));
+  const vmById = new Map(vmManifest.entries.map((entry) => [entry.id, entry]));
+  assert.equal(vmById.get("entry_autoFn")?.stepRecovery, true);
+  assert.equal(vmById.get("entry_offFn")?.stepRecovery, false);
+  assert.equal(vmById.get("entry_offFn")?.snapshot, false);
+  assert.equal(vmById.get("entry_getIssue")?.stepRecovery, undefined);
+});
+
+// Verify functions calling nested apps via useApp downgrade implicit stepRecovery defaults,
+// preserve explicit stepRecovery: true / snapshot: true for Engine rejection, and align bundled runtime entries.
+test("useApp callers downgrade implicit stepRecovery while preserving explicit opt-ins and bundle alignment", async () => {
+  const files = {
+    "app.ts": `
+      import * as z from "zod/mini";
+      import { app, useApp, useFunction } from "@fused/unified-app";
+      export default app("nested-recovery", { version: "1.0.0" }, () => {
+        const dir = useApp("directory@1");
+        const implicitApp = useFunction({
+          input: z.object({ id: z.string() }),
+          output: z.object({ ok: z.boolean() }),
+          async execute({ input }) {
+            await (dir.lookup as (arg: { id: string }) => Promise<unknown>)({ id: input.id });
+            return { ok: true };
+          },
+        });
+        const implicitAppWithUndefinedRecovery = useFunction({
+          recovery: undefined,
+          input: z.object({ id: z.string() }),
+          output: z.object({ ok: z.boolean() }),
+          async execute({ input }) {
+            await (dir.lookup as (arg: { id: string }) => Promise<unknown>)({ id: input.id });
+            return { ok: true };
+          },
+        });
+        const implicitAppWithRecovery = useFunction({
+          recovery: { maxAttempts: 5 },
+          input: z.object({ id: z.string() }),
+          output: z.object({ ok: z.boolean() }),
+          async execute({ input }) {
+            await (dir.lookup as (arg: { id: string }) => Promise<unknown>)({ id: input.id });
+            return { ok: true };
+          },
+        });
+        const explicitApp = useFunction({
+          stepRecovery: true,
+          input: z.object({ id: z.string() }),
+          output: z.object({ ok: z.boolean() }),
+          async execute({ input }) {
+            await (dir.lookup as (arg: { id: string }) => Promise<unknown>)({ id: input.id });
+            return { ok: true };
+          },
+        });
+        const explicitSnapshotApp = useFunction({
+          snapshot: true,
+          recovery: { mode: "automatic", maxAttempts: 2, backoffSeconds: 4 },
+          input: z.object({ id: z.string() }),
+          output: z.object({ ok: z.boolean() }),
+          async execute({ input }) {
+            await (dir.lookup as (arg: { id: string }) => Promise<unknown>)({ id: input.id });
+            return { ok: true };
+          },
+        });
+        const ordinaryFn = useFunction({
+          input: z.object({}),
+          output: z.object({ ok: z.boolean() }),
+          execute: () => ({ ok: true }),
+        });
+        return { implicitApp, implicitAppWithUndefinedRecovery, implicitAppWithRecovery, explicitApp, explicitSnapshotApp, ordinaryFn };
+      });
+    `,
+  };
+  const analyzed = analyzeProject({
+    files,
+    resolvedServices: [],
+    resolvedApps: [{
+      localId: "dir",
+      name: "directory",
+      targetFamilyId: "33333333-3333-4333-8333-000000000101",
+      versionConstraint: "1",
+      contractDigest: `sha256:${"f".repeat(64)}`,
+      exports: { lookup: { inputSchema: { type: "object" }, outputSchema: { type: "object" } } },
+    }],
+  });
+  assert.deepEqual(analyzed.diagnostics, []);
+  const byId = new Map(analyzed.manifest.entries.map((entry) => [entry.id, entry]));
+
+  // Implicit useApp caller is downgraded to non-recoverable without an auto-synthesized policy.
+  assert.equal(byId.get("entry_implicitApp")?.stepRecovery, false);
+  assert.equal(byId.get("entry_implicitApp")?.snapshot, false);
+  assert.equal(byId.get("entry_implicitApp")?.recovery, undefined);
+  assert.deepEqual(byId.get("entry_implicitApp")?.calledAppExports, ["dir.lookup"]);
+
+  // Implicit useApp caller with explicit `recovery: undefined` is treated as omitted and omits auto-synthesized defaults.
+  assert.equal(byId.get("entry_implicitAppWithUndefinedRecovery")?.stepRecovery, false);
+  assert.equal(byId.get("entry_implicitAppWithUndefinedRecovery")?.snapshot, false);
+  assert.equal(byId.get("entry_implicitAppWithUndefinedRecovery")?.recovery, undefined);
+
+  // Implicit useApp caller with an authored recovery block keeps only that explicit policy.
+  assert.equal(byId.get("entry_implicitAppWithRecovery")?.stepRecovery, false);
+  assert.equal(byId.get("entry_implicitAppWithRecovery")?.snapshot, false);
+  assert.deepEqual(byId.get("entry_implicitAppWithRecovery")?.recovery, { mode: "automatic", maxAttempts: 5, backoffSeconds: 5 });
+
+  // Explicit stepRecovery: true and snapshot: true remain enabled so Engine plan rejects them.
+  assert.equal(byId.get("entry_explicitApp")?.stepRecovery, true);
+  assert.equal(byId.get("entry_explicitApp")?.snapshot, true);
+  assert.equal(byId.get("entry_explicitSnapshotApp")?.stepRecovery, true);
+  assert.equal(byId.get("entry_explicitSnapshotApp")?.snapshot, true);
+
+  // Ordinary functions without nested app calls keep default automatic step recovery.
+  assert.equal(byId.get("entry_ordinaryFn")?.stepRecovery, true);
+  assert.equal(byId.get("entry_ordinaryFn")?.snapshot, true);
+  assert.deepEqual(byId.get("entry_ordinaryFn")?.recovery, { mode: "automatic", maxAttempts: 3, backoffSeconds: 5 });
+
+  // Bundled runtime entries must align with the embedded analyzed manifest (including omitted recovery).
+  const bundle = await buildVirtualExecutionBundle({
+    files,
+    entryFile: "app.ts",
+    selectedOperations: [],
+    selectedAppExports: analyzed.admittedAppExports,
+    manifest: analyzed.manifest,
+    sourceSetDigest: analyzed.discovery.sourceSetDigest,
+  });
+  let snapshotLoadCount = 0;
+  const host = createMockHost(
+    () => null,
+    {
+      // Count explicit snapshot loads to confirm executeWithSnapshot received the aligned flag.
+      loadSnapshot: () => {
+        snapshotLoadCount += 1;
+        return "null";
+      },
+    },
+  );
+  const vmApp = executeBundleInVm(bundle.code, host);
+  const rtImplicit = vmApp.app.entries["entry_implicitApp"] as typeof vmApp.app.entries[string] & {
+    stepRecovery?: boolean;
+    snapshot?: boolean;
+    recovery?: { mode: string; maxAttempts: number; backoffSeconds: number };
+  };
+  assert.equal(rtImplicit.stepRecovery, false);
+  assert.equal(rtImplicit.snapshot, false);
+  assert.equal(rtImplicit.recovery, undefined);
+  const rtOrdinary = vmApp.app.entries["entry_ordinaryFn"] as typeof rtImplicit;
+  assert.equal(rtOrdinary.stepRecovery, true);
+  assert.equal(rtOrdinary.snapshot, true);
+  // Clone across the VM realm boundary so deepStrictEqual compares plain host prototypes.
+  assert.deepEqual(JSON.parse(JSON.stringify(rtOrdinary.recovery)), { mode: "automatic", maxAttempts: 3, backoffSeconds: 5 });
+
+  // Executing the downgraded entry must invoke snapshot: "load" (manual/non-checkpointed path)
+  // before reaching the mocked nested app handle.
+  await assert.rejects(rtImplicit.execute({ input: { id: "u1" } }));
+  assert.equal(snapshotLoadCount, 1);
+
+  // Executing the ordinary entry must stay on automatic checkpoint mode without calling snapshot: "load".
+  snapshotLoadCount = 0;
+  // Clone across the VM realm boundary so deepStrictEqual compares plain host prototypes.
+  assert.deepEqual(JSON.parse(JSON.stringify(await rtOrdinary.execute({ input: {} }))), { ok: true });
+  assert.equal(snapshotLoadCount, 0);
+});
+
+// Verify literal `recovery: undefined` behaves as absent for snapshot coupling and manual opt-out rules.
+test("literal recovery: undefined is treated as absent for snapshot coupling and stepRecovery", () => {
+  const diagProject = discoverProject({
+    files: {
+      "app.ts": `
+        import * as z from "zod/mini";
+        import { app, useFunction } from "@fused/unified-app";
+        export default app("undef-recovery-diag", { version: "1.0.0" }, () => {
+          const badSnap = useFunction({
+            snapshot: true,
+            recovery: undefined,
+            input: z.object({}),
+            output: z.object({ ok: z.boolean() }),
+            execute: () => ({ ok: true }),
+          });
+          return { badSnap };
+        });
+      `,
+    },
+  });
+  assert.ok(
+    diagProject.diagnostics.some((d) => d.code === "snapshot_without_recovery"),
+    `expected snapshot_without_recovery diagnostic, got ${JSON.stringify(diagProject.diagnostics)}`,
+  );
+
+  const analyzed = analyzeProject({
+    files: {
+      "app.ts": `
+        import * as z from "zod/mini";
+        import { app, useFunction } from "@fused/unified-app";
+        export default app("undef-recovery-ok", { version: "1.0.0" }, () => {
+          const snapFalseUndef = useFunction({
+            snapshot: false,
+            recovery: undefined,
+            input: z.object({}),
+            output: z.object({ ok: z.boolean() }),
+            execute: () => ({ ok: true }),
+          });
+          return { snapFalseUndef };
+        });
+      `,
+    },
+    resolvedServices: [],
+  });
+  assert.deepEqual(analyzed.diagnostics, []);
+  const entry = analyzed.manifest.entries.find((e) => e.id === "entry_snapFalseUndef");
+  assert.equal(entry?.stepRecovery, true);
+  assert.equal(entry?.snapshot, true);
+  assert.deepEqual(entry?.recovery, { mode: "automatic", maxAttempts: 3, backoffSeconds: 5 });
 });

@@ -340,6 +340,7 @@ func TestManifestV2RejectsExplicitNullOptionalFields(t *testing.T) {
 		{"entry.searchable", func(doc map[string]any) { firstObject(t, doc, "entries")["searchable"] = nil }},
 		{"entry.dataCapabilities", func(doc map[string]any) { firstObject(t, doc, "entries")["dataCapabilities"] = nil }},
 		{"entry.snapshot", func(doc map[string]any) { firstObject(t, doc, "entries")["snapshot"] = nil }},
+		{"entry.stepRecovery", func(doc map[string]any) { firstObject(t, doc, "entries")["stepRecovery"] = nil }},
 		{"entry.description", func(doc map[string]any) { firstObject(t, doc, "entries")["description"] = nil }},
 		{"delivery.mcp", func(doc map[string]any) { doc["delivery"].(map[string]any)["mcp"] = nil }},
 		{"delivery.mcp.description", func(doc map[string]any) {
@@ -416,4 +417,56 @@ func TestManifestV2InvalidFieldPrecedence(t *testing.T) {
 		doc["lifecycle"] = []any{map[string]any{"phase": "connect", "serviceLocalId": serviceID, "handlerEntryId": "", "operationIds": []any{}}}
 	})
 	assertManifestV2ErrorCode(t, blankLifecycleHandler, ManifestV2ErrInvalidField)
+}
+
+// TestManifestV2StepRecoveryDecoding verifies nil, true, and false stepRecovery values remain distinct.
+func TestManifestV2StepRecoveryDecoding(t *testing.T) {
+	// Legacy fixture omits stepRecovery so callers fall back to entry.Snapshot.
+	minimalRaw, err := os.ReadFile(filepath.Join("testdata", "app-v2", "positive_minimal.json"))
+	if err != nil {
+		t.Fatalf("read positive_minimal.json: %v", err)
+	}
+	minimal, err := ParseUnifiedAppManifestV2(minimalRaw)
+	if err != nil {
+		t.Fatalf("parse positive_minimal.json: %v", err)
+	}
+	// Ensure omitted stepRecovery decodes as nil rather than defaulting to false.
+	if minimal.Entries[0].StepRecovery != nil {
+		t.Fatalf("minimal StepRecovery = %v, want nil", *minimal.Entries[0].StepRecovery)
+	}
+	// Enabled stepRecovery fixture decodes StepRecovery=*true with automatic recovery bounds.
+	enabledRaw, err := os.ReadFile(filepath.Join("testdata", "app-v2", "positive_step_recovery_default.json"))
+	if err != nil {
+		t.Fatalf("read positive_step_recovery_default.json: %v", err)
+	}
+	enabled, err := ParseUnifiedAppManifestV2(enabledRaw)
+	if err != nil {
+		t.Fatalf("parse positive_step_recovery_default.json: %v", err)
+	}
+	// Enabled stepRecovery must stay *true alongside Snapshot=true.
+	if enabled.Entries[0].StepRecovery == nil || !*enabled.Entries[0].StepRecovery || !enabled.Entries[0].Snapshot {
+		t.Fatalf("enabled StepRecovery/Snapshot = %v/%v, want true/true", enabled.Entries[0].StepRecovery, enabled.Entries[0].Snapshot)
+	}
+	// Verify enabled stepRecovery preserves the declared automatic recovery policy bounds.
+	wantRecovery := ManifestV2RecoveryPolicy{Mode: "automatic", MaxAttempts: 3, BackoffSeconds: 5}
+	if enabled.Entries[0].Recovery == nil || *enabled.Entries[0].Recovery != wantRecovery {
+		t.Fatalf("enabled Recovery = %+v, want %+v", enabled.Entries[0].Recovery, &wantRecovery)
+	}
+	// Disabled stepRecovery fixture decodes StepRecovery=*false without forcing snapshot or recovery.
+	disabledRaw, err := os.ReadFile(filepath.Join("testdata", "app-v2", "positive_step_recovery_disabled.json"))
+	if err != nil {
+		t.Fatalf("read positive_step_recovery_disabled.json: %v", err)
+	}
+	disabled, err := ParseUnifiedAppManifestV2(disabledRaw)
+	if err != nil {
+		t.Fatalf("parse positive_step_recovery_disabled.json: %v", err)
+	}
+	// Disabled stepRecovery must stay *false alongside Snapshot=false.
+	if disabled.Entries[0].StepRecovery == nil || *disabled.Entries[0].StepRecovery || disabled.Entries[0].Snapshot {
+		t.Fatalf("disabled StepRecovery/Snapshot = %v/%v, want false/false", disabled.Entries[0].StepRecovery, disabled.Entries[0].Snapshot)
+	}
+	// Ensure disabled stepRecovery leaves Recovery unset rather than injecting a default policy.
+	if disabled.Entries[0].Recovery != nil {
+		t.Fatalf("disabled Recovery = %+v, want nil", disabled.Entries[0].Recovery)
+	}
 }

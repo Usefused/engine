@@ -371,6 +371,9 @@ func TestFusedAsCodePhase2E2E(t *testing.T) {
 	validator := auth.NewTokenValidator(baseStore)
 	localCache := sandbox.NewLocalObjectCache(baseStore)
 	sandbox.InitSandbox(chi.NewRouter(), nil, &config.Config{}, localCache, validator, nil, nil, nil, sandbox.NewSecretResolver(baseStore, masterKey), nil, "", nil)
+	// Wire durable idempotency storage so default step recovery can checkpoint outbound calls.
+	sandbox.SetIdempotencyStore(baseStore)
+	t.Cleanup(func() { sandbox.SetIdempotencyStore(nil) })
 	execServer := NewEngineGRPCServer(baseStore, nil, masterKey, configRepo, nil, validator, nil)
 	// Allow concurrent parent + cross-app child workers inside QuickJS admission.
 	if err := execServer.ConfigureUnifiedAppAdmission(config.UnifiedAppAdmissionConfig{

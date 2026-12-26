@@ -20,14 +20,26 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const maxRetrySignalHeaderBytes = 4096
+const (
+	maxRetrySignalHeaderBytes = 4096
+	// SyntheticStepKeyPrefix identifies Engine-internal step checkpoint keys that
+	// must never be sent to providers or treated as proof of provider idempotency.
+	SyntheticStepKeyPrefix = "fused:run:"
+)
+
+// IsSyntheticStepKey reports whether key is an Engine-internal step checkpoint
+// identity rather than an explicit caller- or author-supplied provider key.
+func IsSyntheticStepKey(key string) bool {
+	return strings.HasPrefix(strings.TrimSpace(key), SyntheticStepKeyPrefix)
+}
 
 type retryAttemptCapture struct {
-	bodyReplayable      bool
-	requestHeaders      map[string]bool
-	responseHeaders     http.Header
-	responseMediaFamily string
-	errorKind           retrypolicy.ErrorKind
+	bodyReplayable              bool
+	requestHeaders              map[string]bool
+	syntheticIdempotencyHeaders map[string]bool
+	responseHeaders             http.Header
+	responseMediaFamily         string
+	errorKind                   retrypolicy.ErrorKind
 }
 
 type retryAttemptCaptureKey struct{}
@@ -136,6 +148,11 @@ func safeRetryReplay(obj *models.IntegrationObject, p retrypolicy.Predicates, ca
 	unsafe := methodRequiresIdempotencyKeyForRetry(obj.Method) || kind == retrypolicy.OperationMutation
 	if !unsafe {
 		return true
+	}
+	// Defense-in-depth: even if a synthetic internal step key appears as a header,
+	// it can never satisfy an unsafe-method retry predicate.
+	if capture.syntheticIdempotencyHeaders[http.CanonicalHeaderKey(p.IdempotencyKey.Header)] {
+		return false
 	}
 	return p.IdempotencyKey.Requirement == retrypolicy.IdempotencyKeyRequired && capture.requestHeaders[http.CanonicalHeaderKey(p.IdempotencyKey.Header)]
 }
@@ -277,7 +294,28 @@ func recordRetryRequest(ctx context.Context, request *http.Request) {
 	}
 	capture.bodyReplayable = requestBodyReplayable(request)
 	for name := range capture.requestHeaders {
-		capture.requestHeaders[name] = request.Header.Get(name) != ""
+		hasNonEmpty := false
+		hasSynthetic := false
+		// Scan every repeated header value so a synthetic step key in a secondary
+		// entry cannot hide behind an earlier non-synthetic value.
+		for _, raw := range request.Header.Values(name) {
+			trimmed := strings.TrimSpace(raw)
+			if IsSyntheticStepKey(trimmed) {
+				hasSynthetic = true
+				break
+			}
+			// Ignore whitespace-only header values when deciding idempotency presence.
+			if trimmed != "" {
+				hasNonEmpty = true
+			}
+		}
+		// Track Engine-synthesized step keys separately so they never unlock unsafe-write retries.
+		if hasSynthetic {
+			capture.requestHeaders[name] = false
+			capture.syntheticIdempotencyHeaders[name] = true
+			continue
+		}
+		capture.requestHeaders[name] = hasNonEmpty
 	}
 }
 
@@ -365,7 +403,11 @@ func classifyTimeout(err error) (retrypolicy.ErrorKind, bool) {
 }
 
 func newRetryAttemptCapture(rules []retrypolicy.Rule) *retryAttemptCapture {
-	capture := &retryAttemptCapture{requestHeaders: make(map[string]bool), responseHeaders: make(http.Header)}
+	capture := &retryAttemptCapture{
+		requestHeaders:              make(map[string]bool),
+		syntheticIdempotencyHeaders: make(map[string]bool),
+		responseHeaders:             make(http.Header),
+	}
 	for _, rule := range rules {
 		if name := rule.Predicates.IdempotencyKey.Header; name != "" {
 			capture.requestHeaders[http.CanonicalHeaderKey(name)] = false

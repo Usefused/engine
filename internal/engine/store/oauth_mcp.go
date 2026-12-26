@@ -142,7 +142,7 @@ func issueOAuthMCPAppToken(ctx context.Context, tx pgx.Tx, metadata OAuthTokenMe
 	// Even a static-only grant is fixed: a later auth alternative must not accept caller-selected users.
 	mode := AppTokenBindingFixed
 	_, err := createAppTokenTx(ctx, tx, AppTokenIssue{
-		ID: metadata.ID, AppFamilyID: grant.AppFamilyID, TokenHash: issue.AccessTokenHash,
+		ID: metadata.ID, AppFamilyID: grant.AppFamilyID, PrincipalID: metadata.TokenFamilyID, TokenHash: issue.AccessTokenHash,
 		Name: "OAuth " + metadata.ID.String(), IssuedBySubjectID: &metadata.SubjectID,
 		Policy:      AppTokenPolicy{AllowedOperations: slices.Clone(grant.Operations), ExpiresAt: &metadata.AccessExpiresAt},
 		BindingMode: mode,

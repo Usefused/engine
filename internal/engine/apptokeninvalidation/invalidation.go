@@ -122,6 +122,15 @@ func NewService(repository repository, invalidator Invalidator, publisher *Publi
 	return &Service{repository: repository, invalidator: invalidator, publisher: publisher}, nil
 }
 
+// InvalidateRevocation evicts a committed token revocation locally first and
+// publishes the secret-free peer invalidation event over JetStream.
+func (s *Service) InvalidateRevocation(ctx context.Context, revocation store.AppTokenRevocation) error {
+	ctx, span := otel.Tracer("engine").Start(ctx, "engine.app_token.invalidate.propagate")
+	defer span.End()
+	span.SetAttributes(attribute.String("app.family_id", revocation.AppFamilyID.String()))
+	return s.propagateRevocation(ctx, span, revocation)
+}
+
 func (s *Service) RevokeAppToken(ctx context.Context, appFamilyID uuid.UUID, name string) (*store.AppTokenRevocation, error) {
 	ctx, span := otel.Tracer("engine").Start(ctx, "engine.app_token.revoke.propagate")
 	defer span.End()
@@ -132,22 +141,29 @@ func (s *Service) RevokeAppToken(ctx context.Context, appFamilyID uuid.UUID, nam
 		span.SetStatus(codes.Error, "app-token revocation persistence failed")
 		return nil, err
 	}
+	_ = s.propagateRevocation(ctx, span, *revocation)
+	return revocation, nil
+}
+
+// propagateRevocation evicts local runtime state before notifying peer replicas;
+// publish failures are logged without failing an already-committed DB termination.
+func (s *Service) propagateRevocation(ctx context.Context, span trace.Span, revocation store.AppTokenRevocation) error {
 	invalidated := s.invalidator.InvalidateToken(revocation.TokenID)
 	// The fanout can evict validator cache entries and terminate live sessions,
 	// so the metric names the shared runtime boundary rather than one consumer.
 	span.SetAttributes(attribute.Int("auth.runtime_entries_invalidated", invalidated))
-	if err := s.publisher.Publish(ctx, *revocation); err != nil {
+	if err := s.publisher.Publish(ctx, revocation); err != nil {
 		// The error text may include infrastructure details, so logs and OTEL use
 		// only stable classifications and secret-free family identity.
 		span.SetAttributes(attribute.String("outcome", string(outcomeRevokedPublishFailed)))
 		span.SetStatus(codes.Error, "app-token invalidation publication failed")
 		slog.WarnContext(ctx, "App-token revocation committed but peer invalidation was not published",
 			slog.String("error_code", "app_token_invalidation_publish_failed"),
-			slog.String("app_family_id", appFamilyID.String()))
-		return revocation, nil
+			slog.String("app_family_id", revocation.AppFamilyID.String()))
+		return err
 	}
 	span.SetAttributes(attribute.String("outcome", string(outcomeRevokedPublished)))
-	return revocation, nil
+	return nil
 }
 
 type Worker struct {

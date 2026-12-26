@@ -1768,6 +1768,7 @@ func engineSchemaQueries() []string {
 			entry_id text NOT NULL DEFAULT '',
 			public_operation text NOT NULL DEFAULT '',
 			app_token_id uuid NOT NULL,
+			principal_id uuid,
 			read_handle_hash text NOT NULL CHECK (read_handle_hash ~ '^[0-9a-f]{64}$'),
 			idempotency_key_hash text CHECK (idempotency_key_hash IS NULL OR idempotency_key_hash ~ '^[0-9a-f]{64}$'),
 			status text NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'indeterminate')),
@@ -1801,6 +1802,8 @@ func engineSchemaQueries() []string {
 		// Attribute every v2 result to its exact compiled entry and exported public operation.
 		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS entry_id text NOT NULL DEFAULT '';`,
 		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS public_operation text NOT NULL DEFAULT '';`,
+		// Nullable caller principal retains historical result readability while Phase 4 execution binds new runs.
+		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS principal_id uuid;`,
 		`CREATE TABLE IF NOT EXISTS fused_unified_app_schedules (
 			id uuid PRIMARY KEY, account_id uuid NOT NULL, app_family_id uuid NOT NULL REFERENCES fused_app_families(app_family_id),
 			name text NOT NULL CHECK (octet_length(name) BETWEEN 1 AND 128),
@@ -2070,6 +2073,8 @@ func engineSchemaQueries() []string {
 			app_family_id         uuid NOT NULL
 			                      REFERENCES fused_app_families(app_family_id)
 			                      ON DELETE CASCADE,
+			principal_id          uuid NOT NULL,
+			rotated_from_token_id uuid,
 			name                  text NOT NULL,
 			allow_all             boolean NOT NULL DEFAULT true,
 			allowed_operations    text[] NOT NULL DEFAULT '{}',
@@ -2098,7 +2103,7 @@ func engineSchemaQueries() []string {
 			CONSTRAINT chk_fused_app_token_history_reason CHECK (
 				(status = 'active' AND termination_reason IS NULL)
 				OR (status = 'expired' AND termination_reason = 'expired')
-				OR (status = 'revoked' AND termination_reason = 'revoked')
+				OR (status = 'revoked' AND termination_reason IN ('revoked', 'rotated'))
 			)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_app_token_history_family
@@ -2113,6 +2118,7 @@ func engineSchemaQueries() []string {
 			app_family_id   uuid NOT NULL
 			                REFERENCES fused_app_families(app_family_id)
 			                ON DELETE CASCADE,
+			principal_id    uuid NOT NULL,
 			token_hash      text NOT NULL UNIQUE,
 			name            text NOT NULL,
 			allow_all       boolean NOT NULL DEFAULT true,
@@ -2179,6 +2185,7 @@ func engineSchemaQueries() []string {
 			id uuid PRIMARY KEY,
 			app_id uuid NOT NULL REFERENCES fused_apps(app_id) ON DELETE CASCADE,
 			app_token_id uuid REFERENCES fused_app_token_history(id) ON DELETE SET NULL,
+			principal_id uuid,
 			session_id text,
 			protocol_version text NOT NULL DEFAULT '2024-11-05',
 			started_at timestamp with time zone DEFAULT NOW(),
@@ -2202,6 +2209,8 @@ func engineSchemaQueries() []string {
 	// Operation grants extend core RBAC and app publication tables in the Engine lifecycle.
 	queries = append(queries, operationGrantsSchemaQueries()...)
 	queries = append(queries, oauthProviderSchemaQueries()...)
+	// Phase 4 principal backfill depends on fused_oauth_tokens and fused_app_tokens.oauth_token_id.
+	queries = append(queries, phase4PrincipalAndExecutionSchemaQueries()...)
 	queries = append(queries, managedAuthBrokerSchemaQueries()...)
 	// Bridge durability shares the Engine schema lifecycle and backup boundary.
 	queries = append(queries, bridgeSchemaQueries()...)
@@ -2479,5 +2488,165 @@ func operationGrantsSchemaQueries() []string {
 		`CREATE INDEX IF NOT EXISTS idx_fused_app_entry_grants_grant_id
 		ON fused_app_entry_grants (grant_id)
 		WHERE grant_id IS NOT NULL;`,
+	}
+}
+
+// phase4PrincipalAndExecutionSchemaQueries converges caller principal identity across token,
+// session, and result tables and declares the durable Phase 4 request, read-handle, and step tables.
+func phase4PrincipalAndExecutionSchemaQueries() []string {
+	return []string{
+		// Nullable principal columns keep historical MCP sessions readable on existing databases.
+		`ALTER TABLE fused_mcp_sessions ADD COLUMN IF NOT EXISTS principal_id uuid;`,
+		// Backfill token principals idempotently under table locks so concurrent startups cannot race.
+		`DO $$
+		BEGIN
+			-- Serialize column addition, principal backfill, and constraint replacement across Engine startups.
+			LOCK TABLE fused_app_token_history IN SHARE ROW EXCLUSIVE MODE;
+			LOCK TABLE fused_app_tokens IN SHARE ROW EXCLUSIVE MODE;
+			ALTER TABLE fused_app_token_history ADD COLUMN IF NOT EXISTS principal_id uuid;
+			ALTER TABLE fused_app_token_history ADD COLUMN IF NOT EXISTS rotated_from_token_id uuid;
+			ALTER TABLE fused_app_tokens ADD COLUMN IF NOT EXISTS principal_id uuid;
+			-- OAuth-backed tokens share their refresh family as one stable caller principal across refreshes.
+			UPDATE fused_app_tokens active
+			SET principal_id = oauth.token_family_id
+			FROM fused_oauth_tokens oauth
+			WHERE active.oauth_token_id IS NOT NULL
+			  AND active.oauth_token_id = oauth.id
+			  AND active.principal_id IS NULL;
+			-- Every non-OAuth active token receives its own distinct principal (never collapsed by name).
+			UPDATE fused_app_tokens
+			SET principal_id = id
+			WHERE principal_id IS NULL;
+			-- Copy resolved principals from active rows into durable token history first.
+			UPDATE fused_app_token_history history
+			SET principal_id = active.principal_id
+			FROM fused_app_tokens active
+			WHERE history.id = active.id
+			  AND history.principal_id IS NULL;
+			-- Historical OAuth tokens whose active row was rotated or expired still share their token_family_id.
+			UPDATE fused_app_token_history history
+			SET principal_id = oauth.token_family_id
+			FROM fused_oauth_tokens oauth
+			WHERE history.id = oauth.id
+			  AND history.principal_id IS NULL;
+			-- Every remaining historical token receives its own distinct principal (never collapsed by name).
+			UPDATE fused_app_token_history
+			SET principal_id = id
+			WHERE principal_id IS NULL;
+			ALTER TABLE fused_app_token_history ALTER COLUMN principal_id SET NOT NULL;
+			ALTER TABLE fused_app_tokens ALTER COLUMN principal_id SET NOT NULL;
+			-- Allow 'rotated' as a revocation termination reason on existing databases.
+			IF EXISTS (
+				SELECT 1 FROM pg_constraint
+				WHERE conname = 'chk_fused_app_token_history_reason'
+				  AND conrelid = 'fused_app_token_history'::regclass
+				  AND pg_get_constraintdef(oid) NOT LIKE '%rotated%'
+			) THEN
+				ALTER TABLE fused_app_token_history DROP CONSTRAINT chk_fused_app_token_history_reason;
+				ALTER TABLE fused_app_token_history ADD CONSTRAINT chk_fused_app_token_history_reason CHECK (
+					(status = 'active' AND termination_reason IS NULL)
+					OR (status = 'expired' AND termination_reason = 'expired')
+					OR (status = 'revoked' AND termination_reason IN ('revoked', 'rotated'))
+				);
+			END IF;
+		END $$;`,
+		// Index supports principal-scoped token lookups within an app family after backfill guarantees the column exists.
+		`CREATE INDEX IF NOT EXISTS idx_fused_app_tokens_principal
+			ON fused_app_tokens(app_family_id, principal_id);`,
+
+		// Durable app request records preserve idempotency and reconciliation evidence across app deactivation.
+		// Deliberately carries no ON DELETE CASCADE to fused_apps or fused_unified_app_results.
+		`CREATE TABLE IF NOT EXISTS fused_app_requests (
+			id                       uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+			account_id               uuid NOT NULL,
+			app_family_id            uuid NOT NULL,
+			public_operation         text NOT NULL CHECK (octet_length(public_operation) BETWEEN 1 AND 512),
+			caller_principal_id      uuid NOT NULL,
+			idempotency_key_hash     text NOT NULL CHECK (idempotency_key_hash ~ '^[0-9a-f]{64}$'),
+			request_fingerprint      text NOT NULL CHECK (request_fingerprint ~ '^[0-9a-f]{64}$'),
+			original_app_id          uuid NOT NULL,
+			original_app_version     text NOT NULL,
+			original_entry_id        text NOT NULL,
+			original_schema_digest   text NOT NULL,
+			auth_scope_json          jsonb NOT NULL,
+			execution_kind           text NOT NULL CHECK (execution_kind IN ('function','native')),
+			execution_id             uuid,
+			status                   text NOT NULL CHECK (status IN ('queued','running','succeeded','failed','unresolved','reconciled')),
+			response_status          int,
+			response_body            jsonb,
+			error_code               text NOT NULL DEFAULT '',
+			error_message            text NOT NULL DEFAULT '',
+			reconciled_by_subject_id uuid,
+			reconciled_at            timestamptz,
+			reconciliation_audit_id  uuid,
+			reconciliation_note      text,
+			created_at               timestamptz NOT NULL DEFAULT NOW(),
+			updated_at               timestamptz NOT NULL DEFAULT NOW(),
+			completed_at             timestamptz,
+			expires_at               timestamptz,
+			CONSTRAINT chk_fused_app_requests_expiry CHECK (
+				(status IN ('queued','running','unresolved') AND expires_at IS NULL)
+				OR (status IN ('succeeded','failed','reconciled'))
+			)
+		);`,
+		// Idempotency uniqueness is scoped strictly to account, family, public operation, caller principal, and key hash.
+		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_app_requests_identity
+			ON fused_app_requests(account_id, app_family_id, public_operation, caller_principal_id, idempotency_key_hash);`,
+		// Partial expiry index lets retention sweep only terminal records with an explicit expiration timestamp.
+		`CREATE INDEX IF NOT EXISTS idx_fused_app_requests_expiry
+			ON fused_app_requests(expires_at, id)
+			WHERE expires_at IS NOT NULL AND status IN ('succeeded','failed','reconciled');`,
+		// Partial execution index maps async/native execution receipts back to their originating request record.
+		`CREATE INDEX IF NOT EXISTS idx_fused_app_requests_execution
+			ON fused_app_requests(execution_id)
+			WHERE execution_id IS NOT NULL;`,
+
+		// Execution read handles bind opaque read capabilities strictly to one execution and caller principal.
+		`CREATE TABLE IF NOT EXISTS fused_execution_read_handles (
+			id                  uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+			account_id          uuid NOT NULL,
+			app_family_id       uuid NOT NULL,
+			execution_id        uuid NOT NULL REFERENCES fused_unified_app_results(id) ON DELETE CASCADE,
+			caller_principal_id uuid NOT NULL,
+			handle_hash         text NOT NULL UNIQUE CHECK (handle_hash ~ '^[0-9a-f]{64}$'),
+			created_at          timestamptz NOT NULL DEFAULT NOW(),
+			expires_at          timestamptz NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_fused_execution_read_handles_lookup
+			ON fused_execution_read_handles(account_id, app_family_id, execution_id, caller_principal_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_fused_execution_read_handles_expiry
+			ON fused_execution_read_handles(expires_at);`,
+
+		// Durable per-step outbound call journal survives app deactivation and worker crashes.
+		// Deliberately carries no ON DELETE CASCADE to fused_apps.
+		`CREATE TABLE IF NOT EXISTS fused_unified_app_steps (
+			app_id                   uuid NOT NULL,
+			run_id                   uuid NOT NULL,
+			entry_id                 text NOT NULL,
+			call_ordinal             integer NOT NULL CHECK (call_ordinal >= 0),
+			account_id               uuid NOT NULL,
+			caller_principal_id      uuid NOT NULL,
+			app_token_id             uuid,
+			service_id               uuid NOT NULL,
+			service_version_id       uuid NOT NULL,
+			endpoint_id              uuid NOT NULL,
+			request_fingerprint      text NOT NULL CHECK (request_fingerprint ~ '^[0-9a-f]{64}$'),
+			provider_idempotency_key text,
+			status                   text NOT NULL CHECK (status IN ('pending','succeeded','failed','unresolved')),
+			attempt                  integer NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+			response_status          int,
+			media_family             text NOT NULL DEFAULT '',
+			encrypted_dek            bytea,
+			encrypted_response       bytea,
+			error_code               text NOT NULL DEFAULT '',
+			error_message            text NOT NULL DEFAULT '',
+			created_at               timestamptz NOT NULL DEFAULT NOW(),
+			completed_at             timestamptz,
+			PRIMARY KEY (app_id, run_id, entry_id, call_ordinal)
+		);`,
+		// Partial index isolates unresolved steps for operator reconciliation without scanning historical successes.
+		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_steps_unresolved
+			ON fused_unified_app_steps(app_id, status)
+			WHERE status = 'unresolved';`,
 	}
 }

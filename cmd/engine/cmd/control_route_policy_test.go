@@ -78,6 +78,26 @@ func TestAuthenticatedIdentityRoutesDoNotRequireWorkspaceGrants(t *testing.T) {
 	}
 }
 
+// TestControlRoutePolicyIncludesAppTokenRotate verifies manifest validation passes and the rotate
+// endpoint resolves through the shared family-scoped dynamic app-token requirement.
+func TestControlRoutePolicyIncludesAppTokenRotate(t *testing.T) {
+	// Full manifest validation ensures dynamicControlRequirements has a matching route policy.
+	if err := validateControlRESTPolicies(); err != nil {
+		t.Fatalf("validateControlRESTPolicies() error = %v", err)
+	}
+	accountID, familyID := uuid.New(), uuid.New()
+	actor := actorWithGrants(t, accountID)
+	request := requestWithActor(t, http.MethodPost, workspaceAppTokensPath+"/rotate?app_family_id="+familyID.String(), actor)
+	resolver := fixedControlRequirementResolver{requirement: accesscontrol.Requirement{
+		Permission: accesscontrol.PermissionAppSDKTokensManage,
+		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID},
+	}}
+	// Dynamic resolution must admit the rotate route so rotation requests are never default-denied.
+	if reqs, policy, ok := resolveControlRESTPolicy(request, resolver); !ok || policy == "" || len(reqs) != 1 {
+		t.Fatalf("resolveControlRESTPolicy(rotate) = (reqs=%#v, policy=%q, ok=%v), want admitted policy", reqs, policy, ok)
+	}
+}
+
 func TestControlRESTPolicyManifestCoversNativeRoutes(t *testing.T) {
 	workspaceID := uuid.New()
 	actor := actorWithGrants(t, workspaceID)
@@ -88,7 +108,8 @@ func TestControlRESTPolicyManifestCoversNativeRoutes(t *testing.T) {
 	err := chi.Walk(router, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		path := sampleControlRoutePath(route)
 		request := requestWithActor(t, method, path, actor)
-		if route == workspaceAppTokensPath {
+		// App token routes require an app_family_id query parameter for dynamic policy resolution.
+		if route == workspaceAppTokensPath || route == workspaceAppTokensPath+"/rotate" {
 			query := request.URL.Query()
 			query.Set("app_family_id", uuid.NewString())
 			request.URL.RawQuery = query.Encode()

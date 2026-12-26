@@ -93,12 +93,13 @@ func registerTestMCPSession(t *testing.T, token string, fixture *Fixture) string
 	sessionID := uuid.NewString()
 	appID := uuid.New()
 	tokenID := uuid.New()
+	principalID := uuid.New()
 	// Install an MCP-kind validator for legacy unit tests that do not supply their own.
 	if globalTokenValidator == nil {
 		originalValidator := globalTokenValidator
 		globalTokenValidator = mcpTestTokenValidator{fn: func(_ context.Context, id uuid.UUID, tok string) (auth.RuntimeIdentity, error) {
 			return auth.RuntimeIdentity{
-				AccountID: uuid.New(), AppFamilyID: uuid.New(), AppID: id, TokenID: tokenID,
+				AccountID: uuid.New(), AppFamilyID: uuid.New(), AppID: id, TokenID: tokenID, PrincipalID: principalID,
 				AppVersion: "1.0.0", Kind: store.AppKindMCP, Status: store.AppStatusActive,
 				TokenPolicy: store.AppTokenPolicy{AllowAll: true},
 			}, nil
@@ -110,6 +111,7 @@ func registerTestMCPSession(t *testing.T, token string, fixture *Fixture) string
 		appID:           appID.String(),
 		sessionID:       sessionID,
 		tokenID:         tokenID,
+		principalID:     principalID,
 		token:           token,
 		pendingRequests: make(map[string]struct{}),
 		fixture:         fixture,
@@ -1079,5 +1081,61 @@ func assertCallErrorResponse(t *testing.T, rec *httptest.ResponseRecorder) {
 	}
 	if resp.Error == "" {
 		t.Error("resp.Error = \"\", want a non-empty error message")
+	}
+}
+
+type principalValidatorStub struct {
+	identity auth.RuntimeIdentity
+}
+
+// Validate returns the fixed runtime identity so /mcp/call principal checks can be exercised directly.
+func (s *principalValidatorStub) Validate(context.Context, uuid.UUID, string) (auth.RuntimeIdentity, error) {
+	return s.identity, nil
+}
+
+// TestMCPCallHandlerRejectsPrincipalMismatch verifies a bound MCP session rejects
+// /mcp/call if revalidation resolves a different or zero caller principal.
+func TestMCPCallHandlerRejectsPrincipalMismatch(t *testing.T) {
+	prevValidator := globalTokenValidator
+	t.Cleanup(func() { globalTokenValidator = prevValidator })
+	tokenID := uuid.New()
+	boundPrincipal := uuid.New()
+	// Verify both mismatched and zero-principal revalidation identities fail closed.
+	for _, tc := range []struct {
+		name           string
+		sessionPrincip uuid.UUID
+		tokenPrincip   uuid.UUID
+	}{
+		{name: "different principal", sessionPrincip: boundPrincipal, tokenPrincip: uuid.New()},
+		{name: "zero principal", sessionPrincip: uuid.Nil, tokenPrincip: uuid.Nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			globalTokenValidator = &principalValidatorStub{
+				identity: auth.RuntimeIdentity{TokenID: tokenID, PrincipalID: tc.tokenPrincip},
+			}
+			sess := &mcpSession{
+				appID:       uuid.NewString(),
+				sessionID:   uuid.NewString(),
+				tokenID:     tokenID,
+				principalID: tc.sessionPrincip,
+				token:       "live-token",
+			}
+			mcpSessions.Lock()
+			mcpSessions.m[sess.sessionID] = sess
+			mcpSessions.Unlock()
+			t.Cleanup(func() {
+				mcpSessions.Lock()
+				delete(mcpSessions.m, sess.sessionID)
+				mcpSessions.Unlock()
+			})
+			req := httptest.NewRequest(http.MethodPost, "/mcp/call", strings.NewReader(`{"operation_id":"op","params":{}}`))
+			req.Header.Set("Authorization", "Bearer "+sess.sessionID)
+			rec := httptest.NewRecorder()
+			mcpCallHandler(rec, req)
+			// Reject mismatched or zero-principal revalidations so a session cannot execute under another identity.
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401 (body=%s)", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

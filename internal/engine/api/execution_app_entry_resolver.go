@@ -386,6 +386,8 @@ func buildSyntheticTriggerRunSpec(
 			AccountID:   accountID,
 			AppFamilyID: familyID,
 			AppID:       appID,
+			// Engine-issued trigger identities ensure webhook/schedule runs with default stepRecovery: true never fail with a nil principal.
+			PrincipalID: uuid.NewSHA1(uuid.NameSpaceOID, []byte("fused:trigger:"+familyID.String()+":"+transport+":"+entry.ID)),
 			AppVersion:  version,
 			Kind:        store.AppKindUnifiedApp,
 			TokenPolicy: store.AppTokenPolicy{AllowAll: false, AllowedOperations: allowedOps},

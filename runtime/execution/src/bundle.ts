@@ -165,28 +165,44 @@ function syntheticV2Entry(entryRel: string, spec: VirtualBundleSpec): string {
   const entryRelJson = JSON.stringify(entryRel);
   return `
 import authored from ${JSON.stringify(`./${entryRel}`)};
-import { toPublicSchema, executeWithSnapshot, computePublicContractDigest } from "@fused/unified-app";
+import { toPublicSchema, executeWithSnapshot, computePublicContractDigest, applyEntryRecoveryFields } from "@fused/unified-app";
 const appDef = authored;
 if (!appDef || appDef.kind !== "app" || !appDef.entries || !appDef.exports) {
   throw new Error("Missing default v2 app() export");
+}
+const pinnedOperations = ${opsJson};
+const prebuiltManifest = ${embeddedManifest};
+// Index prebuilt manifest entries by ID so runtime recovery settings align with Pass 2 analysis.
+const prebuiltById = Object.create(null);
+if (prebuiltManifest && Array.isArray(prebuiltManifest.entries)) {
+  for (const item of prebuiltManifest.entries) {
+    // Guard against malformed entries lacking string IDs before indexing.
+    if (item && typeof item.id === "string") prebuiltById[item.id] = item;
+  }
 }
 const runtimeEntries = Object.create(null);
 for (const entryId of Object.keys(appDef.entries)) {
   const entry = appDef.entries[entryId];
   // Only authored function entries carry executable handlers; native operations dispatch through pinned bindings.
   if (!entry || entry.kind !== "function") continue;
+  const analyzed = prebuiltById[entryId];
+  // Align runtime recovery and snapshot flags with the analyzed manifest so implicit downgrades
+  // (e.g., for nested useApp calls) take effect during execution rather than using raw defaults.
+  const effectiveSnapshot = analyzed && analyzed.snapshot !== undefined ? analyzed.snapshot : entry.snapshot;
+  const effectiveStepRecovery = analyzed && analyzed.stepRecovery !== undefined ? analyzed.stepRecovery : entry.stepRecovery;
+  // When an analyzed manifest entry exists, preserve its recovery presence (including intentional omission).
+  const effectiveRecovery = analyzed ? analyzed.recovery : entry.recovery;
   runtimeEntries[entryId] = {
     input: entry.input,
     output: entry.output,
-    snapshot: entry.snapshot,
-    recovery: entry.recovery,
+    snapshot: effectiveSnapshot,
+    stepRecovery: effectiveStepRecovery,
+    recovery: effectiveRecovery,
     idempotency: entry.idempotency ?? appDef.idempotency,
     searchable: entry.searchable,
-    execute: ({ input }) => executeWithSnapshot(entry, input),
+    execute: ({ input }) => executeWithSnapshot({ ...entry, snapshot: effectiveSnapshot }, input),
   };
 }
-const pinnedOperations = ${opsJson};
-const prebuiltManifest = ${embeddedManifest};
 const fallbackSourceSpan = { file: ${entryRelJson}, line: 1, column: 1 };
 const explicitPublicContractDigest = ${explicitPublicContractDigest};
 const zeroDigest = ${JSON.stringify(zeroDigest)};
@@ -325,8 +341,8 @@ Object.defineProperty(globalThis, "FusedExecutionManifest", {
       };
       if (entry.description !== undefined) rec.description = entry.description;
       if (entry.searchable && entry.searchable.length > 0) rec.searchable = [...entry.searchable];
-      if (entry.snapshot) rec.snapshot = true;
-      if (entry.recovery) rec.recovery = entry.recovery;
+      // Share recovery/snapshot emission rules with Pass 2 so fallback manifests stay aligned.
+      applyEntryRecoveryFields(rec, entry);
       return rec;
     });
     const nativeEntries = buildFallbackNativeEntries(services, operations);

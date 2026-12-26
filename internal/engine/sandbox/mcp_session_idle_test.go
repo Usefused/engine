@@ -144,13 +144,14 @@ func newMCPSessionIdleTestState(t *testing.T, transport string, expiry *time.Tim
 		cfg, globalObjectCache, globalNATSClient, globalTokenValidator = previousConfig, previousCache, previousNATS, previousValidator
 	})
 	ctx, cancel := mcpSessionContext(context.Background(), expiry)
+	principalID := uuid.New()
 	sess := &mcpSession{
-		appID: uuid.NewString(), sessionID: uuid.NewString(), tokenID: uuid.New(),
+		appID: uuid.NewString(), sessionID: uuid.NewString(), tokenID: uuid.New(), principalID: principalID,
 		transport: transport, protocolVersion: "2025-06-18", token: "test-token",
 		stdin: &streamableWriteBuffer{}, responses: make(chan string, 1), cancel: cancel,
 	}
 	sess.routeID = sess.appID
-	globalTokenValidator = &streamableTokenValidator{token: sess.token, tokenID: sess.tokenID}
+	globalTokenValidator = &streamableTokenValidator{token: sess.token, tokenID: sess.tokenID, principalID: principalID}
 	registerMCPSession(ctx, sess)
 	// Every spawned lifecycle goroutine must finish before the virtual-time bubble exits.
 	t.Cleanup(func() { terminateMCPSession(sess.sessionID, "client_terminated"); synctest.Wait() })

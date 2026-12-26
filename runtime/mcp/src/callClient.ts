@@ -53,11 +53,64 @@ export function bridgeAuthActionForError(error: unknown): BridgeAuthAction | und
   return bridgeAuthActions.get(error);
 }
 
+// Standalone validation mirrors @fused/runtime without adding a runtime package dependency to runtime/mcp/package.json.
+const MAX_IDEMPOTENCY_KEY_BYTES = 256;
+const IDEMPOTENCY_INVALID_CHAR_PATTERN = /[\x00-\x20]/;
+const UTF8_ENCODER = new TextEncoder();
+// Tracks immutable keys allocated by sandbox.ts so remoteCall skips redundant re-validation without trusting callers.
+const prevalidatedDispatchKeys = new WeakMap<PhysicalCallOptions, string>();
+
 /** PhysicalCallOptions carries caller-owned execution controls separately from provider parameters. */
 export interface PhysicalCallOptions {
   pagination?: {
     maxPages: number;
   };
+  /** Optional explicit idempotency key for this single call(); omitted keys get a fresh UUIDv4. */
+  idempotencyKey?: string;
+}
+
+/** Validates an explicit or generated per-call idempotency key and enforces uniqueness within one script. */
+export function allocateChildIdempotencyKey(explicitKey?: string, usedKeys?: Set<string>): string {
+  let resolved: string;
+  if (explicitKey !== undefined) {
+    // Reject blank, control/whitespace-bearing, or oversized keys before dispatching to Engine.
+    if (
+      typeof explicitKey !== "string" ||
+      !explicitKey ||
+      IDEMPOTENCY_INVALID_CHAR_PATTERN.test(explicitKey) ||
+      UTF8_ENCODER.encode(explicitKey).byteLength > MAX_IDEMPOTENCY_KEY_BYTES
+    ) {
+      throw new Error("MCP_CALL_OPTIONS_INVALID: idempotencyKey must be a non-empty printable ASCII/UTF-8 token without spaces (max 256 bytes).");
+    }
+    resolved = explicitKey;
+  } else {
+    // Require standard Web Crypto UUIDv4 generation so every child call carries a distinct key.
+    if (typeof globalThis.crypto?.randomUUID !== "function") {
+      throw new Error("MCP_BRIDGE_UNAVAILABLE: globalThis.crypto.randomUUID is required to allocate child idempotency_key.");
+    }
+    resolved = globalThis.crypto.randomUUID();
+  }
+  // Never share one child idempotency_key across two distinct call() invocations in the same script.
+  if (usedKeys?.has(resolved)) {
+    throw new Error("MCP_CALL_OPTIONS_INVALID: Each call() invocation inside an execute script must use a distinct idempotencyKey.");
+  }
+  usedKeys?.add(resolved);
+  return resolved;
+}
+
+/** Allocates a validated unique child key and records it on a fresh dispatch options object for remoteCall. */
+export function createValidatedDispatchOptions(
+  explicitKey?: string,
+  usedKeys?: Set<string>,
+  pagination?: PhysicalCallOptions["pagination"],
+): PhysicalCallOptions {
+  const idempotencyKey = allocateChildIdempotencyKey(explicitKey, usedKeys);
+  const dispatchOptions: PhysicalCallOptions = pagination
+    ? { pagination, idempotencyKey }
+    : { idempotencyKey };
+  // Record the validated key by object identity so external callers cannot bypass validation.
+  prevalidatedDispatchKeys.set(dispatchOptions, idempotencyKey);
+  return dispatchOptions;
 }
 
 export interface CallClientOptions {
@@ -98,6 +151,12 @@ export async function remoteCall(
   signal?.throwIfAborted();
   // Omitting pagination preserves the established envelope and automatic Engine pagination behavior.
   const pagination = callOptions?.pagination;
+  // Reuse the key already allocated and validated by sandbox.ts; direct external callers still validate here.
+  const prevalidated = callOptions ? prevalidatedDispatchKeys.get(callOptions) : undefined;
+  const idempotencyKey =
+    prevalidated !== undefined && prevalidated === callOptions?.idempotencyKey
+      ? prevalidated
+      : allocateChildIdempotencyKey(callOptions?.idempotencyKey);
   let response: Response;
   try {
     response = await fetch(`http://localhost:${options.enginePort}/mcp/call`, {
@@ -106,7 +165,12 @@ export async function remoteCall(
         "Content-Type": "application/json",
         Authorization: `Bearer ${options.sessionId}`,
       },
-      body: JSON.stringify({ operation_id: operationId, params, ...(pagination ? { pagination } : {}) }),
+      body: JSON.stringify({
+        operation_id: operationId,
+        params,
+        idempotency_key: idempotencyKey,
+        ...(pagination ? { pagination } : {}),
+      }),
       signal,
     });
   } catch (error) {

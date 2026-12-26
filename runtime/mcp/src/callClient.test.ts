@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { bridgeAuthActionForError, bridgeRecoveryForError, callClientOptionsFromEnv, remoteCall } from "./callClient.js";
+import {
+  bridgeAuthActionForError,
+  bridgeRecoveryForError,
+  callClientOptionsFromEnv,
+  createValidatedDispatchOptions,
+  remoteCall,
+} from "./callClient.js";
 
 describe("callClientOptionsFromEnv", () => {
   const originalEnv = { ...process.env };
@@ -46,14 +52,15 @@ describe("remoteCall", () => {
     const result = await remoteCall(options, "test.op", { a: 1 });
 
     expect(result).toEqual({ hello: "world" });
-    expect(fetchMock).toHaveBeenCalledWith(
-      "http://localhost:1234/mcp/call",
-      expect.objectContaining({
-        method: "POST",
-        headers: expect.objectContaining({ Authorization: "Bearer sess-1" }),
-        body: JSON.stringify({ operation_id: "test.op", params: { a: 1 } }),
-      }),
-    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("http://localhost:1234/mcp/call");
+    expect(init.method).toBe("POST");
+    expect(init.headers).toMatchObject({ Authorization: "Bearer sess-1" });
+    const sentBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(sentBody.operation_id).toBe("test.op");
+    expect(sentBody.params).toEqual({ a: 1 });
+    expect(sentBody.idempotency_key).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
   });
 
   /** Caller pagination stays outside provider params and omission preserves the legacy envelope. */
@@ -65,7 +72,7 @@ describe("remoteCall", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    await remoteCall(options, "gmail.users.messages.list", { userId: "me", maxResults: 1 }, undefined, { pagination: { maxPages: 1 } });
+    await remoteCall(options, "gmail.users.messages.list", { userId: "me", maxResults: 1 }, undefined, { pagination: { maxPages: 1 }, idempotencyKey: "explicit-mcp-1" });
 
     expect(fetchMock).toHaveBeenCalledWith(
       "http://localhost:1234/mcp/call",
@@ -73,10 +80,28 @@ describe("remoteCall", () => {
         body: JSON.stringify({
           operation_id: "gmail.users.messages.list",
           params: { userId: "me", maxResults: 1 },
+          idempotency_key: "explicit-mcp-1",
           pagination: { maxPages: 1 },
         }),
       }),
     );
+  });
+
+  /** Pre-validated dispatch options skip re-validation, while direct external callers cannot pass empty keys. */
+  it("reuses pre-validated dispatch keys and still rejects unvalidated empty keys", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ result: { ok: true } }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const dispatchOptions = createValidatedDispatchOptions("prevalidated-1");
+    await remoteCall(options, "test.op", {}, undefined, dispatchOptions);
+    expect(JSON.parse(String(fetchMock.mock.calls[0]![1].body)).idempotency_key).toBe("prevalidated-1");
+    await expect(remoteCall(options, "test.op", {}, undefined, { idempotencyKey: "" })).rejects.toThrow(/MCP_CALL_OPTIONS_INVALID/);
+    // Mutating the options object after allocation forces full re-validation so callers cannot inject blank keys.
+    dispatchOptions.idempotencyKey = "";
+    await expect(remoteCall(options, "test.op", {}, undefined, dispatchOptions)).rejects.toThrow(/MCP_CALL_OPTIONS_INVALID/);
   });
 
   it("throws a clean error on a non-OK response", async () => {

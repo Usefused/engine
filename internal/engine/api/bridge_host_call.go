@@ -52,9 +52,9 @@ func (host *executionCapabilityHost) callBridge(ctx context.Context, raw json.Ra
 		ordinal = count
 	}
 	ctx = executionevent.WithUnifiedChild(ctx, host.executionID, fmt.Sprintf("call_%d", ordinal), "forward")
-	// Stable provider keys let recovery reuse a completed Bridge effect.
+	// Stable local checkpoint keys let recovery reuse a completed Bridge effect.
 	if host.automaticSnapshot {
-		key, err := host.providerIdempotencyKey(capabilityHostFetchRequest{}, ordinal)
+		key, err := host.localStepKey(capabilityHostFetchRequest{}, ordinal)
 		// Invalid snapshot identity cannot fall back to an untracked operation.
 		if err != nil {
 			return nil, err

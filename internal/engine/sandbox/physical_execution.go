@@ -20,12 +20,16 @@ import (
 // PhysicalExecutionRequest contains in-flight provider inputs only. Callers
 // must derive child idempotency identity on ctx before entering this boundary.
 type PhysicalExecutionRequest struct {
-	Params          map[string]any
-	Credentials     map[string]any
-	Environment     string
-	IdempotencyKey  string
-	RequestBodyHash string
-	Pagination      *engine.PaginationIntent
+	Params            map[string]any
+	Credentials       map[string]any
+	Environment       string
+	// IdempotencyKey carries only an explicit caller- or author-supplied provider key.
+	IdempotencyKey    string
+	// StepCheckpointKey carries an Engine-internal local checkpoint identity and is
+	// never forwarded as an outbound Idempotency-Key header or retry-safety proof.
+	StepCheckpointKey string
+	RequestBodyHash   string
+	Pagination        *engine.PaginationIntent
 	// Transport is a server-owned ingress label. Public callers cannot set it;
 	// adapters use it to preserve REST across Unified child goroutines.
 	Transport string
@@ -165,14 +169,23 @@ func withSDKPhysicalQueue(ctx context.Context, identity auth.RuntimeIdentity) co
 func preparePhysicalExecutionContext(ctx context.Context, request PhysicalExecutionRequest) context.Context {
 	ctx = engine.ContextWithExecutionTimings(ctx, engine.NewExecutionTimings())
 	requestHash := engine.BindPaginationIntentRequestHash(request.RequestBodyHash, request.Pagination)
-	ctx = contextWithExecutionIdentity(ctx, request.IdempotencyKey, requestHash)
+	// Local checkpoint identity falls back to StepCheckpointKey so Engine's internal store
+	// keeps deduplicating steps even when no explicit provider key was supplied.
+	localKey := strings.TrimSpace(request.IdempotencyKey)
+	if localKey == "" {
+		localKey = strings.TrimSpace(request.StepCheckpointKey)
+	}
+	// Only an explicit non-synthetic key may flow to outbound headers or unlock unsafe retries.
+	providerKey := normalizeProviderIdempotencyKey(request.IdempotencyKey)
+	ctx = contextWithExecutionIdentity(ctx, localKey, requestHash)
+	ctx = contextWithProviderIdempotencyKey(ctx, providerKey)
 	ctx = engine.ContextWithPaginationIntent(ctx, request.Pagination)
 	// Empty transport preserves the historical SDK default. Explicit REST is
 	// carried on each child so scheduler goroutines cannot lose attribution.
 	if request.Transport != "" {
 		ctx = contextWithExecutionTransport(ctx, request.Transport)
 	}
-	return engine.ContextWithIdempotencyKeyPresent(ctx, strings.TrimSpace(request.IdempotencyKey) != "")
+	return engine.ContextWithIdempotencyKeyPresent(ctx, providerKey != "")
 }
 
 // matchForIdentity prevents an opaque operation resolved for one app from being replayed under another identity.
@@ -191,7 +204,8 @@ func startPhysicalExecutionSpan(ctx context.Context, identity auth.RuntimeIdenti
 	return otel.Tracer("engine").Start(ctx, "engine.dispatch.execute", trace.WithAttributes(
 		attribute.String("app.id", identity.AppID.String()),
 		attribute.String("endpoint_name", endpointName),
-		attribute.Bool("idempotency_key_present", idempotencyKeyFromContext(ctx) != ""),
+		// Report only explicit provider idempotency keys on outbound telemetry spans.
+		attribute.Bool("idempotency_key_present", providerIdempotencyKeyFromContext(ctx) != ""),
 		attribute.Bool("request_body_hash_present", requestBodyHashFromContext(ctx) != ""),
 		attribute.Int("execution.contract_version", 0),
 		attribute.Int("execution.required_capabilities_count", 0),
@@ -279,7 +293,8 @@ func executeResolvedProviderOperation(
 // prepareResolvedProviderInputs injects replay headers and maps the exact endpoint to the dispatcher object.
 func prepareResolvedProviderInputs(ctx context.Context, match *scopedEndpoint, params map[string]any) (map[string]any, *models.IntegrationObject) {
 	headersStarted := time.Now()
-	params = paramsWithExecutionHeaders(params, idempotencyKeyFromContext(ctx), requestBodyHashFromContext(ctx))
+	// Forward only an explicit non-synthetic provider key, never a local step checkpoint key.
+	params = paramsWithExecutionHeaders(params, providerIdempotencyKeyFromContext(ctx), requestBodyHashFromContext(ctx))
 	engine.MeasureExecutionTiming(ctx, "execution_headers_inject", headersStarted)
 	objectMapStarted := time.Now()
 	object := fusedToIntegrationObject(match.service, match.endpoint)

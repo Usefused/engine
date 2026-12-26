@@ -96,10 +96,12 @@ func (s *EngineGRPCServer) ExecuteAttachedUnifiedApp(ctx context.Context, identi
 		AppFamilyID:    scope.AppFamilyID,
 		AppID:          scope.AppID,
 		TokenID:        identity.TokenID,
-		AppVersion:     scope.Version,
-		Kind:           scope.Kind,
-		Status:         scope.Status,
-		TokenPolicy:    store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{resolvedEntry.PublicPath}},
+		// Delegated cross-app runs retain the caller's durable principal for step checkpointing and token-rotation survival.
+		PrincipalID: identity.PrincipalID,
+		AppVersion:  scope.Version,
+		Kind:        scope.Kind,
+		Status:      scope.Status,
+		TokenPolicy: store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{resolvedEntry.PublicPath}},
 	}
 	result, requestErr := s.dispatchUnifiedAppEntry(
 		ctx,

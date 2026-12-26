@@ -62,18 +62,34 @@ func (s *EngineGRPCServer) restoreAutomaticControls(ctx context.Context, reposit
 	return controls, err
 }
 
-// providerIdempotencyKey preserves authored keys and supplies automatic keys only for snapshot-enabled apps.
-func (host *executionCapabilityHost) providerIdempotencyKey(request capabilityHostFetchRequest, ordinal int) (string, error) {
+// providerIdempotencyKey preserves only explicit authored keys so synthetic
+// internal step checkpoint keys never leak onto outbound provider requests.
+func (host *executionCapabilityHost) providerIdempotencyKey(request capabilityHostFetchRequest, _ int) (string, error) {
 	key := request.IdempotencyKey
 	// Headers and storage keys must agree exactly, without whitespace normalization or control characters.
 	if len(key) > 256 || strings.TrimSpace(key) != key || strings.ContainsAny(key, "\r\n") {
 		return "", errors.New("invalid provider idempotency key")
 	}
-	// Authored identity has precedence, including when automatic snapshots are disabled.
+	// Reject synthetic internal keys supplied by mistake so callers cannot spoof retry safety.
+	if sandbox.IsSyntheticStepKey(key) {
+		return "", errors.New("invalid provider idempotency key")
+	}
+	return key, nil
+}
+
+// localStepKey returns the Engine-internal checkpoint identity for durable step
+// deduplication, preferring an explicit authored key and otherwise deriving a
+// run-and-ordinal key strictly for Engine's own step/idempotency store.
+func (host *executionCapabilityHost) localStepKey(request capabilityHostFetchRequest, ordinal int) (string, error) {
+	key, err := host.providerIdempotencyKey(request, ordinal)
+	if err != nil {
+		return "", err
+	}
+	// Authored identity takes precedence when explicitly provided.
 	if key != "" {
 		return key, nil
 	}
-	// No opt-in means no synthetic deduplication of ordinary provider calls.
+	// Ordinary non-snapshot runs without an authored key do not synthesize checkpoint identities.
 	if !host.automaticSnapshot {
 		return "", nil
 	}

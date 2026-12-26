@@ -46,6 +46,7 @@ const (
 	OutcomeActive           LifecycleOutcome = "active"
 	OutcomeDeactivated      LifecycleOutcome = "deactivated"
 	OutcomeRevoked          LifecycleOutcome = "revoked"
+	OutcomeRotated          LifecycleOutcome = "rotated"
 )
 
 // Service orchestrates app-family and app-version operations. It is the
@@ -74,6 +75,16 @@ type Repository interface {
 // user-triggered operation and its safe telemetry.
 type ConfigPlanRepository interface {
 	ApplyAppConfigPlan(context.Context, store.ApplyAppConfigPlanParams) (*store.ApplyAppConfigPlanResult, error)
+}
+
+// TokenRotator is the atomic persistence boundary for principal-preserving token rotation.
+type TokenRotator interface {
+	RotateAppToken(context.Context, store.AppTokenRotateRequest) (*store.AppTokenRotation, error)
+}
+
+// TokenInvalidationPropagator evicts a retired token locally and notifies peer Engine replicas.
+type TokenInvalidationPropagator interface {
+	InvalidateRevocation(context.Context, store.AppTokenRevocation) error
 }
 
 func New(s Repository) *Service {
@@ -364,6 +375,49 @@ func (svc *Service) GenerateToken(ctx context.Context, params GenerateTokenParam
 	return plaintext, tok, nil
 }
 
+// RotateToken atomically replaces an active manual app token while preserving its
+// caller principal, then immediately invalidates the old token locally and via JetStream.
+func (svc *Service) RotateToken(ctx context.Context, rotator TokenRotator, propagator TokenInvalidationPropagator, params RotateTokenParams) (string, *store.AppTokenRotation, error) {
+	ctx, span := otel.Tracer("engine").Start(ctx, "engine.applifecycle.rotate_token")
+	defer span.End()
+	span.SetAttributes(attribute.String("app.family_id", params.AppFamilyID.String()))
+	// Rotation requires a persistence boundary capable of atomic swap and principal retention.
+	if rotator == nil {
+		span.SetAttributes(attribute.String("outcome", string(OutcomeFailed)))
+		return "", nil, errors.New("app token rotator is unavailable")
+	}
+	plaintext, tokenHash, err := NewExecutionToken()
+	if err != nil {
+		span.SetAttributes(attribute.String("outcome", string(OutcomeFailed)))
+		return "", nil, fmt.Errorf("generate rotated app token: %w", err)
+	}
+	rotation, err := rotator.RotateAppToken(ctx, store.AppTokenRotateRequest{
+		AccountID:            params.AccountID,
+		AppFamilyID:          params.AppFamilyID,
+		CurrentName:          params.CurrentName,
+		NewID:                uuid.New(),
+		NewName:              params.NewName,
+		NewTokenHash:         tokenHash,
+		IssuedBySubjectID:    params.IssuedBySubjectID,
+		IssuedByCredentialID: params.IssuedByCredentialID,
+	})
+	// Failed rotations must never emit plaintext or invalidate an active credential.
+	if err != nil {
+		span.SetAttributes(attribute.String("outcome", string(OutcomeFailed)))
+		return "", nil, err
+	}
+	// Evict the retired credential locally and fan out over JetStream without undoing the committed swap.
+	if propagator != nil {
+		if err := propagator.InvalidateRevocation(ctx, rotation.OldToken); err != nil {
+			span.SetAttributes(attribute.Bool("app.token.invalidation_published", false))
+		} else {
+			span.SetAttributes(attribute.Bool("app.token.invalidation_published", true))
+		}
+	}
+	span.SetAttributes(attribute.String("outcome", string(OutcomeRotated)))
+	return plaintext, rotation, nil
+}
+
 func resolveTokenBindingMode(mode store.AppTokenBindingMode, bindings []store.AppTokenBindingRequest) (store.AppTokenBindingMode, error) {
 	if mode == "" {
 		if len(bindings) > 0 {
@@ -463,6 +517,17 @@ type GenerateTokenParams struct {
 	ExpiresIn            *time.Duration
 	BindingMode          store.AppTokenBindingMode
 	Bindings             []store.AppTokenBindingRequest
+	IssuedBySubjectID    *uuid.UUID
+	IssuedByCredentialID *uuid.UUID
+}
+
+// RotateTokenParams deliberately excludes principal_id, allow, and bindings so
+// callers cannot spoof identity or widen permissions during credential rotation.
+type RotateTokenParams struct {
+	AccountID            uuid.UUID
+	AppFamilyID          uuid.UUID
+	CurrentName          string
+	NewName              string
 	IssuedBySubjectID    *uuid.UUID
 	IssuedByCredentialID *uuid.UUID
 }

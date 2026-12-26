@@ -159,6 +159,7 @@ func TestMCPCallUnifiedAppEnforcesAuthPromotionAndPagination(t *testing.T) {
 	appID := uuid.New()
 	promotedAppID := uuid.New()
 	tokenID := uuid.New()
+	principalID := uuid.New()
 	activeTarget := appID
 	revoked := false
 	policy := store.AppTokenPolicy{AllowAll: false, AllowedOperations: []string{"jira.getIssue", "jira.createIssue", "orders.summarize"}}
@@ -171,7 +172,7 @@ func TestMCPCallUnifiedAppEnforcesAuthPromotionAndPagination(t *testing.T) {
 			return auth.RuntimeIdentity{}, auth.ErrUnauthorized
 		}
 		return auth.RuntimeIdentity{
-			AppID: appID, TokenID: tokenID, Kind: store.AppKindUnifiedApp,
+			AppID: appID, TokenID: tokenID, PrincipalID: principalID, Kind: store.AppKindUnifiedApp,
 			HostedMCP: true, Status: store.AppStatusActive, TokenPolicy: policy,
 		}, nil
 	}}
@@ -209,7 +210,7 @@ func TestMCPCallUnifiedAppEnforcesAuthPromotionAndPagination(t *testing.T) {
 	// Record handshake auth context to verify /mcp/call forwards connected-auth selectors to the Unified App adapter.
 	authCtxHolder := map[string]any{"fused_end_user_ref": "user-42", "fused_resource_id": "11111111-1111-4111-8111-111111111111"}
 	mcpSessions.m[sessionID] = &mcpSession{
-		appID: appID.String(), sessionID: sessionID, tokenID: tokenID, token: "live-tok",
+		appID: appID.String(), sessionID: sessionID, tokenID: tokenID, principalID: principalID, token: "live-tok",
 		authContext: authCtxHolder, pendingRequests: make(map[string]struct{}), fixture: fixture,
 	}
 	mcpSessions.Unlock()

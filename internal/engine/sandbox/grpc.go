@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Usefused/engine/internal/engine"
@@ -174,7 +173,10 @@ func (s *EngineGRPCServer) Execute(req *enginev1.ExecuteRequest, stream enginev1
 	ctx = contextWithExecutionIdentity(ctx, req.IdempotencyKey, requestHash)
 	ctx = engine.ContextWithPaginationIntent(ctx, intent)
 	ctx = contextWithExecutionTransport(ctx, models.EngineExecutionTransportSDK)
-	ctx = engine.ContextWithIdempotencyKeyPresent(ctx, strings.TrimSpace(req.IdempotencyKey) != "")
+	// Synthetic internal step keys must never unlock retry safety on unsafe HTTP methods.
+	providerKey := normalizeProviderIdempotencyKey(req.IdempotencyKey)
+	ctx = contextWithProviderIdempotencyKey(ctx, providerKey)
+	ctx = engine.ContextWithIdempotencyKeyPresent(ctx, providerKey != "")
 
 	decodeStarted := time.Now()
 	var params map[string]any

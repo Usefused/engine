@@ -1,5 +1,8 @@
 import ts from "typescript";
 import {
+  DEFAULT_RECOVERY_BACKOFF_SECONDS,
+  DEFAULT_RECOVERY_MAX_ATTEMPTS,
+  DEFAULT_STEP_RECOVERY_POLICY,
   IDEMPOTENCY_MODES,
   MAX_SEARCHABLE_PATHS,
   SINGLE_SEGMENT_PATTERN,
@@ -8,6 +11,7 @@ import {
   isNonEmptyString,
   isPlainObject,
   resolveAppRefWith,
+  resolveStepRecoveryFlag,
   validateExportReservationWith,
   validateExportSegmentWith,
   validateRecoveryFields,
@@ -113,6 +117,11 @@ export interface DiscoveredFunction {
   idempotency?: "on" | "off" | "required";
   recovery?: { mode: "manual" | "automatic"; maxAttempts: number; backoffSeconds: number };
   snapshot: boolean;
+  stepRecovery?: boolean;
+  /** True when the author explicitly specified stepRecovery or snapshot: true. */
+  stepRecoveryExplicit?: boolean;
+  /** True when the author supplied an explicit recovery policy object. */
+  recoveryExplicit?: boolean;
   uses?: string[];
   span: SourceSpan;
 }
@@ -1053,38 +1062,128 @@ function applySearchableMeta(source: ts.SourceFile, def: ts.ObjectLiteralExpress
   }
 }
 
-// Validate and attach recovery and snapshot policy metadata from a useFunction object literal.
-function applyRecoveryMeta(source: ts.SourceFile, def: ts.ObjectLiteralExpression, fn: DiscoveredFunction, state: DiscoveryState): void {
-  const snapExpr = findObjectProp(def, "snapshot");
-  const snapVal = snapExpr ? evalStaticValue(snapExpr) : { ok: false as const };
-  if (snapVal.ok && typeof snapVal.value === "boolean") fn.snapshot = snapVal.value;
-  const recExpr = findObjectProp(def, "recovery");
-  if (recExpr) {
-    const recVal = evalStaticValue(recExpr);
-    if (recVal.ok && isPlainObject(recVal.value)) {
-      applyValidatedRecovery(source, recExpr, recVal.value, fn, state);
-    }
+// Read an optional static boolean property, emitting invalid_recovery if a non-boolean literal is supplied.
+function readOptionalBooleanMeta(
+  source: ts.SourceFile,
+  def: ts.ObjectLiteralExpression,
+  propName: string,
+  state: DiscoveryState,
+): { value: boolean | undefined; invalid: boolean } {
+  const expr = findObjectProp(def, propName);
+  // Absent flags leave default lowering rules active.
+  if (!expr) return { value: undefined, invalid: false };
+  const evaluated = evalStaticValue(expr);
+  // Accept literal booleans verbatim so discovery matches runtime validation.
+  if (evaluated.ok && typeof evaluated.value === "boolean") {
+    return { value: evaluated.value, invalid: false };
   }
-  // Snapshots require an explicit recovery policy so retries stay bounded and intentional.
-  if (fn.snapshot && !fn.recovery) {
-    state.diagnostics.push(diagAt(source, snapExpr ?? def, "snapshot_without_recovery", "snapshot: true requires an explicit recovery policy"));
+  // Reject non-boolean literals loudly so bogus values cannot silently weaken durability.
+  if (evaluated.ok) {
+    state.diagnostics.push(diagAt(source, expr, "invalid_recovery", `${propName} must be a boolean`));
+    return { value: undefined, invalid: true };
+  }
+  return { value: undefined, invalid: false };
+}
+
+// Evaluate an optional recovery property once so callers distinguish omitted/undefined from present values.
+function readRecoveryExpr(def: ts.ObjectLiteralExpression): {
+  expr: ts.Expression | undefined;
+  evalResult: ReturnType<typeof evalStaticValue> | undefined;
+  hasRecovery: boolean;
+} {
+  const expr = findObjectProp(def, "recovery");
+  // Absent recovery expressions leave default lowering active without static evaluation.
+  if (!expr) return { expr: undefined, evalResult: undefined, hasRecovery: false };
+  const unwrapped = unwrapExpression(expr);
+  // Treat literal `recovery: undefined` as absent to match runtime `def.recovery !== undefined`
+  // (evalStaticValue returns ok: false for identifiers).
+  if (ts.isIdentifier(unwrapped) && unwrapped.text === "undefined") {
+    return { expr: undefined, evalResult: undefined, hasRecovery: false };
+  }
+  const evalResult = evalStaticValue(expr);
+  return { expr, evalResult, hasRecovery: true };
+}
+
+// Validate and attach an optional recovery object literal using the caller's default trigger mode.
+function applyOptionalRecoveryProp(
+  source: ts.SourceFile,
+  rec: ReturnType<typeof readRecoveryExpr>,
+  defaultMode: "manual" | "automatic",
+  fn: DiscoveredFunction,
+  state: DiscoveryState,
+): boolean {
+  // Omitted or explicitly undefined recovery blocks allow stepRecovery defaults to fill bounded automatic settings later.
+  if (!rec.hasRecovery || !rec.expr || !rec.evalResult) return false;
+  // Non-object or dynamic recovery expressions cannot be validated statically in Pass 1.
+  if (!rec.evalResult.ok || !isPlainObject(rec.evalResult.value)) return false;
+  return !applyValidatedRecovery(source, rec.expr, rec.evalResult.value, defaultMode, fn, state);
+}
+
+// Lower effective stepRecovery onto DiscoveredFunction snapshot and default bounded recovery fields.
+function applyStepRecoveryLowering(
+  effectiveStepRecovery: boolean,
+  stepInvalid: boolean,
+  recInvalid: boolean,
+  fn: DiscoveredFunction,
+): void {
+  // Avoid emitting lowered defaults when stepRecovery itself failed literal validation.
+  if (stepInvalid) return;
+  fn.stepRecovery = effectiveStepRecovery;
+  // When stepRecovery is disabled, keep snapshot false unless explicitly enabled with a recovery block.
+  if (!effectiveStepRecovery) return;
+  fn.snapshot = true;
+  // Supply bounded automatic recovery defaults only when no valid explicit recovery block was authored.
+  if (!fn.recovery && !recInvalid) {
+    fn.recovery = { ...DEFAULT_STEP_RECOVERY_POLICY };
   }
 }
 
-// Merge default recovery values and validate bounds, emitting diagnostics on invalid fields.
+// Validate and attach stepRecovery, recovery, and snapshot policy metadata from a useFunction object literal.
+function applyRecoveryMeta(source: ts.SourceFile, def: ts.ObjectLiteralExpression, fn: DiscoveredFunction, state: DiscoveryState): void {
+  const snap = readOptionalBooleanMeta(source, def, "snapshot", state);
+  const step = readOptionalBooleanMeta(source, def, "stepRecovery", state);
+  const rec = readRecoveryExpr(def);
+  // Track explicit author intent so Pass 2 only downgrades implicit stepRecovery defaults for useApp callers.
+  if (step.value !== undefined || snap.value === true) fn.stepRecoveryExplicit = true;
+  // Preserve explicit snapshot: true before evaluating stepRecovery defaults or coupling diagnostics.
+  if (snap.value === true) fn.snapshot = true;
+  // Explicit snapshot: true still requires an explicit recovery policy so retries stay bounded and intentional.
+  if (snap.value === true && !rec.hasRecovery) {
+    state.diagnostics.push(diagAt(source, findObjectProp(def, "snapshot") ?? def, "snapshot_without_recovery", "snapshot: true requires an explicit recovery policy"));
+    return;
+  }
+  // Force effective stepRecovery off when its literal failed validation; otherwise reuse the shared runtime flag rule.
+  const effectiveStepRecovery = step.invalid ? false : resolveStepRecoveryFlag(snap.value, step.value, rec.hasRecovery);
+  const defaultMode = effectiveStepRecovery ? "automatic" : "manual";
+  const recInvalid = applyOptionalRecoveryProp(source, rec, defaultMode, fn, state);
+  // Mark recoveryExplicit only after Pass 1 accepts an authored recovery block, before default lowering fills fn.recovery.
+  if (fn.recovery !== undefined) fn.recoveryExplicit = true;
+  applyStepRecoveryLowering(effectiveStepRecovery, step.invalid, recInvalid, fn);
+}
+
+// Merge default recovery values and validate bounds, returning true when valid or emitting diagnostics on error.
 function applyValidatedRecovery(
   source: ts.SourceFile,
   recExpr: ts.Expression,
   raw: Record<string, unknown>,
+  defaultMode: "manual" | "automatic",
   fn: DiscoveredFunction,
   state: DiscoveryState,
-): void {
+): boolean {
   try {
-    const merged = { mode: "manual", maxAttempts: 3, backoffSeconds: 5, ...raw };
+    const merged = {
+      mode: defaultMode,
+      maxAttempts: DEFAULT_RECOVERY_MAX_ATTEMPTS,
+      backoffSeconds: DEFAULT_RECOVERY_BACKOFF_SECONDS,
+      ...raw,
+    };
     validateRecoveryFields(merged, (_f, msg) => { throw new Error(msg); });
     fn.recovery = merged as DiscoveredFunction["recovery"];
+    return true;
   } catch (err) {
+    // Surface validation failures as invalid_recovery diagnostics so Pass 1 omits broken recovery blocks from lowering.
     state.diagnostics.push(diagAt(source, recExpr, "invalid_recovery", err instanceof Error ? err.message : String(err)));
+    return false;
   }
 }
 
@@ -1102,7 +1201,24 @@ function applyUsesMeta(source: ts.SourceFile, def: ts.ObjectLiteralExpression, f
   fn.uses = [...usesVal.value];
 }
 
-// Populate searchable, description, idempotency, snapshot, recovery, and uses on a discovered function.
+// Validate and apply optional entry-level idempotency literal, emitting invalid_idempotency on bogus values.
+function applyIdempotencyMeta(source: ts.SourceFile, def: ts.ObjectLiteralExpression, fn: DiscoveredFunction, state: DiscoveryState): void {
+  const idempExpr = findObjectProp(def, "idempotency");
+  // Omitted idempotency inherits the app-level default policy.
+  if (!idempExpr) return;
+  const idempVal = evalStaticValue(idempExpr);
+  // Accept only closed contract modes when statically evaluated; otherwise report invalid_idempotency.
+  if (idempVal.ok && typeof idempVal.value === "string" && IDEMPOTENCY_MODES.has(idempVal.value)) {
+    fn.idempotency = idempVal.value as "on" | "off" | "required";
+    return;
+  }
+  // Mirror app() diagnostics so bogus literals like "bogus" are never silently ignored.
+  if (idempVal.ok && idempVal.value !== undefined) {
+    state.diagnostics.push(diagAt(source, idempExpr, "invalid_idempotency", "idempotency must be on, off, or required"));
+  }
+}
+
+// Populate searchable, description, idempotency, snapshot, stepRecovery, recovery, and uses on a discovered function.
 function applyFunctionMetadata(
   source: ts.SourceFile,
   def: ts.ObjectLiteralExpression,
@@ -1113,12 +1229,7 @@ function applyFunctionMetadata(
   const descVal = descExpr ? evalStaticValue(descExpr) : { ok: false as const };
   if (descVal.ok && typeof descVal.value === "string") fn.description = descVal.value;
   applySearchableMeta(source, def, fn, state);
-  const idempExpr = findObjectProp(def, "idempotency");
-  const idempVal = idempExpr ? evalStaticValue(idempExpr) : { ok: false as const };
-  // Apply entry-level idempotency only when authored as one of the closed contract modes.
-  if (idempVal.ok && typeof idempVal.value === "string" && IDEMPOTENCY_MODES.has(idempVal.value)) {
-    fn.idempotency = idempVal.value as "on" | "off" | "required";
-  }
+  applyIdempotencyMeta(source, def, fn, state);
   applyRecoveryMeta(source, def, fn, state);
   applyUsesMeta(source, def, fn, state);
 }

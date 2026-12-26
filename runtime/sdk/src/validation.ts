@@ -54,8 +54,8 @@ export function validateBoundedString(
   forbiddenPattern: RegExp,
   errorMessage: string,
 ): string {
-  // Reject blank values, disallowed control/whitespace bytes, and oversized strings before wire framing.
-  if (!value || forbiddenPattern.test(value) || utf8ByteLength(value) > maxBytes) {
+  // Reject non-strings, blank values, disallowed control/whitespace bytes, and oversized strings before wire framing.
+  if (typeof value !== 'string' || !value || forbiddenPattern.test(value) || utf8ByteLength(value) > maxBytes) {
     throw new Error(errorMessage);
   }
   return value;

@@ -2,10 +2,7 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
-	"strings"
 
 	"github.com/Usefused/engine/internal/engine/auth"
 	"github.com/Usefused/engine/internal/engine/store"
@@ -46,7 +43,7 @@ func (s *EngineGRPCServer) loadUnifiedAppSource(ctx context.Context, request *ht
 	if err != nil || sourceID == uuid.Nil {
 		return unifiedAppSource{}, newRESTExecutionError(http.StatusBadRequest, "invalid_request", "execution_id must be a UUID")
 	}
-	result, requestErr := s.authorizedEndpointExecutionResult(ctx, request, scope, appID, sourceID)
+	result, requestErr := s.authorizedEndpointExecutionResult(ctx, request, scope, identity, appID, sourceID)
 	if requestErr != nil {
 		return unifiedAppSource{}, requestErr
 	}
@@ -108,17 +105,10 @@ func (s *EngineGRPCServer) handleCapabilityRerun(writer http.ResponseWriter, req
 
 // rerunIdempotencyKeyHash binds duplicate submissions without persisting the caller's raw key.
 func rerunIdempotencyKeyHash(request *http.Request) (string, *restExecutionError) {
-	values := request.Header.Values("Idempotency-Key")
-	// Exactly one bounded visible key is required because a rerun may repeat provider mutations.
-	if len(values) != 1 || len(values[0]) == 0 || len(values[0]) > 256 || strings.TrimSpace(values[0]) != values[0] {
+	_, keyHash, err := parseOptionalAppRequestIdempotencyKey(request)
+	// Reruns may repeat provider mutations, so missing or malformed keys both fail with idempotency_key_required.
+	if err != nil || keyHash == "" {
 		return "", newRESTExecutionError(http.StatusBadRequest, "idempotency_key_required", "a valid Idempotency-Key is required")
 	}
-	for _, character := range values[0] {
-		// Control characters cannot cross a header or become a stable retry identity.
-		if character < 0x21 || character > 0x7e {
-			return "", newRESTExecutionError(http.StatusBadRequest, "idempotency_key_required", "a valid Idempotency-Key is required")
-		}
-	}
-	digest := sha256.Sum256([]byte(values[0]))
-	return hex.EncodeToString(digest[:]), nil
+	return keyHash, nil
 }

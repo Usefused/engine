@@ -11,6 +11,8 @@ import { app, snapshot, useFunction } from "@fused/unified-app";
 export default app("snap-app", { version: "1.0.0" }, () => ({
   // A replacement receives its committed continuation without loading it in authored code.
   step: useFunction({
+    // Manual snapshot tests opt out of default automatic step recovery so Engine loads snapshots directly.
+    stepRecovery: false,
     input: z.object({}),
     output: z.object({ cursor: z.number() }),
     async execute({ snapshot: restored }) {
@@ -52,6 +54,8 @@ test("runtime restores JSON snapshots and fails closed before execute", async ()
   let entered = 0;
   const myApp = app("snap-rt", { version: "1.0.0" }, () => ({
     run: useFunction({
+      // Manual snapshot tests opt out of default automatic step recovery so runtime restores snapshots directly.
+      stepRecovery: false,
       input: z.object({}),
       output: z.object({ value: z.unknown() }),
       execute({ snapshot: restored }) { entered++; return { value: restored }; },

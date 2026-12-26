@@ -228,17 +228,29 @@ func newPhase1EmbeddedJetStream(t *testing.T) string {
 	return ns.ClientURL()
 }
 
-// newPhase1Replica builds one complete Engine runtime replica connected to the
-// shared Postgres pool and embedded NATS server URL.
-func newPhase1Replica(
+// e2eReplicaCore bundles the runtime dependencies shared by independent Engine replicas
+// in multi-replica E2E tests (Phase 1 and Phase 4).
+type e2eReplicaCore struct {
+	cached       store.Store
+	validator    *auth.CachedTokenValidator
+	cache        *sandbox.LocalObjectCache
+	natsClient   *messaging.NATSClient
+	tokenRevoker *apptokeninvalidation.Service
+	worker       *apptokeninvalidation.Worker
+	server       *EngineGRPCServer
+}
+
+// newE2EReplicaCore wires an isolated NATS JetStream client, cached store with runtime
+// invalidation hooks, token validator, local object cache, service invalidation subscriptions,
+// token revocation service/worker, and EngineGRPCServer sharing only Postgres and NATS.
+func newE2EReplicaCore(
 	t *testing.T,
 	name string,
 	pool *pgxpool.Pool,
 	configRepo store.ConfigRepository,
 	natsURL string,
 	masterKey []byte,
-	sandboxMu *sync.Mutex,
-) *phase1EngineReplica {
+) e2eReplicaCore {
 	t.Helper()
 	conn, err := nats.Connect(natsURL)
 	// Give each replica its own NATS connection so JetStream fanout crosses real wire sockets.
@@ -276,21 +288,47 @@ func newPhase1Replica(
 	}
 	t.Cleanup(worker.Stop)
 
-	appCfg := &config.Config{}
 	server := NewEngineGRPCServer(cached, nil, masterKey, configRepo, nc, validator, nil)
-	t.Cleanup(server.capabilityWorkerManager().Close)
-	router := chi.NewRouter()
-	MountAppExecutionRoute(router, server)
+	// Defer worker manager lookup until teardown so callers like Phase 4 can configure admission first.
+	t.Cleanup(func() { server.capabilityWorkerManager().Close() })
 
-	return &phase1EngineReplica{
-		name:         name,
-		store:        cached,
+	return e2eReplicaCore{
+		cached:       cached,
 		validator:    validator,
 		cache:        localCache,
 		natsClient:   nc,
 		tokenRevoker: revoker,
 		worker:       worker,
 		server:       server,
+	}
+}
+
+// newPhase1Replica builds one complete Engine runtime replica connected to the
+// shared Postgres pool and embedded NATS server URL.
+func newPhase1Replica(
+	t *testing.T,
+	name string,
+	pool *pgxpool.Pool,
+	configRepo store.ConfigRepository,
+	natsURL string,
+	masterKey []byte,
+	sandboxMu *sync.Mutex,
+) *phase1EngineReplica {
+	t.Helper()
+	core := newE2EReplicaCore(t, name, pool, configRepo, natsURL, masterKey)
+	appCfg := &config.Config{}
+	router := chi.NewRouter()
+	MountAppExecutionRoute(router, core.server)
+
+	return &phase1EngineReplica{
+		name:         name,
+		store:        core.cached,
+		validator:    core.validator,
+		cache:        core.cache,
+		natsClient:   core.natsClient,
+		tokenRevoker: core.tokenRevoker,
+		worker:       core.worker,
+		server:       core.server,
 		router:       router,
 		sandboxMu:    sandboxMu,
 		appCfg:       appCfg,

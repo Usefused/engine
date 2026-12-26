@@ -131,7 +131,7 @@ func startMCPSSESession(r *http.Request, w http.ResponseWriter, routeID, appID, 
 	registerMCPSession(sessionCtx, &mcpSession{
 		clientMetadata:      initialMCPSessionMetadata(r),
 		serverNotifications: make(chan string, maxMCPServerNotifications),
-		appID:               appID, routeID: routeID, sessionID: sessionID, tokenID: identity.TokenID,
+		appID:               appID, routeID: routeID, sessionID: sessionID, tokenID: identity.TokenID, principalID: identity.PrincipalID,
 		protocolVersion: "2024-11-05", transport: "sse", cmd: cmd, stdin: stdin,
 		cancel: cancel, token: token, fixture: fixture, authContext: authContext,
 	})

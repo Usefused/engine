@@ -381,6 +381,9 @@
         "snapshot": {
           "type": "boolean"
         },
+        "stepRecovery": {
+          "type": "boolean"
+        },
         "directOperationIds": {
           "type": "array",
           "items": {

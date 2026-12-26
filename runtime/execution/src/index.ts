@@ -1,7 +1,11 @@
 import { $ZodType, parseAsync, toJSONSchema, type $ZodTypeDef, type input, type output } from "zod/v4/core";
 import {
+  DEFAULT_RECOVERY_BACKOFF_SECONDS,
+  DEFAULT_RECOVERY_MAX_ATTEMPTS,
+  DEFAULT_STEP_RECOVERY_POLICY,
   IDEMPOTENCY_MODES,
   MAX_SEARCHABLE_PATHS,
+  applyEntryRecoveryFields,
   assertNonEmptyString,
   computePublicContractDigest,
   hasDottedPrefixCollision,
@@ -9,13 +13,14 @@ import {
   isPlainObject,
   isValidAlias,
   resolveAppRefWith,
+  resolveStepRecoveryFlag,
   validateExportReservationWith,
   validateExportSegmentWith,
   validateRecoveryFields,
   validateSdkLanguagesWith,
   validateSearchablePathsWith,
 } from "./aliases";
-export { computePublicContractDigest };
+export { applyEntryRecoveryFields, computePublicContractDigest };
 import {
   beginBuildContext,
   freezeBuildContext,
@@ -93,6 +98,8 @@ export interface FunctionDefinition<Input extends $ZodType = $ZodType, Output ex
   idempotency?: IdempotencyMode;
   recovery?: Partial<RecoveryPolicy>;
   snapshot?: boolean;
+  /** Enable durable per-step automatic recovery (defaults to true for v2 function entries). */
+  stepRecovery?: boolean;
   /** Hard upper bound on dynamic provider operations when AST analysis cannot narrow them. */
   uses?: readonly string[];
   execute: (context: ExecutionContext<output<Input>>) => Promise<input<Output>> | input<Output>;
@@ -107,6 +114,7 @@ export interface RegisteredFunction<Input extends $ZodType = $ZodType, Output ex
   readonly idempotency?: IdempotencyMode;
   readonly recovery?: Readonly<RecoveryPolicy>;
   readonly snapshot: boolean;
+  readonly stepRecovery: boolean;
   readonly uses?: readonly string[];
   readonly execute: (context: ExecutionContext<output<Input>>) => Promise<input<Output>> | input<Output>;
 }
@@ -200,7 +208,12 @@ export function validateSearchablePaths(paths: readonly string[]): readonly stri
 
 // Validate immutable retry policy before an app can be published with automatic effects.
 export function validateRecoveryPolicy(policy?: Partial<RecoveryPolicy>): Readonly<RecoveryPolicy> {
-  const value = { mode: "manual", maxAttempts: 3, backoffSeconds: 5, ...policy } as RecoveryPolicy;
+  const value = {
+    mode: "manual",
+    maxAttempts: DEFAULT_RECOVERY_MAX_ATTEMPTS,
+    backoffSeconds: DEFAULT_RECOVERY_BACKOFF_SECONDS,
+    ...policy,
+  } as RecoveryPolicy;
   // Share bounds and mode checks with Manifest v2 so runtime and manifest validation never drift.
   validateRecoveryFields(value as unknown as Record<string, unknown>, (_field, message) => {
     throw new Error(message);
@@ -278,20 +291,50 @@ export function useFunction<Input extends $ZodType, Output extends $ZodType>(
   return buildRegisteredFunction(def);
 }
 
+// Validate raw boolean and coupling rules for snapshot, stepRecovery, and recovery options.
+function assertFunctionRecoveryFlags(def: FunctionDefinition<any, any>): void {
+  // Reject non-boolean snapshot flags so truthy values never silently alter replay semantics.
+  if (def.snapshot !== undefined && typeof def.snapshot !== "boolean") {
+    throw new Error("useFunction snapshot must be a boolean");
+  }
+  // Reject non-boolean stepRecovery flags so invalid options never weaken durability defaults.
+  if (def.stepRecovery !== undefined && typeof def.stepRecovery !== "boolean") {
+    throw new Error("useFunction stepRecovery must be a boolean");
+  }
+  // Manifest v2 requires an explicit recovery policy whenever automatic snapshots are enabled directly.
+  if (def.snapshot === true && def.recovery === undefined) {
+    throw new Error("useFunction snapshot: true requires an explicit recovery policy");
+  }
+}
+
+// Resolve effective stepRecovery, snapshot, and bounded recovery policy for a registered function.
+function resolveFunctionRecovery(def: FunctionDefinition<any, any>): {
+  stepRecovery: boolean;
+  snapshot: boolean;
+  recovery?: Readonly<RecoveryPolicy>;
+} {
+  assertFunctionRecoveryFlags(def);
+  // Derive effective stepRecovery via the shared runtime/discovery rule so lowering never drifts.
+  const stepRecovery = resolveStepRecoveryFlag(def.snapshot, def.stepRecovery, def.recovery !== undefined);
+  // Lower enabled stepRecovery to automatic snapshot + bounded default recovery while preserving overrides.
+  if (stepRecovery) {
+    return {
+      stepRecovery: true,
+      snapshot: true,
+      recovery: validateRecoveryPolicy({ ...DEFAULT_STEP_RECOVERY_POLICY, ...def.recovery }),
+    };
+  }
+  // Keep explicit recovery blocks validated even when stepRecovery is disabled so manual retry policies stay bounded.
+  const recovery = def.recovery !== undefined ? validateRecoveryPolicy(def.recovery) : undefined;
+  return { stepRecovery: false, snapshot: def.snapshot === true, recovery };
+}
+
 // Validate optional function policy fields and freeze the registered entry descriptor.
 function buildRegisteredFunction<Input extends $ZodType, Output extends $ZodType>(
   def: FunctionDefinition<Input, Output>,
 ): RegisteredFunction<Input, Output> {
   const searchable = validateSearchablePaths(def.searchable ?? []);
-  // Reject non-boolean snapshot flags so truthy values never silently alter replay semantics.
-  if (def.snapshot !== undefined && typeof def.snapshot !== "boolean") {
-    throw new Error("useFunction snapshot must be a boolean");
-  }
-  // Manifest v2 requires an explicit recovery policy whenever automatic snapshots are enabled.
-  if (def.snapshot === true && def.recovery === undefined) {
-    throw new Error("useFunction snapshot: true requires an explicit recovery policy");
-  }
-  const recovery = def.recovery !== undefined ? validateRecoveryPolicy(def.recovery) : undefined;
+  const { stepRecovery, snapshot, recovery } = resolveFunctionRecovery(def);
   const idempotency = def.idempotency !== undefined ? assertIdempotency(def.idempotency, "useFunction idempotency") : undefined;
   return Object.freeze({
     kind: "function",
@@ -301,7 +344,8 @@ function buildRegisteredFunction<Input extends $ZodType, Output extends $ZodType
     searchable,
     idempotency,
     recovery,
-    snapshot: def.snapshot === true,
+    snapshot,
+    stepRecovery,
     uses: validateUsesList(def.uses),
     execute: def.execute,
   });

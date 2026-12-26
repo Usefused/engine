@@ -23,7 +23,10 @@ type CapabilityWorkspaceOperationRequest struct {
 	Selectors          PhysicalExecutionSelectors
 	Pagination         *engine.PaginationIntent
 	TrustedCredentials map[string]any
+	// IdempotencyKey carries only an explicit caller- or author-supplied provider key.
 	IdempotencyKey     string
+	// StepCheckpointKey carries an Engine-internal step checkpoint identity only.
+	StepCheckpointKey  string
 	RequestBodyHash    string
 }
 
@@ -91,7 +94,8 @@ func ExecuteCapabilityWorkspaceOperation(
 	}
 	physical := PhysicalExecutionRequest{
 		Params: request.Input, Credentials: credentials, Environment: request.Selectors.Environment,
-		IdempotencyKey: request.IdempotencyKey, RequestBodyHash: request.RequestBodyHash, Pagination: request.Pagination,
+		IdempotencyKey: request.IdempotencyKey, StepCheckpointKey: request.StepCheckpointKey,
+		RequestBodyHash: request.RequestBodyHash, Pagination: request.Pagination,
 	}
 	return executeCapabilityPhysicalValue(ctx, dispatcher, identity, operation, physical)
 }

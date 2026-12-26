@@ -58,11 +58,12 @@ func (s *EngineGRPCServer) resolveRESTEndpoint(ctx context.Context, endpointID u
 	return target, true, nil
 }
 
-// authorizedEndpointExecutionResult preserves historical reads under the same family URL after promotion.
-func (s *EngineGRPCServer) authorizedEndpointExecutionResult(ctx context.Context, request *http.Request, scope *store.AppRuntime, endpointID, executionID uuid.UUID) (*store.ExecutionResult, *restExecutionError) {
+// authorizedEndpointExecutionResult preserves historical reads under the same family URL after promotion
+// while enforcing live caller principal, handle expiration, and operation allowlist checks.
+func (s *EngineGRPCServer) authorizedEndpointExecutionResult(ctx context.Context, request *http.Request, scope *store.AppRuntime, identity auth.RuntimeIdentity, endpointID, executionID uuid.UUID) (*store.ExecutionResult, *restExecutionError) {
 	// SDK result authorization retains its exact-version boundary.
 	if scope.Kind != store.AppKindUnifiedApp {
-		return s.authorizedExecutionResult(ctx, request, scope.AccountID, scope.AppID, executionID)
+		return s.authorizedExecutionResult(ctx, request, identity, scope.AccountID, scope.AppID, executionID)
 	}
 	hash, valid := executionReadHandleDigest(request)
 	// A handle remains mandatory even when the caller holds the family execution token.
@@ -75,13 +76,56 @@ func (s *EngineGRPCServer) authorizedEndpointExecutionResult(ctx context.Context
 		return nil, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "execution results are unavailable")
 	}
 	record, err := results.GetFamilyExecutionResult(ctx, scope.AccountID, endpointID, executionID)
-	// Wrong families, missing records and incorrect handles disclose the same bounded error.
-	if errors.Is(err, store.ErrExecutionResultNotFound) || (err == nil && (record == nil || subtle.ConstantTimeCompare([]byte(hash), []byte(record.ReadHandleHash)) != 1)) {
+	// Wrong families and missing records disclose the same bounded error.
+	if errors.Is(err, store.ErrExecutionResultNotFound) || (err == nil && record == nil) {
 		return nil, newRESTExecutionError(http.StatusNotFound, "execution_not_found", "execution not found")
 	}
 	// Persistence failures cannot be mistaken for an authorized empty result.
 	if err != nil {
 		return nil, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "execution results are unavailable")
+	}
+	return s.authorizeLoadedExecutionResult(ctx, identity, endpointID, record, hash)
+}
+
+// authorizeLoadedExecutionResult verifies either (a) the original handle bound to the same
+// caller principal (or legacy nil-principal rows) or (b) a live non-expired row in
+// fused_execution_read_handles, and always re-checks live identity.AllowsOperation.
+func (s *EngineGRPCServer) authorizeLoadedExecutionResult(ctx context.Context, identity auth.RuntimeIdentity, familyID uuid.UUID, record *store.ExecutionResult, handleHash string) (*store.ExecutionResult, *restExecutionError) {
+	handleMatched := false
+	// Branch (a): original read handle minted when the execution was created.
+	if subtle.ConstantTimeCompare([]byte(handleHash), []byte(record.ReadHandleHash)) == 1 {
+		// Legacy rows with nil principal remain readable by their family token;
+		// principal-bound rows deny any different caller principal.
+		if record.PrincipalID != uuid.Nil && identity.PrincipalID != record.PrincipalID {
+			return nil, newRESTExecutionError(http.StatusForbidden, "access_denied", "execution belongs to a different principal")
+		}
+		handleMatched = true
+	}
+	// Branch (b): short-lived principal-bound handle issued by bounded waiter / async dedupe.
+	if !handleMatched {
+		reqStore, ok := s.store.(store.AppRequestStore)
+		// Missing secondary handle storage must not admit unmatched handles.
+		if !ok {
+			return nil, newRESTExecutionError(http.StatusNotFound, "execution_not_found", "execution not found")
+		}
+		handle, err := reqStore.LookupExecutionReadHandle(ctx, record.AccountID, familyID, record.ID, identity.PrincipalID, handleHash)
+		// Missing, expired, or wrong-principal handles fail closed without leaking existence.
+		if errors.Is(err, store.ErrExecutionReadHandleNotFound) {
+			return nil, newRESTExecutionError(http.StatusNotFound, "execution_not_found", "execution not found")
+		}
+		// Storage outages surface 503 instead of masquerading as a missing execution.
+		if err != nil {
+			return nil, newRESTExecutionError(http.StatusServiceUnavailable, "runtime_unavailable", "execution results are unavailable")
+		}
+		// Guard against non-standard stubs returning nil without ErrExecutionReadHandleNotFound.
+		if handle == nil {
+			return nil, newRESTExecutionError(http.StatusNotFound, "execution_not_found", "execution not found")
+		}
+	}
+	// Re-check live token operation allowlist on every poll and final return so narrowed
+	// or revoked operation grants immediately stop further reads.
+	if record.PublicOperation != "" && !identity.AllowsOperation(record.PublicOperation) {
+		return nil, newRESTExecutionError(http.StatusForbidden, "operation_not_allowed", "token does not allow this operation")
 	}
 	return record, nil
 }

@@ -43,6 +43,7 @@ type RuntimeIdentity struct {
 	AppFamilyID    uuid.UUID
 	AppID          uuid.UUID
 	TokenID        uuid.UUID
+	PrincipalID    uuid.UUID
 	AppVersion     string
 	Kind           store.AppKind
 	// HostedMCP is the immutable entitlement for SDK kind versions exposed over MCP.
@@ -230,7 +231,7 @@ func (v *CachedTokenValidator) load(ctx context.Context, key tokenCacheKey) (Run
 	identity := RuntimeIdentity{
 		OAuthGrantID: projection.OAuthGrantID,
 		AccountID:    projection.AccountID, AppFamilyID: projection.AppFamilyID,
-		AppID: projection.AppID, TokenID: projection.TokenID, AppVersion: projection.Version,
+		AppID: projection.AppID, TokenID: projection.TokenID, PrincipalID: projection.PrincipalID, AppVersion: projection.Version,
 		Kind: projection.Kind, HostedMCP: projection.HostedMCP, Status: projection.AppStatus, TokenPolicy: projection.TokenPolicy,
 		BindingMode: projection.BindingMode,
 	}

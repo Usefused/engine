@@ -24,6 +24,8 @@ var controlPlanePrefixes = []string{
 	"/credits",
 	"/leads",
 	"/workspace",
+	// Published service extensions share the control-plane RBAC boundary.
+	"/services",
 	// Agent sessions carry user identity; they are never public runtime endpoints.
 	"/agent",
 	"/config",

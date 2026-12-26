@@ -4,6 +4,8 @@
     { "file": "positive_minimal.json", "outcome": "accepted" },
     { "file": "positive_support_multi_entry.json", "outcome": "accepted" },
     { "file": "positive_snapshot_recovery.json", "outcome": "accepted" },
+    { "file": "positive_step_recovery_default.json", "outcome": "accepted" },
+    { "file": "positive_step_recovery_disabled.json", "outcome": "accepted" },
     { "file": "positive_lifecycle_and_triggers.json", "outcome": "accepted" },
     { "file": "positive_cross_app.json", "outcome": "accepted" },
     {
