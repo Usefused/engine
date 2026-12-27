@@ -265,6 +265,73 @@ test("Pass 1 discovery validates adapters, auth/headers, non-determinism, and fe
   assert.equal(res.diagnostics.filter((d) => d.code === "feature_disabled").length, 3);
 });
 
+// Verify multi-surface `from` onboards one endpoint contract plus A2A/MCP attachments at runtime and in Pass 1,
+// while rejecting ambiguous combinations (two endpoint contracts, or attachments with no endpoint contract).
+test("defineServiceSource multi-surface from attaches a2a/mcp onto one endpoint contract", () => {
+  const handle = defineServiceSource("acme-billing", {
+    from: { openapi: "../specs/acme-billing.yaml", mcp: "https://mcp.acme.example", a2a: "../specs/acme-billing-agent.json" },
+    headers: { "X-Api-Version": "2026-01" },
+  });
+  assert.deepEqual(handle.from, { kind: "openapi", location: "../specs/acme-billing.yaml" });
+  // Attachments are sorted by kind regardless of authoring key order.
+  assert.deepEqual(handle.attach, [
+    { kind: "a2a", location: "../specs/acme-billing-agent.json" },
+    { kind: "mcp", location: "https://mcp.acme.example" },
+  ]);
+  // Single-surface sources keep their original shape with no attach key.
+  assert.equal("attach" in defineServiceSource("solo", { from: { a2a: "./agent.json" } }), false);
+  assert.throws(
+    () => defineServiceSource("x", { from: { openapi: "./a.yaml", graphql: "./schema.graphql" } as any }),
+    /exactly one endpoint contract/,
+  );
+  assert.throws(() => defineServiceSource("x", { from: { a2a: "./agent.json", mcp: "https://mcp.example" } }), /exactly one endpoint contract/);
+  assert.throws(() => defineServiceSource("x", { from: { openapi: "./a.yaml", a2a: "" } }), /non-empty string/);
+
+  // Changing an attachment under the same name inside one build context is a conflict, not a silent merge.
+  beginBuildContext("service");
+  try {
+    defineServiceSource("acme", { from: { openapi: "./a.yaml", a2a: "./agent.json" } });
+    defineServiceSource("acme", { from: { a2a: "./agent.json", openapi: "./a.yaml" } });
+    assert.throws(() => defineServiceSource("acme", { from: { openapi: "./a.yaml", a2a: "./other.json" } }), /Conflicting/);
+  } finally {
+    freezeBuildContext();
+  }
+
+  const res = discoverProject({
+    files: {
+      "service.ts": `
+        import { service, defineServiceSource } from "@fused/services";
+        export default service("billing", { version: "1.0.0" }, () => {
+          defineServiceSource("acme-billing", { from: { openapi: "./billing.yaml", a2a: "./agent.json" } });
+          defineServiceSource("bad", { from: { openapi: "./a.yaml", postman: "./b.json" } });
+          return {};
+        });
+      `,
+    },
+    disabledFeatures: [],
+  });
+  assert.deepEqual(res.serviceSources.map((s) => [s.name, s.fromKind, s.attach]), [
+    ["acme-billing", "openapi", [{ kind: "a2a", location: "./agent.json" }]],
+  ]);
+  assert.ok(res.diagnostics.some((d) => d.code === "invalid_service_source" && /exactly one endpoint contract/.test(d.message)));
+
+  // Disabling an attached protocol rejects the whole declaration in Pass 1.
+  const gated = discoverProject({
+    files: {
+      "service.ts": `
+        import { service, defineServiceSource } from "@fused/services";
+        export default service("billing", { version: "1.0.0" }, () => {
+          defineServiceSource("acme-billing", { from: { openapi: "./billing.yaml", a2a: "./agent.json" } });
+          return {};
+        });
+      `,
+    },
+    disabledFeatures: ["a2a"],
+  });
+  assert.equal(gated.serviceSources.length, 0);
+  assert.ok(gated.diagnostics.some((d) => d.code === "feature_disabled"));
+});
+
 // Verify inline useService layer policies stay scoped, invalid cache options fail loudly, and prototype webhook keys are ignored.
 test("Pass 1 isolates inline useService policies, validates cache lists, and ignores prototype webhook keys", () => {
   const res = discoverProject({

@@ -48,7 +48,27 @@ export type ServiceSourceFromShorthand =
   | { postman: string; kind?: never; location?: never }
   | { asyncapi: string; kind?: never; location?: never };
 
-export type ServiceSourceFromInput = ServiceSourceFrom | ServiceSourceFromShorthand;
+// Protocols that can be attached as additional surfaces onto an endpoint contract's service version.
+export type AttachableServiceSourceKind = "a2a" | "mcp";
+
+// Protocols that define a service version's endpoint/webhook contract and can anchor attachments.
+export type EndpointServiceSourceKind = Exclude<ServiceSourceKind, AttachableServiceSourceKind>;
+
+// Multi-surface shorthand: one endpoint contract plus optional A2A Agent Card and/or MCP attachments,
+// e.g. { openapi: "./billing.yaml", a2a: "./billing-agent.json" } onboards both onto one service version.
+export type MultiSurfaceServiceSourceFrom = Partial<Record<EndpointServiceSourceKind, string>> & {
+  a2a?: string;
+  mcp?: string;
+  kind?: never;
+  location?: never;
+};
+
+export type ServiceSourceFromInput = ServiceSourceFrom | ServiceSourceFromShorthand | MultiSurfaceServiceSourceFrom;
+
+// Canonical normalized origin: the primary contract plus any surfaces attached onto the same version.
+export interface NormalizedServiceSourceFrom extends ServiceSourceFrom {
+  attach?: readonly Readonly<ServiceSourceFrom>[];
+}
 
 export const SUPPORTED_SERVICE_SOURCE_KINDS = new Set<string>([
   "openapi",
@@ -60,6 +80,9 @@ export const SUPPORTED_SERVICE_SOURCE_KINDS = new Set<string>([
   "postman",
   "asyncapi",
 ]);
+
+// Surfaces Registry can attach onto an existing version (import target agent/mcp + destination version).
+export const ATTACHABLE_SERVICE_SOURCE_KINDS = new Set<string>(["a2a", "mcp"]);
 
 export interface BearerAuthSpec {
   type?: "bearer";
@@ -424,6 +447,7 @@ export interface ServiceSourceHandle {
   readonly kind: "service_source";
   readonly name: string;
   readonly from: Readonly<ServiceSourceFrom>;
+  readonly attach?: readonly Readonly<ServiceSourceFrom>[];
   readonly authPolicy?: LoweredAuthPolicy;
   readonly defaultHeaders?: Readonly<Record<string, string>>;
 }
@@ -751,8 +775,9 @@ function validateLayerPolicies(
   return Object.freeze([...layer.values()]);
 }
 
-// Normalize either { kind, location } or ergonomic { openapi: "..." } shorthand into a canonical ServiceSourceFrom.
-export function normalizeServiceSourceFrom(raw: unknown): ServiceSourceFrom {
+// Normalize { kind, location }, single-protocol shorthand ({ openapi: "..." }), or multi-surface shorthand
+// ({ openapi: "...", a2a: "..." }) into a canonical primary origin plus sorted attachments.
+export function normalizeServiceSourceFrom(raw: unknown): NormalizedServiceSourceFrom {
   // Every source origin must be a plain object specifying protocol and location.
   if (!isPlainObject(raw)) {
     throw new Error("defineServiceSource requires a plain from object");
@@ -769,13 +794,53 @@ export function normalizeServiceSourceFrom(raw: unknown): ServiceSourceFrom {
     return { kind: kind as ServiceSourceKind, location };
   }
   const keys = Object.keys(raw);
-  // Shorthand form must provide exactly one protocol key such as { openapi: "./spec.yaml" } or { mcp: "https://..." }.
-  if (keys.length !== 1 || !SUPPORTED_SERVICE_SOURCE_KINDS.has(keys[0])) {
-    throw new Error("defineServiceSource from must specify { kind, location } or one protocol shorthand key");
+  // Shorthand keys must all be supported protocols such as { openapi: "./spec.yaml" } or { mcp: "https://..." }.
+  if (keys.length === 0 || keys.some((key) => !SUPPORTED_SERVICE_SOURCE_KINDS.has(key))) {
+    throw new Error("defineServiceSource from must specify { kind, location } or supported protocol shorthand keys");
   }
-  const kind = keys[0] as ServiceSourceKind;
+  // A single key keeps the original one-surface semantics, including standalone MCP/A2A services.
+  if (keys.length === 1) {
+    const kind = keys[0] as ServiceSourceKind;
+    return { kind, location: assertNonEmptyString(raw[kind], `defineServiceSource from.${kind}`) };
+  }
+  return normalizeMultiSurfaceFrom(raw, keys);
+}
+
+// Split multi-surface shorthand into exactly one endpoint contract plus a2a/mcp attachments.
+function normalizeMultiSurfaceFrom(raw: Record<string, unknown>, keys: readonly string[]): NormalizedServiceSourceFrom {
+  const primaries = keys.filter((key) => !ATTACHABLE_SERVICE_SOURCE_KINDS.has(key));
+  // Attachments need one endpoint-bearing version to land on; two contracts or none would be ambiguous.
+  if (primaries.length !== 1) {
+    throw new Error(
+      "defineServiceSource multi-surface from requires exactly one endpoint contract (openapi, swagger2, graphql, googleDiscovery, postman, or asyncapi) plus a2a and/or mcp attachments",
+    );
+  }
+  const kind = primaries[0] as ServiceSourceKind;
   const location = assertNonEmptyString(raw[kind], `defineServiceSource from.${kind}`);
-  return { kind, location };
+  // Sort attachments so authoring key order never changes the conflict fingerprint or import sequence.
+  const attach = keys
+    .filter((key) => ATTACHABLE_SERVICE_SOURCE_KINDS.has(key))
+    .sort()
+    .map((key) =>
+      Object.freeze({ kind: key as ServiceSourceKind, location: assertNonEmptyString(raw[key], `defineServiceSource from.${key}`) }),
+    );
+  return { kind, location, attach: Object.freeze(attach) };
+}
+
+// Build the conflict fingerprint over the primary origin and every attached surface.
+function serviceSourceFingerprint(from: NormalizedServiceSourceFrom): string {
+  const attached = (from.attach ?? []).map((surface) => `+${surface.kind}:${surface.location}`).join("");
+  return `${from.kind}:${from.location}${attached}`;
+}
+
+// Return every protocol a normalized source uses (primary first) so feature gates cover attachments too.
+export function serviceSourceKinds(from: NormalizedServiceSourceFrom): ServiceSourceKind[] {
+  return [from.kind, ...(from.attach ?? []).map((surface) => surface.kind)];
+}
+
+// Spread-ready `{ attach }` field that is omitted entirely for single-surface sources to keep metadata canonical.
+export function serviceSourceAttachField(from: NormalizedServiceSourceFrom): { attach?: readonly Readonly<ServiceSourceFrom>[] } {
+  return from.attach && from.attach.length > 0 ? { attach: from.attach } : {};
 }
 
 // Validate optional static headers on defineServiceSource and reject templated or smuggling headers.
@@ -823,10 +888,11 @@ export function defineServiceSource(name: string, spec: ServiceSourceSpec): Serv
   if (!isPlainObject(spec) || !isPlainObject(spec.from)) {
     throw new Error("defineServiceSource requires a plain spec with from");
   }
-  const { kind, location } = normalizeServiceSourceFrom(spec.from);
-  // Enforce environment feature gates only when bound to an active build context carrying disabledFeatures.
+  const normalized = normalizeServiceSourceFrom(spec.from);
+  const { kind, location } = normalized;
+  // Enforce environment feature gates (primary and every attachment) only when bound to an active build context.
   if (ctx) {
-    assertFeatureEnabled(kind, 2, ctx);
+    serviceSourceKinds(normalized).forEach((sourceKind) => assertFeatureEnabled(sourceKind, 2, ctx));
   }
   // Lower optional auth + security tuples into canonical Registry auth configs when provided.
   const authPolicy = spec.auth !== undefined ? lowerServiceSourceAuth(spec.auth, spec.security) : undefined;
@@ -835,13 +901,14 @@ export function defineServiceSource(name: string, spec: ServiceSourceSpec): Serv
     kind: "service_source",
     name,
     from: Object.freeze({ kind, location }),
-    // Attach authPolicy and defaultHeaders only when declared so serialized metadata avoids undefined keys.
+    // Attach surfaces, authPolicy, and defaultHeaders only when declared so serialized metadata avoids undefined keys.
+    ...serviceSourceAttachField(normalized),
     ...(authPolicy ? { authPolicy } : {}),
     ...(defaultHeaders ? { defaultHeaders } : {}),
   });
   // Record and deduplicate the source only when declared inside an active app() or service() setup context.
   if (ctx) {
-    recordContextServiceSource(ctx, name, `${kind}:${location}`, handle);
+    recordContextServiceSource(ctx, name, serviceSourceFingerprint(normalized), handle);
   }
   return handle;
 }

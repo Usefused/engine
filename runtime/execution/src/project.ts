@@ -39,10 +39,13 @@ import {
   isValidTriggerId,
   normalizeServiceSourceFrom,
   parseDurationMs,
+  serviceSourceAttachField,
+  serviceSourceKinds,
   validateCacheScope,
   validateRetryAttempts,
   validateStringList,
   type LifecyclePhase,
+  type NormalizedServiceSourceFrom,
   type ServiceSourceKind,
 } from "./services";
 import {
@@ -100,6 +103,8 @@ export interface DiscoveredServiceSource {
   name: string;
   fromKind: ServiceSourceKind;
   location: string;
+  // Additional A2A/MCP surfaces attached onto the primary contract's version via multi-surface `from`.
+  attach?: readonly Readonly<{ kind: ServiceSourceKind; location: string }>[];
   authPolicy?: LoweredAuthPolicy;
   authConfigs?: CanonicalAuthConfig[];
   securityRequirements?: CanonicalSecurityRequirement[];
@@ -757,6 +762,8 @@ function discoverServiceSource(source: ts.SourceFile, call: ts.CallExpression, s
     name,
     fromKind: parsedFrom.kind,
     location: parsedFrom.location,
+    // Surface attachments only when declared so single-surface discovery output stays unchanged.
+    ...serviceSourceAttachField(parsedFrom),
     ...ah,
     // Surface canonical lowered authConfigs and securityRequirements directly when auth is declared.
     ...(ah.authPolicy
@@ -775,7 +782,7 @@ function parseServiceSourceFrom(
   specExpr: ts.ObjectLiteralExpression,
   call: ts.CallExpression,
   state: DiscoveryState,
-): { kind: ServiceSourceKind; location: string } | null {
+): NormalizedServiceSourceFrom | null {
   const fromExpr = findObjectProp(specExpr, "from");
   const fromVal = fromExpr ? evalStaticValue(fromExpr) : { ok: false as const };
   // Require a static plain object so adapter kind and source location can be verified at compile time.
@@ -785,8 +792,9 @@ function parseServiceSourceFrom(
   }
   try {
     const normalized = normalizeServiceSourceFrom(fromVal.value);
-    // Respect optional environment feature gates when an adapter protocol is explicitly disabled.
-    if (!checkFeatureGate(source, fromExpr ?? call, normalized.kind, 2, state)) return null;
+    const gateNode = fromExpr ?? call;
+    // Respect feature gates for the primary protocol and each attachment so a disabled protocol cannot ride along.
+    if (!serviceSourceKinds(normalized).every((kind) => checkFeatureGate(source, gateNode, kind, 2, state))) return null;
     return normalized;
   } catch (err) {
     state.diagnostics.push(diagAt(source, fromExpr ?? call, "invalid_service_source", err instanceof Error ? err.message : String(err)));
