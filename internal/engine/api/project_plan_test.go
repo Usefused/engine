@@ -990,6 +990,62 @@ func TestTriggerIdentityChangesDiff(t *testing.T) {
 	}
 }
 
+// TestFreshFamilyPlanDiffReportsInternalAccessAndHiddenOperations verifies a first-time plan surfaces
+// per-entry operation access and lists provider operations reachable only through guarded functions,
+// mirroring the billing-ops dogfood app (native invoices.get/list plus refundInvoice → createRefund).
+func TestFreshFamilyPlanDiffReportsInternalAccessAndHiddenOperations(t *testing.T) {
+	manifest := &UnifiedAppManifestV2{
+		App:      ManifestV2AppMetadata{Name: "billing-ops", Version: "1.0.0"},
+		Services: []ManifestV2ServiceBinding{{LocalID: "billing", ServiceKey: "acme-billing-managed", ServiceVersionID: "ver-1"}},
+		Operations: []ManifestV2OperationPin{
+			{ID: "op_billing_getInvoice", ServiceLocalID: "billing", Operation: "getInvoice"},
+			{ID: "op_billing_listInvoices", ServiceLocalID: "billing", Operation: "listInvoices"},
+			{ID: "op_billing_createRefund", ServiceLocalID: "billing", Operation: "createRefund"},
+		},
+		Apps: []ManifestV2AppDependency{{Name: "directory", ContractDigest: "sha256:dir"}},
+		Entries: []ManifestV2EntryDefinition{
+			{ID: "refundInvoice", Kind: "function", DirectOperationIds: []string{"op_billing_getInvoice", "op_billing_createRefund"}},
+			{ID: "invoices.list", Kind: "native", NativeOperationID: "op_billing_listInvoices", DirectOperationIds: []string{"op_billing_listInvoices"}},
+			{ID: "invoices.get", Kind: "native", NativeOperationID: "op_billing_getInvoice", DirectOperationIds: []string{"op_billing_getInvoice"}},
+			{ID: "entry_private_helper", Kind: "function"},
+		},
+		Exports: map[string]string{"invoices.get": "invoices.get", "invoices.list": "invoices.list", "refundInvoice": "refundInvoice"},
+	}
+	s := &projectPlanTestStore{workspaceTestStore: &workspaceTestStore{accountID: uuid.New()}}
+	diff, err := computeProjectPlanDiff(context.Background(), s, uuid.New(), manifest, nil, "sha256:x")
+	if err != nil {
+		t.Fatalf("computeProjectPlanDiff: %v", err)
+	}
+	// Fresh families must list every exported path as added.
+	if strings.Join(diff.PublicOperations.Added, ",") != "invoices.get,invoices.list,refundInvoice" {
+		t.Fatalf("public_operations.added = %v", diff.PublicOperations.Added)
+	}
+	// Internal access must be populated (and sorted by entry ID) instead of rendering "(none)".
+	gotEntries := make([]string, 0, len(diff.InternalAccess))
+	for _, row := range diff.InternalAccess {
+		gotEntries = append(gotEntries, row.EntryID)
+		if row.Change != "added" {
+			t.Fatalf("fresh-family internal access row %+v, want change=added", row)
+		}
+	}
+	if strings.Join(gotEntries, ",") != "entry_private_helper,invoices.get,invoices.list,refundInvoice" {
+		t.Fatalf("internal_access entries = %v", gotEntries)
+	}
+	refund := diff.InternalAccess[len(diff.InternalAccess)-1]
+	if strings.Join(refund.AddedOps, ",") != "op_billing_createRefund,op_billing_getInvoice" {
+		t.Fatalf("refundInvoice added_ops = %v", refund.AddedOps)
+	}
+	// createRefund is only reachable through refundInvoice, so it and the private helper are hidden;
+	// natively exported getInvoice/listInvoices are not.
+	if strings.Join(diff.HiddenFromDirectCallers, ",") != "entry_private_helper,op_billing_createRefund" {
+		t.Fatalf("hidden_from_direct_callers = %v", diff.HiddenFromDirectCallers)
+	}
+	// Service and app dependency pins are both reported as additions, services first.
+	if len(diff.VersionPins) != 2 || diff.VersionPins[0].Kind != "service" || diff.VersionPins[1].Kind != "app" || diff.VersionPins[1].Change != "added" {
+		t.Fatalf("version_pins = %+v", diff.VersionPins)
+	}
+}
+
 // buildCacheEligibilityFixture returns a valid Jira Manifest v2 and matching resolved service contract
 // with both read (GET) and write (POST/DELETE) operations for cache eligibility tests.
 func buildCacheEligibilityFixture() (*UnifiedAppManifestV2, []resolvedServiceContract) {

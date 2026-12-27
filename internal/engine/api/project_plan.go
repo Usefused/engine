@@ -1525,7 +1525,7 @@ func computeProjectPlanDiff(
 	diff := unifiedAppPlanDiff{
 		CandidateVersion:        candidate.App.Version,
 		Policy:                  policyEntries,
-		HiddenFromDirectCallers: hiddenPrivateEntryIDs(candidate),
+		HiddenFromDirectCallers: hiddenFromDirectCallers(candidate),
 		PublicOperations:        planListDiff{Added: []string{}, Removed: []string{}, Changed: []string{}},
 		InternalAccess:          []planEntryAccess{},
 		BackgroundAccess:        planBackgroundDiff{AddedTriggers: []string{}, RemovedTriggers: []string{}, AddedLifecycle: []string{}, RemovedLifecycle: []string{}},
@@ -1546,23 +1546,11 @@ func computeProjectPlanDiff(
 			break
 		}
 	}
-	// New families have no promoted baseline; list all exports, triggers, and pins as additions.
+	// New families have no promoted baseline; diff against an empty manifest so exports, per-entry
+	// internal access, triggers, lifecycle hooks, and pins all surface as additions through the same
+	// comparison path promoted versions use (keeping CLI and UI review output identical in shape).
 	if family == nil {
-		diff.PublicOperations.Added = sortedMapKeys(candidate.Exports)
-		for _, t := range candidate.Triggers {
-			diff.BackgroundAccess.AddedTriggers = append(diff.BackgroundAccess.AddedTriggers, t.ID)
-		}
-		// Reuse computeTriggerIdentityChanges with an empty baseline so fresh-family additions match promoted diffs.
-		diff.TriggerIdentityChanges = computeTriggerIdentityChanges(nil, candidate.Triggers)
-		for _, l := range candidate.Lifecycle {
-			diff.BackgroundAccess.AddedLifecycle = append(diff.BackgroundAccess.AddedLifecycle, l.Phase+":"+l.ServiceLocalID)
-		}
-		for _, svc := range candidate.Services {
-			diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "service", Ref: svc.ServiceKey, NewPin: svc.ServiceVersionID, Change: "added"})
-		}
-		for _, dep := range candidate.Apps {
-			diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "app", Ref: dep.Name, NewPin: dep.ContractDigest, Change: "added"})
-		}
+		populateManifestComparisonDiff(&diff, &UnifiedAppManifestV2{}, candidate)
 		return diff, nil
 	}
 	// Same-version immutability check: reject changing source content for an already-published version.
@@ -1690,22 +1678,75 @@ func populateManifestComparisonDiff(diff *unifiedAppPlanDiff, base, cand *Unifie
 	for k, prev := range baseSvcs {
 		diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "service", Ref: k, PreviousPin: prev, Change: "removed"})
 	}
+	// Compare cross-app dependency pins by contract digest so useApp upgrades are reviewed like service pins.
+	baseApps := make(map[string]string, len(base.Apps))
+	for _, dep := range base.Apps {
+		baseApps[dep.Name] = dep.ContractDigest
+	}
+	for _, dep := range cand.Apps {
+		prev, existed := baseApps[dep.Name]
+		// New dependencies are additions; digest drift on an existing dependency is a changed pin.
+		if !existed {
+			diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "app", Ref: dep.Name, NewPin: dep.ContractDigest, Change: "added"})
+		} else if prev != dep.ContractDigest {
+			diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "app", Ref: dep.Name, PreviousPin: prev, NewPin: dep.ContractDigest, Change: "changed"})
+		}
+		delete(baseApps, dep.Name)
+	}
+	for name, prev := range baseApps {
+		diff.VersionPins = append(diff.VersionPins, planVersionPinRow{Kind: "app", Ref: name, PreviousPin: prev, Change: "removed"})
+	}
 	sort.Strings(diff.PublicOperations.Added)
 	sort.Strings(diff.PublicOperations.Removed)
 	sort.Strings(diff.PublicOperations.Changed)
 	sort.Strings(diff.Removals)
+	// Map iteration above is unordered; sort row-shaped sections so identical inputs yield a stable JSON diff.
+	sort.SliceStable(diff.InternalAccess, func(i, j int) bool {
+		return diff.InternalAccess[i].EntryID < diff.InternalAccess[j].EntryID
+	})
+	sort.SliceStable(diff.SchemaBreaks, func(i, j int) bool {
+		// Order by export path, then field, so input/output breaks for one export stay adjacent.
+		if diff.SchemaBreaks[i].ExportPath != diff.SchemaBreaks[j].ExportPath {
+			return diff.SchemaBreaks[i].ExportPath < diff.SchemaBreaks[j].ExportPath
+		}
+		return diff.SchemaBreaks[i].Field < diff.SchemaBreaks[j].Field
+	})
+	sort.SliceStable(diff.VersionPins, func(i, j int) bool {
+		// Group service pins before app pins, then order by reference for deterministic review output.
+		if diff.VersionPins[i].Kind != diff.VersionPins[j].Kind {
+			return diff.VersionPins[i].Kind > diff.VersionPins[j].Kind
+		}
+		return diff.VersionPins[i].Ref < diff.VersionPins[j].Ref
+	})
 }
 
-// hiddenPrivateEntryIDs lists entries not directly exported in manifest.Exports.
-func hiddenPrivateEntryIDs(m *UnifiedAppManifestV2) []string {
+// hiddenFromDirectCallers lists everything the app can reach internally that public callers cannot
+// invoke directly: private entries absent from manifest.Exports, plus pinned provider operations
+// that no exported native entry re-exposes (e.g. a raw createRefund only reachable via a guarded function).
+func hiddenFromDirectCallers(m *UnifiedAppManifestV2) []string {
 	exported := make(map[string]struct{}, len(m.Exports))
 	for _, entryID := range m.Exports {
 		exported[entryID] = struct{}{}
 	}
+	publicOps := make(map[string]struct{}, len(m.Exports))
 	hidden := []string{}
 	for _, entry := range m.Entries {
-		if _, ok := exported[entry.ID]; !ok {
+		_, isExported := exported[entry.ID]
+		// Private entries (helpers, triggers, lifecycle hooks) never reach the caller catalog.
+		if !isExported {
 			hidden = append(hidden, entry.ID)
+			continue
+		}
+		// Only an exported native entry makes its provider operation directly callable; functions that
+		// call an operation internally do not publish it.
+		if entry.NativeOperationID != "" {
+			publicOps[entry.NativeOperationID] = struct{}{}
+		}
+	}
+	for _, op := range m.Operations {
+		// Report each pinned operation that stays internal so reviewers see what is shielded from callers.
+		if _, ok := publicOps[op.ID]; !ok {
+			hidden = append(hidden, op.ID)
 		}
 	}
 	sort.Strings(hidden)
