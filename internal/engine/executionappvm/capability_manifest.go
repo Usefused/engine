@@ -74,7 +74,7 @@ var (
 	plainCatalogTargetPattern  = regexp.MustCompile(`^[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
 	scopedCatalogTargetPattern = regexp.MustCompile(`^@[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$`)
 	catalogVersionPinPattern   = regexp.MustCompile(`^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))?$`)
-	catalogOpPattern           = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$`)
+	catalogOpPattern           = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$`)
 	unsignedIntPattern         = regexp.MustCompile(`^(0|[1-9]\d*)$`)
 
 	reservedCapabilityEntryNames = map[string]struct{}{

@@ -41,6 +41,7 @@ var (
 	ErrParentTokenInactive = errors.New("parent execution token is inactive")
 
 	scopedCatalogTargetPattern = regexp.MustCompile(`^@[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$`)
+	catalogActivityPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$`)
 )
 
 // SubstituteNarrowingRequest carries the caller-supplied constraints for minting a depth-1 substitute token.
@@ -1027,22 +1028,19 @@ func isValidCatalogTarget(s string) bool {
 	return isValidPlainCatalogTarget(s)
 }
 
-// isValidCatalogActivity validates operation, function, or event names on the right of ':'.
+// IsValidCatalogActivity validates operation, function, or event names on the right of ':'.
+func IsValidCatalogActivity(s string) bool {
+	return isValidCatalogActivity(s)
+}
+
+// isValidCatalogActivity validates operation, function, or event names on the right of ':'
+// while rejecting path-traversal sequences, empty slash segments, and leading/trailing slashes fail-closed.
 func isValidCatalogActivity(s string) bool {
-	if len(s) == 0 || len(s) > 128 {
+	// Enforce length bounds and reject dot-traversal or consecutive-slash sequences before regex matching.
+	if len(s) == 0 || len(s) > 128 || strings.Contains(s, "..") || strings.Contains(s, "//") {
 		return false
 	}
-	// Activities must start with an alphanumeric character and cannot contain wildcards or whitespace.
-	if !((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= '0' && s[0] <= '9')) {
-		return false
-	}
-	for i := 1; i < len(s); i++ {
-		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/') {
-			return false
-		}
-	}
-	return true
+	return catalogActivityPattern.MatchString(s)
 }
 
 // isUUIDString reports whether s parses as a non-nil UUID string.

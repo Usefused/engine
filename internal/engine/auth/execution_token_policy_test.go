@@ -625,8 +625,10 @@ func TestScopedProviderCatalogTargetsInTokenPolicy(t *testing.T) {
 		"@acme/billing:*",
 		"@acme_1/billing.v2:getInvoice",
 		"@a/b:run",
+		"@fused-2/github:repos/get",
+		"@fused-2/github:2fa/verify",
 	})
-	if err != nil || len(ops) != 4 || ops[0] != "@a/b:run" || ops[1] != "@acme/billing:*" || ops[2] != "@acme_1/billing.v2:getInvoice" || ops[3] != "@local/stripe:GetWebhookEndpoints" {
+	if err != nil || len(ops) != 6 || ops[0] != "@a/b:run" || ops[1] != "@acme/billing:*" || ops[2] != "@acme_1/billing.v2:getInvoice" || ops[3] != "@fused-2/github:2fa/verify" || ops[4] != "@fused-2/github:repos/get" || ops[5] != "@local/stripe:GetWebhookEndpoints" {
 		t.Fatalf("NormalizeAllowedOperations(scoped) = %v, err=%v", ops, err)
 	}
 	for _, badOp := range []string{
@@ -646,6 +648,15 @@ func TestScopedProviderCatalogTargetsInTokenPolicy(t *testing.T) {
 		"@local/.stripe:GetWebhookEndpoints",
 		"@" + strings.Repeat("a", 64) + "/stripe:run",
 		"@local/" + strings.Repeat("b", 64) + ":run",
+		"@fused-2/github:../escape",
+		"@fused-2/github:repos/../escape",
+		"@fused-2/github:repos/..",
+		"@fused-2/github:repos/./get",
+		"@fused-2/github:repos/.",
+		"@fused-2/github:repos//get",
+		"@fused-2/github:/leading",
+		"@fused-2/github:trailing/",
+		"@fused-2/github:_leading",
 	} {
 		// Every inline-pinned or malformed scoped operation must fail closed with ErrInvalidTokenPolicy.
 		if _, err := NormalizeAllowedOperations([]string{badOp}); !errors.Is(err, ErrInvalidTokenPolicy) {

@@ -667,6 +667,12 @@ func TestFlatCatalogResolverScopedProviderTargets(t *testing.T) {
 	if err != nil || target != "@local/stripe" || activity != "GetWebhookEndpoints" || canonical != "@local/stripe:GetWebhookEndpoints" {
 		t.Fatalf("ParseFlatOperation(scoped) = (%q, %q, %q, %v)", target, activity, canonical, err)
 	}
+	for _, validSlashOp := range []string{"@fused-2/github:repos/get", "@fused-2/github:2fa/verify"} {
+		// Valid slash-separated and digit-leading operationIds must parse cleanly.
+		if _, _, _, err := ParseFlatOperation(validSlashOp); err != nil {
+			t.Fatalf("ParseFlatOperation(%q) failed: %v", validSlashOp, err)
+		}
+	}
 	for _, badOp := range []string{
 		"@local/stripe@1.0.0:GetWebhookEndpoints",
 		"@local/stripe@:GetWebhookEndpoints",
@@ -676,6 +682,15 @@ func TestFlatCatalogResolverScopedProviderTargets(t *testing.T) {
 		"@local:GetWebhookEndpoints",
 		"@a/b/c:GetWebhookEndpoints",
 		"@@local/stripe:GetWebhookEndpoints",
+		"@fused-2/github:../escape",
+		"@fused-2/github:repos/../escape",
+		"@fused-2/github:repos/..",
+		"@fused-2/github:repos/./get",
+		"@fused-2/github:repos/.",
+		"@fused-2/github:repos//get",
+		"@fused-2/github:/leading",
+		"@fused-2/github:trailing/",
+		"@fused-2/github:_leading",
 	} {
 		// Inline version pins, traversal, double hyphens, wildcards, and extra slashes must fail closed.
 		if _, _, _, err := ParseFlatOperation(badOp); !errors.Is(err, ErrFlatCatalogOperationInvalid) {

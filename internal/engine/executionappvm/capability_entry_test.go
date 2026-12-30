@@ -793,8 +793,8 @@ func TestLiveCompilerToBothVMs(t *testing.T) {
 		t.Skip("node not installed in environment")
 	}
 	compilerDist := filepath.Join("..", "..", "..", "runtime", "execution", "dist", "src", "capability-bundle.js")
-	billingOpsSrc := filepath.Join("..", "..", "..", "..", "fused-demo", "fused", "apps", "billing-ops.ts")
-	// Skip gracefully if the sibling JS compiler build or demo app is absent from this checkout.
+	billingOpsSrc := filepath.Join("..", "..", "..", "..", "e2e", "fixtures", "billing-ops.ts")
+	// Skip gracefully if the sibling JS compiler build or E2E fixture app is absent from this checkout.
 	if _, err := os.Stat(compilerDist); err != nil {
 		t.Skipf("execution compiler dist unavailable: %v", err)
 	}

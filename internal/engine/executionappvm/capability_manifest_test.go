@@ -509,6 +509,7 @@ func TestValidateCatalogOperationSlashOperationIDs(t *testing.T) {
 		"@fused-2/github:repos/get",
 		"@fused-2/github:pulls/create",
 		"@fused-2/github:apps/list-installations-for-authenticated-user",
+		"@fused-2/github:2fa/verify",
 		"@fused-2/github@1.0.0:git/get-tree",
 		"github:v1/repos/get",
 		"@fused-2/github:repos/" + strings.Repeat("a", maxCatalogOpChars-len("repos/")),
@@ -530,7 +531,7 @@ func TestValidateCatalogOperationSlashOperationIDs(t *testing.T) {
 		"@fused-2/github:/leading",
 		"@fused-2/github:trailing/",
 		"@fused-2/github:repos/a..b",
-		"@fused-2/github:123/get",
+		"@fused-2/github:_leading",
 		"@fused-2/github:repos/" + strings.Repeat("a", maxCatalogOpChars-len("repos/")+1),
 	}
 	for _, op := range invalidOps {

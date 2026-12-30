@@ -753,15 +753,14 @@ test("CLI compiles capability apps via --entry and --config without evaluating s
   });
 });
 
-  // Verify compiling the actual workspace demo billing-ops.ts file with its generated catalog types when available.
-test("real fused-demo billing-ops.ts compiles cleanly with generated catalog types", async () => {
-  const demoApp = path.resolve(__dirname, "../../../../../fused-demo/fused/apps/billing-ops.ts");
-  const demoCatalog = path.resolve(__dirname, "../../../../../fused-demo/fused/generated/index.d.ts");
-  // Skip gracefully if the sibling demo folder is not checked out beside engine-release.
-  if (!fs.existsSync(demoApp) || !fs.existsSync(demoCatalog)) {
+  // Verify compiling the actual e2e/fixtures/billing-ops.ts file when checked out beside engine-release.
+test("real e2e fixture billing-ops.ts compiles cleanly", async () => {
+  const fixtureApp = path.resolve(__dirname, "../../../../../e2e/fixtures/billing-ops.ts");
+  // Skip gracefully if the sibling e2e fixture folder is not checked out beside engine-release.
+  if (!fs.existsSync(fixtureApp)) {
     return;
   }
-  const bundle = await buildCapabilityBundle({ entryFile: demoApp, catalogTypeFiles: [demoCatalog] });
+  const bundle = await buildCapabilityBundle({ entryFile: fixtureApp });
   assert.equal(bundle.analysis.name, "billing-ops");
   assert.equal(bundle.analysis.version, "1.0.0");
   assert.deepEqual(bundle.analysis.entries.refundInvoice.operations, [
@@ -1514,6 +1513,7 @@ test("validateCatalogOperation and AST accept scoped @provider/slug targets and 
     "@local/stripe:*",
     `@${"a".repeat(64)}/stripe:run`,
     `@local/${"b".repeat(64)}:run`,
+    `@fused-2/github:${"a".repeat(310)}`,
   ];
   for (const op of invalidOps) {
     assert.throws(() => validateCatalogOperation(op), /Invalid Fused catalog/);
@@ -1555,6 +1555,7 @@ test("validateCatalogOperation and AST accept slash-separated operationIds and r
     "@fused-2/github:repos/get",
     "@fused-2/github:pulls/create",
     "@fused-2/github:apps/list-installations-for-authenticated-user",
+    "@fused-2/github:2fa/verify",
     "@fused-2/github@1.0.0:git/get-tree",
     "github:v1/repos/get",
     `@fused-2/github:repos/${"a".repeat(122)}`,
@@ -1573,7 +1574,7 @@ test("validateCatalogOperation and AST accept slash-separated operationIds and r
     "@fused-2/github:/leading",
     "@fused-2/github:trailing/",
     "@fused-2/github:repos/a..b",
-    "@fused-2/github:123/get",
+    "@fused-2/github:_leading",
     `@fused-2/github:repos/${"a".repeat(123)}`,
   ];
   for (const op of invalidSlashOps) {

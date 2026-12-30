@@ -1869,24 +1869,10 @@ func isValidFlatTarget(s string) bool {
 	return auth.IsValidCatalogTarget(s)
 }
 
-// isValidFlatActivity validates concrete operation or function names on the right side of ':'.
+// isValidFlatActivity validates concrete operation or function names on the right side of ':'
+// matching ExecutionTokenPolicy grammar without path-traversal or malformed slash segments.
 func isValidFlatActivity(s string) bool {
-	// Reject empty or excessively long operation/function names before character validation.
-	if len(s) == 0 || len(s) > 128 {
-		return false
-	}
-	// Activities start with an alphanumeric character and exclude wildcards or whitespace.
-	if !((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= '0' && s[0] <= '9')) {
-		return false
-	}
-	for i := 1; i < len(s); i++ {
-		c := s[i]
-		// Restrict remaining activity characters strictly to catalog-safe ASCII tokens.
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/') {
-			return false
-		}
-	}
-	return true
+	return auth.IsValidCatalogActivity(s)
 }
 
 // sortedMapKeys returns keys of a string set sorted ascending.

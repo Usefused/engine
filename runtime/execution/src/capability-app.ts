@@ -200,10 +200,11 @@ const ENTRY_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const PLAIN_CATALOG_TARGET_PATTERN = /^[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const SCOPED_CATALOG_TARGET_PATTERN = /^@[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?\/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/;
 const CATALOG_VERSION_PIN_PATTERN = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))?$/;
-const CATALOG_OP_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
+const CATALOG_OP_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
 const MAX_CATALOG_TARGET_SLUG_CHARS = 128;
 const MAX_CATALOG_VERSION_PIN_CHARS = 64;
 const MAX_CATALOG_OP_CHARS = 128;
+const MAX_CATALOG_OP_TOTAL_CHARS = MAX_CATALOG_TARGET_SLUG_CHARS + 1 + MAX_CATALOG_VERSION_PIN_CHARS + 1 + MAX_CATALOG_OP_CHARS;
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const WHITESPACE_PATTERN = /\s/;
 const ARRAY_INDEX_PATTERN = /^(0|[1-9]\d*)$/;
@@ -431,6 +432,10 @@ export function validateCatalogOperation(operation: unknown): string {
   // Operation identifiers must be strings carrying exactly one target/operation delimiter.
   if (typeof operation !== "string") {
     throw new Error("Fused catalog operation must be a string");
+  }
+  // Bound total length upfront before splitting untrusted strings (matching Engine's maxCatalogOpTotalChars).
+  if (operation.length === 0 || operation.length > MAX_CATALOG_OP_TOTAL_CHARS) {
+    throw new Error(`Invalid Fused catalog operation: ${operation}`);
   }
   const parts = operation.split(":");
   // Reject URLs, missing colons, and multi-colon ambiguities before reaching Engine.
