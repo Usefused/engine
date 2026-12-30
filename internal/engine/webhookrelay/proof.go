@@ -18,10 +18,10 @@ type ProofStore struct{ DB *pgxpool.Pool }
 // RecordExchange stores only claims extracted from the broker's own successful provider token response.
 func (s ProofStore) RecordExchange(ctx context.Context, installation, service uuid.UUID, authName, token, refreshToken string, raw []byte) error {
 	rows, err := s.DB.Query(ctx, `SELECT w.id,w.relay_config,w.signature_policy,`+policyFingerprintSQL+`
- FROM fused_workspace_webhooks w JOIN fused_oauth_publications p ON p.service_id=w.service_id
+ FROM fused_bucket_webhooks w JOIN fused_oauth_publications p ON p.service_id=w.service_id
  AND p.auth_name=w.relay_config->'publish'->>'auth_name'
  WHERE w.service_id=$1 AND p.auth_name=$2 AND w.signature_policy IS NOT NULL
- AND w.secret_bucket_id IS NOT NULL AND p.service_version_id=w.service_version_id`, service, authName)
+ AND w.secret_ref<>'' AND p.service_version_id=w.service_version_id`, service, authName)
 	// A failed proof lookup must fail the delegated exchange rather than issuing unbound claims.
 	if err != nil {
 		return err
@@ -73,12 +73,12 @@ type proofRow struct {
 }
 
 // policyFingerprintSQL invalidates grants when publication, signature verification, or routing policy changes.
-const policyFingerprintSQL = `encode(sha256(convert_to(jsonb_build_array(w.relay_config,w.signature_policy,w.secret_bucket_id,w.secret_ref,w.slug,w.service_version_id,p.registration_hash)::text,'UTF8')),'hex')`
+const policyFingerprintSQL = `encode(sha256(convert_to(jsonb_build_array(w.relay_config,w.signature_policy,w.bucket_id,w.secret_ref,w.slug,w.service_version_id,p.registration_hash)::text,'UTF8')),'hex')`
 
 // RecordRefresh rotates the token proof only for grants this installation already established by code exchange.
 func (s ProofStore) RecordRefresh(ctx context.Context, installation, service uuid.UUID, authName, oldToken, newToken, newRefresh string) error {
 	_, err := s.DB.Exec(ctx, `UPDATE fused_webhook_grants g SET token_hash=$1, refresh_hash=CASE WHEN $6='' THEN g.refresh_hash ELSE $6 END
- FROM fused_workspace_webhooks w WHERE g.registration_id=w.id AND g.installation_id=$2
+ FROM fused_bucket_webhooks w WHERE g.registration_id=w.id AND g.installation_id=$2
  AND g.refresh_hash=$3 AND w.service_id=$4 AND w.relay_config->'publish'->>'auth_name'=$5`, Digest(newToken), installation, Digest(oldToken), service, authName, optionalDigest(newRefresh))
 	return err
 }
@@ -89,6 +89,7 @@ type Authorization struct {
 	GrantID        uuid.UUID
 	RegistrationID uuid.UUID
 	ReceiverID     uuid.UUID
+	BucketID       uuid.UUID
 	ServiceID      uuid.UUID
 	VersionID      uuid.UUID
 	AccountID      uuid.UUID
@@ -103,15 +104,15 @@ type Authorization struct {
 func (s ProofStore) Authorize(ctx context.Context, installation, subscription uuid.UUID) (Authorization, error) {
 	var a Authorization
 	var raw []byte
-	err := s.DB.QueryRow(ctx, `SELECT sub.id,g.id,w.id,sub.receiver_id,w.service_id,w.service_version_id,
- ws.account_id,w.label,g.resource_id,g.provider_app_id,w.relay_config,g.created_at
+	err := s.DB.QueryRow(ctx, `SELECT sub.id,g.id,w.id,sub.receiver_id,w.bucket_id,w.service_id,w.service_version_id,
+ ws.account_id,w.name,g.resource_id,g.provider_app_id,w.relay_config,g.created_at
  FROM fused_webhook_subscriptions sub JOIN fused_webhook_grants g ON g.id=sub.grant_id
  JOIN fused_managed_auth_installations i ON i.id=g.installation_id
- JOIN fused_workspace_webhooks w ON w.id=g.registration_id CROSS JOIN fused_workspaces ws
+ JOIN fused_bucket_webhooks w ON w.id=g.registration_id CROSS JOIN fused_workspaces ws
  JOIN fused_oauth_publications p ON p.service_id=w.service_id AND p.auth_name=w.relay_config->'publish'->>'auth_name'
  WHERE sub.id=$1 AND g.installation_id=$2 AND sub.revoked_at IS NULL
  AND i.revoked_at IS NULL AND i.access_expires_at>NOW() AND g.policy_hash=`+policyFingerprintSQL, subscription, installation).Scan(
-		&a.ID, &a.GrantID, &a.RegistrationID, &a.ReceiverID, &a.ServiceID, &a.VersionID, &a.AccountID, &a.Label, &a.ResourceID, &a.AppID, &raw, &a.CreatedAt)
+		&a.ID, &a.GrantID, &a.RegistrationID, &a.ReceiverID, &a.BucketID, &a.ServiceID, &a.VersionID, &a.AccountID, &a.Label, &a.ResourceID, &a.AppID, &raw, &a.CreatedAt)
 	// Absent and unauthorized subscriptions share one bounded failure.
 	if err != nil {
 		return a, fmt.Errorf("authorize webhook: %w", err)

@@ -3,12 +3,12 @@ package webhookrelay
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/Usefused/engine/internal/engine/store"
+	"github.com/Usefused/engine/internal/shared/messaging"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
@@ -26,10 +26,11 @@ type Receiver struct {
 type receiverTarget struct {
 	RegistrationID uuid.UUID
 	ConnectionID   uuid.UUID
+	BucketID       uuid.UUID
 	ServiceID      uuid.UUID
 	VersionID      uuid.UUID
 	AccountID      uuid.UUID
-	Label          string
+	Name           string
 	ConfigHash     string
 	Config         Config
 	WrappedKey     string
@@ -118,9 +119,9 @@ func (w *Receiver) receivePage(ctx context.Context, targets []receiverTarget) er
 
 // targets resolves active managed connections, source buckets and workspace audience in one bounded SQL query.
 func (w *Receiver) targets(ctx context.Context) ([]receiverTarget, error) {
-	rows, err := w.DB.Query(ctx, `SELECT wh.id,c.id,wh.service_id,wh.service_version_id,ws.account_id,wh.label,
+	rows, err := w.DB.Query(ctx, `SELECT wh.id,c.id,wh.bucket_id,wh.service_id,wh.service_version_id,ws.account_id,wh.name,
  encode(sha256(convert_to(wh.relay_config::text,'UTF8')),'hex'),wh.relay_config,c.encrypted_dek,c.access_token
- FROM fused_workspace_webhooks wh
+ FROM fused_bucket_webhooks wh
  JOIN fused_auth_connections c ON c.id=(wh.relay_config->'source'->>'connection_id')::uuid
  JOIN fused_buckets b ON b.id=c.bucket_id AND b.name=wh.relay_config->'source'->>'bucket'
  CROSS JOIN fused_workspaces ws WHERE wh.auth_type='fused_remote' AND c.is_managed_auth
@@ -138,7 +139,7 @@ func (w *Receiver) targets(ctx context.Context) ([]receiverTarget, error) {
 		var t receiverTarget
 		var raw []byte
 		// Stop before credential use if the persisted row cannot be decoded exactly.
-		if err = rows.Scan(&t.RegistrationID, &t.ConnectionID, &t.ServiceID, &t.VersionID, &t.AccountID, &t.Label, &t.ConfigHash, &raw, &t.WrappedKey, &t.Ciphertext); err != nil {
+		if err = rows.Scan(&t.RegistrationID, &t.ConnectionID, &t.BucketID, &t.ServiceID, &t.VersionID, &t.AccountID, &t.Name, &t.ConfigHash, &raw, &t.WrappedKey, &t.Ciphertext); err != nil {
 			return nil, err
 		}
 		t.Config, err = Decode(raw)
@@ -213,7 +214,7 @@ func (w *Receiver) ensureState(ctx context.Context, t receiverTarget, tokenHash 
 // cleanup drains a bounded set of receiver tombstones without deleting another connection's subscriptions.
 func (w *Receiver) cleanup(ctx context.Context) error {
 	rows, err := w.DB.Query(ctx, `SELECT r.id,r.subscription_id FROM fused_webhook_receivers r
- LEFT JOIN fused_workspace_webhooks w ON w.id=r.registration_id
+ LEFT JOIN fused_bucket_webhooks w ON w.id=r.registration_id
  WHERE (r.registration_id IS NULL OR r.connection_id IS NULL OR w.relay_config->'source' IS NULL
  OR r.config_hash<>encode(sha256(convert_to(w.relay_config::text,'UTF8')),'hex')) AND r.broker_url=$1 LIMIT 64`, w.Client.URL)
 	// Failure to read pending withdrawal must not falsely complete cleanup.
@@ -257,7 +258,7 @@ func (w *Receiver) accept(ctx context.Context, t receiverTarget, s receiverState
 		return ErrDenied
 	}
 	var active bool
-	err := w.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM fused_workspace_webhooks wh
+	err := w.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM fused_bucket_webhooks wh
  JOIN fused_auth_connections c ON c.id=$2 JOIN fused_webhook_receivers r ON r.registration_id=wh.id
  WHERE wh.id=$1 AND wh.auth_type='fused_remote' AND encode(sha256(convert_to(wh.relay_config::text,'UTF8')),'hex')=$3
  AND c.is_managed_auth AND c.refresh_state='ok' AND c.access_token=$4 AND r.id=$5)`, t.RegistrationID, t.ConnectionID, t.ConfigHash, t.Ciphertext, s.ID).Scan(&active)
@@ -293,10 +294,22 @@ func (w *Receiver) publish(ctx context.Context, t receiverTarget, s receiverStat
 	if err != nil || exists {
 		return err
 	}
-	msg := nats.NewMsg(fmt.Sprintf("webhooks.%s.%s.%s.%s", t.AccountID, t.ServiceID, strings.ReplaceAll(t.Label, ".", "-"), d.EventName))
+	webhookName, err := messaging.NormalizeBucketWebhookName(t.Name)
+	// Reject malformed webhook names before building the 6-segment NATS subject.
+	if err != nil {
+		return ErrDenied
+	}
+	subject, err := messaging.BuildBucketWebhookSubject(t.AccountID, t.BucketID, t.ServiceID, webhookName, d.EventName)
+	// Reject invalid bucket-isolated routing segments fail-closed.
+	if err != nil {
+		return ErrDenied
+	}
+	msg := nats.NewMsg(subject)
 	msg.Data = d.Payload
 	msg.Header.Set(nats.MsgIdHdr, t.RegistrationID.String()+":"+d.EventID)
 	msg.Header.Set("X-Webhook-Msg-ID", d.EventID)
+	msg.Header.Set("X-Fused-Bucket-ID", t.BucketID.String())
+	msg.Header.Set("X-Fused-Webhook-Name", webhookName)
 	msg.Header.Set("X-Fused-Webhook-ID", t.RegistrationID.String())
 	msg.Header.Set("X-Fused-Service-Version-ID", t.VersionID.String())
 	msg.Header.Set("X-Webhook-Start-Time", time.Now().Format(time.RFC3339Nano))

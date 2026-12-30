@@ -76,8 +76,8 @@ type e2eWebhookLifecycleStore struct {
 	mu    sync.Mutex
 	clock *e2eClock
 
-	webhooksByID   map[uuid.UUID]*store.WorkspaceWebhook
-	webhooksBySlug map[string]*store.WorkspaceWebhook
+	webhooksByID   map[uuid.UUID]*store.BucketWebhook
+	webhooksBySlug map[string]*store.BucketWebhook
 	subs           map[uuid.UUID]*store.WebhookSubscription
 	connections    map[uuid.UUID]*store.AuthConnection
 	metadata       map[uuid.UUID]*fusedobject.ServiceMetadata
@@ -89,8 +89,8 @@ type e2eWebhookLifecycleStore struct {
 func newE2EWebhookLifecycleStore(clock *e2eClock) *e2eWebhookLifecycleStore {
 	return &e2eWebhookLifecycleStore{
 		clock:          clock,
-		webhooksByID:   make(map[uuid.UUID]*store.WorkspaceWebhook),
-		webhooksBySlug: make(map[string]*store.WorkspaceWebhook),
+		webhooksByID:   make(map[uuid.UUID]*store.BucketWebhook),
+		webhooksBySlug: make(map[string]*store.BucketWebhook),
 		subs:           make(map[uuid.UUID]*store.WebhookSubscription),
 		connections:    make(map[uuid.UUID]*store.AuthConnection),
 		metadata:       make(map[uuid.UUID]*fusedobject.ServiceMetadata),
@@ -107,13 +107,13 @@ func (s *e2eWebhookLifecycleStore) effectiveNow(fallback time.Time) time.Time {
 	return fallback.UTC()
 }
 
-// seedWebhook stores a workspace webhook registration indexed by ID and slug.
-func (s *e2eWebhookLifecycleStore) seedWebhook(ww store.WorkspaceWebhook) {
+// seedWebhook stores a bucket webhook registration indexed by ID and slug.
+func (s *e2eWebhookLifecycleStore) seedWebhook(bw store.BucketWebhook) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cp := ww
-	s.webhooksByID[ww.ID] = &cp
-	s.webhooksBySlug[ww.Slug] = &cp
+	cp := bw
+	s.webhooksByID[bw.ID] = &cp
+	s.webhooksBySlug[bw.Slug] = &cp
 }
 
 // seedContract stores one service metadata document and its pinned operation endpoints.
@@ -237,30 +237,80 @@ func sameOptionalUUID(a, b *uuid.UUID) bool {
 	return *a == *b
 }
 
-// GetWorkspaceWebhookBySlug resolves an inbound webhook registration by slug.
-func (s *e2eWebhookLifecycleStore) GetWorkspaceWebhookBySlug(_ context.Context, slug string) (*store.WorkspaceWebhook, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ww, ok := s.webhooksBySlug[slug]
-	// Missing slugs must return the canonical not-found sentinel for 404 handling.
-	if !ok || ww == nil {
-		return nil, store.ErrWorkspaceWebhookNotFound
-	}
-	cp := *ww
+// BucketWebhooks exposes the in-memory store as a store.BucketWebhookRepository for ingress resolution.
+func (s *e2eWebhookLifecycleStore) BucketWebhooks() store.BucketWebhookRepository {
+	return s
+}
+
+// UpsertBucketWebhook stores a bucket webhook in memory for BucketWebhookRepository completeness.
+func (s *e2eWebhookLifecycleStore) UpsertBucketWebhook(_ context.Context, bw store.BucketWebhook) (*store.BucketWebhook, error) {
+	s.seedWebhook(bw)
+	cp := bw
 	return &cp, nil
 }
 
-// GetWorkspaceWebhookByServiceAndLabel resolves a default registration by label.
-func (s *e2eWebhookLifecycleStore) GetWorkspaceWebhookByServiceAndLabel(_ context.Context, _, label string) (*store.WorkspaceWebhook, error) {
+// GetBucketWebhook resolves one bucket webhook by (bucket_id, id).
+func (s *e2eWebhookLifecycleStore) GetBucketWebhook(_ context.Context, bucketID, webhookID uuid.UUID) (*store.BucketWebhook, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, ww := range s.webhooksByID {
-		if ww.Label == label {
-			cp := *ww
+	bw, ok := s.webhooksByID[webhookID]
+	if !ok || bw == nil || bw.BucketID != bucketID {
+		return nil, store.ErrBucketWebhookNotFound
+	}
+	cp := *bw
+	return &cp, nil
+}
+
+// GetBucketWebhookBySlug resolves an inbound bucket webhook registration by slug.
+func (s *e2eWebhookLifecycleStore) GetBucketWebhookBySlug(_ context.Context, slug string) (*store.BucketWebhook, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bw, ok := s.webhooksBySlug[slug]
+	// Missing slugs must return the canonical not-found sentinel for 404 handling.
+	if !ok || bw == nil {
+		return nil, store.ErrBucketWebhookNotFound
+	}
+	cp := *bw
+	return &cp, nil
+}
+
+// GetBucketWebhookByKey resolves a bucket webhook registration by (bucket_id, service_id, name).
+func (s *e2eWebhookLifecycleStore) GetBucketWebhookByKey(_ context.Context, bucketID, serviceID uuid.UUID, name string) (*store.BucketWebhook, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, bw := range s.webhooksByID {
+		if bw.BucketID == bucketID && bw.ServiceID == serviceID && bw.Name == name {
+			cp := *bw
 			return &cp, nil
 		}
 	}
-	return nil, store.ErrWorkspaceWebhookNotFound
+	return nil, store.ErrBucketWebhookNotFound
+}
+
+// ListBucketWebhooks lists all seeded bucket webhooks for bucketID.
+func (s *e2eWebhookLifecycleStore) ListBucketWebhooks(_ context.Context, bucketID uuid.UUID) ([]store.BucketWebhook, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []store.BucketWebhook
+	for _, bw := range s.webhooksByID {
+		if bw.BucketID == bucketID {
+			out = append(out, *bw)
+		}
+	}
+	return out, nil
+}
+
+// DeleteBucketWebhook removes a seeded bucket webhook for BucketWebhookRepository completeness.
+func (s *e2eWebhookLifecycleStore) DeleteBucketWebhook(_ context.Context, bucketID, webhookID uuid.UUID, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bw, ok := s.webhooksByID[webhookID]
+	if !ok || bw == nil || bw.BucketID != bucketID {
+		return store.ErrBucketWebhookNotFound
+	}
+	delete(s.webhooksByID, webhookID)
+	delete(s.webhooksBySlug, bw.Slug)
+	return nil
 }
 
 // GetServiceContractMetadata returns pinned service metadata for lifecycle and hydrate execution.
@@ -369,15 +419,15 @@ func (s *e2eWebhookLifecycleStore) BackfillConnectionWebhookSubscriptions(_ cont
 }
 
 // ListManagedConnectionWebhooks satisfies store.WebhookSubscriptionStore.
-func (s *e2eWebhookLifecycleStore) ListManagedConnectionWebhooks(_ context.Context, bucketID, serviceID uuid.UUID) ([]store.WorkspaceWebhook, error) {
+func (s *e2eWebhookLifecycleStore) ListManagedConnectionWebhooks(_ context.Context, bucketID, serviceID uuid.UUID) ([]store.BucketWebhook, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out []store.WorkspaceWebhook
-	for _, ww := range s.webhooksByID {
+	var out []store.BucketWebhook
+	for _, bw := range s.webhooksByID {
 		// Match only connection-scoped managed registrations bound to this bucket and service.
-		if ww.ServiceID == serviceID && ww.ManagedBucketID != nil && *ww.ManagedBucketID == bucketID &&
-			ww.LifecyclePolicy != nil && ww.LifecyclePolicy.Scope == webhooklifecycle.ScopeConnection {
-			out = append(out, *ww)
+		if bw.ServiceID == serviceID && bw.BucketID == bucketID &&
+			bw.LifecyclePolicy != nil && bw.LifecyclePolicy.Scope == webhooklifecycle.ScopeConnection {
+			out = append(out, *bw)
 		}
 	}
 	return out, nil
@@ -856,7 +906,7 @@ func setupE2EWebhookIngressRouter(
 	js, natsClient := authEventWebhookTestJetStream(t)
 	executionevent.SetPublisher(executionevent.NewPublisher(natsClient))
 	router := chi.NewRouter()
-	sandbox.InitSandbox(router, natsClient, &config.Config{}, nil, nil, nil, nil, nil, nil, nil, "0", nil)
+	sandbox.InitSandboxRuntime(natsClient, &config.Config{}, nil, nil, nil)
 	sandbox.InitWebhookRoutes(router)
 	sandbox.SetWebhookConfigStore(memStore)
 	sandbox.SetWebhookSubscriptionStore(memStore)
@@ -1189,18 +1239,18 @@ func TestWebhookLifecycleE2E_GoogleDriveV3FullLifecycle(t *testing.T) {
 		RefreshState:         "ok",
 	})
 
-	webhook := store.WorkspaceWebhook{
+	webhook := store.BucketWebhook{
 		ID:                  webhookID,
 		AccountID:           accountID,
+		BucketID:            bucketID,
 		ServiceID:           serviceID,
 		ServiceVersionID:    versionID,
-		Label:               "docs-webhooks",
+		Name:                "docs-webhooks",
 		Slug:                slug,
 		AuthType:            "none",
 		EventExtractionPath: "header.X-Goog-Resource-State",
 		CallbackURL:         callbackURL,
 		LifecyclePolicy:     driveLifecycle,
-		ManagedBucketID:     &bucketID,
 		ManagedConfig: &store.WebhookManagedConfig{
 			AuthType: "oauth",
 			AuthName: "oauth2",
@@ -1213,8 +1263,8 @@ func TestWebhookLifecycleE2E_GoogleDriveV3FullLifecycle(t *testing.T) {
 	}
 	memStore.seedWebhook(webhook)
 
-	// Subscribe to the real JetStream subject for this managed Google Drive webhook.
-	subjectFilter := "webhooks." + accountID.String() + "." + serviceID.String() + ".docs-webhooks.>"
+	// Subscribe to the real 6-segment JetStream subject for this managed Google Drive bucket webhook.
+	subjectFilter := "webhooks." + accountID.String() + "." + bucketID.String() + "." + serviceID.String() + ".docs-webhooks.>"
 	jsSub, err := js.SubscribeSync(subjectFilter, nats.DeliverAll())
 	if err != nil {
 		t.Fatalf("subscribe JetStream %s: %v", subjectFilter, err)
@@ -1610,19 +1660,19 @@ func TestWebhookLifecycleE2E_StripeWorkspaceManagedSecretAndTeardown(t *testing.
 		EncryptedValue: encAPIKey,
 	})
 
-	memStore.seedWebhook(store.WorkspaceWebhook{
+	memStore.seedWebhook(store.BucketWebhook{
 		ID:                  webhookID,
 		AccountID:           accountID,
+		BucketID:            bucketID,
 		ServiceID:           serviceID,
 		ServiceVersionID:    versionID,
-		Label:               "billing-webhooks",
+		Name:                "billing-webhooks",
 		Slug:                slug,
 		AuthType:            "none",
 		EventExtractionPath: "body.type",
 		SignaturePolicy:     buildStripeSignaturePolicy(),
 		CallbackURL:         callbackURL,
 		LifecyclePolicy:     stripeLifecycle,
-		ManagedBucketID:     &bucketID,
 		ManagedConfig: &store.WebhookManagedConfig{
 			AuthType: "bearer",
 			AuthName: "bearerAuth",
@@ -1630,7 +1680,7 @@ func TestWebhookLifecycleE2E_StripeWorkspaceManagedSecretAndTeardown(t *testing.
 		},
 	})
 
-	subjectFilter := "webhooks." + accountID.String() + "." + serviceID.String() + ".billing-webhooks.>"
+	subjectFilter := "webhooks." + accountID.String() + "." + bucketID.String() + "." + serviceID.String() + ".billing-webhooks.>"
 	jsSub, err := js.SubscribeSync(subjectFilter, nats.DeliverAll())
 	if err != nil {
 		t.Fatalf("subscribe JetStream %s: %v", subjectFilter, err)

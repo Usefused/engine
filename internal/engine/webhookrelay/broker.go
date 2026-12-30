@@ -7,10 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
+	"github.com/Usefused/engine/internal/shared/messaging"
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 )
@@ -77,8 +77,17 @@ func (b Broker) Pull(ctx context.Context, installation, id uuid.UUID) (*Delivery
 // subscription binds a stable receiver durable, with a start boundary at provider proof creation.
 func (b Broker) subscription(a Authorization) (*nats.Subscription, error) {
 	name := "remote-" + a.ID.String()
-	subject := fmt.Sprintf("webhooks.%s.%s.%s.>", a.AccountID, a.ServiceID, strings.ReplaceAll(a.Label, ".", "-"))
-	_, err := b.JS.AddConsumer("WEBHOOKS", &nats.ConsumerConfig{
+	webhookName, err := messaging.NormalizeBucketWebhookName(a.Label)
+	// Reject invalid bucket webhook names before binding a JetStream durable consumer.
+	if err != nil {
+		return nil, ErrDenied
+	}
+	subject, err := messaging.BuildBucketWebhookFilterSubject(a.AccountID, a.BucketID, a.ServiceID, webhookName, "*")
+	// Fail closed if tenant, bucket, or service identities cannot form a valid 6-segment filter subject.
+	if err != nil {
+		return nil, ErrDenied
+	}
+	_, err = b.JS.AddConsumer("WEBHOOKS", &nats.ConsumerConfig{
 		Durable: name, FilterSubject: subject, AckPolicy: nats.AckExplicitPolicy,
 		DeliverPolicy: nats.DeliverByStartTimePolicy, OptStartTime: &a.CreatedAt,
 		AckWait: 30 * time.Second, MaxAckPending: 1, MaxWaiting: 4, InactiveThreshold: 24 * time.Hour,
@@ -101,13 +110,13 @@ func (b Broker) delivery(a Authorization, m *nats.Msg) (*Delivery, error) {
 	if err != nil {
 		return nil, err
 	}
-	parts := strings.SplitN(m.Subject, ".", 5)
-	// The shared subject layout must remain structurally intact before naming a public event.
-	if len(parts) != 5 || strings.HasPrefix(parts[4], "fused.") {
+	parsed, err := messaging.ParseBucketWebhookSubject(m.Subject)
+	// Enforce the canonical 6-segment bucket-isolated layout and reject reserved fused.* events.
+	if err != nil || parsed.AccountID != a.AccountID || parsed.BucketID != a.BucketID || parsed.ServiceID != a.ServiceID || strings.HasPrefix(parsed.EventName, "fused.") {
 		return nil, ErrDenied
 	}
 	d := &Delivery{SubscriptionID: a.ID, ReceiverID: a.ReceiverID, ServiceID: a.ServiceID,
-		EventID: Digest(a.RegistrationID.String() + ":" + identity), EventName: parts[4], Payload: delegatedPayload(m.Data, parts[4])}
+		EventID: Digest(a.RegistrationID.String() + ":" + identity), EventName: parsed.EventName, Payload: delegatedPayload(m.Data, parsed.EventName)}
 	d.Receipt = b.signReceipt(a.ID, m.Reply)
 	return d, nil
 }
