@@ -230,6 +230,8 @@ function productPermissionAction(permission: string): string {
     "app.webhook.manage": "manage",
     "connection.read": "view connections in",
     "connection.manage": "manage connections in",
+    "token.read": "view execution grants and tokens in",
+    "token.manage": "manage execution grants and tokens in",
     "catalogue.read": "browse the service catalogue in",
     "catalogue.manage": "publish templates in",
     "catalogue.cloud.read": "browse or import services from Fused Cloud Registry in",

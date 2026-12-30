@@ -1,27 +1,19 @@
-import { Pencil, Upload } from "lucide-react";
-import { templatePublishPath } from "~/lib/unified-template";
-import { AppHeaderActionsMenu, type AppHeaderActionLink } from "./AppHeaderActionsMenu";
+import { GitBranchPlus } from "lucide-react";
+import { AppHeaderActionsMenu } from "./AppHeaderActionsMenu";
 
-/** Composes Unified App edit, template publication, and permission-gated deletion in the shared overflow menu. */
+/** Composes permission-gated Unified App family lifecycle actions in the shared header overflow menu. */
 export function UnifiedAppHeaderActions({
-  appID,
-  canPublishTemplate,
+  newVersionTo,
   canDelete = false,
   deleting = false,
   onDelete,
 }: {
-  appID: string;
-  canPublishTemplate: boolean;
+  newVersionTo?: string;
   canDelete?: boolean;
   deleting?: boolean;
   onDelete?: () => void;
 }) {
-  const links: AppHeaderActionLink[] = [
-    { label: "Edit app", to: `/integrations/unified-apps/new?edit=${encodeURIComponent(appID)}`, icon: Pencil },
-  ];
-  // Template publication requires catalogue management in addition to family management.
-  if (canPublishTemplate) {
-    links.push({ label: "Publish as template", to: templatePublishPath(appID), icon: Upload });
-  }
+  // Expose the v1 successor-version link only when the caller holds both family manage and app create permissions.
+  const links = newVersionTo ? [{ label: "New version", to: newVersionTo, icon: GitBranchPlus }] : [];
   return <AppHeaderActionsMenu links={links} canDelete={canDelete} deleting={deleting} onDelete={onDelete} />;
 }

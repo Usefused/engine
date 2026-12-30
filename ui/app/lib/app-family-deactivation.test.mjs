@@ -217,29 +217,23 @@ test("pruneSelectedFamilyIds preserves surviving deactivated rows and drops dele
   assert.deepEqual(pruneSelectedFamilyIds(["fam-1", "fam-2"], []), []);
 });
 
-// Verifies all Fused app types gate detail-page deletion by family permission and support multi-select deletion in the catalogue.
+// Verifies Fused App details and the shared catalogue wire permission-gated deletion and persistent family selection.
 test("all Fused app detail views and the shared catalogue wire permission-gated deletion and persistent family selection", () => {
   const menu = readFileSync(new URL("../components/apps/AppHeaderActionsMenu.tsx", import.meta.url), "utf8");
   const unifiedDetail = readFileSync(new URL("../routes/integrations.unified-apps.$id.tsx", import.meta.url), "utf8");
-  const sdkDetail = readFileSync(new URL("../routes/integrations.sdks.$id.tsx", import.meta.url), "utf8");
-  const mcpDetail = readFileSync(new URL("../routes/integrations.mcp_.$id.tsx", import.meta.url), "utf8");
   const catalogue = readFileSync(new URL("../routes/integrations.sdks._index.tsx", import.meta.url), "utf8");
 
   // Shared overflow menu hides itself when the actor has no actions and gates Delete app on canDelete.
   assert.match(menu, /if \(links\.length === 0 && !showDelete\) return null/);
   assert.match(menu, /Delete app/);
 
-  // Every app type's detail route gates deletion on its exact family manage permission.
+  // Unified App details gate deletion on exact family management permission.
   assert.match(unifiedDetail, /hasResourcePermission\(access, "app\.unified_app\.manage", "APP", app\.app_family_id\)/);
   assert.match(unifiedDetail, /canDelete=\{canManage\} deleting=\{deletingApp\} onDelete=\{deleteApp\}/);
-  assert.match(sdkDetail, /hasResourcePermission\(access, `app\.\$\{sdk\.delivery_mode === "api" \? "api" : "sdk"\}\.manage`, "APP", sdk\.app_family_id\)/);
-  assert.match(sdkDetail, /canManageVersions && <AppHeaderActionsMenu canDelete=\{canManageVersions\} deleting=\{deletingApp\} onDelete=\{onDeleteApp\}/);
-  assert.match(mcpDetail, /hasResourcePermission\(access, "app\.mcp\.manage", "APP", state\.server\?\.app_family_id \?\? ""\)/);
-  assert.match(mcpDetail, /canManageVersions && <AppHeaderActionsMenu canDelete=\{canManageVersions\} deleting=\{deletingApp\} onDelete=\{onDeleteApp\}/);
 
   // Shared catalogue selects by app_family_id (including deactivated rows), preserves selection after deactivation, and offers bulk Delete selected.
-  assert.match(catalogue, /const selectableIds = archived \? \[\] : sdks\.flatMap\(\(sdk\) => canManage\(sdk\) \? \[sdk\.app_family_id\] : \[\]\)/);
+  assert.match(catalogue, /const selectableIds = archived \? \[\] : apps\.flatMap\(\(app\) => canManage\(app\) \? \[app\.app_family_id\] : \[\]\)/);
   assert.match(catalogue, /pruneSelectedFamilyIds\(previous, loaded\.map\(\(item\) => item\.app_family_id\)\)/);
-  assert.match(catalogue, /await fetchSdks\(query, page, true\)/);
+  assert.match(catalogue, /await fetchApps\(query, page, true\)/);
   assert.match(catalogue, /Delete selected \(\$\{selectedCount\}\)/);
 });

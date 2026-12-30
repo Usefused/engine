@@ -2,7 +2,7 @@ import { hasAnyAppPermission } from "~/lib/current-actor-access";
 import { useState, type ComponentType } from "react";
 import { Link, useLocation, useNavigate } from "@remix-run/react";
 import { Logo } from "~/components/Logo";
-import { Layers, Boxes, KeyRound, ShieldCheck, Activity, Settings, LogOut, ChevronLeft, ChevronRight, Menu, X, LogIn, PlusCircle, Webhook } from "lucide-react";
+import { Layers, Boxes, KeyRound, ShieldCheck, Shield, Activity, Settings, LogOut, ChevronLeft, ChevronRight, Menu, X, LogIn, PlusCircle } from "lucide-react";
 import { useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
 import { hasAnyPermission, hasWorkspacePermission, type CurrentActorAccess } from "~/lib/current-actor-access";
 import { workspaceActivityTabs } from "~/lib/activity-access";
@@ -30,7 +30,7 @@ const PUBLIC_NAV_ITEMS: SidebarItem[] = [
     to: "/integrations",
     label: "Integrations",
     Icon: Layers,
-    // Services and Bridge installations share the integration source destination; agents live inside Services and Settings -> Advanced.
+    // Services and Bridge installations share the integration source destination; A2A Agent Cards live inside each Service.
     isActive: (pathname, search) => (pathname === "/integrations" && search.get("tab") !== "analytics") || pathname === "/integrations/bridges" || pathname.startsWith("/integrations/bridges/"),
   },
 ];
@@ -40,24 +40,24 @@ const AUTH_NAV_ITEMS: SidebarItem[] = [
     to: "/integrations/sdks",
     label: "Apps",
     Icon: Boxes,
-    // Transport-specific detail routes still belong to the single Apps navigation destination.
-    isActive: (pathname) => pathname.startsWith("/integrations/sdks") || pathname.startsWith("/integrations/mcp") || pathname.startsWith("/integrations/unified-apps"),
-    // Builders may create a permitted type before they have any app to read.
-    // Template readers reach their catalogue through Unified Apps even without app ownership.
-    visible: (access) => hasAnyAppPermission(access, "read") || hasWorkspacePermission(access, "catalogue.read") || ["sdk", "mcp", "api", "unified_app"].some((kind) => hasWorkspacePermission(access, `app.${kind}.create`)),
-  },
-  {
-    to: "/integrations/webhooks",
-    label: "Webhooks",
-    Icon: Webhook,
-    // Existing service readers can discover URLs; creators can start before they have any registrations.
-    visible: (access) => hasAnyPermission(access, "service.read") || hasWorkspacePermission(access, "app.webhook.create"),
+    // Unified App detail and authoring routes belong to the shared Apps navigation destination.
+    isActive: (pathname) => pathname.startsWith("/integrations/sdks") || pathname.startsWith("/integrations/unified-apps"),
+    // Builders may create a Unified App before they have any app to read; template readers also enter via Apps.
+    visible: (access) => hasAnyAppPermission(access, "read") || hasWorkspacePermission(access, "catalogue.read") || hasWorkspacePermission(access, "app.unified_app.create"),
   },
   {
     to: "/integrations/buckets",
     label: "Bucket",
     Icon: KeyRound,
     visible: (access) => hasAnyPermission(access, "bucket.read"),
+  },
+  {
+    to: "/integrations/grants",
+    label: "Grants",
+    Icon: Shield,
+    // Keep Grant list and detail pages active under one Grants rail destination.
+    isActive: (pathname) => pathname === "/integrations/grants" || pathname.startsWith("/integrations/grants/"),
+    // Leave ungated so non-admin owning-team members can open Grants to review and approve or reject requests.
   },
   {
     to: "/integrations/access/people",

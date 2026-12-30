@@ -35,8 +35,8 @@ export function SettingsLayout({ activeSection, children }: { activeSection: str
         isActive: () => activeSection === id });
     }
   }
-  // Registration and agent administration keep their existing permission boundaries under Advanced.
-  if (hasWorkspacePermission(access, "access.read") || hasWorkspacePermission(access, "agent.read")) {
+  // OAuth client administration retains its dedicated access.read permission boundary under Advanced.
+  if (hasWorkspacePermission(access, "access.read")) {
     tabs.push({ label: "Advanced", to: "/integrations/settings/advanced",
       // Nested registration pages remain within the Advanced section.
       isActive: () => activeSection === "advanced" });

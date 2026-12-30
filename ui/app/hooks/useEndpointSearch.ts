@@ -3,6 +3,27 @@ import { useSearchParams } from "@remix-run/react";
 import { api, type IntegrationObject } from "~/lib/api";
 import { useToast } from "~/components/Toast";
 
+/** Queries Registry endpoints for one exact service version via the shared searchEndpoints GraphQL document. */
+export async function searchServiceEndpoints(
+  serviceId: string,
+  version: string,
+  q: string,
+  limit = 50,
+  offset = 0,
+): Promise<IntegrationObject[]> {
+  // Reject missing version identity fail-closed so search never crosses immutable service versions.
+  if (!serviceId || !version) return [];
+  const data = await api.graphql<{ searchEndpoints: IntegrationObject[] }>(`
+        query($serviceId: String!, $version: String!, $q: String!, $limit: Int, $offset: Int) {
+          searchEndpoints(serviceId: $serviceId, version: $version, q: $q, limit: $limit, offset: $offset) {
+            id service_id name description version status method path deprecated
+          }
+        }
+      `, { serviceId, version, q, limit, offset });
+  // Normalize null GraphQL lists to an empty array for callers.
+  return data.searchEndpoints ?? [];
+}
+
 // endpointSearchContract fails closed until an exact service version is known.
 function endpointSearchContract(
   serviceId: string | undefined,
@@ -90,20 +111,15 @@ export function useEndpointSearch(
     }
 
     try {
-      const data = await api.graphql<{ searchEndpoints: IntegrationObject[] }>(`
-        query($serviceId: String!, $version: String!, $q: String!, $limit: Int, $offset: Int) {
-          searchEndpoints(serviceId: $serviceId, version: $version, q: $q, limit: $limit, offset: $offset) {
-            id service_id name description version status method path deprecated
-          }
-        }
-      `, { ...contract, q, limit: 50, offset: 0 });
-      const enriched = data.searchEndpoints.map(ep => {
+      const endpoints = await searchServiceEndpoints(contract.serviceId, contract.version, q, 50, 0);
+      const enriched = endpoints.map(ep => {
         const existing = allLoaded.find(i => i.id === ep.id);
+        // Preserve already-loaded resource labels when matching search results appear locally.
         return existing ? { ...ep, resource: existing.resource } : { ...ep, resource: "Search Results" };
       });
       setSearchResults(enriched);
       setSearchOffset(50);
-      setHasMoreSearch(data.searchEndpoints.length === 50);
+      setHasMoreSearch(endpoints.length === 50);
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Search failed");
     } finally {

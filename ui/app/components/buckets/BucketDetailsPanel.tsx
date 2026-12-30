@@ -4,7 +4,6 @@ import {
   type ActivatedService,
   type AuthConnection,
   type BucketConnectSummary,
-  type BucketSDKSummary,
   type BucketServiceSummary,
   type BucketSummary,
   type BucketValue,
@@ -37,8 +36,6 @@ type BucketDetailsPanelProps = {
   secretTotal: number;
   connections: AuthConnection[];
   connectionTotal: number;
-  bucketSDKs: BucketSDKSummary[];
-  bucketSDKTotal: number;
   bucketServices: BucketServiceSummary[];
   bucketServiceTotal: number;
   connectionServices: BucketServiceSummary[];
@@ -70,7 +67,6 @@ type BucketDetailsPanelProps = {
   secretPage: number;
   valuePage: number;
   connectionPage: number;
-  sdkPage: number;
   servicePage: number;
   serviceSearch: string;
   connectionServiceSearch: string;
@@ -78,7 +74,6 @@ type BucketDetailsPanelProps = {
   onSecretPageChange: (page: number) => void;
   onValuePageChange: (page: number) => void;
   onConnectionPageChange: (page: number) => void;
-  onSDKPageChange: (page: number) => void;
   onServicePageChange: (page: number) => void;
   onServiceSearchChange: (search: string) => void;
   onConnectionServiceSearchChange: (search: string) => void;
@@ -90,7 +85,6 @@ type BucketDetailsPermissions = {
   readSecrets: boolean;
   readValues: boolean;
   readConnections: boolean;
-  readApps: boolean;
   readServices: boolean;
   manageBucket: boolean;
   manageCredentials: boolean;
@@ -181,23 +175,18 @@ function BucketDetailsContent(props: SelectedBucketDetailsProps) {
           <div role="tabpanel" id="bucket-panel-credentials" aria-labelledby="bucket-section-credentials" hidden={section !== "credentials"}>
             <div ref={composerRef}><BucketCredentialsContent {...props} editTarget={editTarget} onEditSecret={editSecret} onEditValue={editValue} onCancelEntry={cancelComposer} /></div>
           </div>
-          {/* Usage lists keep their existing read permissions and never displace the editor. */}
+          {/* Service usage keeps its read permission and never displaces the editor. */}
           {section !== "credentials" && <div role="tabpanel" id={`bucket-panel-${section}`} aria-labelledby={`bucket-section-${section}`}>
             {props.loading ? <p role="status" className="px-6 py-10 text-sm text-slate-500">Loading bucket usage…</p> : <BucketOverview
               bucket={props.bucket}
-              sdks={props.bucketSDKs}
-              sdkTotal={props.bucketSDKTotal}
               services={props.bucketServices}
               workspaceServices={props.services}
               serviceTotal={props.bucketServiceTotal}
-              sdkPage={props.sdkPage}
               servicePage={props.servicePage}
               serviceSearch={props.serviceSearch}
               pageSize={props.overviewPageSize}
-              onSDKPageChange={props.onSDKPageChange}
               onServicePageChange={props.onServicePageChange}
               onServiceSearchChange={props.onServiceSearchChange}
-              showApps={section === "apps" && props.permissions.readApps}
               showServices={section === "services" && props.permissions.readServices}
             />}
           </div>}
@@ -207,7 +196,7 @@ function BucketDetailsContent(props: SelectedBucketDetailsProps) {
   );
 }
 
-/** Provides keyboard-accessible navigation between editing and the two usage lists. */
+/** Provides keyboard-accessible navigation between credentials and service usage. */
 function BucketSectionTabs({ section, onChange, permissions }: {
   section: BucketSection;
   onChange: (section: BucketSection) => void;
@@ -216,7 +205,6 @@ function BucketSectionTabs({ section, onChange, permissions }: {
   const tabs: Array<{ key: BucketSection; label: string }> = [
     { key: "credentials", label: "Credentials" },
     // Usage tabs must not expose lists that the caller cannot read.
-    ...(permissions.readApps ? [{ key: "apps" as const, label: "Apps" }] : []),
     ...(permissions.readServices ? [{ key: "services" as const, label: "Services" }] : []),
   ];
   /** Matches standard tab keyboard behavior, including wraparound and first/last shortcuts. */

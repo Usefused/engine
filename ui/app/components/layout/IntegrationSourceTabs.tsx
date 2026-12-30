@@ -9,7 +9,7 @@ export function IntegrationSourceTabs() {
   const bridgeTabs = hasWorkspacePermission(access, "bridge.read")
     ? [{ label: "Bridges", to: "/integrations/bridges" }]
     : [];
-  // Registered agents live inside each Service's Agent tab; operational grants/tokens live under Settings -> Advanced.
+  // A2A Agent Cards live inside each Service's Agent tab; operational grants and tokens live under Grants.
   return <SectionTabs label="Integration sources" variant="segmented" tabs={[
     {
       label: "Services",

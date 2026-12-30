@@ -1,5 +1,5 @@
-export type AppKind = "sdk" | "mcp";
-export type AppCreationMode = "app" | "sdk" | "api" | "mcp";
+export type AppKind = "unified-app";
+export type AppCreationMode = "unified_app";
 export type AppSelectorResourceType = "SERVICE" | "BUCKET";
 
 export interface AppOwningTeam {
@@ -25,12 +25,35 @@ export interface AppBuildSelectorPage {
   total: number;
 }
 
+export interface CapabilityAppConfigDoc {
+  apiVersion: "fused/v1";
+  kind: "unified_app";
+  name: string;
+  version: string;
+  description?: string;
+  source?: string;
+  owner_team?: string;
+}
+
+export interface AppPlanAction {
+  type: string;
+  target: string;
+  summary: string;
+}
+
 export interface AppPlanResponse {
   plan_id: string;
-  owner_type: "subject" | "team";
+  plan_revision: number;
   config_key: string;
   source_hash: string;
-  summary: Record<string, unknown>;
+  base_generation?: number;
+  name?: string;
+  version?: string;
+  bundle_digest?: string;
+  entries?: string[];
+  actions?: AppPlanAction[];
+  warnings?: string[];
+  blockers?: string[];
   credential_readiness?: AppCredentialReadiness | null;
 }
 
@@ -52,16 +75,14 @@ export interface AppCredentialReadiness {
 export type AppPlanReviewer = (plan: AppPlanResponse, recheck: () => Promise<AppPlanResponse>) => Promise<AppPlanResponse | null>;
 
 export interface AppPlanInput {
-  owner_team?: string;
-  config_key: string;
-  source_hash: string;
-  config: Record<string, unknown>;
+  config_key?: string;
+  config: CapabilityAppConfigDoc;
 }
 
 export interface AppApplyInput {
   plan_id: string;
+  plan_revision: number;
   source_hash: string;
-  skip_token?: boolean;
 }
 
 export interface AppBuilderServiceURL {
@@ -93,49 +114,63 @@ export const APP_BUILDER_OPERATIONS = {
   `,
 } as const;
 
-/** Maps a UI delivery choice onto the two persisted app configuration kinds. */
-export function appKindForCreationMode(mode: AppCreationMode): AppKind {
-  // Direct REST is the package-free delivery mode of an SDK-kind app, not a third persistence kind.
-  if (mode === "api" || mode === "app") return "sdk";
-  return mode;
-}
-
-/** Defaults an untyped builder entry to one App with all three delivery methods. */
-export function appCreationModeFromSearch(search: string | URLSearchParams): AppCreationMode {
-  const params = typeof search === "string" ? new URLSearchParams(search) : search;
-  const mode = params.get("tab");
-  // Explicit single-method choices preserve their narrower immutable delivery behavior.
-  if (mode === "app" || mode === "sdk" || mode === "api" || mode === "mcp") return mode;
-  return "app";
-}
-
+/** Derives the canonical config key for an immutable Fused App plan. */
 export function appConfigKey(kind: AppKind, config: Record<string, unknown>): string {
-  const name = requiredAppText(config.name, "name");
-  return `${kind}:${name}:${requiredAppText(config.version, "version")}`;
+  const name = requiredAppText(config.name, "name").normalize("NFC").toLowerCase();
+  // Engine persists Fused Apps under the unified_app config_key prefix.
+  const prefix = kind === "unified-app" ? "unified_app" : kind;
+  return `${prefix}:${name}:${requiredAppText(config.version, "version")}`;
 }
 
+/** Projects only the strict fused/v1 App fields accepted by Engine's DisallowUnknownFields plan decoder. */
+export function capabilityAppConfigDoc(
+  config: Record<string, unknown>,
+  ownerTeamSlug = "",
+): CapabilityAppConfigDoc {
+  const name = requiredAppText(config.name, "name");
+  const version = requiredAppText(config.version, "version");
+  const doc: CapabilityAppConfigDoc = {
+    apiVersion: "fused/v1",
+    kind: "unified_app",
+    name,
+    version,
+  };
+  // Include optional string fields only when explicitly populated so strict JSON decoding never sees empty or legacy keys.
+  const description = optionalAppText(config.description);
+  if (description) doc.description = description;
+  const source = typeof config.source === "string" && config.source.trim() ? config.source : "";
+  if (source) doc.source = source;
+  // Explicit ownerTeamSlug takes precedence over embedded owner_team while keeping legacy owner_team_id excluded.
+  const ownerTeam = ownerTeamSlug.trim() || optionalAppText(config.owner_team);
+  if (ownerTeam) doc.owner_team = ownerTeam;
+  return doc;
+}
+
+/** Builds a strict fused/v1 plan envelope without legacy top-level owner_team, source_hash, or retired config fields. */
 export function appPlanInput(
   kind: AppKind,
   ownerTeamSlug: string,
-  sourceHash: string,
   config: Record<string, unknown>,
 ): AppPlanInput {
-	const input: AppPlanInput = {
-    config_key: appConfigKey(kind, config),
-    source_hash: sourceHash,
-    config,
-  };
-	if (ownerTeamSlug.trim()) input.owner_team = ownerTeamSlug.trim();
-	return input;
+  const doc = capabilityAppConfigDoc(config, ownerTeamSlug);
+  const input: AppPlanInput = { config: doc };
+  // Supply config_key for printable ASCII names where JS toLowerCase matches Go Unicode case folding; omit for non-ASCII so Engine derives it canonically.
+  if (/^[\x20-\x7e]+$/.test(doc.name)) {
+    input.config_key = appConfigKey(kind, doc as unknown as Record<string, unknown>);
+  }
+  return input;
 }
 
-/** Keeps token issuance separate from immutable app config while preserving the reviewed receipt. */
-export function appApplyInput(plan: AppPlanResponse, generateExecutionToken = true): AppApplyInput {
-  // Apply proves intent with the saved plan and hash. It deliberately has no
-  // owner override, preventing a browser or agent from changing ownership.
-  return { plan_id: plan.plan_id, source_hash: plan.source_hash,
-    // Omission preserves Engine's existing default; only an explicit opt-out suppresses issuance.
-    ...(!generateExecutionToken ? { skip_token: true } : {}),
+/** Builds the strict v1 App apply payload pinned to the reviewed plan ID, revision, and Engine source hash. */
+export function appApplyInput(plan: AppPlanResponse): AppApplyInput {
+  // Engine requires positive plan_revision and exact source_hash parity to fence stale or edited plans fail-closed.
+  if (!plan.plan_id?.trim() || !Number.isInteger(plan.plan_revision) || plan.plan_revision <= 0 || !plan.source_hash?.trim()) {
+    throw new Error("A valid reviewed plan receipt is required before deploying.");
+  }
+  return {
+    plan_id: plan.plan_id,
+    plan_revision: plan.plan_revision,
+    source_hash: plan.source_hash,
   };
 }
 
@@ -148,10 +183,19 @@ export function effectiveAppBuilderServiceURL(service: AppBuilderServiceURL): st
   return (servers.find((server) => server.is_default)?.url || servers[0]?.url || "").trim();
 }
 
+/** Validates a required trimmed text property on an app configuration document. */
 function requiredAppText(value: unknown, field: string): string {
+  // Blank or non-string identifiers must fail before constructing a plan envelope.
   if (typeof value !== "string" || !value.trim()) {
     throw new Error(`App ${field} is required.`);
   }
+  return value.trim();
+}
+
+/** Extracts an optional trimmed string field without coercing non-string values. */
+function optionalAppText(value: unknown): string {
+  // Non-string values are ignored so malformed optional fields never leak into strict JSON payloads.
+  if (typeof value !== "string") return "";
   return value.trim();
 }
 

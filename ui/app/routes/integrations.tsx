@@ -7,6 +7,34 @@ import { IntegrationsSidebar } from "~/components/layout/IntegrationsSidebar";
 import { CurrentActorAccessProvider } from "~/components/access/CurrentActorAccess";
 import { loginPathForLocation } from "~/lib/safe-navigation";
 
+// Static authenticated prefixes that take precedence over public provider-shaped service URLs.
+const AUTHENTICATED_EXACT_ROUTES = new Set([
+  "/integrations/buckets",
+  "/integrations/activity",
+  "/integrations/sdks",
+  "/integrations/settings",
+  "/integrations/bridges",
+  "/integrations/grants",
+]);
+
+const AUTHENTICATED_PREFIX_ROUTES = [
+  "/integrations/settings/",
+  "/integrations/bridges/",
+  "/integrations/grants/",
+  "/integrations/unified-apps",
+  "/integrations/access/",
+];
+
+/** Reports whether pathname belongs to an authenticated workspace section rather than a public service page. */
+function isAuthenticatedStaticRoute(pathname: string): boolean {
+  // Exact workspace destinations require authentication before checking public provider-slug patterns.
+  if (AUTHENTICATED_EXACT_ROUTES.has(pathname)) return true;
+  return AUTHENTICATED_PREFIX_ROUTES.some(
+    /** Match nested authenticated workspace subroutes by prefix. */
+    (prefix) => pathname.startsWith(prefix)
+  );
+}
+
 // IntegrationsLayout shares dashboard gutters while allowing the app builder to use the available workspace width.
 export default function IntegrationsLayout() {
   const navigate = useNavigate();
@@ -14,25 +42,16 @@ export default function IntegrationsLayout() {
   const rootData = useRouteLoaderData<{ isAuth: boolean }>("root");
   const isAuth = rootData?.isAuth ?? false;
   const [signOutError, setSignOutError] = useState("");
-  // Side-by-side app selection and setup need the full workspace; reading pages retain their bounded line length.
-  const contentWidthClass = location.pathname === "/integrations/builder" ? "max-w-none" : "max-w-6xl";
+  // Reading pages retain a bounded line length across workspace routes.
+  const contentWidthClass = "max-w-6xl";
 
   useEffect(/** Keep relocated workspace routes behind the same sign-in boundary. */ () => {
-    // Explicit workspace prefixes take precedence over public provider-shaped URLs.
-    const isAuthenticatedStaticRoute = location.pathname.startsWith("/integrations/settings/") || (location.pathname === "/integrations/bridges" || location.pathname.startsWith("/integrations/bridges/")) || location.pathname.startsWith("/integrations/unified-apps") || location.pathname.startsWith("/integrations/webhooks") || location.pathname.startsWith("/integrations/access/") ||
-      location.pathname.startsWith("/integrations/mcp/") ||
-      location.pathname.startsWith("/integrations/sdks/") || [
-      "/integrations/buckets",
-	  "/integrations/activity",
-      "/integrations/mcp",
-      "/integrations/sdks",
-      "/integrations/settings",
-    ].includes(location.pathname);
-    const isPublicRoute = !isAuthenticatedStaticRoute && (
+    const isStaticWorkspace = isAuthenticatedStaticRoute(location.pathname);
+    const isPublicRoute = !isStaticWorkspace && (
       // Single-segment provider detail pages are public (e.g. /integrations/stripe)
       /^\/integrations\/[a-zA-Z0-9_-]+$/.test(location.pathname) ||
       // Two-segment provider/slug pages are public (e.g. /integrations/stripe/charges)
-      // App and MCP detail prefixes are classified above before provider URLs.
+      // Authenticated App and workspace prefixes are classified above before provider URLs.
       /^\/integrations\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_-]+$/.test(location.pathname)
     );
     // /integrations (index) and all authenticated static routes require login.

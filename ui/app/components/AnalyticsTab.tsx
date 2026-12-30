@@ -650,12 +650,11 @@ function PageButton({ label, disabled, onClick, icon: Icon }: { label: string; d
   );
 }
 
-/** Preserves exact app-version navigation for every supported service consumer. */
+/** Preserves exact app-version navigation for Fused App consumers. */
 function consumerDetailPath(consumer: ServiceConsumerEntry): string {
-  // Unified Apps have source-specific detail and analytics surfaces.
+  // Unified Apps own the dedicated detail and analytics route; fall back to the Apps catalogue otherwise.
   if (consumer.kind === "unified_app") return `/integrations/unified-apps/${consumer.id}`;
-  // MCP keeps its transport controls while SDK and REST share their existing detail route.
-  return consumer.kind === "mcp" ? `/integrations/mcp/${consumer.id}` : `/integrations/sdks/${consumer.id}`;
+  return "/integrations/sdks";
 }
 
 /** Converts the persisted hosted-source kind into the product's readable name. */

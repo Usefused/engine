@@ -4,7 +4,6 @@ import {
   type AuthConnection,
   type Bucket,
   type BucketConnectSummary,
-  type BucketSDKSummary,
   type BucketServiceSummary,
   type BucketSummary,
   type BucketValue,
@@ -24,8 +23,6 @@ export type BucketContentState = {
   secretMetaTotal?: number;
   authConnections?: AuthConnection[];
   authConnectionTotal?: number;
-  bucketSDKs?: BucketSDKSummary[];
-  bucketSDKTotal?: number;
   bucketServices?: BucketServiceSummary[];
   bucketServiceTotal?: number;
   connectionServices?: BucketServiceSummary[];
@@ -36,7 +33,6 @@ export type BucketContentPages = {
   secrets: BucketPageRequest;
   values: BucketPageRequest;
   connections: BucketPageRequest & { serviceId?: string };
-  sdks: BucketPageRequest;
   services: BucketPageRequest & { search?: string };
   connectionServices: BucketPageRequest & { search?: string };
 };
@@ -45,7 +41,6 @@ export type BucketContentAccess = {
   values: boolean;
   secrets: boolean;
   connections: boolean;
-  apps: boolean;
   services: boolean;
 };
 
@@ -54,15 +49,10 @@ export type BucketPageRequest = {
   offset: number;
 };
 
-export type SDKBucketState = {
-  buckets: Bucket[];
-  sdkBuckets: Bucket[];
-};
-
 export type BucketEntryKind = "secret" | "value" | "bucket_secret";
 export type BucketDetailTab = "secrets" | "env" | "connected-users";
-export type BucketSection = "credentials" | "apps" | "services";
-export type BucketContentSection = BucketDetailTab | "apps" | "services";
+export type BucketSection = "credentials" | "services";
+export type BucketContentSection = BucketDetailTab | "services";
 
 export type SecretFormPayload = {
   exportable?: boolean;
@@ -143,8 +133,7 @@ export function readBucketContents(
   if (section === "secrets" && access.secrets) reads.push(readBucketSecrets(bucketId, pages.secrets));
   // Connected-user queries share a view but retain independent field permissions.
   if (section === "connected-users") reads.push(...readConnectedUserContents(bucketId, pages, access));
-  // Usage lists are independent of credential reads and of each other.
-  if (section === "apps" && access.apps) reads.push(readBucketApps(bucketId, pages.sdks));
+  // Service usage remains independent of credential reads.
   if (section === "services" && access.services) reads.push(readBucketServices(bucketId, pages));
   return Promise.all(reads).then(/** Combine the bounded queries for this view without requesting other sections. */ (states) => Object.assign({}, ...states));
 }
@@ -279,24 +268,6 @@ function readBucketConnectSummary(bucketId: string): Promise<BucketContentState>
     .then(({ connectSummary }) => ({ connectSummary }));
 }
 
-/** Loads SDKs associated with one bucket. */
-function readBucketApps(bucketId: string, page: BucketPageRequest): Promise<BucketContentState> {
-  return api
-    .mcpGraphql<{ bucketSDKPage: GraphQLPage<BucketSDKSummary> }>(
-      `query($bucketId: String!, $limit: Int!, $offset: Int!) {
-        bucketSDKPage(bucket_id: $bucketId, limit: $limit, offset: $offset) {
-          total
-          items { id name kind active created_at }
-        }
-      }`,
-      { bucketId, limit: page.limit, offset: page.offset }
-    )
-    .then(({ bucketSDKPage }) => ({
-      bucketSDKs: bucketSDKPage.items,
-      bucketSDKTotal: bucketSDKPage.total,
-    }));
-}
-
 /** Loads services associated with one bucket. */
 function readBucketServices(
   bucketId: string,
@@ -346,17 +317,7 @@ export function readWorkspaceServices(): Promise<ActivatedService[]> {
     .then(({ workspaceServices }) => workspaceServices);
 }
 
-/** Loads the visible buckets and those already attached to an SDK. */
-export function readBucketsForSDK(appFamilyId: string): Promise<SDKBucketState> {
-  return api.mcpGraphql<SDKBucketState>(
-    `query($appFamilyId: String!) {
-      buckets: bucketSummaries { id name is_default created_at updated_at }
-      sdkBuckets(app_family_id: $appFamilyId) { id name is_default created_at updated_at }
-    }`,
-    { appFamilyId }
-  );
-}
-
+/** Deletes one user OAuth/OIDC connection stored inside a bucket. */
 export function deleteBucketAuthConnection(
   bucketId: string,
   connectionId: string

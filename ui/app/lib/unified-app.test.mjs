@@ -4,8 +4,8 @@ import test from "node:test";
 import ts from "typescript";
 import { webcrypto } from "node:crypto";
 import * as contract from "./unified-app-contract.ts";
+import * as builderContract from "./app-builder-contract.ts";
 import * as describeContract from "./app-describe-contract.ts";
-import * as sdkLanguages from "./sdk-languages.ts";
 import * as authorization from "./authorization-error.ts";
 
 // Load the real client and typed errors against a recorded transport without invoking a model or mutating an Engine.
@@ -17,10 +17,9 @@ function client(mock, module = "unified-app-api") {
   const require = (name) => {
     // All authoring modules share the same recorded transport.
     if (name === "./app-describe-api") return client(mock, "app-describe-api");
-    // Language validation stays production code while the transport remains mocked.
-    if (name === "./sdk-languages") return sdkLanguages;
-    // Pure selection rules remain production code in these integration-style tests.
+    // Pure selection and plan-envelope rules remain production code in these integration-style tests.
     if (name === "./app-describe-contract") return describeContract;
+    if (name === "./app-builder-contract") return builderContract;
     if (name === "./api") return { api: mock };
     if (name === "./unified-app-contract") return contract;
     // Recovery must recognize the same typed error emitted by the production transport.
@@ -30,82 +29,45 @@ function client(mock, module = "unified-app-api") {
   new Function("require", "exports", "crypto", code)(require, exports, webcrypto);
   return exports;
 }
-const source = 'export default buildUnifiedApp({ input: z.object({}), output: z.object({}), async execute() { return {}; } });';
+const source = 'import * as z from "zod/mini";\nimport { app, useFunction } from "@fused/unified-app";\nexport default app("stripe-checkout", { version: "1.0.0" }, () => {\n  const run = useFunction({ description: "Run", input: z.object({}), output: z.object({}), idempotency: "off", async execute() { return {}; } });\n  return { run };\n});';
 const service = { service_id: "service-id", service_version_id: "version-id", version: "v1", operations: ["getCustomer"] };
 
-// Capability revisions must reuse Describe's APIs without replacing authored aliases, versions or unrelated configuration.
-test("agent revision adds Stripe lookup and revises source on the pinned contract", async () => {
+// Source revisions must preserve authored aliases, versions, and unrelated configuration while revising only code.
+test("agent revision updates source on the pinned contract without altering identity or settings", async () => {
   const baseline = { name: "stripe-checkout", description: "Existing checkout", source, services: { Stripe: { ...service, operations: ["PostCustomers", "PostCheckoutSessions"] } }, serviceSettings: { Stripe: { service_id: service.service_id, config: { auth: { type: "bearer", name: "bearerAuth" }, bucket: "billing" } } }, configSettings: { mcp: { enabled: true } }, webhookAttachment: "existing-events" };
   const original = structuredClone(baseline);
   const mock = transport({
-    ParsePromptIntent: { parseSDKIntent: { action: "update", name: "ignored-new-name", services: [{ name: "Stripe", endpoint_queries: ["Find customer by email"] }] } },
-    ClassifyPromptOperation: { classifyPromptOperation: "GetCustomers" },
     RevisePromptUnifiedApp: { draftPromptUnifiedApp: JSON.stringify({ source: source + "\n// lookup then reuse or create", explanation: "Added customer lookup." }) },
   });
   const revised = await client(mock.api).reviseUnifiedApp("Reuse the customer by email, or create one", baseline, () => {});
   assert.deepEqual(baseline, original);
   assert.equal(revised.name, baseline.name);
   assert.equal(revised.description, baseline.description);
-  assert.deepEqual(revised.services.Stripe.operations, ["PostCustomers", "PostCheckoutSessions", "GetCustomers"]);
-  assert.equal(revised.services.Stripe.service_version_id, service.service_version_id);
+  assert.deepEqual(revised.services, baseline.services);
   assert.deepEqual(revised.serviceSettings, baseline.serviceSettings);
   assert.deepEqual(revised.configSettings, baseline.configSettings);
   assert.equal(revised.webhookAttachment, baseline.webhookAttachment);
   assert.match(revised.source, /lookup then reuse/);
-  assert.deepEqual(mock.calls.map(call => call.operation), ["ParsePromptIntent", "UnifiedAppCandidates", "ClassifyPromptOperation", "RevisePromptUnifiedApp"]);
-  const context = JSON.parse(mock.calls[0].variables.appContext);
-  assert.equal(context.name, baseline.name);
-  assert.doesNotMatch(mock.calls[0].variables.appContext, /bearerAuth|billing/);
-  const request = mock.calls.at(-1).variables;
+  assert.deepEqual(mock.calls.map((call) => call.operation), ["RevisePromptUnifiedApp"]);
+  const request = mock.calls[0].variables;
   assert.equal(request.source, baseline.source);
-  assert.deepEqual(JSON.parse(request.selections).map(item => [item.service, item.version, item.operation]), [["Stripe", "v1", "PostCustomers"], ["Stripe", "v1", "PostCheckoutSessions"], ["Stripe", "v1", "GetCustomers"]]);
+  assert.deepEqual(JSON.parse(request.selections).map((item) => [item.service, item.version, item.operation]), [["Stripe", "v1", "PostCustomers"], ["Stripe", "v1", "PostCheckoutSessions"]]);
 });
 
-// An already reviewed provider resolves discovery ambiguity without authorizing a different publisher.
-test("revision keeps the existing provider when discovery has several matches", async () => {
-  const mock = transport({
-    ParsePromptIntent: { parseSDKIntent: { action: "update", services: [{ name: "Stripe", endpoint_query: "Find customer" }] } },
-    UnifiedAppCandidates: { serviceCandidatesByRefs: [{ ref: "Stripe", candidates: [{ id: "other", name: "Stripe", slug: "stripe", provider: { handle: "other" } }, { id: service.service_id, name: "Stripe", slug: "stripe", provider: { handle: "stripe" } }] }] },
-    RevisePromptUnifiedApp: { draftPromptUnifiedApp: JSON.stringify({ source }) },
-  });
-  const revised = await client(mock.api).reviseUnifiedApp("Find customer", { name: "checkout", description: "", source, services: { billing: service } }, () => {}, async () => assert.fail("Existing publisher is already selected"));
-  assert.equal(revised.services.billing.service_id, service.service_id);
-  assert.equal(mock.calls.find(call => call.operation === "ClassifyPromptOperation").variables.version, "v1");
-});
-
-// Failures and diagnosis-only replies must never install expanded service scope around unchanged code.
+// Failures and diagnosis-only replies must never mutate baseline source or service scope.
 test("revision leaves the baseline intact when source generation fails or only diagnoses", async () => {
   const baseline = { name: "checkout", description: "", source, services: { Stripe: service } };
   const original = structuredClone(baseline);
   const mock = transport({
-    ParsePromptIntent: { parseSDKIntent: { action: "update", services: [{ name: "Stripe", endpoint_query: "Find customer" }] } },
-    ClassifyPromptOperation: { classifyPromptOperation: "newOperation" },
     RevisePromptUnifiedApp: { draftPromptUnifiedApp: JSON.stringify({ source: "", explanation: "Engine serialization requires a fix; source is valid." }) },
   });
   const revised = await client(mock.api).reviseUnifiedApp("Fix serializer error", baseline, () => {});
   assert.deepEqual(revised.services, baseline.services);
   assert.equal(revised.source, baseline.source);
   assert.match(revised.explanation, /Engine serialization/);
-  mock.api.graphql = async () => { throw new Error("offline"); }; // A failed first stage cannot mutate baseline objects.
+  mock.api.graphql = async () => { throw new Error("offline"); }; // A failed revision cannot mutate baseline objects.
   await assert.rejects(client(mock.api).reviseUnifiedApp("Add lookup", baseline, () => {}), /offline/);
   assert.deepEqual(baseline, original);
-});
-
-// Adding a different service keeps the existing reviewed provider while grounding the new provider independently.
-test("revision can add a service without replacing existing pins", async () => {
-  const baseline = { name: "checkout", description: "Checkout", source, services: { Stripe: service } };
-  const mock = transport({
-    ParsePromptIntent: { parseSDKIntent: { action: "update", services: [{ name: "Slack", endpoint_query: "Send a message" }] } },
-    UnifiedAppCandidates: { serviceCandidatesByRefs: [{ ref: "Slack", candidates: [{ id: "slack-id", name: "Slack", slug: "slack", provider: { handle: "slack" } }] }] },
-    UnifiedAppServiceVersion: { service: { service_versions: [{ id: "slack-version", name: "v2", status: "active" }] } },
-    ClassifyPromptOperation: { classifyPromptOperation: "sendMessage" },
-    RevisePromptUnifiedApp: { draftPromptUnifiedApp: JSON.stringify({ source: source + "\n// send notification" }) },
-  });
-  const revised = await client(mock.api).reviseUnifiedApp("Send a Slack notification too", baseline, () => {});
-  assert.deepEqual(revised.services.Stripe, service);
-  assert.deepEqual(revised.services["@slack/slack"], { service_id: "slack-id", service_version_id: "slack-version", version: "v2", operations: ["sendMessage"] });
-  assert.deepEqual(Object.keys(baseline.services), ["Stripe"]);
-  assert.equal(mock.calls.find(call => call.operation === "UnifiedAppServiceVersion").variables.id, "slack-id");
 });
 
 // Editing uses the existing source and exact reviewed pins without rediscovering services or deploying anything.
@@ -143,25 +105,22 @@ test("AI review accepts findings without changing valid Stripe array input", asy
 test("AI review distinguishes changes, questions, malformed replies, and initial creation", () => {
   assert.deepEqual(contract.decodeUnifiedSourceRevision(JSON.stringify({ source, explanation: "Validated provider response fields." })), { source, explanation: "Validated provider response fields." });
   assert.deepEqual(contract.decodeUnifiedSourceRevision(JSON.stringify({ source })), { source, explanation: "" });
-  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: "", explanation: "No change needed" })), /buildUnifiedApp/);
+  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: "", explanation: "No change needed" })), /app\(\.\.\.\) and useFunction/);
+  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: "export default buildUnifiedApp({});" })), /Retired buildUnifiedApp/);
   assert.throws(() => contract.decodeUnifiedSourceRevision(JSON.stringify({ source: "", clarification: "Which price?" })), contract.UnifiedSourceClarificationError);
   for (const result of [null, [], {}, { source: 3 }, { source: "" }, { source: " ", explanation: " " }, { source: "", explanation: 3 }, { source, explanation: "x".repeat(8193) }, { source: "not TypeScript", explanation: "Changed" }]) {
     assert.throws(() => contract.decodeUnifiedSourceRevision(JSON.stringify(result)));
   }
 });
 
-// Each fixture simulates the exact CLI response envelopes and records the selected transport.
+// Each fixture simulates the exact Registry drafting envelopes and records the selected transport.
 function transport(overrides = {}) {
   const calls = [];
   const responses = {
-    ParsePromptIntent: { parseSDKIntent: { name: "Customer", description: "Lookup", action: "create", services: [{ name: "Stripe", endpoint_queries: ["get customer"] }] } },
-    UnifiedAppCandidates: { serviceCandidatesByRefs: [{ ref: "Stripe", candidates: [{ id: "service-id", name: "Stripe", slug: "stripe", provider: { handle: "stripe" } }] }] },
-    UnifiedAppServiceVersion: { service: { service_versions: [{ id: "version-id", name: "v1", status: "active" }] } },
-    ClassifyPromptOperation: { classifyPromptOperation: "getCustomer" },
     DraftPromptUnifiedApp: { draftPromptUnifiedApp: JSON.stringify({ source }) },
     ...overrides,
   };
-  // Reject any unplanned query so a new side effect cannot hide in a successful describe test.
+  // Reject any unplanned query so a new side effect cannot hide in a successful drafting test.
   function send(channel, query, variables) {
     const operation = query.match(/query\s+(\w+)/)?.[1];
     calls.push({ channel, operation, variables });
@@ -171,38 +130,23 @@ function transport(overrides = {}) {
   return { calls, api: { graphql: (q, v) => send("registry", q, v), mcpGraphql: (q, v) => send("engine", q, v) } };
 }
 
-// Browser describe must use Registry intent/drafting and Engine classification with exact immutable pins.
-test("describe uses the CLI API chain without activating or applying", async () => {
-  const mock = transport();
-  const draft = await client(mock.api).describeUnifiedApp("Get a Stripe customer", () => {});
-  assert.equal(draft.source, source);
-  assert.deepEqual(draft.services, { "@stripe/stripe": service });
-  assert.deepEqual(mock.calls.map(({ channel, operation }) => [channel, operation]), [
-    ["registry", "ParsePromptIntent"], ["registry", "UnifiedAppCandidates"], ["registry", "UnifiedAppServiceVersion"], ["engine", "ClassifyPromptOperation"], ["registry", "DraftPromptUnifiedApp"],
-  ]);
-  assert.deepEqual(JSON.parse(mock.calls.at(-1).variables.selections), [{ service: "@stripe/stripe", service_id: "service-id", version: "v1", operation: "getCustomer" }]);
-});
-
-// Inbound-only Unified App goals pass exact event evidence to Registry without granting a provider operation.
-test("describe drafts a webhook triggered Unified App from an exact event", async () => {
-  const mock = transport({
-    ParsePromptIntent: { parseSDKIntent: { name: "payment-handler", webhook_requested: true, services: [{ name: "Stripe", event_queries: ["successful payments"] }] } },
-    DescribeAppEvents: { service: { webhooks: [{ name: "payment.succeeded", description: "A payment succeeded" }] } },
-  });
-  const draft = await client(mock.api).describeUnifiedApp("Handle successful Stripe payments", () => {});
-  assert.deepEqual(draft.services["@stripe/stripe"].operations, []);
-  assert.deepEqual(draft.services["@stripe/stripe"].webhooks, ["payment.succeeded"]);
-  assert.deepEqual(JSON.parse(mock.calls.at(-1).variables.selections), [{ service: "@stripe/stripe", service_id: "service-id", version: "v1", event: "payment.succeeded" }]);
-  assert.equal(mock.calls.some((call) => call.operation === "ClassifyPromptOperation"), false);
-});
-
-// The reviewed app cart binds the selected event to one applied registration before Engine planning.
-test("Unified App config includes its webhook trigger", () => {
+// Strict fused/v1 App config omits retired bucket, services, and webhook attachment fields.
+test("Unified App config builds a strict fused/v1 App document", () => {
   const draft = { source, description: "Handle payments", webhookAttachment: "payments-events", services: { stripe: { ...service, operations: [], webhooks: ["payment.succeeded"] } } };
-  const config = contract.unifiedConfig(draft, "payment-handler", "1.0.0", "default");
-  assert.equal(config.webhook_attachment, "payments-events");
-  assert.deepEqual(config.services.stripe.webhooks, ["payment.succeeded"]);
-  assert.throws(() => contract.unifiedConfig({ ...draft, webhookAttachment: "" }, "payment-handler", "1.0.0", "default"), /webhook registration/);
+  const config = contract.unifiedConfig(draft, "payment-handler", "1.0.0", "payments");
+  assert.deepEqual(config, {
+    apiVersion: "fused/v1",
+    kind: "unified_app",
+    name: "payment-handler",
+    version: "1.0.0",
+    description: "Handle payments",
+    source,
+    owner_team: "payments",
+  });
+  assert.equal("bucket" in config, false);
+  assert.equal("services" in config, false);
+  assert.equal("webhook_attachment" in config, false);
+  assert.throws(() => contract.unifiedConfig({ ...draft, source: "" }, "payment-handler", "1.0.0"), /source is required/);
 });
 
 // Legacy provider metadata refreshes exact reviewed pins once, then reuses unchanged source and selection.
@@ -280,16 +224,8 @@ test("plan stops after one repair and never refreshes unrelated errors", async (
   }
 });
 
-// Ambiguous goals stop before discovery or compilation and remain actionable in the form.
-// The creation form must receive a typed question before any service discovery or source request.
-test("clarification stops before service discovery", async () => {
-  const mock = transport({ ParsePromptIntent: { parseSDKIntent: { clarification: "Which customer?" } } });
-  await assert.rejects(client(mock.api).describeUnifiedApp("Get customer", () => {}), { name: "AppDescriptionClarificationError", message: "Which customer?" });
-  assert.equal(mock.calls.length, 1);
-});
-
 // Private source compilation is the first lifecycle action, and only follows explicit UI review.
-test("plan activates exact dependencies and submits the unified-app receipt contract", async () => {
+test("plan activates exact dependencies and submits the strict fused/v1 unified-app plan envelope", async () => {
   const calls = [];
   const mock = {
     workspace: {
@@ -299,15 +235,18 @@ test("plan activates exact dependencies and submits the unified-app receipt cont
     },
     appConfig: {
       // Capture the real plan shape while prohibiting accidental apply in this boundary.
-      plan: async (kind, input) => { calls.push(["plan", kind, input]); return { plan_id: "p", source_hash: input.source_hash }; },
+      plan: async (kind, input) => { calls.push(["plan", kind, input]); return { plan_id: "p", plan_revision: 1, config_key: input.config_key, source_hash: "sha256:engine" }; },
     },
   };
-  const config = contract.unifiedConfig({ source, services: { "@stripe/stripe": service } }, "Customer", "1.0.0", "bucket-id");
+  const config = contract.unifiedConfig({ source, description: "", services: { "@stripe/stripe": service } }, "Customer", "1.0.0");
   const plan = await client(mock).planUnifiedApp(config, { "@stripe/stripe": service }, () => {});
   assert.deepEqual(calls[0], ["activate", "service-id", "@stripe/stripe", "v1", "version-id"]);
   assert.equal(calls[1][1], "unified-app");
-  assert.equal(calls[1][2].config_key, "unified_app:Customer:1.0.0");
-  assert.match(plan.source_hash, /^sha256:[a-f0-9]{64}$/);
+  assert.equal(calls[1][2].config_key, "unified_app:customer:1.0.0");
+  assert.equal("source_hash" in calls[1][2], false);
+  assert.equal("owner_team" in calls[1][2], false);
+  assert.deepEqual(calls[1][2].config, { apiVersion: "fused/v1", kind: "unified_app", name: "Customer", version: "1.0.0", source });
+  assert.equal(plan.source_hash, "sha256:engine");
   assert.equal(config.kind, "unified_app");
   assert.equal(config.source, source);
 });
@@ -315,62 +254,11 @@ test("plan activates exact dependencies and submits the unified-app receipt cont
 // Bad model output must never turn into a successful empty source draft.
 test("source validation mirrors CLI ambiguity and size checks", () => {
   assert.throws(() => contract.decodeUnifiedSource('{"clarification":"Specify the mapping"}'), /Specify the mapping/);
-  assert.throws(() => contract.decodeUnifiedSource('{"source":""}'), /buildUnifiedApp/);
-  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: "buildUnifiedApp" + "x".repeat(65536) })), /bounded/);
+  assert.throws(() => contract.decodeUnifiedSource('{"source":""}'), /app\(\.\.\.\) and useFunction/);
+  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: 'export default app("demo", { version: "1.0.0" }, () => ({}));' })), /useFunction/);
+  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: "export default buildUnifiedApp({});" })), /Retired buildUnifiedApp/);
+  assert.throws(() => contract.decodeUnifiedSource(JSON.stringify({ source: source + "x".repeat(65536) })), /bounded/);
   assert.throws(() => contract.decodeUnifiedSource("not JSON"));
-});
-
-// SDK and MCP resolve capabilities without drafting hosted TypeScript.
-test("delivery adapters share discovery and stop before source drafting", async () => {
-  for (const kind of ["sdk", "mcp", "api", "app"]) {
-    const mock = transport();
-    const draft = await client(mock.api, "app-describe-api").describeApp("Get a Stripe customer", kind, () => {});
-    assert.deepEqual(draft.services, { "@stripe/stripe": service });
-    assert.equal(draft.source, undefined);
-    assert.equal(mock.calls.some((call) => call.operation === "DraftPromptUnifiedApp"), false);
-  }
-});
-
-// Explicit all-operation requests bypass classification but remain unavailable for hosted source.
-test("select-all is retained only for delivery adapters", async () => {
-  const overrides = { ParsePromptIntent: { parseSDKIntent: { name: "stripe-sdk", services: [{ name: "Stripe", select_all_operations: true }] } } };
-  const mock = transport(overrides);
-  const draft = await client(mock.api, "app-describe-api").describeApp("All Stripe operations", "sdk", () => {});
-  assert.equal(draft.services["@stripe/stripe"].select_all, true);
-  assert.deepEqual(draft.services["@stripe/stripe"].operations, []);
-  assert.equal(mock.calls.some((call) => call.operation === "ClassifyPromptOperation"), false);
-  await assert.rejects(client(transport(overrides).api).describeUnifiedApp("All Stripe operations", () => {}), /specific operations/);
-});
-
-// Sequential intent cannot silently become independent callable operations.
-test("SDK and MCP reject sequential workflows before discovery", async () => {
-  for (const kind of ["sdk", "mcp"]) {
-    const mock = transport({ ParsePromptIntent: { parseSDKIntent: { sequential: true, services: [{ name: "Stripe", endpoint_queries: ["get customer"] }] } } });
-    await assert.rejects(client(mock.api, "app-describe-api").describeApp("Find a customer then create a task", kind, () => {}), /Unified App/);
-    assert.equal(mock.calls.length, 1);
-  }
-});
-
-// Inbound-only description preserves event scope without granting operation access.
-test("MCP event-only goals resolve exact events", async () => {
-  const mock = transport({
-    ParsePromptIntent: { parseSDKIntent: { webhook_requested: true, services: [{ name: "Stripe", event_queries: ["successful payments"] }] } },
-    DescribeAppEvents: { service: { webhooks: [{ name: "payment.succeeded", description: "A payment succeeded" }, { name: "payment.failed", description: "A payment failed" }] } },
-  });
-  const draft = await client(mock.api, "app-describe-api").describeApp("Receive successful Stripe payments", "mcp", () => {});
-  assert.deepEqual(draft.services["@stripe/stripe"].operations, []);
-  assert.deepEqual(draft.services["@stripe/stripe"].webhooks, ["payment.succeeded"]);
-  assert.deepEqual(mock.calls.at(-1).variables, { id: "service-id", version: "v1" });
-});
-
-// Multiple mentions of one provider contribute to one immutable capability set.
-test("duplicate service mentions preserve every operation", async () => {
-  const mock = transport({ ParsePromptIntent: { parseSDKIntent: { services: [{ name: "Stripe", endpoint_queries: ["first"] }, { name: "Stripe", endpoint_queries: ["second"] }] } } });
-  let count = 0;
-  // Distinct classifications simulate two intents for the same canonical service.
-  mock.api.mcpGraphql = async () => ({ classifyPromptOperation: ++count === 1 ? "getCustomer" : "createCustomer" });
-  const draft = await client(mock.api, "app-describe-api").describeApp("Get and create Stripe customers", "sdk", () => {});
-  assert.deepEqual(draft.services["@stripe/stripe"].operations, ["getCustomer", "createCustomer"]);
 });
 
 // CLI event matching gives exact names precedence and rejects tied candidates.
@@ -404,99 +292,6 @@ test("selection hydration preserves operation and event states", async () => {
   assert.deepEqual([...hydrated.selections["service-id"]], ["op-id"]);
   assert.deepEqual([...hydrated.webhookSelections["service-id"]], ["event-id"]);
   assert.equal(hydrated.versionSelections["service-id"], "version-id");
-});
-
-// Duplicate service names must pause every adapter until an explicit publisher is chosen.
-test("provider choice resumes the same intent with only the chosen service", async () => {
-  const candidates = [
-    { id: "service-id", name: "Stripe", slug: "stripe", provider: { handle: "stripe" } },
-    { id: "other-id", name: "Stripe", slug: "stripe", provider: { handle: "another" } },
-  ];
-  for (const kind of ["sdk", "mcp", "api", "unified_app"]) {
-    const mock = transport({ UnifiedAppCandidates: { serviceCandidatesByRefs: [{ ref: "Stripe", candidates }] } });
-    // A deferred choice proves that classification cannot run before user input.
-    let resolveChoice;
-    const chosen = new Promise((resolve) => { resolveChoice = resolve; });
-    let showChoice;
-    const shown = new Promise((resolve) => { showChoice = resolve; });
-    // Record the exact choices shown without selecting a default provider.
-    const choose = async (reference, options) => {
-      assert.equal(reference, "Stripe");
-      assert.deepEqual(options, candidates);
-      showChoice();
-      return chosen;
-    };
-    // Exercise the hosted wrapper as well as the shared delivery adapter client.
-    const pending = kind === "unified_app"
-      ? client(mock.api).describeUnifiedApp("Get a Stripe customer", () => {}, choose)
-      : client(mock.api, "app-describe-api").describeApp("Get a Stripe customer", kind, () => {}, choose);
-    await shown;
-    assert.deepEqual(mock.calls.map((call) => call.operation), ["ParsePromptIntent", "UnifiedAppCandidates"]);
-    resolveChoice("other-id");
-    const proposal = await pending;
-    assert.deepEqual(Object.keys(proposal.services), ["@another/stripe"]);
-    assert.equal(proposal.services["@another/stripe"].service_id, "other-id");
-    assert.equal(mock.calls.filter((call) => call.operation === "ParsePromptIntent").length, 1);
-    assert.equal(mock.calls.find((call) => call.operation === "ClassifyPromptOperation").variables.service_id, "other-id");
-  }
-});
-
-// Invalid, cancelled, and absent choices cannot trigger operation discovery or draft generation.
-test("unresolved provider choices fail before classification", async () => {
-  const candidates = [
-    { id: "one", name: "Stripe", slug: "stripe", provider: { handle: "one" } },
-    { id: "two", name: "Stripe", slug: "stripe", provider: { handle: "two" } },
-  ];
-  for (const choose of [undefined, async () => "unlisted", async () => { throw new DOMException("Cancelled", "AbortError"); }]) {
-    const mock = transport({ UnifiedAppCandidates: { serviceCandidatesByRefs: [{ ref: "Stripe", candidates }] } });
-    await assert.rejects(client(mock.api).describeUnifiedApp("Get a Stripe customer", () => {}, choose), /Choose a service|no longer available|Cancelled/);
-    assert.equal(mock.calls.length, 2);
-  }
-});
-
-// Discovery misses need a different name rather than a nonexistent publisher choice.
-test("missing service gives a distinct actionable error", async () => {
-  const mock = transport({ UnifiedAppCandidates: { serviceCandidatesByRefs: [{ ref: "Stripe", candidates: [] }] } });
-  await assert.rejects(client(mock.api).describeUnifiedApp("Get a Stripe customer", () => {}, async () => assert.fail("No choices exist")), /No service found/);
-  assert.equal(mock.calls.length, 2);
-});
-
-// A canonical publisher reference should bypass ambiguity even when discovery returns nearby services.
-test("provider-qualified references prefer the exact service without asking", async () => {
-  const mock = transport({
-    ParsePromptIntent: { parseSDKIntent: { name: "Customer", services: [{ name: "@stripe/stripe", endpoint_queries: ["get customer"] }] } },
-    UnifiedAppCandidates: { serviceCandidatesByRefs: [{ ref: "@stripe/stripe", candidates: [
-      { id: "service-id", name: "Stripe", slug: "stripe", provider: { handle: "stripe" } },
-      { id: "other-id", name: "Stripe", slug: "stripe", provider: { handle: "another" } },
-    ] }] },
-  });
-  const proposal = await client(mock.api).describeUnifiedApp("Get a @stripe/stripe customer", () => {}, async () => assert.fail("Exact reference needs no clarification"));
-  assert.deepEqual(proposal.services, { "@stripe/stripe": service });
-});
-
-// A delayed source response must not hide already grounded capabilities from the shared review flow.
-test("describe reports stages and exposes selection before source is ready", async () => {
-  const mock = transport();
-  const send = mock.api.graphql;
-  let finishDraft;
-  const pendingDraft = new Promise((resolve) => { finishDraft = resolve; });
-  let drafting;
-  const started = new Promise((resolve) => { drafting = resolve; });
-  // Only source generation is delayed, leaving real client discovery order observable.
-  mock.api.graphql = async (query, variables) => {
-    if (query.includes("query DraftPromptUnifiedApp")) { drafting(); return pendingDraft; }
-    return send(query, variables);
-  };
-  const stages = [];
-  let preview;
-  const pending = client(mock.api).describeUnifiedApp("Get a Stripe customer", (message, stage) => stages.push(stage), undefined, (proposal) => { preview = { ...proposal }; });
-  await started;
-  assert.deepEqual(preview.services, { "@stripe/stripe": service });
-  assert.equal(preview.source, undefined);
-  assert.deepEqual([...new Set(stages)], ["intent", "services", "operations", "source"]);
-  finishDraft({ draftPromptUnifiedApp: JSON.stringify({ source }) });
-  assert.equal((await pending).source, source);
-  assert.equal(stages.at(-1), "review");
 });
 
 // Requests across different services must share the same finite pool, not one pool per operation group.
@@ -559,8 +354,8 @@ test("description follow-ups preserve the original goal and ordered answers", ()
   assert.throws(() => describeContract.describeGoalWithAnswers("界".repeat(6000), []), /too long/);
 });
 
-// Editing an existing team-owned app must carry its immutable owner into the shared plan endpoint.
-test("successor planning retains the saved owner team", async () => {
+// Editing an existing team-owned app must carry its immutable owner inside the strict v1 config document.
+test("successor planning retains the saved owner team inside config", async () => {
   let submitted;
   const mock = {
     workspace: {
@@ -569,13 +364,14 @@ test("successor planning retains the saved owner team", async () => {
     },
     appConfig: {
       // Record the exact request crossing the production management boundary.
-      plan: async (kind, request) => { submitted = { kind, request }; return { plan_id: "successor" }; },
+      plan: async (kind, request) => { submitted = { kind, request }; return { plan_id: "successor", plan_revision: 1, config_key: request.config_key, source_hash: "sha256:successor" }; },
     },
   };
   await client(mock).planUnifiedApp({ name: "Customer", version: "1.0.1", source }, { stripe: service }, () => {}, "payments");
   assert.equal(submitted.kind, "unified-app");
-  assert.equal(submitted.request.owner_team, "payments");
-  assert.equal(submitted.request.config_key, "unified_app:Customer:1.0.1");
+  assert.equal("owner_team" in submitted.request, false);
+  assert.equal(submitted.request.config.owner_team, "payments");
+  assert.equal(submitted.request.config_key, "unified_app:customer:1.0.1");
 });
 
 // Conversational compilation must not enable services or rewrite persisted contract metadata behind the form.
@@ -594,16 +390,4 @@ test('agent compilation leaves dependency activation and repair to the user', as
   mock.workspace.getServices = async () => [{ service_id: service.service_id, enabled_versions: [{ service_version_id: service.service_version_id, status: 'active' }] }];
   await assert.rejects(client(mock).planUnifiedApp({ name: 'Customer', version: '1' }, { stripe: service }, () => {}, '', false));
   assert.equal(mutations, 0);
-});
-
-// Go intent must survive both package delivery modes without falling back to TypeScript.
-test("SDK describe preserves Go and rejects unknown emitters", async () => {
-  for (const kind of ["sdk", "app"]) {
-    const intent = {name:"go-sdk", language:"go", services:[{name:"Stripe",endpoint_queries:["Get customer"]}]};
-    const mock = transport({ParsePromptIntent:{parseSDKIntent:intent}});
-    const draft = await client(mock.api,"app-describe-api").describeApp("Create a Go SDK",kind,()=>{});
-    assert.equal(draft.language,"go");
-    const unsupported = transport({ParsePromptIntent:{parseSDKIntent:{...intent, language:"rust"}}});
-    await assert.rejects(client(unsupported.api,"app-describe-api").describeApp("Create a Rust SDK",kind,()=>{}), /TypeScript, Python, or Go/);
-  }
 });

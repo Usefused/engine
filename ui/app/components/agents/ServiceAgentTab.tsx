@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { Link } from "@remix-run/react";
-import { ChevronDown, ExternalLink, Loader2, Search, UploadCloud } from "lucide-react";
+import { ChevronDown, Loader2, Search, UploadCloud } from "lucide-react";
 import { api, type ServiceAgentCard, type ServiceAgentCardSkill, type SpecificationImportPlan } from "~/lib/api";
 import { FieldLabel } from "~/components/forms/FieldLabel";
 import { ImportPlanPreviewCard } from "~/components/ImportPlanPreviewCard";
@@ -25,7 +24,6 @@ export interface ServiceAgentTabProps {
   versionName: string;
   card?: ServiceAgentCard | null;
   canManage: boolean;
-  canReadAgents: boolean;
   onSaved: () => void | Promise<void>;
 }
 
@@ -49,7 +47,6 @@ export default function ServiceAgentTab({
   versionName,
   card,
   canManage,
-  canReadAgents,
   onSaved,
 }: ServiceAgentTabProps) {
   const [query, setQuery] = useState("");
@@ -172,7 +169,7 @@ export default function ServiceAgentTab({
           <span role="status" className="text-xs text-slate-400">{visible.length} shown</span>
         </div>
 
-        {/* Metadata strip surfaces interface URL, version, and operational grants link cleanly. */}
+        {/* Metadata strip surfaces interface URL, version, and declared transport modes cleanly. */}
         {card && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/50 px-4 py-2.5 text-xs sm:px-5">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-600">
@@ -187,11 +184,6 @@ export default function ServiceAgentTab({
                 <span><span className="mr-1.5 text-slate-400">Modes</span>{card.defaultInputModes.join(", ")} → {card.defaultOutputModes?.join(", ")}</span>
               )}
             </div>
-            {canReadAgents && (
-              <Link to="/integrations/agents" className="inline-flex items-center gap-1 font-medium text-slate-700 hover:underline">
-                Manage grants & tokens <ExternalLink className="h-3 w-3" aria-hidden="true" />
-              </Link>
-            )}
           </div>
         )}
 

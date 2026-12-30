@@ -1,10 +1,8 @@
 import { ServiceCatalogHeader, ServiceCatalogOptions } from "~/components/integration-details/ServiceCatalogHeader";
-import { hasWorkspacePermission } from "~/lib/current-actor-access";
 import { useState } from "react";
 import { Info, AlertTriangle, Search } from "lucide-react";
 import type { IntegrationObject, Service } from "~/lib/api";
 import { WebhookRow } from "~/components/EndpointRow";
-import { useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
 
 interface Webhook {
   id: string;
@@ -28,8 +26,6 @@ export default function WebhooksTab({
 }: WebhooksTabProps) {
 	const [showGuide, setShowGuide] = useState(false);
 	const [search, setSearch] = useState("");
-  const { access } = useCurrentActorAccess();
-  const canCreate = hasWorkspacePermission(access, "app.webhook.create");
 
 
   const renderedWebhooks = (srv.webhooks as Webhook[] || []).filter((wh) => {
@@ -39,8 +35,8 @@ export default function WebhooksTab({
 
   return (
     <div className="bg-white rounded-xl border border-slate-200">
-      <ServiceCatalogHeader title="Receive events" description="Find a receiving URL or create one for this service.">
-        <WebhookActions serviceID={srv.id} canCreate={canCreate} onImport={onImport} />
+      <ServiceCatalogHeader title="Receive events" description="Inspect provider webhook event definitions for this service.">
+        <WebhookActions onImport={onImport} />
       </ServiceCatalogHeader>
       <div className="px-5 py-3 border-b border-slate-100 flex items-center justify-between gap-3 flex-wrap">
         <div className="flex w-full min-w-0 items-center gap-3">
@@ -132,12 +128,9 @@ export default function WebhooksTab({
   );
 }
 
-/** Separates receiver provisioning grants from the owner's provider-definition import action. */
-function WebhookActions({ serviceID, canCreate, onImport }: { serviceID: string; canCreate: boolean; onImport?: () => void }) {
-  const actions = [{ label: "View webhook URLs", href: `/integrations/webhooks?service=${encodeURIComponent(serviceID)}` }];
-  // Receiving events remains available to actors with the existing provisioning grant.
-  if (canCreate) actions.push({ label: "Create webhook", href: `/integrations/webhooks/new?service=${encodeURIComponent(serviceID)}` });
+/** Exposes the owner's provider-definition import action when available. */
+function WebhookActions({ onImport }: { onImport?: () => void }) {
   // Only the owning service route supplies an import command.
-  const imports = onImport ? [{ label: "Import webhooks", onSelect: onImport }] : [];
-  return <ServiceCatalogOptions actions={[...actions, ...imports]} />;
+  if (!onImport) return null;
+  return <ServiceCatalogOptions actions={[{ label: "Import webhooks", onSelect: onImport }]} />;
 }

@@ -51,14 +51,16 @@ export function HydrateFallback() {
   );
 }
 
+// Renders the root Fused UI shell, keeps document titles synced with active
+// routes, and defers optional analytics until first user interaction.
 export default function App() {
   const data = useLoaderData<typeof clientLoader>();
   const gaId = data.ENV.GA_MEASUREMENT_ID;
   const location = useLocation();
 
   useEffect(() => {
-    document.title = routeTitle(location.pathname, location.search);
-  }, [location.pathname, location.search]);
+    document.title = routeTitle(location.pathname);
+  }, [location.pathname]);
 
   useEffect(() => {
     if (!gaId) return;

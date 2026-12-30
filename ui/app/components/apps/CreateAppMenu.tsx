@@ -3,12 +3,12 @@ import { useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
 import { hasWorkspacePermission } from "~/lib/current-actor-access";
 import { useEffect, useId, useRef, useState, type ComponentType } from "react";
 import { Link } from "@remix-run/react";
-import { ChevronDown, Code2, Globe2, Layers3, Plus, TerminalSquare, type LucideProps } from "lucide-react";
+import { ChevronDown, Layers3, Plus, type LucideProps } from "lucide-react";
 import type { AppCreationMode } from "~/lib/app-builder-contract";
 import { serviceAppHref, type ServiceAppSource } from "~/lib/service-app-launch";
 
 export type CreateAppOption = {
-  mode: Exclude<AppCreationMode, "app"> | "unified_app";
+  mode: AppCreationMode;
   label: string;
   description: string;
   to: string;
@@ -23,32 +23,14 @@ type CreateAppMenuProps = {
 };
 
 export const CREATE_APP_OPTIONS: CreateAppOption[] = [
-  { mode: "mcp", label: "MCP", description: "Connect agents to selected operations", to: "/integrations/builder?tab=mcp", icon: TerminalSquare },
   { mode: "unified_app", label: "Unified App", description: "Build one app that coordinates multiple services", to: "/integrations/unified-apps/new", icon: Layers3 },
-  {
-    mode: "sdk",
-    label: "SDK",
-    description: "Generate a typed package",
-    to: "/integrations/builder?tab=sdk",
-    icon: Code2,
-  },
-  {
-    mode: "api",
-    label: "REST",
-    description: "Call operations through Fused",
-    to: "/integrations/builder?tab=api",
-    icon: Globe2,
-  },
 ];
 
 /** Shares authorized creation choices across catalogue title actions and service action menus. */
 export function CreateAppMenu({ className = "", appearance = "primary", align = "end", service }: CreateAppMenuProps) {
   const { access } = useCurrentActorAccess();
   // Each choice appears only when its own creation permission is available.
-  const options = CREATE_APP_OPTIONS.filter((option) => {
-    // Service shortcuts offer the three creation flows supported by this entry point.
-    return (!service || option.mode !== "api") && hasWorkspacePermission(access, `app.${option.mode}.create`);
-  });
+  const options = CREATE_APP_OPTIONS.filter((option) => hasWorkspacePermission(access, `app.${option.mode}.create`));
   const [open, setOpen] = useState(false);
   const menuId = useId();
   const rootRef = useRef<HTMLDivElement>(null);

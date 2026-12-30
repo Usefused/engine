@@ -1,5 +1,4 @@
 import { createBucketContentCache } from "~/lib/bucket-content-cache";
-import { hasAnyAppPermission } from "~/lib/current-actor-access";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams, type MetaFunction } from "@remix-run/react";
 import { BucketCreateModal } from "~/components/buckets/BucketCreateModal";
@@ -11,7 +10,6 @@ import {
   type ActivatedService,
   type AuthConnection,
   type BucketConnectSummary,
-  type BucketSDKSummary,
   type BucketServiceSummary,
   type BucketSummary,
   type BucketValue,
@@ -74,8 +72,6 @@ export default function BucketsPage() {
   const [secretMetaTotal, setSecretMetaTotal] = useState(0);
   const [authConnections, setAuthConnections] = useState<AuthConnection[]>([]);
   const [authConnectionTotal, setAuthConnectionTotal] = useState(0);
-  const [bucketSDKs, setBucketSDKs] = useState<BucketSDKSummary[]>([]);
-  const [bucketSDKTotal, setBucketSDKTotal] = useState(0);
   const [bucketServices, setBucketServices] = useState<BucketServiceSummary[]>(
     []
   );
@@ -89,7 +85,6 @@ export default function BucketsPage() {
   const [secretPage, setSecretPage] = useState(0);
   const [valuePage, setValuePage] = useState(0);
   const [connectionPage, setConnectionPage] = useState(0);
-  const [sdkPage, setSdkPage] = useState(0);
   const [servicePage, setServicePage] = useState(0);
   const [serviceSearch, setServiceSearch] = useState("");
   const [connectionServiceSearch, setConnectionServiceSearch] = useState("");
@@ -134,7 +129,6 @@ export default function BucketsPage() {
         "BUCKET",
         selectedBucketId
       ),
-      apps: hasAnyAppPermission(access, "read"),
       services: hasAnyPermission(access, "service.read"),
     }),
     [access, selectedBucketId]
@@ -193,10 +187,6 @@ export default function BucketsPage() {
         offset: connectionPage * BUCKET_CONTENT_PAGE_SIZE,
         serviceId: connectedServiceFilter,
       },
-      sdks: {
-        limit: BUCKET_OVERVIEW_PAGE_SIZE,
-        offset: sdkPage * BUCKET_OVERVIEW_PAGE_SIZE,
-      },
       services: {
         limit: BUCKET_OVERVIEW_PAGE_SIZE,
         offset: servicePage * BUCKET_OVERVIEW_PAGE_SIZE,
@@ -212,7 +202,6 @@ export default function BucketsPage() {
       connectedServiceFilter,
       connectionPage,
       connectionServiceSearch,
-      sdkPage,
       secretPage,
       servicePage,
       serviceSearch,
@@ -232,7 +221,6 @@ export default function BucketsPage() {
       setSecretPage,
       setValuePage,
       setConnectionPage,
-      setSdkPage,
       setServicePage,
       setServiceSearch,
       setConnectionServiceSearch,
@@ -292,7 +280,7 @@ export default function BucketsPage() {
 
   const contentSetters: BucketContentSetters = {
     setBucketValues, setBucketValueTotal, setSecretMetas, setSecretMetaTotal,
-    setAuthConnections, setAuthConnectionTotal, setBucketSDKs, setBucketSDKTotal,
+    setAuthConnections, setAuthConnectionTotal,
     setBucketServices, setBucketServiceTotal, setConnectionServices, setConnectSummary,
   };
 
@@ -381,8 +369,6 @@ export default function BucketsPage() {
       setSecretMetaTotal,
       setAuthConnections,
       setAuthConnectionTotal,
-      setBucketSDKs,
-      setBucketSDKTotal,
       setBucketServices,
       setBucketServiceTotal,
       setConnectionServices,
@@ -419,10 +405,6 @@ export default function BucketsPage() {
         setConnectionPage
       ),
     [authConnections, authConnectionTotal, connectionPage]
-  );
-  useEffect(
-    () => rewindContentPage(bucketSDKs, bucketSDKTotal, sdkPage, setSdkPage),
-    [bucketSDKs, bucketSDKTotal, sdkPage]
   );
   useEffect(
     () =>
@@ -563,8 +545,6 @@ export default function BucketsPage() {
         secretTotal={secretMetaTotal}
         connections={authConnections}
         connectionTotal={authConnectionTotal}
-        bucketSDKs={bucketSDKs}
-        bucketSDKTotal={bucketSDKTotal}
         bucketServices={bucketServices}
         bucketServiceTotal={bucketServiceTotal}
         connectionServices={connectionServices}
@@ -596,7 +576,6 @@ export default function BucketsPage() {
         secretPage={secretPage}
         valuePage={valuePage}
         connectionPage={connectionPage}
-        sdkPage={sdkPage}
         servicePage={servicePage}
         serviceSearch={serviceSearch}
         connectionServiceSearch={connectionServiceSearch}
@@ -604,7 +583,6 @@ export default function BucketsPage() {
         onSecretPageChange={setSecretPage}
         onValuePageChange={setValuePage}
         onConnectionPageChange={setConnectionPage}
-        onSDKPageChange={setSdkPage}
         onServicePageChange={setServicePage}
         onServiceSearchChange={(search) => {
           setServiceSearch(search);
@@ -619,7 +597,6 @@ export default function BucketsPage() {
           readSecrets: contentAccess.secrets,
           readValues: contentAccess.values,
           readConnections: contentAccess.connections,
-          readApps: contentAccess.apps,
           readServices: contentAccess.services,
           manageBucket: canManageBucket,
           manageCredentials: canManageCredentials,
@@ -668,8 +645,6 @@ type BucketContentSetters = {
   setSecretMetaTotal: (total: number) => void;
   setAuthConnections: (connections: AuthConnection[]) => void;
   setAuthConnectionTotal: (total: number) => void;
-  setBucketSDKs: (sdks: BucketSDKSummary[]) => void;
-  setBucketSDKTotal: (total: number) => void;
   setBucketServices: (services: BucketServiceSummary[]) => void;
   setBucketServiceTotal: (total: number) => void;
   setConnectionServices: (services: BucketServiceSummary[]) => void;
@@ -691,10 +666,6 @@ function applyBucketContents(state: BucketContentState, setters: BucketContentSe
     setters.setAuthConnections(state.authConnections);
     setters.setAuthConnectionTotal(totalOrLength(state.authConnectionTotal, state.authConnections.length));
   }
-  if (state.bucketSDKs !== undefined) {
-    setters.setBucketSDKs(state.bucketSDKs);
-    setters.setBucketSDKTotal(totalOrLength(state.bucketSDKTotal, state.bucketSDKs.length));
-  }
   if (state.bucketServices !== undefined) {
     setters.setBucketServices(state.bucketServices);
     setters.setBucketServiceTotal(totalOrLength(state.bucketServiceTotal, state.bucketServices.length));
@@ -705,13 +676,14 @@ function applyBucketContents(state: BucketContentState, setters: BucketContentSe
 
 /** Clears visible snapshots after navigation, authorization changes, or invalidation. */
 function clearBucketContents(setters: BucketContentSetters) {
-  applyBucketContents({ bucketValues: [], secretMetas: [], authConnections: [], bucketSDKs: [], bucketServices: [], connectionServices: [], connectSummary: null }, setters);
+  applyBucketContents({ bucketValues: [], secretMetas: [], authConnections: [], bucketServices: [], connectionServices: [], connectSummary: null }, setters);
 }
 
 function totalOrLength(total: number | undefined, length: number): number {
   return total ?? length;
 }
 
+/** Synchronizes selected bucket state and resets detail collections when no bucket is loaded. */
 function syncSelectedBucket(
   selectedBucket: BucketSummary | undefined,
   selectedBucketId: string,
@@ -724,13 +696,12 @@ function syncSelectedBucket(
   setSecretMetaTotal: (total: number) => void,
   setAuthConnections: (connections: AuthConnection[]) => void,
   setAuthConnectionTotal: (total: number) => void,
-  setBucketSDKs: (sdks: BucketSDKSummary[]) => void,
-  setBucketSDKTotal: (total: number) => void,
   setBucketServices: (services: BucketServiceSummary[]) => void,
   setBucketServiceTotal: (total: number) => void,
   setConnectionServices: (services: BucketServiceSummary[]) => void,
   setConnectSummary: (summary: BucketConnectSummary | null) => void
 ) {
+  // Clear visible slices before loading an out-of-page selected bucket summary.
   if (!selectedBucket) {
     setBucketValues([]);
     setBucketValueTotal(0);
@@ -738,15 +709,15 @@ function syncSelectedBucket(
     setSecretMetaTotal(0);
     setAuthConnections([]);
     setAuthConnectionTotal(0);
-    setBucketSDKs([]);
-    setBucketSDKTotal(0);
     setBucketServices([]);
     setBucketServiceTotal(0);
     setConnectionServices([]);
     setConnectSummary(null);
+    // Deep-linked buckets absent from the current page fetch their exact summary.
     if (selectedBucketId) loadSelectedBucket(selectedBucketId);
     return;
   }
+  // Keep URL state synchronized with the resolved bucket identity.
   if (selectedBucket.id !== selectedBucketId) {
     selectBucket(selectedBucket.id);
     return;
@@ -754,11 +725,11 @@ function syncSelectedBucket(
   loadContents(selectedBucket.id);
 }
 
+/** Resets every detail pagination offset and service filter when switching buckets. */
 function resetBucketDetailPaging(
   setSecretPage: (page: number) => void,
   setValuePage: (page: number) => void,
   setConnectionPage: (page: number) => void,
-  setSdkPage: (page: number) => void,
   setServicePage: (page: number) => void,
   setServiceSearch: (search: string) => void,
   setConnectionServiceSearch: (search: string) => void,
@@ -769,7 +740,6 @@ function resetBucketDetailPaging(
   setSecretPage(0);
   setValuePage(0);
   setConnectionPage(0);
-  setSdkPage(0);
   setServicePage(0);
   setServiceSearch("");
   setConnectionServiceSearch("");

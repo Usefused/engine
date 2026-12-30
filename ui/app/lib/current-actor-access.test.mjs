@@ -66,15 +66,14 @@ test("credential and lifecycle surfaces gate protected queries and actions", () 
   assert.match(buckets, /values: hasWorkspacePermission\(access, "bucket\.values\.read"\)/);
   assert.match(buckets, /credentials\.metadata\.read/);
   assert.match(buckets, /canCreateBucket = hasWorkspacePermission\(access, "bucket\.manage"\)/);
-  assert.match(bucketQueries, /buckets: bucketSummaries/);
+  assert.match(bucketQueries, /bucketSummaryPage/);
   assert.doesNotMatch(bucketQueries, /query \{\s*buckets \{/);
-  assert.ok(apps.includes('hasResourcePermission(access, `app.${appTargetType(sdk)}.manage`, "APP", sdk.app_family_id)'));
+  assert.ok(apps.includes('hasResourcePermission(access, "app.unified_app.manage", "APP", app.app_family_id)'));
   assert.match(profile, /if \(!canRead\)/);
   assert.match(profile, /\{canManage && \(/);
   assert.match(notifications, /canMutateNotification\(item\.source, canUpdate\) && <NotificationActions/);
   assert.match(notificationActions, /canUpdate && source === "engine"/);
-  assert.match(builder, /if \(!canReadApps\)/);
-  assert.match(builder, /unactivatedBuilderServices\(Boolean\(source\), isAuth, canReadServices, workspaceServicesLoaded/);
+  assert.match(builder, /if \(!canReadServices\)/);
 });
 
 test("access routes gate reads before mounting data loaders and gate management controls separately", () => {

@@ -49,7 +49,7 @@ export default function DiscoveryReviewSummaryPanel({ summary, loading, error, s
   );
 }
 
-// ReviewServers presents only credential-free server URLs admitted by Registry sanitization.
+// ReviewServers presents only sanitized server URLs (without embedded credentials) admitted by Registry sanitization.
 function ReviewServers({ summary }: { summary: DiscoveryReviewSummary }) {
   const servers = summary.servers || [];
   return (

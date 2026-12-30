@@ -33,30 +33,12 @@ test("app Activity uses cards on mobile and tables on wider screens", () => {
   assert.match(requests, /break-all font-mono text-\[11px\]/, "Provider paths must wrap inside mobile receipts");
 });
 
-// Session history keeps its responsive pairing when moved out of the route for cursor pagination.
-test("MCP Activity uses responsive cards for usage and sessions", () => {
-  const analytics = source("../components/mcp/McpAnalyticsPanel.tsx");
-  const route = source("../routes/integrations.mcp_.$id.analytics.tsx");
-  const sessions = source("../components/mcp/McpSessionsPanel.tsx");
-  const detailBody = source("../components/apps/AppDetailBody.tsx");
-
-  assertResponsivePair(analytics, "MCP usage");
-  assertResponsivePair(sessions, "MCP sessions");
-  assert.match(analytics, /function McpUsageCards/, "Tool and service mobile layouts must share one card implementation");
-  assert.match(sessions, /function McpSessionCard/, "Session history must expose its mobile card layout");
-  assert.match(route, /function McpTokenActivityCard/, "Token history must expose its mobile card layout");
-  assert.match(route, /tokenTermination\(token\)/, "Expired and revoked tokens must render retained termination evidence");
-  assert.match(route, /<AppActivityBody/, "MCP Activity must use the shared app Activity shell");
-  assert.match(detailBody, /min-w-0 max-w-full.*overflow-x-hidden/, "The shared Activity shell must contain narrow-width content");
-});
-
+// Nested activity tabs keep horizontal overflow bounded inside the shared app detail shell.
 test("Activity tabs scroll locally without widening their page", () => {
   const tabs = source("../components/activity/NestedActivityTabs.tsx");
-  const sdk = source("../routes/integrations.sdks.$id.tsx");
   const detailBody = source("../components/apps/AppDetailBody.tsx");
 
   assert.match(tabs, /max-w-full overflow-x-auto overscroll-x-contain/, "Nested tabs must own their horizontal overflow");
   assert.match(tabs, /\[scrollbar-width:none\]/, "Touch tabs must avoid a persistent mobile scrollbar");
-  assert.match(sdk, /<AppActivityBody/, "SDK and REST Activity must use the shared app Activity shell");
   assert.match(detailBody, /min-w-0 max-w-full space-y-5 overflow-x-hidden/, "App Activity must contain child overflow at the page boundary");
 });

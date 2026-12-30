@@ -1,10 +1,9 @@
 import { type ReactNode } from "react";
 import { Link } from "@remix-run/react";
-import { Box, CheckCircle2, PlugZap, XCircle } from "lucide-react";
+import { PlugZap } from "lucide-react";
 import {
   type ActivatedService,
   type BucketSummary,
-  type BucketSDKSummary,
   type BucketServiceSummary,
 } from "~/lib/api";
 import { BucketConnectAccount } from "./BucketConnectAccount";
@@ -15,56 +14,33 @@ import { serviceDetailPath } from "~/lib/service-navigation";
 
 type BucketOverviewProps = {
   bucket: BucketSummary;
-  sdks: BucketSDKSummary[];
-  sdkTotal: number;
   services: BucketServiceSummary[];
   workspaceServices: ActivatedService[];
   serviceTotal: number;
-  sdkPage: number;
   servicePage: number;
   serviceSearch: string;
   pageSize: number;
-  onSDKPageChange: (page: number) => void;
   onServicePageChange: (page: number) => void;
   onServiceSearchChange: (search: string) => void;
-  showApps: boolean;
   showServices: boolean;
 };
 
-/** Gives the selected usage list the drawer width, with account consent scoped to each service. */
+/** Gives service usage the drawer width, with account consent scoped to each service. */
 export function BucketOverview({
   bucket,
-  sdks,
-  sdkTotal,
   services,
   workspaceServices,
   serviceTotal,
-  sdkPage,
   servicePage,
   serviceSearch,
   pageSize,
-  onSDKPageChange,
   onServicePageChange,
   onServiceSearchChange,
-  showApps,
   showServices,
 }: BucketOverviewProps) {
   return (
     <section className="grid gap-4 border-b border-slate-100 px-6 py-4">
-      {/* Preserve app visibility checks when switching usage sections. */}
-      {showApps && <OverviewList
-        title="Apps using this bucket"
-        total={sdkTotal}
-        empty="No apps use this bucket yet."
-        page={sdkPage}
-        pageSize={pageSize}
-        onPageChange={onSDKPageChange}
-      >
-        {sdks.map((sdk) => (
-          <SDKRow key={sdk.id} sdk={sdk} />
-        ))}
-      </OverviewList>}
-      {/* Preserve service visibility checks independently from app access. */}
+      {/* Preserve service visibility checks when switching usage sections. */}
       {showServices && <OverviewList
         title="Services using this bucket"
         total={serviceTotal}
@@ -148,35 +124,6 @@ function OverviewList({
         onPageChange={onPageChange}
       />
     </div>
-  );
-}
-
-function SDKRow({ sdk }: { sdk: BucketSDKSummary }) {
-  const label = sdk.name || sdk.id.slice(0, 8);
-  const Icon = sdk.active ? CheckCircle2 : XCircle;
-  return (
-    <Link
-      to={`/integrations/sdks/${encodeURIComponent(sdk.id)}`}
-      className="flex items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-slate-50"
-    >
-      <div className="flex min-w-0 items-center gap-3">
-        <Box className="h-4 w-4 shrink-0 text-slate-400" />
-        <div className="min-w-0">
-          <p className="truncate text-sm font-medium text-slate-900">{label}</p>
-          <p className="truncate text-xs text-slate-500">
-            {sdk.kind || "sdk"} · {sdk.id.slice(0, 8)}
-          </p>
-        </div>
-      </div>
-      <span
-        className={`inline-flex items-center gap-1 text-xs ${
-          sdk.active ? "text-emerald-600" : "text-slate-400"
-        }`}
-      >
-        <Icon className="h-3.5 w-3.5" />
-        {sdk.active ? "Available" : "Unavailable"}
-      </span>
-    </Link>
   );
 }
 

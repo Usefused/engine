@@ -95,7 +95,6 @@ import { WebhookDefinitionEditor } from "~/components/webhooks/WebhookDefinition
 import { ServiceEndpointImport } from "~/components/integration-details/ServiceEndpointImport";
 import McpCatalogTab from "~/components/mcp/McpCatalogTab";
 import ServiceAgentTab from "~/components/agents/ServiceAgentTab";
-import { hasWorkspacePermission } from "~/lib/current-actor-access";
 import EndpointsTab from "~/components/EndpointsTab";
 import WebhooksTab from "~/components/WebhooksTab";
 import ActivityTab from "~/components/AnalyticsTab";
@@ -2310,7 +2309,6 @@ function ServiceAgentCatalog({ srv }: { srv: Service }) {
   const selectedVersion = detail.serviceVersions.find((item) => item.name === versionName);
   const card = selectedVersion?.agent_card ?? srv.agent_card;
   const canManage = detail.isAuth && canEditWebhook(srv.is_owner, detail.access) && hasResourcePermission(detail.access, "service.manage", "SERVICE", serviceID);
-  const canReadAgents = hasWorkspacePermission(detail.access, "agent.read");
   return (
     <ServiceAgentTab
       serviceName={srv.name}
@@ -2318,7 +2316,6 @@ function ServiceAgentCatalog({ srv }: { srv: Service }) {
       versionName={versionName ?? ""}
       card={card}
       canManage={canManage}
-      canReadAgents={canReadAgents}
       onSaved={() => detail.loadData()}
     />
   );

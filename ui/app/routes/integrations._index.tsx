@@ -33,6 +33,8 @@ type ImportIdentity = {
   name: string;
   slug?: string;
   version?: string;
+  target_type?: "endpoints" | "webhooks" | "mcp" | "agent";
+  create_only?: boolean;
   is_public?: boolean;
   registry_target?: "local" | "cloud";
 };
@@ -156,6 +158,16 @@ function canStartImport(method: ServiceImportMethod, sourceType: "url" | "text",
   // MCP and docs always validate a URL input.
   if (method === "mcp" || method === "docs") return Boolean(source.url);
   return sourceType === "text" ? Boolean(source.content) : Boolean(source.url);
+}
+
+// requireNewServiceImportPlan guards the Define a service drawer against older
+// Registry servers that ignore create_only and return an implicit update plan.
+export function requireNewServiceImportPlan(plan: SpecificationImportPlan): SpecificationImportPlan {
+  // Creation flows may only proceed when the server confirms a brand-new service.
+  if (!plan.is_new_service || plan.action !== "create_service") {
+    throw new Error("A service with this slug already exists in your account. Choose a different slug, or open the existing service to update it.");
+  }
+  return plan;
 }
 
 // createSpecificationPlan lets source-aware Registry validation reveal fields
@@ -593,9 +605,12 @@ export default function IntegrationsIndex() {
         slug: newSlug.trim() || undefined,
         version: newVersion.trim() || undefined,
         target_type: targetType,
+        create_only: true,
         is_public: cloudOptIn ? true : undefined,
         registry_target: cloudOptIn ? "cloud" : undefined,
       }, setRequireVersion);
+      // Reject implicit update plans if an older Registry ignored create_only.
+      requireNewServiceImportPlan(plan);
       // The Registry parser is authoritative for declared source versions;
       // reflecting its result avoids presenting a fallback and parsed version
       // as two competing values.
@@ -630,6 +645,7 @@ export default function IntegrationsIndex() {
       name: newName.trim(),
       slug: newSlug.trim(),
       version: newVersion.trim(),
+      create_only: true,
       is_public: cloudOptIn ? true : undefined,
       registry_target: cloudOptIn ? "cloud" : undefined,
       source_url: source.url || "",

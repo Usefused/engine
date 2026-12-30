@@ -15,9 +15,7 @@ const bell = readFileSync(new URL("../components/notifications/NotificationBell.
 const notificationHook = readFileSync(new URL("../components/notifications/useWorkspaceNotifications.ts", import.meta.url), "utf8");
 const paginatedHook = readFileSync(new URL("../components/notifications/usePaginatedWorkspaceNotifications.ts", import.meta.url), "utf8");
 const serviceRoute = readFileSync(new URL("../routes/integrations.$id.tsx", import.meta.url), "utf8");
-const sdkRoute = readFileSync(new URL("../routes/integrations.sdks.$id.tsx", import.meta.url), "utf8");
-const mcpActivity = readFileSync(new URL("../routes/integrations.mcp_.$id.analytics.tsx", import.meta.url), "utf8");
-const mcpDetail = readFileSync(new URL("../routes/integrations.mcp_.$id.tsx", import.meta.url), "utf8");
+const unifiedAppRoute = readFileSync(new URL("../routes/integrations.unified-apps.$id.tsx", import.meta.url), "utf8");
 
 // workspaceAccess constructs one exact workspace-scoped authorization snapshot
 // without granting any implied capability.
@@ -69,14 +67,7 @@ test("notification discovery waits for read authorization and hides the bell", (
 test("scoped Activity data is hidden when audit access is absent", () => {
   assert.match(serviceRoute, /workspaceServiceActive === true && canReadActivity/);
   assert.match(serviceRoute, /return canReadActivity \? <ActivityTabContent \/> : <EndpointTabContent \/>/);
-  assert.match(sdkRoute, /if \(canReadActivity\) tabs\.push\(\{ value: "activity", label: "Activity" \}\)/);
-  assert.match(sdkRoute, /requestedTab === "activity" && !canReadActivity \? "overview"/);
-  assert.match(sdkRoute, /tabs\.push\(\{ value: "changes", label: "Changes" \}\)/);
-  assert.match(sdkRoute, /sdkActivityOptions\(canReadActivity\)/);
-  assert.match(sdkRoute, /canReadActivity && activitySection === "overview"/);
-  assert.match(mcpDetail, /hasResourcePermission\(access, "app\.mcp\.read", "APP", state\.server\?\.app_family_id/);
-  assert.match(mcpDetail, /requestedTab === "activity" && !canReadActivity \? "overview"/);
-  assert.match(mcpDetail, /if \(canReadActivity\) tabs\.push\(\{ value: "activity", label: "Activity" \}\)/);
-  assert.match(mcpActivity, /hasResourcePermission\(access, "app\.mcp\.read", "APP", appFamilyId\) && hasWorkspacePermission\(access, "audit\.read"\)/);
-  assert.doesNotMatch(mcpActivity, /hasAnyPermission\(access, "app\.mcp\.read"\)/);
+  assert.match(unifiedAppRoute, /hasResourcePermission\(access, "app\.unified_app\.read", "APP", app\.app_family_id\) && hasWorkspacePermission\(access, "audit\.read"\)/);
+  assert.match(unifiedAppRoute, /const tabs = unifiedAppTabs\(canReadActivity\)/);
+  assert.match(unifiedAppRoute, /const active = selectedUnifiedAppTab\(tabs, params\.get\("tab"\)\)/);
 });

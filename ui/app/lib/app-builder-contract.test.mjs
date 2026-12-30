@@ -7,10 +7,8 @@ import {
   APP_BUILDER_OPERATIONS,
   preferredAppBucket,
   unactivatedBuilderServices,
-  appCreationModeFromSearch,
   appApplyInput,
   appConfigKey,
-  appKindForCreationMode,
   appPlanInput,
   effectiveAppBuilderServiceURL,
 } from "./app-builder-contract.ts";
@@ -37,50 +35,66 @@ test("uses exact owner-team and authorized selector GraphQL contracts", () => {
   assert.doesNotMatch(APP_BUILDER_OPERATIONS.selectors, /actor_allowed|team_allowed|missing/);
 });
 
+// Plan identity stays strictly scoped to the Unified App kind, name, and version.
 test("derives plan identity without embedding ownership in declarative config", () => {
   const config = { name: "support", version: "1.2.0", owner_team_id: "must-not-be-read" };
-  assert.equal(appConfigKey("sdk", config), "sdk:support:1.2.0");
-  assert.equal(appConfigKey("mcp", config), "mcp:support:1.2.0");
+  assert.equal(appConfigKey("unified-app", config), "unified_app:support:1.2.0");
 });
 
-// UI delivery choices preserve two persisted kinds while defaulting untyped creation to all methods.
-test("maps builder delivery choices onto the persisted app kinds", () => {
-  assert.equal(appKindForCreationMode("app"), "sdk");
-  assert.equal(appKindForCreationMode("sdk"), "sdk");
-  assert.equal(appKindForCreationMode("api"), "sdk");
-  assert.equal(appKindForCreationMode("mcp"), "mcp");
-  assert.equal(appCreationModeFromSearch("?tab=api"), "api");
-  assert.equal(appCreationModeFromSearch("?tab=mcp"), "mcp");
-  assert.equal(appCreationModeFromSearch("?tab=sdk"), "sdk");
-  assert.equal(appCreationModeFromSearch("?tab=unknown"), "app");
-  assert.equal(appCreationModeFromSearch(""), "app");
-});
-
-test("places ownership only on plan intent and makes apply owner-proof", () => {
-  const config = { name: "support", version: "1.2.0", services: {} };
-	const planned = appPlanInput("sdk", " support ", "sha256:abc", config);
-	assert.deepEqual(planned, {
-		owner_team: "support",
-    config_key: "sdk:support:1.2.0",
-    source_hash: "sha256:abc",
-    config,
+// Strict fused/v1 plan envelopes place owner_team inside config, strip retired fields, and pin apply to plan_revision + source_hash.
+test("places ownership in strict v1 plan config and pins apply to plan_revision and source_hash", () => {
+  const config = {
+    name: "Support",
+    version: "1.2.0",
+    description: "Support helper",
+    source: 'export default app("support", { version: "1.2.0" }, () => ({}));',
+    bucket: "retired-bucket",
+    services: { stripe: { version: "v1" } },
+    runtime_buckets: ["retired-bucket"],
+    webhook_attachment: "retired-webhook",
+    bundle_digest: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    owner_team_id: "must-not-be-read",
+  };
+  const planned = appPlanInput("unified-app", " support ", config);
+  assert.deepEqual(planned, {
+    config_key: "unified_app:support:1.2.0",
+    config: {
+      apiVersion: "fused/v1",
+      kind: "unified_app",
+      name: "Support",
+      version: "1.2.0",
+      description: "Support helper",
+      source: 'export default app("support", { version: "1.2.0" }, () => ({}));',
+      owner_team: "support",
+    },
   });
+  assert.equal("owner_team" in planned, false);
+  assert.equal("source_hash" in planned, false);
 
-	const applied = appApplyInput({
-		plan_id: "plan-1",
-		owner_type: "team",
-    config_key: "sdk:support:1.2.0",
+  const applied = appApplyInput({
+    plan_id: "plan-1",
+    plan_revision: 3,
+    config_key: "unified_app:support:1.2.0",
     source_hash: "sha256:abc",
-    summary: {},
   });
-  assert.deepEqual(applied, { plan_id: "plan-1", source_hash: "sha256:abc" });
-	assert.equal("owner_team" in applied, false);
+  assert.deepEqual(applied, { plan_id: "plan-1", plan_revision: 3, source_hash: "sha256:abc" });
+  assert.equal("owner_team" in applied, false);
+  assert.equal("skip_token" in applied, false);
+  assert.throws(() => appApplyInput({ plan_id: "plan-1", plan_revision: 0, config_key: "unified_app:support:1.2.0", source_hash: "sha256:abc" }), /reviewed plan receipt/);
 
-	assert.deepEqual(appPlanInput("sdk", "", "sha256:abc", config), {
-		config_key: "sdk:support:1.2.0",
-		source_hash: "sha256:abc",
-		config,
-	});
+  assert.deepEqual(appPlanInput("unified-app", "", { name: "support", version: "1.2.0", source: 'export default app("support", { version: "1.2.0" }, () => ({}));' }), {
+    config_key: "unified_app:support:1.2.0",
+    config: {
+      apiVersion: "fused/v1",
+      kind: "unified_app",
+      name: "support",
+      version: "1.2.0",
+      source: 'export default app("support", { version: "1.2.0" }, () => ({}));',
+    },
+  });
+  // Non-ASCII names omit optional config_key so Engine's Go Unicode case folding stays authoritative.
+  const unicodePlanned = appPlanInput("unified-app", "", { name: "Straße", version: "1.0.0", source: 'export default app("support", { version: "1.2.0" }, () => ({}));' });
+  assert.equal("config_key" in unicodePlanned, false);
 });
 
 test("resolves the executable URL from an imported service contract", () => {
@@ -99,8 +113,8 @@ test("resolves the executable URL from an imported service contract", () => {
 test("hydrates the effective URL for catalog, expansion, and version changes", async () => {
   const source = await readFile(appBuilderPath, "utf8");
   const sections = [
-    sourceSection(source, "async function loadRegistryServicesByIDs", "function AddSelectedServiceToWorkspaceButton"),
-    sourceSection(source, "async function loadBuilderVersionContract", "// appServicesConfig"),
+    sourceSection(source, "async function loadRegistryServicesByIDs", "function emptyServiceCopy"),
+    sourceSection(source, "async function loadBuilderVersionContract", "async function loadRegistryServicesByIDs"),
     sourceSection(source, "const webhookRes = await api.graphql", "const bootstrap = builderBootstrapRows"),
   ];
 
@@ -108,7 +122,7 @@ test("hydrates the effective URL for catalog, expansion, and version changes", a
     assert.match(section, /\bbase_url\b/);
     assert.match(section, /servers\s*\{\s*url\b/);
   }
-  assert.match(source, /effectiveAppBuilderServiceURL\(serviceData\.service\)/);
+  assert.match(source, /effectiveAppBuilderServiceURL\(\{\s*base_url,\s*servers\s*\}\)/);
 });
 
 // Missing authority, pending membership, and existing app sources must not expose speculative activation controls.

@@ -5,9 +5,7 @@ import { fileURLToPath } from "node:url";
 
 import { appActivityIssue } from "./app-activity-error.ts";
 
-const appRoutePath = fileURLToPath(import.meta.resolve("../routes/integrations.sdks.$id.tsx"));
-const mcpActivityPath = fileURLToPath(import.meta.resolve("../routes/integrations.mcp_.$id.analytics.tsx"));
-const mcpDetailPath = fileURLToPath(import.meta.resolve("../routes/integrations.mcp_.$id.tsx"));
+const unifiedAppRoutePath = fileURLToPath(import.meta.resolve("../routes/integrations.unified-apps.$id.tsx"));
 const serviceActivityPath = fileURLToPath(import.meta.resolve("../components/AnalyticsTab.tsx"));
 const nestedTabsPath = fileURLToPath(import.meta.resolve("../components/activity/NestedActivityTabs.tsx"));
 const appDetailBodyPath = fileURLToPath(import.meta.resolve("../components/apps/AppDetailBody.tsx"));
@@ -31,17 +29,14 @@ test("translates a missing local app without exposing an internal store error", 
   assert.equal(appActivityIssue(new Error("database unavailable"), "sdk").tone, "error");
 });
 
+// Nested activity views share one subordinate underline treatment across service and app shells.
 test("uses one subordinate underline treatment for nested activity views", async () => {
-  const [appRoute, mcpActivity, serviceActivity, nestedTabs, appDetailBody] = await Promise.all([
-    readFile(appRoutePath, "utf8"),
-    readFile(mcpActivityPath, "utf8"),
+  const [serviceActivity, nestedTabs, appDetailBody] = await Promise.all([
     readFile(serviceActivityPath, "utf8"),
     readFile(nestedTabsPath, "utf8"),
     readFile(appDetailBodyPath, "utf8"),
   ]);
 
-  assert.match(appRoute, /<AppActivityBody/);
-  assert.match(mcpActivity, /<AppActivityBody/);
   assert.match(appDetailBody, /<NestedActivityTabs/);
   assert.match(serviceActivity, /<NestedActivityTabs/);
   assert.match(nestedTabs, /border-b-2/);
@@ -59,49 +54,37 @@ test("keeps aggregate service usage inside Outbound calls as a select option", a
   assert.doesNotMatch(serviceActivity, /No cross-engine usage has been reported/);
 });
 
-// Type filtering must happen before server pagination while details retain exact immutable identities.
+// Catalogue pagination filters App families server-side while details retain exact immutable identities.
 test("reads grouped app families and exact detail versions from the Engine catalogue", async () => {
-  const [appIndex, appRoute, mcpDetail, mcpActivity, runtimeStatus] = await Promise.all([
+  const [appIndex, unifiedAppRoute, runtimeStatus] = await Promise.all([
     readFile(appIndexPath, "utf8"),
-    readFile(appRoutePath, "utf8"),
-    readFile(mcpDetailPath, "utf8"),
-    readFile(mcpActivityPath, "utf8"),
+    readFile(unifiedAppRoutePath, "utf8"),
     readFile(runtimeStatusPath, "utf8"),
   ]);
-  assert.match(appIndex, /\.mcpGraphql<\{ appFamilies: SdkPage/);
-  assert.match(appIndex, /appFamilies\(kind: \$kind, search: \$search/);
-  assert.match(appIndex, /kind: type,/);
+  assert.match(appIndex, /\.mcpGraphql<\{ appFamilies: AppPage \}>/);
+  assert.match(appIndex, /appFamilies\(kind: \$kind, search: \$search, archived: \$archived, limit: \$limit, offset: \$offset\)/);
+  assert.match(appIndex, /kind: CAPABILITY_APP_KIND,/);
   assert.match(appIndex, /app_id: latest_version_id/);
   assert.match(appIndex, /app_family_id/);
-  assert.match(appIndex, /delivery_mode/);
   assert.match(appIndex, /status: latest_status/);
-  assert.match(appIndex, /downloads/);
-  assert.match(appIndex, /await fetchSdks\(query, page\)/);
+  assert.doesNotMatch(appIndex, /delivery_mode|hosted_mcp|downloads/);
   assert.match(appIndex, /query Applications\(\$kind: String!, \$search: String!, \$archived: Boolean!, \$limit: Int!, \$offset: Int!\)/);
   assert.doesNotMatch(appIndex, /apps\(kind: "sdk"/);
-  assert.match(appIndex, /<SdkPagination page=\{page\} total=\{total\}/);
+  assert.match(appIndex, /<AppPagination page=\{page\} total=\{total\}/);
   assert.doesNotMatch(appIndex, /artifactSnapshots/);
-  assert.match(appIndex, /<AppRuntimeStatus className="mt-0\.5" status=\{sdk\.status\}/);
-  assert.match(appRoute, /app\(app_id:/);
-  assert.match(appRoute, /appVersions\(app_family_id:/);
-  assert.match(appRoute, /appServices\(app_id:/);
-  assert.match(appRoute, /schema_version/);
-  assert.match(appRoute, /status\s+downloads/);
-  assert.match(appRoute, /await fetchSdk\(sdk\.app_id\)/);
-  assert.match(appRoute, /appConnectedServiceSelections\(res\.app\.selections, res\.appServices\)/);
-  assert.match(mcpDetail, /app\(app_id: \$appId\)/);
-  assert.match(mcpDetail, /appServices\(app_id: \$appId\)/);
-  assert.match(mcpDetail, /appVersions\(app_family_id: \$appFamilyId\)/);
-  assert.match(mcpDetail, /operation_names/);
-  assert.match(mcpDetail, /appConnectedServiceSelections\(result\.app\.selections, result\.appServices\)/);
-  assert.match(mcpDetail, /result\.app\.kind !== "mcp"/);
-  assert.match(mcpActivity, /hasResourcePermission\(access, "app\.mcp\.read", "APP", appFamilyId\)/);
-  assert.doesNotMatch(appRoute, /artifactSnapshot|sdkAnalytics|sdkSelectionResources/);
+  assert.match(appIndex, /<AppRuntimeStatus className="mt-0\.5" status=\{app\.status\}/);
+  assert.match(unifiedAppRoute, /app\(app_id:/);
+  assert.match(unifiedAppRoute, /appVersions\(app_family_id:/);
+  assert.match(unifiedAppRoute, /appServices\(app_id:/);
+  assert.match(unifiedAppRoute, /schema_version/);
+  assert.match(unifiedAppRoute, /appConnectedServiceSelections\(data\.app\.selections, data\.appServices\)/);
+  assert.match(unifiedAppRoute, /data\.app\?\.kind !== "unified_app"/);
+  assert.doesNotMatch(unifiedAppRoute, /artifactSnapshot|sdkAnalytics|sdkSelectionResources/);
   assert.match(runtimeStatus, /status === "deprecated"/);
   assert.match(runtimeStatus, /Deprecated/);
 });
 
-// Type tabs and archive selection must preserve the same Engine-owned lifecycle routes.
+// Archive discovery and lifecycle mutations preserve Engine-owned routes without legacy SDK package downloads.
 test("uses only exact Engine app lifecycle and package routes", async () => {
 	const [appIndex, api, appBuilder] = await Promise.all([
 		readFile(appIndexPath, "utf8"),
@@ -109,12 +92,11 @@ test("uses only exact Engine app lifecycle and package routes", async () => {
 		readFile(appBuilderPath, "utf8"),
 	]);
 
-	assert.ok(api.includes("`${BASE}/sdks/${id}/download`"));
+	assert.doesNotMatch(api, /\/sdks\/\$\{id\}\/download/);
 	assert.ok(api.includes('deactivate: (appId: string) => req<void>(`/apps/${appId}/`'));
 	assert.ok(api.includes('archiveFamily: (appFamilyId: string) => req<void>(`/app-families/${appFamilyId}`'));
 	assert.match(appIndex, /archived: state === "archive"/);
 	assert.match(appIndex, /type="checkbox"[\s\S]*checked=\{archived\}/);
-	assert.match(appIndex, /role="tablist" aria-label="App type"/);
 	assert.match(appIndex, /if \(state === "archive"\) return "Search archived apps\.\.\."/);
 	assert.match(appIndex, /placeholder=\{appSearchPlaceholder\(state\)\}/);
 	assert.doesNotMatch(appIndex, /aria-label="App lifecycle"/);

@@ -1,25 +1,7 @@
 {
-  "call_count": 128,
-  "document_count": 146,
+  "call_count": 103,
+  "document_count": 121,
   "calls": [
-    {
-      "endpoint": "engine",
-      "file": "app/components/agents/AgentDetailsPage.tsx",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/apps/AppExecutionTokenList.tsx",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/components/apps/AppServiceAuthFields.tsx",
-      "call": 1,
-      "document_count": 1
-    },
     {
       "endpoint": "registry",
       "file": "app/components/apps/AppServiceBuilder.tsx",
@@ -52,37 +34,7 @@
     },
     {
       "endpoint": "engine",
-      "file": "app/components/apps/AppServiceBuilder.tsx",
-      "call": 6,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/apps/UnifiedAppUsage.tsx",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
       "file": "app/components/buckets/BucketConnectAccount.tsx",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/buckets/SecretReferenceField.tsx",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/buckets/useBucketSecretChoices.ts",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/mcp/useMcpSessionsPage.ts",
       "call": 1,
       "document_count": 1
     },
@@ -95,12 +47,6 @@
     {
       "endpoint": "registry",
       "file": "app/components/webhooks/useWebhookEditor.ts",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/workflows/WorkflowAppDestination.tsx",
       "call": 1,
       "document_count": 1
     },
@@ -274,6 +220,42 @@
     },
     {
       "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 25,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 26,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 27,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 28,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 29,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 30,
+      "document_count": 1
+    },
+    {
+      "endpoint": "engine",
       "file": "app/lib/app-builder.ts",
       "call": 1,
       "document_count": 1
@@ -294,36 +276,6 @@
       "endpoint": "registry",
       "file": "app/lib/app-describe-api.ts",
       "call": 2,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/app-describe-api.ts",
-      "call": 3,
-      "document_count": 1
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/app-describe-api.ts",
-      "call": 4,
-      "document_count": 1
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/app-describe-api.ts",
-      "call": 5,
-      "document_count": 1
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/app-describe-api.ts",
-      "call": 6,
-      "document_count": 1
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/app-describe-api.ts",
-      "call": 7,
       "document_count": 1
     },
     {
@@ -396,18 +348,6 @@
       "endpoint": "engine",
       "file": "app/lib/buckets.ts",
       "call": 10,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/buckets.ts",
-      "call": 11,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/buckets.ts",
-      "call": 12,
       "document_count": 1
     },
     {
@@ -604,12 +544,6 @@
     },
     {
       "endpoint": "registry",
-      "file": "app/lib/unified-app-api.ts",
-      "call": 3,
-      "document_count": 1
-    },
-    {
-      "endpoint": "registry",
       "file": "app/lib/unified-app-source-services.ts",
       "call": 1,
       "document_count": 1
@@ -618,54 +552,6 @@
       "endpoint": "registry",
       "file": "app/lib/unified-app-source-services.ts",
       "call": 2,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/unified-template-api.ts",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/unified-template-api.ts",
-      "call": 2,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/unified-template-api.ts",
-      "call": 3,
-      "document_count": 1
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/unified-template-api.ts",
-      "call": 4,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/webhook-detail-api.ts",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/webhook-detail-api.ts",
-      "call": 2,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/webhook-detail-api.ts",
-      "call": 3,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/webhook-discovery-api.ts",
-      "call": 1,
       "document_count": 1
     },
     {
@@ -706,30 +592,6 @@
     },
     {
       "endpoint": "engine",
-      "file": "app/routes/integrations.builder.tsx",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/routes/integrations.mcp_.$id.analytics.tsx",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/routes/integrations.mcp_.$id.tsx",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/routes/integrations.mcp_.$id.tsx",
-      "call": 2,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
       "file": "app/routes/integrations.sdks._index.tsx",
       "call": 1,
       "document_count": 1
@@ -745,18 +607,6 @@
       "file": "app/routes/integrations.sdks._index.tsx",
       "call": 3,
       "document_count": 2
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/routes/integrations.sdks.$id.tsx",
-      "call": 1,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/routes/integrations.sdks.$id.tsx",
-      "call": 2,
-      "document_count": 1
     },
     {
       "endpoint": "engine",
@@ -772,27 +622,6 @@
     }
   ],
   "documents": [
-    {
-      "endpoint": "engine",
-      "file": "app/components/agents/AgentDetailsPage.tsx",
-      "call": 1,
-      "variant": 1,
-      "document": "query { apps(limit:100,offset:0) { items { app_family_id name kind version } } }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/apps/AppExecutionTokenList.tsx",
-      "call": 1,
-      "variant": 1,
-      "document": "query AppExecutionTokens($familyID: String!) {\n      appTokens(app_family_id: $familyID) { id name status allow created_at expires_at last_used_at }\n    }"
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/components/apps/AppServiceAuthFields.tsx",
-      "call": 1,
-      "variant": 1,
-      "document": "query AppServiceAuth($id: String!, $version: String!) { service(id: $id, version: $version) { name current_service_version auth_configs { name type scheme deprecated } } }"
-    },
     {
       "endpoint": "registry",
       "file": "app/components/apps/AppServiceBuilder.tsx",
@@ -812,14 +641,14 @@
       "file": "app/components/apps/AppServiceBuilder.tsx",
       "call": 3,
       "variant": 1,
-      "document": "\n  query($resourceId: String!, $serviceId: String!, $serviceVersionId: String!, $limit: Int, $offset: Int) {\n    resourceIntegrations(resourceId: $resourceId, serviceId: $serviceId, service_version_id: $serviceVersionId, limit: $limit, offset: $offset) {\n      id service_id name description version status method path deprecated deprecation_date\n    }\n  }\n"
+      "document": "\n        query($id: String!) {\n          service(id: $id) {\n            current_service_version\n            base_url\n            servers { url description environment is_default }\n            endpoint_count\n            webhook_count\n            event_extraction_path\n            incoming_webhook_config { auth_type }\n            resources { id name }\n            webhooks { id name description method }\n          }\n          serviceVersions(serviceId: $id) { id name header_value status }\n        }\n      "
     },
     {
       "endpoint": "registry",
       "file": "app/components/apps/AppServiceBuilder.tsx",
       "call": 4,
       "variant": 1,
-      "document": "\n        query($id: String!) {\n          service(id: $id) {\n            current_service_version\n            base_url\n            servers { url description environment is_default }\n            endpoint_count\n            webhook_count\n            event_extraction_path\n            incoming_webhook_config { auth_type }\n            resources { id name }\n            webhooks { id name description method }\n          }\n          serviceVersions(serviceId: $id) { id name header_value status }\n        }\n      "
+      "document": "\n  query($resourceId: String!, $serviceId: String!, $serviceVersionId: String!, $limit: Int, $offset: Int) {\n    resourceIntegrations(resourceId: $resourceId, serviceId: $serviceId, service_version_id: $serviceVersionId, limit: $limit, offset: $offset) {\n      id service_id name description version status method path deprecated deprecation_date\n    }\n  }\n"
     },
     {
       "endpoint": "registry",
@@ -830,45 +659,10 @@
     },
     {
       "endpoint": "engine",
-      "file": "app/components/apps/AppServiceBuilder.tsx",
-      "call": 6,
-      "variant": 1,
-      "document": "query($search: String!, $version: String!) { apps(kind: \"sdk\", search: $search, version: $version, limit: 1, offset: 0) { items { name version } } }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/apps/UnifiedAppUsage.tsx",
-      "call": 1,
-      "variant": 1,
-      "document": "query UnifiedAppDestinations($kind: String!, $search: String!) {\n        appFamilies(kind: $kind, search: $search, limit: 50, offset: 0) { items { app_family_id name latest_version latest_version_id } }\n      }"
-    },
-    {
-      "endpoint": "engine",
       "file": "app/components/buckets/BucketConnectAccount.tsx",
       "call": 1,
       "variant": 1,
       "document": "mutation BucketStartConnectSession($bucketId: String!, $serviceId: String!, $endUserRef: String!, $authType: String, $authName: String, $authRef: String, $scopes: [String!], $returnUrl: String) {\n  startConnectSession(bucket_id: $bucketId, service_id: $serviceId, end_user_ref: $endUserRef, auth_type: $authType, auth_name: $authName, auth_ref: $authRef, scopes: $scopes, return_url: $returnUrl) {\n    authorize_url expires_at\n  }\n}"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/buckets/SecretReferenceField.tsx",
-      "call": 1,
-      "variant": 1,
-      "document": "query NewSecretMetadata($bucketId: String!, $limit: Int!, $offset: Int!) {\n            secretMetaPage(bucket_id: $bucketId, limit: $limit, offset: $offset) { total items { key_name key_names service_id } }\n          }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/buckets/useBucketSecretChoices.ts",
-      "call": 1,
-      "variant": 1,
-      "document": "query AgentSecretChoices($bucketId: String!, $limit: Int!, $offset: Int!) {\n        secretMetaPage(bucket_id: $bucketId, limit: $limit, offset: $offset) { total items { key_name key_names service_id } }\n      }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/mcp/useMcpSessionsPage.ts",
-      "call": 1,
-      "variant": 1,
-      "document": "\n  query McpSessions($appId: String!, $after: String, $first: Int!) {\n    mcpSessions(app_id: $appId, after: $after, first: $first) {\n      items {\n        id app_token_id session_id protocol_version\n        started_at last_activity_at ended_at end_reason\n        client_name client_version initial_client_ip\n      }\n      next_cursor\n      has_more\n    }\n  }\n"
     },
     {
       "endpoint": "registry",
@@ -883,13 +677,6 @@
       "call": 1,
       "variant": 1,
       "document": "query ServiceWebhookEditor($service_id: String!, $version: String!) {\n  serviceWebhookEditor(service_id: $service_id, version: $version) {\n    service_id service_version_id revision source_content\n  }\n}"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/components/workflows/WorkflowAppDestination.tsx",
-      "call": 1,
-      "variant": 1,
-      "document": "query WorkflowAppChoices($search: String!) {\n        appFamilies(search: $search, limit: 20, offset: 0) { items { name kind latest_version_id latest_version } }\n      }"
     },
     {
       "endpoint": "registry",
@@ -1089,6 +876,48 @@
     },
     {
       "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 25,
+      "variant": 1,
+      "document": "query ListExecutionGrants {\n  executionGrants {\n    \n  id name principal_id grant_rev owner_subject_id owner_team_id\n  default_bucket_id service_buckets webhook_buckets allowed_operations\n  version_pins allowed_events allowed_transports binding_mode actor_mode\n  default_ttl_sec max_ttl_sec cap_ttl_to_subject_exp allow_static_tokens\n  allow_developer_mint can_delegate max_child_ttl_sec rate_limit_rpm\n  concurrency_limit approval_status scope_digest revoked_at revoked_by_subject\n  created_at updated_at\n  oidc_bindings { \n  id grant_id oidc_provider_id provider_name provider_issuer name claim_rules\n  actor_provider_id actor_expected_audience actor_claim_rules\n  actor_end_user_ref_claim max_ttl_override_sec enabled created_by_subject\n  created_at updated_at\n }\n  fixed_bindings { service_id auth_name auth_connection_id resource_id created_at }\n  approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n  pending_change_request {\n    id grant_id base_grant_rev proposed_spec proposed_scope_digest status\n    requested_by_subject created_at resolved_at\n    approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n  }\n\n  }\n}"
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 26,
+      "variant": 1,
+      "document": "query GetExecutionGrant($ref: String!) {\n  executionGrant(ref: $ref) {\n    \n  id name principal_id grant_rev owner_subject_id owner_team_id\n  default_bucket_id service_buckets webhook_buckets allowed_operations\n  version_pins allowed_events allowed_transports binding_mode actor_mode\n  default_ttl_sec max_ttl_sec cap_ttl_to_subject_exp allow_static_tokens\n  allow_developer_mint can_delegate max_child_ttl_sec rate_limit_rpm\n  concurrency_limit approval_status scope_digest revoked_at revoked_by_subject\n  created_at updated_at\n  oidc_bindings { \n  id grant_id oidc_provider_id provider_name provider_issuer name claim_rules\n  actor_provider_id actor_expected_audience actor_claim_rules\n  actor_end_user_ref_claim max_ttl_override_sec enabled created_by_subject\n  created_at updated_at\n }\n  fixed_bindings { service_id auth_name auth_connection_id resource_id created_at }\n  approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n  pending_change_request {\n    id grant_id base_grant_rev proposed_spec proposed_scope_digest status\n    requested_by_subject created_at resolved_at\n    approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n  }\n\n  }\n}"
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 27,
+      "variant": 1,
+      "document": "query ListExecutionGrantTokens($grant: String!) {\n  executionGrantTokens(grant: $grant, include_revoked: true, include_expired: true) {\n    id name grant_id grant_rev parent_token_id default_bucket_id\n    service_buckets webhook_buckets allowed_operations allowed_events\n    allowed_transports version_pins binding_mode\n    bindings { service_id auth_name auth_connection_id resource_id }\n    can_delegate max_child_ttl_sec rate_limit_rpm concurrency_limit\n    expires_at created_at last_used_at revoked_at\n  }\n}"
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 28,
+      "variant": 1,
+      "document": "query GetExecutionGrantApprovals($grant: String!) {\n  executionGrantApprovals(grant: $grant) {\n    grant_id grant_name grant_rev approval_status scope_digest\n    approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n    pending_change_request {\n      id grant_id base_grant_rev proposed_spec proposed_scope_digest status\n      requested_by_subject created_at resolved_at\n      approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n    }\n  }\n}"
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 29,
+      "variant": 1,
+      "document": "query ListOIDCProviders {\n  oidcProviders {\n    \n  id name issuer jwks_uri discovery_uri usage expected_audience allowed_algs\n  network_policy ca_bundle_pem static_jwks max_clock_skew_sec jwks_cache_ttl_sec\n  max_assertion_ttl_sec enabled created_by_subject created_at updated_at\n\n  }\n}"
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 30,
+      "variant": 1,
+      "document": "query GetOIDCProvider($ref: String!) {\n  oidcProvider(ref: $ref) {\n    \n  id name issuer jwks_uri discovery_uri usage expected_audience allowed_algs\n  network_policy ca_bundle_pem static_jwks max_clock_skew_sec jwks_cache_ttl_sec\n  max_assertion_ttl_sec enabled created_by_subject created_at updated_at\n\n  }\n}"
+    },
+    {
+      "endpoint": "engine",
       "file": "app/lib/app-builder.ts",
       "call": 1,
       "variant": 1,
@@ -1106,49 +935,14 @@
       "file": "app/lib/app-describe-api.ts",
       "call": 1,
       "variant": 1,
-      "document": "query UnifiedAppCandidates($refs: [String!]!, $limitPerRef: Int!) {\n    serviceCandidatesByRefs(refs: $refs, limitPerRef: $limitPerRef) { ref candidates { id name slug provider { handle } } }\n  }"
+      "document": "query DraftPromptUnifiedApp($q: String!, $selections: String!) {\n      draftPromptUnifiedApp(q: $q, selections: $selections)\n    }"
     },
     {
       "endpoint": "registry",
       "file": "app/lib/app-describe-api.ts",
       "call": 2,
       "variant": 1,
-      "document": "query UnifiedAppServiceVersion($id: String!) {\n    service(id: $id) { service_versions(limit: 1) { id name status } }\n  }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/app-describe-api.ts",
-      "call": 3,
-      "variant": 1,
-      "document": "query ClassifyPromptOperation($service_id: String!, $version: String!, $query: String!) {\n      classifyPromptOperation(service_id: $service_id, version: $version, query: $query)\n    }"
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/app-describe-api.ts",
-      "call": 4,
-      "variant": 1,
-      "document": "query ParsePromptIntent($q: String!, $appContext: String!) {\n    parseSDKIntent(q: $q, appContext: $appContext) { clarification action name description language sequential webhook_requested services { name endpoint_query endpoint_queries select_all_operations event_queries } }\n  }"
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/app-describe-api.ts",
-      "call": 5,
-      "variant": 1,
-      "document": "query DraftPromptUnifiedApp($q: String!, $selections: String!) {\n      draftPromptUnifiedApp(q: $q, selections: $selections)\n    }"
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/app-describe-api.ts",
-      "call": 6,
-      "variant": 1,
       "document": "query RevisePromptUnifiedApp($q: String!, $selections: String!, $source: String!) {\n      draftPromptUnifiedApp(q: $q, selections: $selections, source: $source)\n    }"
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/app-describe-api.ts",
-      "call": 7,
-      "variant": 1,
-      "document": "query DescribeAppEvents($id: String!, $version: String!) {\n    service(id: $id, version: $version) { webhooks { name description } }\n  }"
     },
     {
       "endpoint": "registry",
@@ -1218,33 +1012,19 @@
       "file": "app/lib/buckets.ts",
       "call": 8,
       "variant": 1,
-      "document": "query($bucketId: String!, $limit: Int!, $offset: Int!) {\n        bucketSDKPage(bucket_id: $bucketId, limit: $limit, offset: $offset) {\n          total\n          items { id name kind active created_at }\n        }\n      }"
+      "document": "query($bucketId: String!, $limit: Int!, $offset: Int!, $search: String) {\n        bucketServicePage(bucket_id: $bucketId, search: $search, limit: $limit, offset: $offset) {\n          total\n          items { service_id service_name service_slug secret_count value_count application_credential_count connected_user_count }\n        }\n      }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/buckets.ts",
       "call": 9,
       "variant": 1,
-      "document": "query($bucketId: String!, $limit: Int!, $offset: Int!, $search: String) {\n        bucketServicePage(bucket_id: $bucketId, search: $search, limit: $limit, offset: $offset) {\n          total\n          items { service_id service_name service_slug secret_count value_count application_credential_count connected_user_count }\n        }\n      }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/buckets.ts",
-      "call": 10,
-      "variant": 1,
       "document": "query {\n        workspaceServices {\n          id\n          workspace_id\n          service_id\n          service_name\n          service_slug\n          version\n          service_version_id\n          added_by\n          created_at\n          enabled_versions { id service_version_id version status created_at enabled_at }\n          auth_options { id label auth_type credential_type key_name key_prefix required_fields supports_connected_users }\n        }\n      }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/buckets.ts",
-      "call": 11,
-      "variant": 1,
-      "document": "query($appFamilyId: String!) {\n      buckets: bucketSummaries { id name is_default created_at updated_at }\n      sdkBuckets(app_family_id: $appFamilyId) { id name is_default created_at updated_at }\n    }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/buckets.ts",
-      "call": 12,
+      "call": 10,
       "variant": 1,
       "document": "mutation($bucketId: String!, $connectionId: String!) {\n      deleteAuthConnection(bucket_id: $bucketId, connection_id: $connectionId)\n    }"
     },
@@ -1575,13 +1355,6 @@
       "file": "app/lib/unified-app-api.ts",
       "call": 2,
       "variant": 1,
-      "document": "mutation PublishUnifiedAppTemplate($template: String!, $public: Boolean!) {\n    publishUnifiedAppTemplate(template: $template, public: $public) { id publisher hash public is_owner template }\n  }"
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/unified-app-api.ts",
-      "call": 3,
-      "variant": 1,
       "document": "mutation SetUnifiedAppTemplateVisibility($id: ID!, $public: Boolean!) {\n    setUnifiedAppTemplateVisibility(id: $id, public: $public) { id publisher hash public is_owner template }\n  }"
     },
     {
@@ -1597,62 +1370,6 @@
       "call": 2,
       "variant": 1,
       "document": "query UnifiedSourceServiceVersions($id: String!) {\n    serviceVersions(serviceId: $id) { id name status }\n  }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/unified-template-api.ts",
-      "call": 1,
-      "variant": 1,
-      "document": "query TemplateApps($search: String!, $offset: Int!, $archived: Boolean!) {\n    appFamilies(kind: \"unified_app\", search: $search, archived: $archived, limit: 20, offset: $offset) {\n      items { app_family_id app_id: latest_version_id name version: latest_version } total\n    }\n  }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/unified-template-api.ts",
-      "call": 2,
-      "variant": 1,
-      "document": "query TemplateAppIdentity($id: String!) {\n    app(app_id: $id) { app_family_id kind }\n  }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/unified-template-api.ts",
-      "call": 3,
-      "variant": 1,
-      "document": "query TemplateAppVersions($family: String!) {\n    appVersions(app_family_id: $family) { app_id version }\n  }"
-    },
-    {
-      "endpoint": "registry",
-      "file": "app/lib/unified-template-api.ts",
-      "call": 4,
-      "variant": 1,
-      "document": "query TemplateDependency($id: String!, $version: String!) {\n      service(id: $id, version: $version) { id canonical_ref is_public }\n      serviceVersions(serviceId: $id) { id name status is_public }\n      serviceOperations(serviceId: $id, version: $version) { name }\n    }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/webhook-detail-api.ts",
-      "call": 1,
-      "variant": 1,
-      "document": "query WebhookRegistration($serviceId: String!, $slug: String!) {\n  workspaceWebhook(service_id: $serviceId, slug: $slug) {\n    id service_id service_name service_ref label slug callback_url delivery_mode signature created_at lifecycle_mode\n    subscriptions { active pending rotating renew_failed reconnect_required draining next_renew_at last_error_code }\n    signing_secret { bucket_id key_name }\n  }\n}"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/webhook-detail-api.ts",
-      "call": 2,
-      "variant": 1,
-      "document": "query WebhookRegistrationAnalytics($serviceId: String!, $registrationId: String!, $startDate: String, $endDate: String) {\n  webhookAnalytics(service_id: $serviceId, registration_id: $registrationId, start_date: $startDate, end_date: $endDate) {\n    total_ingested total_delivered total_rejected total_failed average_latency_ms p95_latency_ms\n  }\n}"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/webhook-detail-api.ts",
-      "call": 3,
-      "variant": 1,
-      "document": "query WebhookRegistrationEvents($serviceId: String!, $registrationId: String!, $eventName: String, $status: String, $startDate: String, $endDate: String, $limit: Int, $offset: Int) {\n  webhookEvents(service_id: $serviceId, registration_id: $registrationId, event_name: $eventName, status: $status, start_date: $startDate, end_date: $endDate, limit: $limit, offset: $offset) {\n    total\n    items { registration_id service_version_id trace_id span_id execution_status failure_category failure_code attempt_count ended_at recorded_at id account_id service_id msg_id event_name status delivery_status verification_status latency_ms retry_count credits_consumed sdk_record_id error_reason payload_size created_at consumptions { consumer_kind consumer_name app_family_id app_id app_version receiver_name consumed_at } }\n  }\n}"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/webhook-discovery-api.ts",
-      "call": 1,
-      "variant": 1,
-      "document": "query WorkspaceWebhookPage($limit: Int, $offset: Int, $serviceId: String, $search: String) {\n  workspaceWebhookPage(limit: $limit, offset: $offset, service_id: $serviceId, search: $search) {\n    total\n    items {\n      id service_id service_name service_ref label slug delivery_mode signature created_at lifecycle_mode\n      subscriptions { active pending rotating renew_failed reconnect_required draining next_renew_at last_error_code }\n    }\n  }\n}"
     },
     {
       "endpoint": "registry",
@@ -1712,45 +1429,17 @@
     },
     {
       "endpoint": "engine",
-      "file": "app/routes/integrations.builder.tsx",
-      "call": 1,
-      "variant": 1,
-      "document": "query UnifiedAppConsumerSource($id: String!) { app(app_id: $id) { app_id kind name version } }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/routes/integrations.mcp_.$id.analytics.tsx",
-      "call": 1,
-      "variant": 1,
-      "document": "\n      query($id: String!) {\n        mcpAnalytics(app_id: $id) {\n          total_requests\n          failed_requests\n          average_latency\n          active_agents\n          tool_usage {\n            tool_name\n            count\n            failed\n            average_latency\n          }\n          service_usage {\n            service_name\n            count\n            failed\n            average_latency\n          }\n          token_activity {\n            id\n            name\n            binding_mode\n            status\n            issued_by_subject_id\n            execution_count\n            session_count\n            created_at\n            last_used_at\n            terminated_at\n            termination_reason\n          }\n        }\n      }\n    "
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/routes/integrations.mcp_.$id.tsx",
-      "call": 1,
-      "variant": 1,
-      "document": "\n    query MCPServerDetails($appId: String!) {\n      app(app_id: $appId) {\n        app_id\n        app_family_id\n        name\n        fused_intelligent_classifier\n        version\n        kind\n        status\n        created_at\n        default_transport\n        stable\n        stable_version_id\n        transport_urls { streamable_http sse versioned_streamable_http versioned_sse }\n        selections { mcp_capabilities { kind name operation_id } service_id service_version_id schema_version endpoint_ids operation_names webhook_ids webhook_names select_all webhook_select_all }\n      }\n      appServices(app_id: $appId) { service_id service_slug service_name version select_all endpoint_count webhook_count }\n    }\n  "
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/routes/integrations.mcp_.$id.tsx",
-      "call": 2,
-      "variant": 1,
-      "document": "\n    query MCPServerVersions($appFamilyId: String!) {\n      appVersions(app_family_id: $appFamilyId) {\n        id: app_id\n        version\n        status\n        created_at\n        transport_urls { versioned_streamable_http versioned_sse }\n      }\n    }\n  "
-    },
-    {
-      "endpoint": "engine",
       "file": "app/routes/integrations.sdks._index.tsx",
       "call": 1,
       "variant": 1,
-      "document": "\n    query Applications($kind: String!, $search: String!, $archived: Boolean!, $limit: Int!, $offset: Int!) {\n      appFamilies(kind: $kind, search: $search, archived: $archived, limit: $limit, offset: $offset) {\n        items {\n          app_family_id\n          app_id: latest_version_id\n          name\n          version: latest_version\n          version_count\n          kind\n          delivery_mode\n          hosted_mcp\n          target_language\n          updated_at\n          status: latest_status\n          archived_at\n          downloads\n        }\n        total\n      }\n    }\n  "
+      "document": "\n    query Applications($kind: String!, $search: String!, $archived: Boolean!, $limit: Int!, $offset: Int!) {\n      appFamilies(kind: $kind, search: $search, archived: $archived, limit: $limit, offset: $offset) {\n        items {\n          app_family_id\n          app_id: latest_version_id\n          name\n          version: latest_version\n          version_count\n          kind\n          updated_at\n          status: latest_status\n          archived_at\n        }\n        total\n      }\n    }\n  "
     },
     {
       "endpoint": "engine",
       "file": "app/routes/integrations.sdks._index.tsx",
       "call": 2,
       "variant": 1,
-      "document": "\n            query MCPVersionsToDeactivate($familyId: String!) {\n              appVersions(app_family_id: $familyId) { app_id }\n            }\n          "
+      "document": "\n      query AppVersionsToDeactivate($familyId: String!) {\n        appVersions(app_family_id: $familyId) { app_id }\n      }\n    "
     },
     {
       "endpoint": "engine",
@@ -1765,20 +1454,6 @@
       "call": 3,
       "variant": 2,
       "document": "mutation($appId: String!) { undeprecateApp(app_id: $appId) }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/routes/integrations.sdks.$id.tsx",
-      "call": 1,
-      "variant": 1,
-      "document": "\n      query($appFamilyId: String!) {\n        appVersions(app_family_id: $appFamilyId) {\n            app_id\n            version\n            created_at\n        }\n      }\n    "
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/routes/integrations.sdks.$id.tsx",
-      "call": 2,
-      "variant": 1,
-      "document": "\n      query($appId: String!) {\n        app(app_id: $appId) {\n          app_id\n          app_family_id\n          name\n          description\n          version\n          kind\n          delivery_mode\n          hosted_mcp\n          default_transport\n          stable\n          stable_version_id\n          transport_urls { streamable_http sse versioned_streamable_http versioned_sse }\n          target_language\n          created_at\n          readme\n          status\n          downloads\n          selections { service_id service_version_id schema_version endpoint_ids operation_names webhook_ids webhook_names select_all webhook_select_all }\n        }\n        appServices(app_id: $appId) { service_id service_slug service_name version select_all endpoint_count webhook_count }\n      }\n    "
     },
     {
       "endpoint": "engine",

@@ -25,7 +25,7 @@ function loadUI(file, dependencies) {
 
 /** Uses mixed visibility releases to exercise inspection without changing public discoverability. */
 function release(id, isPublic) {
-  return { id, public: isPublic, is_owner: true, publisher: "preview", template: { name: id, version: "1.0.0", category: "", description: "A reusable app", requirements: [], services: {}, source: "export default buildUnifiedApp({});" } };
+  return { id, public: isPublic, is_owner: true, publisher: "preview", template: { name: id, version: "1.0.0", category: "", description: "A reusable app", requirements: [], services: {}, source: 'export default app("starter", { version: "1.0.0" }, () => ({ run: useFunction({ description: "Run", input: z.object({}), output: z.object({}), idempotency: "off", async execute() { return {}; } }) }));' } };
 }
 
 // Real navigation and inspection must keep both visibility states together across search and keep code out of the catalogue.
@@ -50,7 +50,6 @@ test("catalogue preserves private filtering across pages and resets paging for s
     "~/components/forms/AnchoredPopover": { AnchoredPopover: ({ children }) => children },
     "~/components/layout/CataloguePageHeader": loadUI("../components/layout/CataloguePageHeader.tsx", {}),
     "~/components/layout/PageBackLink": { PageBackLink: () => null },
-    "~/components/apps/UnifiedTemplatePublisher": { UnifiedTemplatePublisher: () => createElement("p", {}, "Publish an existing app") },
     "~/components/apps/UnifiedTemplateCatalogue": components,
     "~/components/access/CurrentActorAccess": { useCurrentActorAccess: () => ({ access: {} }) },
     "~/lib/current-actor-access": { hasWorkspacePermission: () => true },
@@ -104,11 +103,7 @@ test("catalogue preserves private filtering across pages and resets paging for s
     await act(async () => Simulate.change(filter, { target: { checked: false } }));
     assert.deepEqual(calls.at(-1), { search: "starter", offset: 0, privateOnly: false });
     assert.equal(document.querySelectorAll("article").length, 2);
-    await click("New");
-    assert.ok(document.querySelector('[aria-label="New template or app"]'));
     assert.equal(document.querySelector('a[href="/integrations/unified-apps/new"]').textContent, "Create app");
-    await click("Publish template");
-    assert.match(document.body.textContent, /Publish an existing app/);
 
   } finally {
     await act(async () => root.unmount()); dom.window.close();
