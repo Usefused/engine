@@ -18,7 +18,7 @@ import (
 )
 
 type webhookActivityTestStore struct {
-	*webhookPageTestStore
+	*workspaceTestStore
 	filters []store.WebhookActivityFilter
 }
 
@@ -48,51 +48,13 @@ func webhookRegistrationRequest(t *testing.T, handler http.Handler, actor access
 	return response
 }
 
-// TestWebhookLoadedPublicURL covers YAML-only configuration and exact registered URLs through the real projection.
-func TestWebhookLoadedPublicURL(t *testing.T) {
-	t.Setenv("FUSED_ENGINE_PUBLIC_URL", "")
-	account, workspace, service, registration := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	repository := &webhookPageTestStore{workspaceTestStore: &workspaceTestStore{accountID: account, workspaceID: workspace}, rows: []store.WorkspaceWebhookListing{{WorkspaceWebhook: store.WorkspaceWebhook{ID: registration, ServiceID: service, Slug: "route", Label: "Events"}, ServiceName: "Payments"}}}
-	schema, err := newMCPGraphQLSchema(&mockConfigStore{}, repository, &mockVerifier{}, &mockRegistryClient{}, nil, nil, nil)
-	require.NoError(t, err)
-	actor := actorWithResourcePermissions(t, workspace, accesscontrol.Grant{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: service}})
-	actor.AccountID = account
-	handler := EnginePublicURLMiddleware("https://configured.example/base")(mcpGraphQLHandler(schema))
-	query := `query { workspaceWebhook(service_id:"` + service.String() + `", slug:"route") { id callback_url signing_secret { key_name } } }`
-	response := webhookRegistrationRequest(t, handler, actor, query)
-	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
-	require.NotContains(t, response.Body.String(), `"errors"`)
-	require.Contains(t, response.Body.String(), "https://configured.example/base/webhook/route")
-	require.NotContains(t, response.Body.String(), "untrusted.example")
-	require.Equal(t, "route", repository.filter.Slug)
-	require.Equal(t, service, *repository.filter.ServiceID)
-	require.Equal(t, 1, repository.limit)
-	require.Contains(t, response.Body.String(), registration.String())
-	// Exact URLs pinned by signature policies remain immutable when deployment configuration changes.
-	repository.rows[0].CallbackURL = "https://pinned.example/webhook/route"
-	response = webhookRegistrationRequest(t, handler, actor, query)
-	require.Contains(t, response.Body.String(), "https://pinned.example/webhook/route")
-	// No authorized match is absence, rather than a fallback search or fabricated URL.
-	repository.rows = nil
-	response = webhookRegistrationRequest(t, handler, actor, query)
-	require.Contains(t, response.Body.String(), `"workspaceWebhook":null`)
-	// A direct detail query without service authority must stop before registration storage.
-	before := repository.calls
-	denied := actorWithResourcePermissions(t, workspace)
-	denied.AccountID = account
-	response = webhookRegistrationRequest(t, handler, denied, query)
-	require.Equal(t, http.StatusForbidden, response.Code)
-	require.Equal(t, before, repository.calls)
-
-}
-
 // TestWebhookRegistrationActivityAuthorization proves direct HTTP requests cannot bypass service and audit permissions.
 func TestWebhookRegistrationActivityAuthorization(t *testing.T) {
 	account, workspace, service, registration := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	for _, scenario := range []string{"both", "service-only", "audit-only", "neither", "other-service"} {
 		// Each actor has independent call accounting; no previous result can satisfy a denied case.
 		t.Run(scenario, func(t *testing.T) {
-			repository := &webhookActivityTestStore{webhookPageTestStore: &webhookPageTestStore{workspaceTestStore: &workspaceTestStore{accountID: account, workspaceID: workspace, workspaceServices: []store.WorkspaceService{{ServiceID: service, Version: "1.0.0"}}, workspaceServiceVersions: map[uuid.UUID][]store.WorkspaceServiceVersion{service: {{ServiceID: service, Version: "1.0.0"}}}}}}
+			repository := &webhookActivityTestStore{workspaceTestStore: &workspaceTestStore{accountID: account, workspaceID: workspace, workspaceServices: []store.WorkspaceService{{ServiceID: service, Version: "1.0.0"}}, workspaceServiceVersions: map[uuid.UUID][]store.WorkspaceServiceVersion{service: {{ServiceID: service, Version: "1.0.0"}}}}}
 			serviceGrant := accesscontrol.Grant{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: service}}
 			otherServiceGrant := accesscontrol.Grant{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: uuid.New()}}
 			auditGrant := accesscontrol.Grant{Permission: accesscontrol.PermissionAuditRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspace}}

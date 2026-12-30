@@ -58,7 +58,7 @@ func TestMCPAnalyticsAuthorizationResolvesAppIDToFamily(t *testing.T) {
 	baseStore := &workspaceTestStore{}
 	schema := authorizationTestSchema(t, baseStore)
 	body, err := json.Marshal(map[string]any{
-		"query": `query { mcpAnalytics(app_id: "` + appID.String() + `") { total_requests } }`,
+		"query": `query { appExecutionAnalytics(app_id: "` + appID.String() + `") { total_calls } }`,
 	})
 	if err != nil {
 		t.Fatalf("marshal body: %v", err)
@@ -179,7 +179,7 @@ func TestMCPAnalyticsRequiresAppAndAuditRead(t *testing.T) {
 		families:           map[uuid.UUID]uuid.UUID{appID: familyID},
 	}
 	handler := mcpGraphQLHandler(schema, graphQLAuthorizationResources{store: resolverStore})
-	body := `{"query":"query { mcpAnalytics(app_id: \"` + appID.String() + `\") { total_requests } }"}`
+	body := `{"query":"query { appExecutionAnalytics(app_id: \"` + appID.String() + `\") { total_calls } }"}`
 	appOnly := actorWithResourcePermissions(t, workspaceID, accesscontrol.Grant{
 		Permission: accesscontrol.PermissionAppRead,
 		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID},
@@ -231,7 +231,7 @@ func TestEngineGraphQLPolicyValidationRejectsUnclassifiedRoot(t *testing.T) {
 	schema := authorizationTestSchema(t, &workspaceTestStore{})
 	queryPolicies := make(map[string]graphQLFieldPolicy, len(engineGraphQLPolicy.queryRoots)-1)
 	for fieldName, policy := range engineGraphQLPolicy.queryRoots {
-		if fieldName != "mcpServers" {
+		if fieldName != "apps" {
 			queryPolicies[fieldName] = policy
 		}
 	}
@@ -261,7 +261,7 @@ func TestBuildGraphQLAuthorizationPlanHandlesOperationAliasesAndFragments(t *tes
 	workspaceID := uuid.New()
 	schema := authorizationTestSchema(t, &workspaceTestStore{})
 	body := []byte(`{
-		"query":"query Selected { servers: mcpServers { items { ...TokenFields } } ... on EngineQuery { bucketSummary(bucket_id: \"11111111-1111-1111-1111-111111111111\") { id } } } query Ignored { workspaceServices { id } } fragment TokenFields on MCPServer { execution_token }",
+		"query":"query Selected { profiles: workspaceConnectionProfiles { ...ProfileFields } ... on EngineQuery { bucketSummary(bucket_id: \"11111111-1111-1111-1111-111111111111\") { id } } } query Ignored { workspaceServices { id } } fragment ProfileFields on WorkspaceConnectionProfile { profile }",
 		"operationName":"Selected"
 	}`)
 
@@ -270,11 +270,12 @@ func TestBuildGraphQLAuthorizationPlanHandlesOperationAliasesAndFragments(t *tes
 		t.Fatalf("buildGraphQLAuthorizationPlan() error = %v", err)
 	}
 	want := map[accesscontrol.Permission]bool{
-		accesscontrol.PermissionAppMCPTokensManage: true,
-		accesscontrol.PermissionBucketRead:         true,
+		accesscontrol.PermissionServiceRead:             true,
+		accesscontrol.PermissionCredentialsMetadataRead: true,
+		accesscontrol.PermissionBucketRead:              true,
 	}
 	if len(plan.requirements) != len(want) || plan.rootFields != 2 {
-		t.Fatalf("plan = %#v, want 2 direct requirements across 2 roots", plan)
+		t.Fatalf("plan = %#v, want 3 direct requirements across 2 roots", plan)
 	}
 	for _, requirement := range plan.requirements {
 		if !want[requirement.Permission] {
@@ -287,9 +288,6 @@ func TestBuildGraphQLAuthorizationPlanHandlesOperationAliasesAndFragments(t *tes
 			t.Errorf("workspace requirement = %#v, want workspace %s", requirement, workspaceID)
 		}
 	}
-	if len(plan.scopes) != 1 || plan.scopes[0].permission != accesscontrol.PermissionAppRead || plan.scopes[0].resource != accesscontrol.ResourceApp {
-		t.Fatalf("collection scopes = %#v, want app.read", plan.scopes)
-	}
 }
 
 func TestEngineGraphQLPreflightIsAllOrNothing(t *testing.T) {
@@ -298,7 +296,7 @@ func TestEngineGraphQLPreflightIsAllOrNothing(t *testing.T) {
 	schema := authorizationTestSchema(t, s)
 	handler := mcpGraphQLHandler(schema)
 	actor := actorWithWorkspacePermissions(t, workspaceID, accesscontrol.PermissionAppRead)
-	body := `{"query":"query { first: mcpServers { total } second: bucketSummaries { id } }"}`
+	body := `{"query":"query { first: apps { total } second: bucketSummaries { id } }"}`
 	request := httptest.NewRequest(http.MethodPost, "/engine/graphql", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
@@ -308,9 +306,6 @@ func TestEngineGraphQLPreflightIsAllOrNothing(t *testing.T) {
 
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403: %s", response.Code, response.Body.String())
-	}
-	if s.listMCPScopesCalls != 0 {
-		t.Fatalf("resolver ran %d time(s) before operation-wide authorization completed", s.listMCPScopesCalls)
 	}
 	if !strings.Contains(response.Header().Get("Server-Timing"), "engine_authz;dur=") {
 		t.Fatalf("Server-Timing = %q, want engine_authz", response.Header().Get("Server-Timing"))
@@ -324,8 +319,8 @@ func TestEngineGraphQLProtectedChildAddsPermission(t *testing.T) {
 	s := &workspaceTestStore{accountID: uuid.New()}
 	schema := authorizationTestSchema(t, s)
 	handler := mcpGraphQLHandler(schema)
-	actor := actorWithWorkspacePermissions(t, workspaceID, accesscontrol.PermissionAppRead)
-	body := `{"query":"query { mcpServers { items { ... on MCPServer { execution_token } } } }"}`
+	actor := actorWithWorkspacePermissions(t, workspaceID, accesscontrol.PermissionServiceRead)
+	body := `{"query":"query { workspaceConnectionProfiles { ... on WorkspaceConnectionProfile { profile } } }"}`
 	request := httptest.NewRequest(http.MethodPost, "/engine/graphql", strings.NewReader(body))
 	captureContext, capture := accesscontrol.ContextWithRequiredPermissionsCapture(request.Context())
 	request = request.WithContext(accesscontrol.ContextWithActor(captureContext, actor))
@@ -350,50 +345,12 @@ func TestEngineGraphQLProtectedChildAddsPermission(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &denial); err != nil {
 		t.Fatalf("decode denial: %v", err)
 	}
-	if denial.Error.Code != "permission_denied" || len(denial.Error.Details.Missing) != 1 || denial.Error.Details.Missing[0].Permission != accesscontrol.PermissionAppMCPTokensManage {
-		t.Fatalf("denial = %#v, want app.tokens.manage", denial.Error)
+	if denial.Error.Code != "permission_denied" || len(denial.Error.Details.Missing) != 1 || denial.Error.Details.Missing[0].Permission != accesscontrol.PermissionCredentialsMetadataRead {
+		t.Fatalf("denial = %#v, want credentials.metadata.read", denial.Error)
 	}
 	captured, ok := capture.RequiredPermissions()
-	if !ok || !hasRequirementPermission(captured, accesscontrol.PermissionAppMCPTokensManage) {
+	if !ok || !hasRequirementPermission(captured, accesscontrol.PermissionCredentialsMetadataRead) {
 		t.Fatalf("captured authorization requirements = %#v, %v", captured, ok)
-	}
-}
-
-// TestEngineGraphQLAppTokensRequiresManagePermissionForRequestedFamily verifies
-// nested denial details retain the exact requested app-family resource.
-func TestEngineGraphQLAppTokensRequiresManagePermissionForRequestedFamily(t *testing.T) {
-	workspaceID := uuid.New()
-	familyID := uuid.New()
-	s := &workspaceTestStore{accountID: uuid.New()}
-	schema := authorizationTestSchema(t, s)
-	handler := mcpGraphQLHandler(schema)
-	actor := actorWithWorkspacePermissions(t, workspaceID, accesscontrol.PermissionAppRead)
-	request := httptest.NewRequest(http.MethodPost, "/engine/graphql", strings.NewReader(`{"query":"query { appTokens(app_family_id: \"`+familyID.String()+`\") { id allow expires_at } }"}`))
-	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
-	response := httptest.NewRecorder()
-
-	handler(response, request)
-
-	if response.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403: %s", response.Code, response.Body.String())
-	}
-	var denial struct {
-		Error struct {
-			Code    string `json:"code"`
-			Details struct {
-				Missing []struct {
-					Permission accesscontrol.Permission `json:"permission"`
-					ResourceID uuid.UUID                `json:"resource_id"`
-				} `json:"missing"`
-			} `json:"details"`
-		} `json:"error"`
-	}
-	// Resource-scoped denial details use the same nested common envelope.
-	if err := json.Unmarshal(response.Body.Bytes(), &denial); err != nil {
-		t.Fatalf("decode denial: %v", err)
-	}
-	if denial.Error.Code != "permission_denied" || len(denial.Error.Details.Missing) != 0 {
-		t.Fatalf("denial = %#v, want opaque denial for unresolved family %s", denial.Error, familyID)
 	}
 }
 
@@ -407,17 +364,15 @@ func hasRequirementPermission(requirements []accesscontrol.Requirement, permissi
 }
 
 func TestEngineGraphQLProtectedCollectionRejectsDisjointScopes(t *testing.T) {
-	workspaceID, readableArtifact, tokenArtifact := uuid.New(), uuid.New(), uuid.New()
-	s := &workspaceTestStore{accountID: uuid.New(), mockScopes: map[uuid.UUID]*store.AppRuntime{
-		readableArtifact: {AccountID: uuid.New(), AppID: readableArtifact, Kind: "mcp"},
-	}}
+	workspaceID, readableService, metadataService := uuid.New(), uuid.New(), uuid.New()
+	s := &workspaceTestStore{accountID: uuid.New()}
 	schema := authorizationTestSchema(t, s)
 	handler := mcpGraphQLHandler(schema)
 	actor := actorWithResourcePermissions(t, workspaceID,
-		accesscontrol.Grant{Permission: accesscontrol.PermissionAppRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: readableArtifact}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionAppTokensManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: tokenArtifact}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: readableService}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionCredentialsMetadataRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: metadataService}},
 	)
-	request := httptest.NewRequest(http.MethodPost, "/engine/graphql", strings.NewReader(`{"query":"query { mcpServers { items { id execution_token } } }"}`))
+	request := httptest.NewRequest(http.MethodPost, "/engine/graphql", strings.NewReader(`{"query":"query { workspaceConnectionProfile(service_id: \"`+readableService.String()+`\") { profile } }"}`))
 	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
 	response := httptest.NewRecorder()
 
@@ -425,9 +380,6 @@ func TestEngineGraphQLProtectedCollectionRejectsDisjointScopes(t *testing.T) {
 
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want disjoint scopes denied: %s", response.Code, response.Body.String())
-	}
-	if s.listMCPScopesCalls != 0 {
-		t.Fatalf("resolver ran before protected collection authorization: calls=%d", s.listMCPScopesCalls)
 	}
 }
 
@@ -450,7 +402,7 @@ func TestEngineGraphQLCollectionsFilterAndCountAuthorizedResources(t *testing.T)
 			{ServiceID: deniedService, ServiceName: "Denied", CreatedAt: now.Add(-time.Minute)},
 		},
 	}
-	schema := authorizationTestSchema(t, s)
+	schema := authorizationTestSchema(t, &artifactReferenceGraphQLTestStore{workspaceTestStore: s})
 	handler := mcpGraphQLHandler(schema)
 	actor := actorWithResourcePermissions(t, workspaceID,
 		accesscontrol.Grant{Permission: accesscontrol.PermissionAppRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: allowedArtifact}},
@@ -459,7 +411,7 @@ func TestEngineGraphQLCollectionsFilterAndCountAuthorizedResources(t *testing.T)
 	)
 	actor.AccountID = accountID
 	query := `query {
-		mcpServers(limit: 10, offset: 0) { total items { id } }
+		apps(limit: 10, offset: 0) { total items { app_id } }
 		bucketSummaryPage(limit: 10, offset: 0) { total items { id } }
 		workspaceServicePage(limit: 10, offset: 0) { total data { service_id } }
 	}`
@@ -518,8 +470,6 @@ func TestEngineGraphQLRelatedCollectionsIntersectScopesBeforeTotals(t *testing.T
 	)
 	actor.AccountID = accountID
 	query := `query {
-		sdkBuckets(app_family_id: "` + allowedArtifact.String() + `") { id }
-		bucketSDKPage(bucket_id: "` + allowedBucket.String() + `", limit: 10, offset: 0) { total items { id } }
 		bucketServicePage(bucket_id: "` + allowedBucket.String() + `", limit: 10, offset: 0) { total items { service_id } }
 	}`
 	body, _ := json.Marshal(map[string]any{"query": query})
@@ -541,15 +491,9 @@ func TestEngineGraphQLRelatedCollectionsIntersectScopesBeforeTotals(t *testing.T
 	if graphqlErrors, ok := payload["errors"]; ok {
 		t.Fatalf("GraphQL errors: %#v; body=%s", graphqlErrors, response.Body.String())
 	}
-	buckets, ok := data["sdkBuckets"].([]any)
-	if !ok || len(buckets) != 1 || buckets[0].(map[string]any)["id"] != allowedBucket.String() {
-		t.Fatalf("sdkBuckets = %#v, want only allowed bucket", buckets)
-	}
-	for _, field := range []string{"bucketSDKPage", "bucketServicePage"} {
-		page := data[field].(map[string]any)
-		if page["total"] != float64(1) || len(page["items"].([]any)) != 1 {
-			t.Fatalf("%s = %#v, want scoped total/items 1", field, page)
-		}
+	page := data["bucketServicePage"].(map[string]any)
+	if page["total"] != float64(1) || len(page["items"].([]any)) != 1 {
+		t.Fatalf("bucketServicePage = %#v, want scoped total/items 1", page)
 	}
 }
 
@@ -610,108 +554,6 @@ func TestBuildGraphQLAuthorizationPlanProtectsOwnerRoleValues(t *testing.T) {
 				t.Fatalf("account.manage requirement = %v, want %v: %#v", got, test.wantAccount, plan.requirements)
 			}
 		})
-	}
-}
-
-func TestDeployMCPAuthorizationResolvesBucketAndEveryServiceInBatches(t *testing.T) {
-	workspaceID, bucketID := uuid.New(), uuid.New()
-	firstService, secondService := uuid.New(), uuid.New()
-	s := &workspaceTestStore{buckets: []store.Bucket{{ID: bucketID, Name: "production"}}}
-	resolver := &mockVerifier{slugIDs: map[string]uuid.UUID{"github": firstService, "linear": secondService}}
-	schema := authorizationTestSchema(t, s)
-	body, err := json.Marshal(map[string]any{
-		"query": `mutation Deploy($config: EngineJSON!) { deployMcpServer(config: $config) { id } }`,
-		"variables": map[string]any{"config": map[string]any{
-			"apiVersion": "fused/v1", "kind": "mcp", "name": "team-agent", "version": "1.0.0", "bucket": "production",
-			"services": map[string]any{"github": map[string]any{"version": "1.0.0"}, "linear": map[string]any{"version": "1.0.0"}},
-		}},
-	})
-	if err != nil {
-		t.Fatalf("marshal request: %v", err)
-	}
-	plan, err := buildGraphQLAuthorizationPlan(&schema, body, workspaceID)
-	if err != nil {
-		t.Fatalf("build plan: %v", err)
-	}
-	configStore := &mockConfigStore{}
-	resources := graphQLAuthorizationResources{store: s, configStore: configStore, slugResolver: resolver}
-	dynamic, err := resources.resolveDeployments(t.Context(), workspaceID, plan.deployments, "test-key")
-	if err != nil {
-		t.Fatalf("resolve deployment requirements: %v", err)
-	}
-	plan.mergeRequirements(dynamic)
-	if resolver.resolveCalls != 1 || len(resolver.resolvedSlugs) != 2 {
-		t.Fatalf("service resolution calls/slugs = %d/%v, want one batch", resolver.resolveCalls, resolver.resolvedSlugs)
-	}
-	actor := actorWithResourcePermissions(t, workspaceID,
-		accesscontrol.Grant{Permission: accesscontrol.PermissionWorkspaceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionAppCreate, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: firstService}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: secondService}},
-	)
-	if err := authorizeGraphQLPlan(t.Context(), actor, plan); err != nil {
-		t.Fatalf("complete scoped deployment should authorize: %v", err)
-	}
-	existingConfigResourceID := uuid.New()
-	configStore.states = []store.ConfigState{{
-		ConfigKey: "mcp:team-agent:1.0.0", ConfigType: store.ConfigTypeMCP, LatestResourceID: &existingConfigResourceID,
-	}}
-	updateRequirements, err := resources.resolveDeployments(t.Context(), workspaceID, plan.deployments, "test-key")
-	if err != nil {
-		t.Fatalf("resolve update requirements: %v", err)
-	}
-	updatePlan := graphQLAuthorizationPlan{requirements: append([]accesscontrol.Requirement{{
-		Permission: accesscontrol.PermissionWorkspaceRead,
-		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID},
-	}}, updateRequirements...)}
-	manager := actorWithResourcePermissions(t, workspaceID,
-		accesscontrol.Grant{Permission: accesscontrol.PermissionWorkspaceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionAppManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: existingConfigResourceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: firstService}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: secondService}},
-	)
-	if err := authorizeGraphQLPlan(t.Context(), manager, updatePlan); err != nil {
-		t.Fatalf("artifact-scoped Manager should authorize update: %v", err)
-	}
-	actor = actorWithResourcePermissions(t, workspaceID,
-		accesscontrol.Grant{Permission: accesscontrol.PermissionWorkspaceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionAppCreate, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: firstService}},
-	)
-	if err := authorizeGraphQLPlan(t.Context(), actor, plan); !errors.Is(err, accesscontrol.ErrPermissionDenied) {
-		t.Fatalf("missing one selected service error = %v, want permission denied", err)
-	}
-}
-
-func TestDeployMCPAuthorizationChecksStaticPermissionsBeforeResolution(t *testing.T) {
-	workspaceID := uuid.New()
-	s := &workspaceTestStore{buckets: []store.Bucket{{ID: uuid.New(), Name: "production"}}}
-	resolver := &mockVerifier{slugIDs: map[string]uuid.UUID{"github": uuid.New()}}
-	schema := authorizationTestSchema(t, s)
-	handler := mcpGraphQLHandler(schema, graphQLAuthorizationResources{store: s, configStore: &mockConfigStore{}, slugResolver: resolver})
-	actor := actorWithResourcePermissions(t, workspaceID)
-	body, _ := json.Marshal(map[string]any{
-		"query": `mutation Deploy($config: EngineJSON!) { deployMcpServer(config: $config) { id } }`,
-		"variables": map[string]any{"config": map[string]any{
-			"apiVersion": "fused/v1", "kind": "mcp", "name": "team-agent", "version": "1.0.0", "bucket": "production",
-			"services": map[string]any{"github": map[string]any{"version": "1.0.0"}},
-		}},
-	})
-	request := httptest.NewRequest(http.MethodPost, "/engine/graphql", strings.NewReader(string(body)))
-	request.Header.Set("Content-Type", "application/json")
-	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
-	response := httptest.NewRecorder()
-
-	handler(response, request)
-
-	if response.Code != http.StatusForbidden {
-		t.Fatalf("status = %d, want static denial: %s", response.Code, response.Body.String())
-	}
-	if resolver.resolveCalls != 0 {
-		t.Fatalf("Registry resolver calls = %d, want zero before static authorization", resolver.resolveCalls)
 	}
 }
 
@@ -914,7 +756,8 @@ func TestBuildGraphQLAuthorizationPlanFailsClosed(t *testing.T) {
 	}
 }
 
-func authorizationTestSchema(t *testing.T, s *workspaceTestStore) graphql.Schema {
+// authorizationTestSchema constructs an Engine GraphQL schema for authorization tests.
+func authorizationTestSchema(t *testing.T, s store.Store) graphql.Schema {
 	t.Helper()
 	schema, err := newMCPGraphQLSchema(&mockConfigStore{}, s, &mockVerifier{}, &mockRegistryClient{}, []byte("12345678901234567890123456789012"), nil, nil)
 	if err != nil {

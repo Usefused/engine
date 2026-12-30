@@ -835,9 +835,6 @@ type mockConfigStore struct {
 	artifactApply    *store.ApplyAppConfigPlanParams
 	artifactApplyErr error
 	appRuntimeSink   func(store.AppRuntime) error
-	webhookApply     *store.ApplyWebhookConfigPlanParams
-	webhookResult    *store.ApplyWebhookConfigPlanResult
-	webhookErr       error
 	applyLeaseID     uuid.UUID
 	renewLeaseErr    error
 	renewLeaseCalled chan struct{}
@@ -901,26 +898,8 @@ func (m *mockConfigStore) ApplyAppConfigPlan(ctx context.Context, params store.A
 	created := m.state == nil || m.state.LatestResourceID == nil
 	return &store.ApplyAppConfigPlanResult{
 		State: state, AppFamilyID: uuid.New(), AppID: params.Scope.AppID,
-		VersionCreated: created, TokenCreated: created && !params.SkipTokenIssuance,
+		VersionCreated: created,
 	}, nil
-}
-
-func (m *mockConfigStore) ApplyWebhookConfigPlan(ctx context.Context, params store.ApplyWebhookConfigPlanParams) (*store.ApplyWebhookConfigPlanResult, error) {
-	m.webhookApply = &params
-	if m.webhookErr != nil {
-		return nil, m.webhookErr
-	}
-	registrations := append([]store.WorkspaceWebhook(nil), params.Registrations...)
-	for i := range registrations {
-		if registrations[i].ID == uuid.Nil {
-			registrations[i].ID = uuid.New()
-		}
-	}
-	m.upserted = &params.Plan.State
-	m.markApplied = true
-	result := &store.ApplyWebhookConfigPlanResult{State: m.state, Registrations: registrations}
-	m.webhookResult = result
-	return result, m.err
 }
 
 func (m *mockConfigStore) CreateConfigPlan(ctx context.Context, params store.CreateConfigPlanParams) (*store.ConfigPlan, error) {
@@ -1668,8 +1647,8 @@ func TestWorkspaceConfigPlanHandler_OmissionDoesNotBlockOnSDKUsage(t *testing.T)
 	configStore := &mockConfigStore{
 		state: &store.ConfigState{Generation: 1, ManagedResources: managed},
 		states: []store.ConfigState{{
-			ConfigKey:        "sdk:security",
-			ConfigType:       store.ConfigTypeSDK,
+			ConfigKey:        "unified_app:security",
+			ConfigType:       store.ConfigTypeUnifiedApp,
 			LatestResourceID: &appID,
 		}},
 	}
@@ -1729,8 +1708,8 @@ func TestWorkspaceConfigPlanHandler_ReadsAppRuntimesInOneBatch(t *testing.T) {
 	configStore := &mockConfigStore{
 		state: &store.ConfigState{Generation: 1, ManagedResources: managed},
 		states: []store.ConfigState{
-			{ConfigKey: "sdk:security", ConfigType: store.ConfigTypeSDK, LatestResourceID: &firstAppID},
-			{ConfigKey: "sdk:platform", ConfigType: store.ConfigTypeSDK, LatestResourceID: &secondAppID},
+			{ConfigKey: "unified_app:security", ConfigType: store.ConfigTypeUnifiedApp, LatestResourceID: &firstAppID},
+			{ConfigKey: "unified_app:platform", ConfigType: store.ConfigTypeUnifiedApp, LatestResourceID: &secondAppID},
 		},
 	}
 
@@ -1774,7 +1753,7 @@ func TestWorkspaceConfigPlanHandler_FailsClosedOnScopeBatchError(t *testing.T) {
 	}}})
 	configStore := &mockConfigStore{
 		state:  &store.ConfigState{Generation: 1, ManagedResources: managed},
-		states: []store.ConfigState{{ConfigKey: "sdk:security", ConfigType: store.ConfigTypeSDK, LatestResourceID: &appID}},
+		states: []store.ConfigState{{ConfigKey: "unified_app:security", ConfigType: store.ConfigTypeUnifiedApp, LatestResourceID: &appID}},
 	}
 
 	r := newControlTestRouter(s.accountID)
@@ -1810,8 +1789,8 @@ func TestWorkspaceConfigPlanHandler_DeprecationDirectiveKeepsImpactedService(t *
 	configStore := &mockConfigStore{
 		state: &store.ConfigState{Generation: 1, ManagedResources: managed},
 		states: []store.ConfigState{{
-			ConfigKey:        "sdk:security",
-			ConfigType:       store.ConfigTypeSDK,
+			ConfigKey:        "unified_app:security",
+			ConfigType:       store.ConfigTypeUnifiedApp,
 			LatestResourceID: &appID,
 		}},
 	}

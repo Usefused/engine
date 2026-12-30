@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -54,12 +53,26 @@ func (s *appSelectionGraphQLTestStore) ListServiceContractEndpointsForSelections
 	return append([]store.ServiceContractEndpointMatch(nil), s.operationMatches...), nil
 }
 
-func (s *artifactReferenceGraphQLTestStore) ListAuthorizedAppsByAccount(_ context.Context, accountID uuid.UUID, _ accesscontrol.AuthorizedScope, kind, _, _ string, _, _ int) ([]store.AppCatalogItem, int, error) {
+// ListAuthorizedAppsByAccount mirrors PostgreSQL account and family-scope filtering for GraphQL authorization tests.
+func (s *artifactReferenceGraphQLTestStore) ListAuthorizedAppsByAccount(_ context.Context, accountID uuid.UUID, authorized accesscontrol.AuthorizedScope, kind, _, _ string, _, _ int) ([]store.AppCatalogItem, int, error) {
+	allowedIDs := make(map[uuid.UUID]struct{}, len(authorized.IDs))
+	for _, id := range authorized.IDs {
+		allowedIDs[id] = struct{}{}
+	}
 	items := make([]store.AppCatalogItem, 0)
 	for _, scope := range s.mockScopes {
-		if scope.AccountID == accountID && (kind == "" || scope.Kind == store.AppKind(kind)) {
-			items = append(items, appCatalogItemFromTestScope(scope))
+		// Enforce account ownership and kind filtering before computing totals.
+		if scope.AccountID != accountID || (kind != "" && scope.Kind != store.AppKind(kind)) {
+			continue
 		}
+		item := appCatalogItemFromTestScope(scope)
+		// Enforce family-scoped app.read grants when the caller does not hold workspace-wide app visibility.
+		if !authorized.All {
+			if _, ok := allowedIDs[item.AppFamilyID]; !ok {
+				continue
+			}
+		}
+		items = append(items, item)
 	}
 	return items, len(items), nil
 }
@@ -98,7 +111,7 @@ func appCatalogItemFromTestScope(scope *store.AppRuntime) store.AppCatalogItem {
 	if familyID == uuid.Nil {
 		familyID = scope.AppID
 	}
-	return store.AppCatalogItem{AppFamilyID: familyID, AppID: scope.AppID, StableAppID: scope.StableAppID, Name: scope.Name,
+	return store.AppCatalogItem{AppFamilyID: familyID, AppID: scope.AppID, Name: scope.Name,
 		Version: scope.Version, Kind: scope.Kind, Status: status, CreatedAt: scope.CreatedAt}
 }
 
@@ -182,9 +195,7 @@ func mountMCPGraphQLTestHandlerWithRegistryAndSink(t *testing.T, s store.Store, 
 	if err != nil {
 		t.Fatalf("newMCPGraphQLSchema(, nil) error = %v", err)
 	}
-	// Use the same optional identity capability as the production route.
-	slugResolver, _ := registry.(ServiceSlugResolver)
-	return withGraphQLTestOwner(t, s, mcpGraphQLHandler(schema, graphQLAuthorizationResources{store: s, configStore: configStore, slugResolver: slugResolver, revisionSink: revisionSink}))
+	return withGraphQLTestOwner(t, s, mcpGraphQLHandler(schema, graphQLAuthorizationResources{store: s, revisionSink: revisionSink}))
 }
 
 // accountScopedGraphQLTestStore preserves an explicit workspace identity when a production wrapper hides the concrete fixture type.
@@ -456,8 +467,6 @@ func TestEngineGraphQLSDKBuckets_UsesLinkedRuntimeBucket(t *testing.T) {
 	serviceID := uuid.New()
 	serviceVersionID := uuid.New()
 	connectionID := uuid.New()
-	tokenID := uuid.New()
-	tokenLastUsedAt := now.Add(2 * time.Minute)
 	s := &workspaceTestStore{
 		accountID:   accountID,
 		workspaceID: workspaceID,
@@ -474,18 +483,14 @@ func TestEngineGraphQLSDKBuckets_UsesLinkedRuntimeBucket(t *testing.T) {
 		},
 		mockScopes: map[uuid.UUID]*store.AppRuntime{
 			appID: {
-				AccountID: accountID, AppID: appID, Kind: "sdk", Name: "jira-activity-smoke", Version: "1.0.0", CreatedAt: now,
+				AccountID: accountID, AppID: appID, Kind: store.AppKindUnifiedApp, Name: "jira-activity-smoke", Version: "1.0.0", CreatedAt: now,
 				Selections: []byte(`[{"service_id":"` + serviceID.String() + `","service_version_id":"` + serviceVersionID.String() + `","operation_names":["issues.list"]}]`),
 			},
 			mcpAppID: {
-				AccountID: accountID, AppID: mcpAppID, Kind: "mcp", Name: "linear-tools", Version: "1.0.0", CreatedAt: now,
+				AccountID: accountID, AppID: mcpAppID, Kind: store.AppKindUnifiedApp, Name: "linear-tools", Version: "1.0.0", CreatedAt: now,
 				Selections: []byte(`[{"service_id":"` + serviceID.String() + `","service_version_id":"` + serviceVersionID.String() + `","operation_names":["issues.list"]}]`),
 			},
 		},
-		listWorkspaceWebhooksResult: []store.WorkspaceWebhook{{
-			ID: uuid.New(), ServiceID: serviceID, ServiceVersionID: serviceVersionID,
-			Label: "repo", Slug: "repo", CreatedAt: now,
-		}},
 		webhookEvents: []models.WebhookEvent{{
 			ID: uuid.New(), AccountID: accountID, ServiceID: serviceID, MsgID: "msg-1",
 			EventType: "repo.created", VerificationStatus: "verified", DeliveryStatus: "success",
@@ -524,16 +529,6 @@ func TestEngineGraphQLSDKBuckets_UsesLinkedRuntimeBucket(t *testing.T) {
 			MostUsedSDK:              &models.EngineExecutionBreakdown{Key: appID.String(), Label: "jira-activity-smoke", TotalCalls: 1, P95LatencyMs: 41},
 			MostUsedService:          &models.EngineExecutionBreakdown{Key: serviceID.String(), Label: "Linear", TotalCalls: 1, P95LatencyMs: 41},
 			MostUsedBucket:           &models.EngineExecutionBreakdown{Key: attachedBucketID.String(), Label: "prod-users", TotalCalls: 1, P95LatencyMs: 41},
-		},
-		appTokens: []store.AppTokenMetadata{{
-			ID: tokenID, AppFamilyID: appID, Name: "agent",
-			AppTokenPolicy: store.AppTokenPolicy{AllowedOperations: []string{"issues.list"}, ExpiresAt: &tokenLastUsedAt},
-			BindingMode:    store.AppTokenBindingFixed, Status: store.AppTokenStatusRevoked,
-			IssuedBySubjectID: &accountID, LastUsedAt: &tokenLastUsedAt,
-			ExecutionCount: 4, SessionCount: 2, TerminatedAt: &now, TerminationReason: "revoked", CreatedAt: now,
-		}},
-		appRuntimesForBucket: map[uuid.UUID][]store.AppRuntime{
-			attachedBucketID: {{AccountID: accountID, AppID: appID, BucketID: attachedBucketID, Kind: "sdk", Name: "prod sdk", CreatedAt: now}},
 		},
 		buckets: []store.Bucket{{
 			ID: defaultBucketID, Name: "default", IsDefault: true,
@@ -601,7 +596,6 @@ func TestEngineGraphQLSDKBuckets_UsesLinkedRuntimeBucket(t *testing.T) {
 		}
 		workspaceServiceIds
 		workspaceServicePage(limit: 10, offset: 0) { total page limit data { service_id service_name service_slug registry_slug description icon_url base_url endpoint_count webhook_count provider { name handle } canonical_ref is_owner is_public version } }
-		workspaceWebhooks(service_id: "` + serviceID.String() + `") { label slug created_at }
 		webhookEvents(service_id: "` + serviceID.String() + `", event_name: "repo.created", limit: 10, offset: 0) { total items { msg_id event_name delivery_status latency_ms credits_consumed created_at } }
 		webhookAnalytics(service_id: "` + serviceID.String() + `", event_name: "repo.created") { total_ingested total_delivered total_rejected total_failed }
 		engineExecutionEvents(service_id: "` + serviceID.String() + `", transport: "sdk", status: "success", limit: 10, offset: 0) { total items { app_family_id app_id app_version app_kind transport service_name service_slug service_version operation http_method request_path environment environment_source provider_host status latency_ms started_at timings { name duration_ms } } }
@@ -611,9 +605,6 @@ func TestEngineGraphQLSDKBuckets_UsesLinkedRuntimeBucket(t *testing.T) {
 		engineExecutionAnalytics(service_id: "` + serviceID.String() + `", transport: "sdk", status: "success") { total_calls successful_calls failed_calls average_latency_ms }
 		workspaceExecutionAnalytics { total_calls inbound_calls successful_calls failed_calls p95_latency_ms by_service { key label total_calls inbound_calls } most_used_sdk { key label total_calls } most_used_service { key label total_calls } most_failed_service { key label failed_calls } most_used_bucket { key label total_calls } }
 		serviceConsumers(service_id: "` + serviceID.String() + `") { id name version kind active service_version_id select_all operation_count webhook_count created_at }
-		appTokens(app_family_id: "` + appID.String() + `") { id app_family_id name allow binding_mode status expires_at created_at last_used_at execution_count session_count issued_by_subject_id terminated_at termination_reason }
-		sdkBuckets(app_family_id: "` + appID.String() + `") { id name is_default }
-		bucketSDKPage(bucket_id: "` + attachedBucketID.String() + `", limit: 10, offset: 0) { total items { id name kind active } }
 		bucketServicePage(bucket_id: "` + attachedBucketID.String() + `", search: "Lin", limit: 10, offset: 0) { total items { service_id service_name secret_count value_count application_credential_count connected_user_count } }
 		bucketValues(bucket_id: "` + attachedBucketID.String() + `") { id service_id key_name location value }
 		bucketValuePage(bucket_id: "` + attachedBucketID.String() + `", limit: 10, offset: 0) { total items { id service_id key_name location value } }
@@ -635,11 +626,6 @@ func assertLinkedBucketGraphQLData(t *testing.T, data map[string]any, attachedBu
 	oneSummary := graphQLMap(t, data["bucketSummary"], "bucketSummary")
 	assertGraphQLField(t, oneSummary, "id", attachedBucketID.String(), "bucketSummary")
 	assertGraphQLField(t, oneSummary, "secret_count", float64(1), "bucketSummary")
-	sdkBuckets := graphQLList(t, data["sdkBuckets"], "sdkBuckets")
-	assertGraphQLLen(t, sdkBuckets, 1, "sdkBuckets")
-	first := graphQLMap(t, sdkBuckets[0], "sdkBuckets[0]")
-	assertGraphQLField(t, first, "id", attachedBucketID.String(), "sdkBuckets[0]")
-	assertGraphQLField(t, first, "name", "prod-users", "sdkBuckets[0]")
 	summaryPage := graphQLMap(t, data["bucketSummaryPage"], "bucketSummaryPage")
 	assertGraphQLField(t, summaryPage, "total", float64(1), "bucketSummaryPage")
 	summaries := graphQLList(t, summaryPage["items"], "bucketSummaryPage.items")
@@ -698,10 +684,7 @@ func assertWorkspaceServiceGraphQLData(t *testing.T, data map[string]any, verifi
 	assertGraphQLLen(t, verifier.authConfigCalls[0], 1, "authConfigCalls[0]")
 }
 
-func assertWebhookAndTokenGraphQLData(t *testing.T, data map[string]any, issuerID uuid.UUID) {
-	webhooks := graphQLList(t, data["workspaceWebhooks"], "workspaceWebhooks")
-	assertGraphQLLen(t, webhooks, 1, "workspaceWebhooks")
-	assertGraphQLField(t, graphQLMap(t, webhooks[0], "workspaceWebhooks[0]"), "label", "repo", "workspaceWebhooks[0]")
+func assertWebhookAndTokenGraphQLData(t *testing.T, data map[string]any, _ uuid.UUID) {
 	webhookEvents := graphQLMap(t, data["webhookEvents"], "webhookEvents")
 	assertGraphQLField(t, webhookEvents, "total", float64(1), "webhookEvents")
 	event := graphQLMap(t, graphQLList(t, webhookEvents["items"], "webhookEvents.items")[0], "webhookEvents.items[0]")
@@ -747,7 +730,7 @@ func assertWebhookAndTokenGraphQLData(t *testing.T, data map[string]any, issuerI
 		consumerKinds[consumer["name"].(string)] = consumer["kind"]
 		assertGraphQLField(t, consumer, "operation_count", float64(1), fmt.Sprintf("serviceConsumers[%d]", index))
 	}
-	if consumerKinds["jira-activity-smoke"] != "sdk" || consumerKinds["linear-tools"] != "mcp" {
+	if consumerKinds["jira-activity-smoke"] != "unified_app" || consumerKinds["linear-tools"] != "unified_app" {
 		t.Fatalf("service consumer kinds = %#v", consumerKinds)
 	}
 	executionAnalytics := graphQLMap(t, data["engineExecutionAnalytics"], "engineExecutionAnalytics")
@@ -758,31 +741,9 @@ func assertWebhookAndTokenGraphQLData(t *testing.T, data map[string]any, issuerI
 	assertGraphQLLen(t, graphQLList(t, workspaceAnalytics["by_service"], "workspaceExecutionAnalytics.by_service"), 1, "workspaceExecutionAnalytics.by_service")
 	assertGraphQLField(t, graphQLMap(t, workspaceAnalytics["most_used_sdk"], "workspaceExecutionAnalytics.most_used_sdk"), "label", "jira-activity-smoke", "workspaceExecutionAnalytics.most_used_sdk")
 	assertGraphQLField(t, graphQLMap(t, workspaceAnalytics["most_used_bucket"], "workspaceExecutionAnalytics.most_used_bucket"), "label", "prod-users", "workspaceExecutionAnalytics.most_used_bucket")
-	tokens := graphQLList(t, data["appTokens"], "appTokens")
-	assertGraphQLLen(t, tokens, 1, "appTokens")
-	token := graphQLMap(t, tokens[0], "appTokens[0]")
-	assertGraphQLField(t, token, "name", "agent", "appTokens[0]")
-	assertGraphQLField(t, token, "binding_mode", "fixed", "appTokens[0]")
-	assertGraphQLField(t, token, "status", "revoked", "appTokens[0]")
-	assertGraphQLField(t, token, "execution_count", float64(4), "appTokens[0]")
-	assertGraphQLField(t, token, "session_count", float64(2), "appTokens[0]")
-	assertGraphQLField(t, token, "issued_by_subject_id", issuerID.String(), "appTokens[0]")
-	assertGraphQLField(t, token, "termination_reason", "revoked", "appTokens[0]")
-	assertGraphQLNonEmpty(t, token, "expires_at", "appTokens[0]")
-	assertGraphQLNonEmpty(t, token, "last_used_at", "appTokens[0]")
-	assertGraphQLNonEmpty(t, token, "terminated_at", "appTokens[0]")
-	allow := graphQLList(t, token["allow"], "appTokens[0].allow")
-	assertGraphQLLen(t, allow, 1, "appTokens[0].allow")
-	if allow[0] != "issues.list" {
-		t.Fatalf("appTokens[0].allow = %#v, want issues.list", allow)
-	}
 }
 
 func assertBucketUsageGraphQLData(t *testing.T, data map[string]any) {
-	sdkPage := graphQLMap(t, data["bucketSDKPage"], "bucketSDKPage")
-	assertGraphQLField(t, sdkPage, "total", float64(1), "bucketSDKPage")
-	sdkUsage := graphQLMap(t, graphQLList(t, sdkPage["items"], "bucketSDKPage.items")[0], "bucketSDKPage.items[0]")
-	assertGraphQLField(t, sdkUsage, "name", "prod sdk", "bucketSDKPage.items[0]")
 	servicePage := graphQLMap(t, data["bucketServicePage"], "bucketServicePage")
 	assertGraphQLField(t, servicePage, "total", float64(1), "bucketServicePage")
 	serviceUsage := graphQLMap(t, graphQLList(t, servicePage["items"], "bucketServicePage.items")[0], "bucketServicePage.items[0]")
@@ -1012,309 +973,30 @@ func TestAuthConnectionPageUnionsWholeServicesAndExactVersions(t *testing.T) {
 	assertGraphQLField(t, graphQLMap(t, items[0], "authConnectionPage.items[0]"), "id", exactConnectionID.String(), "authConnectionPage.items[0]")
 }
 
-// TestDeployMcpServer_CreatesActiveScopeWithNameAndKind verifies GraphQL apply preserves authored identity on the active MCP version.
-func TestDeployMcpServer_CreatesActiveScopeWithNameAndKind(t *testing.T) {
-	accountID := uuid.New()
-	serviceID := uuid.New()
-	serviceVersionID := uuid.New()
-	s := &workspaceTestStore{
-		accountID:                accountID,
-		workspaceServices:        []store.WorkspaceService{{ServiceID: serviceID, ServiceName: "Stripe"}},
-		workspaceServiceVersions: map[uuid.UUID][]store.WorkspaceServiceVersion{serviceID: {{ServiceID: serviceID, ServiceVersionID: serviceVersionID, Version: "2026-07-01"}}},
-	}
-	registry := &mockRegistryClient{contractRevisions: map[string]sandbox.ServiceVersionRevision{
-		serviceID.String() + "|2026-07-01": {ServiceID: serviceID, Version: "2026-07-01", ServiceVersionID: serviceVersionID, Revision: 1},
-	}}
-	revisionSink := &revisionSyncSinkStub{}
-	h := mountMCPGraphQLTestHandlerWithRegistryAndSink(t, s, registry, revisionSink)
-
-	query := `mutation($config: EngineJSON!,$owner:String!) {
-		deployMcpServer(config: $config,owner_team:$owner) {
-			id
-			name
-			version
-			active
-			default_transport
-			stable
-			stable_version_id
-			transport_urls { streamable_http sse versioned_streamable_http versioned_sse }
-		}
-	}`
-	data := doMCPGraphQLRequestWithVariables(t, h, query, map[string]any{"owner": "platform", "config": map[string]any{
-		"apiVersion": "fused/v1", "kind": "mcp", "name": "stripe-mcp", "version": "1.0.0", "bucket": "default",
-		"description": "Review and manage charges in Stripe.",
-		"services":    map[string]any{"Stripe": map[string]any{"version": "2026-07-01", "operations": []string{"listCharges"}}},
-	}})
-	assertDeployedMCPServer(t, data)
-	assertSavedMCPServerScope(t, s, accountID)
-	assertMCPAuthorizationRevision(t, revisionSink, s.authorizationRevision)
-}
-
-// assertDeployedMCPServer verifies GraphQL apply exposes one coherent immutable
-// version and its promoted stable transport identity.
-func assertDeployedMCPServer(t *testing.T, data map[string]any) {
-	t.Helper()
-	deployed, ok := data["deployMcpServer"].(map[string]any)
-	// The mutation must return a concrete deployed server before URL assertions are meaningful.
-	if !ok {
-		t.Fatalf("expected deployMcpServer object, got %#v", data)
-	}
-	// Authored identity and runnable state are part of the same apply response.
-	if deployed["name"] != "stripe-mcp" || deployed["active"] != true {
-		t.Errorf("deployed MCP identity/status = %#v", deployed)
-	}
-	// Streamable HTTP remains the protocol recommendation for both route identities.
-	if deployed["default_transport"] != mcpDefaultTransport {
-		t.Errorf("default_transport = %#v, want %q", deployed["default_transport"], mcpDefaultTransport)
-	}
-	// Apply promotes the returned immutable version in the same transaction.
-	if deployed["stable"] != true || deployed["stable_version_id"] != deployed["id"] {
-		t.Errorf("stable target = %#v/%#v, want deployed version %#v", deployed["stable"], deployed["stable_version_id"], deployed["id"])
-	}
-	transportURLs, _ := deployed["transport_urls"].(map[string]any)
-	streamableHTTP, _ := transportURLs["streamable_http"].(string)
-	sse, _ := transportURLs["sse"].(string)
-	versionedStreamableHTTP, _ := transportURLs["versioned_streamable_http"].(string)
-	versionedSSE, _ := transportURLs["versioned_sse"].(string)
-	// Stable and pinned URLs must both use Streamable HTTP as their primary transport.
-	if !strings.Contains(streamableHTTP, "/mcp/") || strings.HasSuffix(streamableHTTP, "/sse") || sse != streamableHTTP+"/sse" {
-		t.Errorf("transport_urls = %#v, want Streamable HTTP primary and matching legacy SSE", transportURLs)
-	}
-	// Version pinning remains available but must not collapse to the family URL.
-	if versionedStreamableHTTP == "" || versionedStreamableHTTP == streamableHTTP || versionedSSE != versionedStreamableHTTP+"/sse" {
-		t.Errorf("transport_urls = %#v, want distinct immutable-version URLs", transportURLs)
-	}
-}
-
-func assertSavedMCPServerScope(t *testing.T, fixture *workspaceTestStore, accountID uuid.UUID) {
-	t.Helper()
-	if len(fixture.savedScopes) != 1 {
-		t.Fatalf("expected one saved scope, got %#v", fixture.savedScopes)
-	}
-	saved := fixture.savedScopes[0]
-	if saved.kind != store.AppKindMCP || saved.accountID != accountID || saved.ownerTeamID != testAppOwnerTeamID {
-		t.Errorf("expected kind=mcp for accountID %s, got %#v", accountID, saved)
-	}
-	if saved.scopeSchemaVersion != models.AppScopeSchemaVersion {
-		t.Errorf("scope schema version = %d, want %d", saved.scopeSchemaVersion, models.AppScopeSchemaVersion)
-	}
-	var selections []models.SDKSelection
-	if err := json.Unmarshal(saved.selections, &selections); err != nil {
-		t.Fatalf("decode saved selections: %v", err)
-	}
-	if len(selections) != 1 {
-		t.Fatalf("saved selection count = %d, want 1", len(selections))
-	}
-	// MCP details reject ambiguous selection payloads, so apply must persist
-	// both schema identity and the exact immutable service version together.
-	if selections[0].SchemaVersion != models.AppSelectionSchemaVersion {
-		t.Errorf("selection schema version = %d, want %d", selections[0].SchemaVersion, models.AppSelectionSchemaVersion)
-	}
-	if selections[0].ServiceVersionID == uuid.Nil {
-		t.Error("saved MCP selection is missing its immutable service version")
-	}
-}
-
-func assertMCPAuthorizationRevision(t *testing.T, sink *revisionSyncSinkStub, want int64) {
-	t.Helper()
-	if sink.revision != want || sink.revision == 0 {
-		t.Errorf("authorization revision = %d, want committed revision %d", sink.revision, want)
-	}
-}
-
-// TestDeployMcpServer_SelectAllSkipsEndpointIds mirrors how the SDK
-// generation path (and config-as-code apply) already handle "select all"
-// service endpoints: send select_all:true with no endpoint_ids and let the
-// server resolve every endpoint from the local contract snapshot at
-// MCP-session-fixture-build time, instead of requiring the caller to enumerate
-// IDs up front.
-func TestDeployMcpServer_SelectAllSkipsEndpointIds(t *testing.T) {
-	accountID := uuid.New()
-	serviceID := uuid.New()
-	serviceVersionID := uuid.New()
-	s := &workspaceTestStore{
-		accountID:                accountID,
-		workspaceServices:        []store.WorkspaceService{{ServiceID: serviceID, ServiceName: "Stripe"}},
-		workspaceServiceVersions: map[uuid.UUID][]store.WorkspaceServiceVersion{serviceID: {{ServiceID: serviceID, ServiceVersionID: serviceVersionID, Version: "2026-07-01"}}},
-	}
-	registry := &mockRegistryClient{contractRevisions: map[string]sandbox.ServiceVersionRevision{
-		serviceID.String() + "|2026-07-01": {ServiceID: serviceID, Version: "2026-07-01", ServiceVersionID: serviceVersionID, Revision: 1},
-	}}
-	h := mountMCPGraphQLTestHandlerWithRegistry(t, s, registry)
-
-	query := `mutation($config: EngineJSON!,$owner:String!) {
-		deployMcpServer(config: $config,owner_team:$owner) {
-			id
-			active
-		}
-	}`
-	doMCPGraphQLRequestWithVariables(t, h, query, map[string]any{"owner": "platform", "config": map[string]any{
-		"apiVersion": "fused/v1", "kind": "mcp", "name": "stripe-mcp", "version": "1.0.0", "bucket": "default",
-		"description": "Review and manage charges in Stripe.",
-		"services":    map[string]any{"Stripe": map[string]any{"version": "2026-07-01", "operations": []string{}, "select_all": true}},
-	}})
-
-	if len(s.savedScopes) != 1 {
-		t.Fatalf("expected one saved scope, got %#v", s.savedScopes)
-	}
-	var selections []models.SDKSelection
-	if err := json.Unmarshal(s.savedScopes[0].selections, &selections); err != nil {
-		t.Fatalf("decode saved selections: %v", err)
-	}
-	if len(selections) != 1 || !selections[0].SelectAll {
-		t.Errorf("expected a single select_all selection, got %#v", selections)
-	}
-	if len(selections[0].EndpointIDs) != 0 {
-		t.Errorf("expected no endpoint_ids for a select_all selection, got %#v", selections[0].EndpointIDs)
-	}
-}
-
-// TestMcpServers_ListsOnlyMCPKindScopesForAccount keeps SDK versions out of MCP
-// discovery while preserving the promoted target projection.
-func TestMcpServers_ListsOnlyMCPKindScopesForAccount(t *testing.T) {
-	accountID := uuid.New()
-	otherAccountID := uuid.New()
-	mcpID, appID, otherAccountMCPID := uuid.New(), uuid.New(), uuid.New()
-	s := &workspaceTestStore{
-		accountID: accountID,
-		mockScopes: map[uuid.UUID]*store.AppRuntime{
-			mcpID:             {AccountID: accountID, AppID: mcpID, Kind: "mcp", Name: "stripe-mcp", CreatedAt: time.Now()},
-			appID:             {AccountID: accountID, AppID: appID, Kind: "sdk", Name: "stripe-sdk", CreatedAt: time.Now()},
-			otherAccountMCPID: {AccountID: otherAccountID, AppID: otherAccountMCPID, Kind: "mcp", Name: "not-mine", CreatedAt: time.Now()},
-		},
-	}
-	h := mountMCPGraphQLTestHandler(t, s)
-
-	data := doMCPGraphQLRequest(t, h, `query { mcpServers(limit: 10, offset: 0) { total items { id name } } }`)
-
-	result, ok := data["mcpServers"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected mcpServers object, got %#v", data)
-	}
-	if result["total"] != float64(1) {
-		t.Fatalf("total = %v, want 1 (only this account's mcp-kind scope)", result["total"])
-	}
-	items, _ := result["items"].([]any)
-	if len(items) != 1 {
-		t.Fatalf("items = %#v, want exactly one", items)
-	}
-	item := items[0].(map[string]any)
-	if item["id"] != mcpID.String() || item["name"] != "stripe-mcp" {
-		t.Errorf("unexpected item: %#v", item)
-	}
-}
-
-// TestAppsListSDKAndMCPVersionsForAccount verifies mixed app discovery keeps
-// MCP family and immutable version transport identities distinct.
-func TestAppsListSDKAndMCPVersionsForAccount(t *testing.T) {
+// TestAppsListCapabilityVersionsForAccount verifies app discovery stays strictly account-scoped.
+func TestAppsListCapabilityVersionsForAccount(t *testing.T) {
 	accountID, otherAccountID := uuid.New(), uuid.New()
-	sdkID, mcpID, mcpFamilyID, hiddenID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	firstID, secondID, familyID, hiddenID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	fixture := &workspaceTestStore{accountID: accountID, mockScopes: map[uuid.UUID]*store.AppRuntime{
-		sdkID:    {AccountID: accountID, AppID: sdkID, Kind: "sdk", Name: "support", Version: "1.0.0", CreatedAt: time.Now()},
-		mcpID:    {AccountID: accountID, AppFamilyID: mcpFamilyID, AppID: mcpID, StableAppID: mcpID, Kind: "mcp", Name: "support-agent", Version: "2.0.0", CreatedAt: time.Now().Add(-time.Minute)},
-		hiddenID: {AccountID: otherAccountID, AppID: hiddenID, Kind: "sdk", Name: "other-workspace", Version: "1.0.0", CreatedAt: time.Now().Add(-time.Hour)},
+		firstID:  {AccountID: accountID, AppFamilyID: familyID, AppID: firstID, Kind: store.AppKindUnifiedApp, Name: "billing-ops", Version: "1.0.0", CreatedAt: time.Now()},
+		secondID: {AccountID: accountID, AppFamilyID: familyID, AppID: secondID, Kind: store.AppKindUnifiedApp, Name: "billing-ops", Version: "2.0.0", CreatedAt: time.Now().Add(-time.Minute)},
+		hiddenID: {AccountID: otherAccountID, AppID: hiddenID, Kind: store.AppKindUnifiedApp, Name: "other-workspace", Version: "1.0.0", CreatedAt: time.Now().Add(-time.Hour)},
 	}}
 	s := &artifactReferenceGraphQLTestStore{workspaceTestStore: fixture}
 	h := mountMCPGraphQLTestHandler(t, s)
-	data := doMCPGraphQLRequest(t, h, `query { apps(limit: 20, offset: 0) { total items { app_id app_family_id name version kind status default_transport stable stable_version_id transport_urls { streamable_http sse versioned_streamable_http versioned_sse } } } }`)
+	data := doMCPGraphQLRequest(t, h, `query { apps(limit: 20, offset: 0) { total items { app_id app_family_id name version kind status } } }`)
 	page := data["apps"].(map[string]any)
 	// Cross-account rows must not contribute to the authorized total.
 	if page["total"] != float64(2) {
 		t.Fatalf("app total = %#v, want 2", page["total"])
 	}
 	items := page["items"].([]any)
-	kinds := map[string]bool{}
-	var mcpItem map[string]any
-	// Inspect the bounded page once so identity and kind coverage remain O(n).
 	for _, raw := range items {
 		item := raw.(map[string]any)
-		kinds[fmt.Sprint(item["kind"])] = true
-		// Only the MCP item carries transport discovery assertions below.
-		if item["kind"] == "mcp" {
-			mcpItem = item
-		}
 		// Every catalogue row must preserve both logical-family and version identity.
-		if item["app_id"] == "" || item["app_family_id"] == "" {
+		if item["app_id"] == "" || item["app_family_id"] == "" || item["kind"] != string(store.AppKindUnifiedApp) {
 			t.Fatalf("app identity is incomplete: %#v", item)
 		}
-	}
-	// The authorized result must include exactly the seeded SDK and MCP rows.
-	if len(items) != 2 || !kinds["sdk"] || !kinds["mcp"] {
-		t.Fatalf("unexpected app items: %#v", items)
-	}
-	assertMCPTransportProjection(t, mcpItem)
-}
-
-// assertMCPTransportProjection verifies catalogue discovery keeps stable and
-// immutable-pinned endpoints distinguishable.
-func assertMCPTransportProjection(t *testing.T, item map[string]any) {
-	t.Helper()
-	// Catalogue and apply projections must agree on the recommended protocol.
-	if item["default_transport"] != mcpDefaultTransport {
-		t.Fatalf("MCP default transport = %#v", item["default_transport"])
-	}
-	transportURLs, _ := item["transport_urls"].(map[string]any)
-	streamableHTTP, _ := transportURLs["streamable_http"].(string)
-	versionedStreamableHTTP, _ := transportURLs["versioned_streamable_http"].(string)
-	// The row matching the current family target must be marked for auditable rollback decisions.
-	if item["stable"] != true || item["stable_version_id"] != item["app_id"] {
-		t.Fatalf("MCP stable target = %#v", item)
-	}
-	// Stable discovery must include a matching legacy endpoint for clients that still require SSE.
-	if streamableHTTP == "" || transportURLs["sse"] != streamableHTTP+"/sse" {
-		t.Fatalf("MCP transport URLs = %#v", transportURLs)
-	}
-	// Exact-version discovery remains distinct and internally consistent.
-	if versionedStreamableHTTP == "" || versionedStreamableHTTP == streamableHTTP || transportURLs["versioned_sse"] != versionedStreamableHTTP+"/sse" {
-		t.Fatalf("MCP pinned transport URLs = %#v", transportURLs)
-	}
-}
-
-type sdkDownloadCountRegistryClient struct {
-	*mockRegistryClient
-	counts   map[uuid.UUID]int64
-	requests [][]uuid.UUID
-	err      error
-}
-
-// FetchSDKPackageDownloadCounts captures the exact app batch requested by an
-// Engine GraphQL catalogue resolver.
-func (c *sdkDownloadCountRegistryClient) FetchSDKPackageDownloadCounts(_ context.Context, appIDs []uuid.UUID) (map[uuid.UUID]int64, error) {
-	c.requests = append(c.requests, append([]uuid.UUID(nil), appIDs...))
-	return c.counts, c.err
-}
-
-// TestAppsDownloadCountsUseOneOptionalRegistryBatch proves fragment-selected
-// counts use one SDK-only batch and remain absent when not selected.
-func TestAppsDownloadCountsUseOneOptionalRegistryBatch(t *testing.T) {
-	accountID := uuid.New()
-	sdkID, mcpID := uuid.New(), uuid.New()
-	fixture := &workspaceTestStore{accountID: accountID, mockScopes: map[uuid.UUID]*store.AppRuntime{
-		sdkID: {AccountID: accountID, AppID: sdkID, Kind: "sdk", Name: "support", Version: "1.0.0", CreatedAt: time.Now()},
-		mcpID: {AccountID: accountID, AppID: mcpID, Kind: "mcp", Name: "support-agent", Version: "1.0.0", CreatedAt: time.Now()},
-	}}
-	client := &sdkDownloadCountRegistryClient{mockRegistryClient: &mockRegistryClient{}, counts: map[uuid.UUID]int64{sdkID: 7}}
-	h := mountMCPGraphQLTestHandlerWithRegistry(t, &artifactReferenceGraphQLTestStore{workspaceTestStore: fixture}, client)
-	data := doMCPGraphQLRequest(t, h, `
-		fragment PackageEvidence on AppSummary { downloads }
-		query { apps(limit: 20, offset: 0) { items { app_id kind ...PackageEvidence } } }
-	`)
-	items := data["apps"].(map[string]any)["items"].([]any)
-	byKind := make(map[string]map[string]any, len(items))
-	for _, raw := range items {
-		item := raw.(map[string]any)
-		byKind[fmt.Sprint(item["kind"])] = item
-	}
-	if len(client.requests) != 1 || !reflect.DeepEqual(client.requests[0], []uuid.UUID{sdkID}) {
-		t.Fatalf("download count requests = %v, want one SDK-only batch", client.requests)
-	}
-	if byKind["sdk"]["downloads"] != "7" || byKind["mcp"]["downloads"] != nil {
-		t.Fatalf("unexpected download projections: %#v", byKind)
-	}
-
-	doMCPGraphQLRequest(t, h, `query { apps(limit: 20, offset: 0) { items { app_id kind } } }`)
-	if len(client.requests) != 1 {
-		t.Fatalf("unselected downloads triggered another Registry read: %v", client.requests)
 	}
 }
 
@@ -1369,7 +1051,7 @@ func TestAppSelectionGraphQLReturnsOperationNames(t *testing.T) {
 		},
 		item: store.AppCatalogItem{
 			AppFamilyID: appID, AppID: appID, Name: "jira", Version: "1.0.0",
-			Kind: store.AppKindSDK, Status: store.AppStatusActive, CreatedAt: time.Now(),
+			Kind: store.AppKindUnifiedApp, Status: store.AppStatusActive, CreatedAt: time.Now(),
 			Selections: []models.SDKSelection{{
 				ServiceID: serviceID, ServiceVersionID: serviceVersionID, SchemaVersion: models.AppSelectionSchemaVersion,
 				EndpointIDs: endpointIDs, OperationNames: []string{"listProjects", "createIssue"},
@@ -1387,90 +1069,6 @@ func TestAppSelectionGraphQLReturnsOperationNames(t *testing.T) {
 	projectedIDs := selection["endpoint_ids"].([]any)
 	if fmt.Sprint(projectedIDs[0]) != endpointIDs[0].String() || fmt.Sprint(projectedIDs[1]) != endpointIDs[1].String() {
 		t.Fatalf("unexpected endpoint IDs: %#v", projectedIDs)
-	}
-}
-
-// TestMCPAppOperationsExpandsPhysicalCatalogue verifies one exact read exposes physical calls only.
-func TestMCPAppOperationsExpandsPhysicalCatalogue(t *testing.T) {
-	fixture := newMCPAppOperationsGraphQLFixture()
-	handler := mountMCPGraphQLTestHandler(t, fixture)
-	data := doMCPGraphQLRequest(t, handler, `query { mcpAppOperations(app_id: "`+fixture.item.AppID.String()+`") { mcp_id version_id name version total operations { operation_id kind service_id service_version_id } } }`)
-	catalogue := data["mcpAppOperations"].(map[string]any)
-	operations := catalogue["operations"].([]any)
-	assertMCPAppOperationsGraphQLIdentity(t, fixture, catalogue, operations)
-	assertMCPAppOperationsGraphQLEntries(t, fixture, operations)
-	assertMCPAppOperationsGraphQLBatch(t, fixture)
-}
-
-// newMCPAppOperationsGraphQLFixture creates select-all and explicit operation state under one authorized exact version.
-func newMCPAppOperationsGraphQLFixture() *appSelectionGraphQLTestStore {
-	accountID, appID, familyID := uuid.New(), uuid.New(), uuid.New()
-	firstServiceID, firstVersionID := uuid.New(), uuid.New()
-	secondServiceID, secondVersionID := uuid.New(), uuid.New()
-	return &appSelectionGraphQLTestStore{
-		artifactReferenceGraphQLTestStore: &artifactReferenceGraphQLTestStore{workspaceTestStore: &workspaceTestStore{
-			accountID: accountID,
-			mockScopes: map[uuid.UUID]*store.AppRuntime{
-				appID: {AccountID: accountID, AppFamilyID: familyID, AppID: appID, Kind: "mcp", Name: "support", Version: "2.0.0"},
-			},
-		}},
-		item: store.AppCatalogItem{AppFamilyID: familyID, AppID: appID, Name: "support", Version: "2.0.0", Kind: store.AppKindMCP, Selections: []models.SDKSelection{
-			{SchemaVersion: models.AppSelectionSchemaVersion, ServiceID: firstServiceID, ServiceVersionID: firstVersionID, SelectAll: true},
-			{SchemaVersion: models.AppSelectionSchemaVersion, ServiceID: secondServiceID, ServiceVersionID: secondVersionID, OperationNames: []string{"tickets.create"}},
-		}},
-		operationMatches: []store.ServiceContractEndpointMatch{
-			{SelectionIndex: 1, Endpoint: fusedobject.Endpoint{Name: "tickets.create"}},
-			{SelectionIndex: 0, Endpoint: fusedobject.Endpoint{Name: "customers.list"}},
-		},
-	}
-}
-
-// assertMCPAppOperationsGraphQLIdentity verifies the response remains bound to the exact requested MCP version.
-func assertMCPAppOperationsGraphQLIdentity(t *testing.T, fixture *appSelectionGraphQLTestStore, catalogue map[string]any, operations []any) {
-	t.Helper()
-	// The response is exact-version bound and sorted by public operation ID for stable automation.
-	if catalogue["mcp_id"] != fixture.item.AppFamilyID.String() || catalogue["version_id"] != fixture.item.AppID.String() || catalogue["total"] != float64(2) || len(operations) != 2 {
-		t.Fatalf("unexpected MCP operation catalogue: %#v", catalogue)
-	}
-}
-
-// assertMCPAppOperationsGraphQLEntries verifies deterministic physical names, kinds, and provenance.
-func assertMCPAppOperationsGraphQLEntries(t *testing.T, fixture *appSelectionGraphQLTestStore, operations []any) {
-	t.Helper()
-	first := operations[0].(map[string]any)
-	second := operations[1].(map[string]any)
-	// Public invocation names sort consistently across selected physical calls.
-	if first["operation_id"] != "customers.list" || first["kind"] != appOperationKindPhysical ||
-		second["operation_id"] != "tickets.create" || second["kind"] != appOperationKindPhysical {
-		t.Fatalf("unexpected sorted MCP operations: %#v", operations)
-	}
-	// Physical rows retain immutable service and version provenance.
-	firstSelection := fixture.item.Selections[0]
-	if first["service_id"] != firstSelection.ServiceID.String() || first["service_version_id"] != firstSelection.ServiceVersionID.String() {
-		t.Fatalf("unexpected MCP operation provenance: %#v", operations)
-	}
-}
-
-// assertMCPAppOperationsGraphQLBatch verifies physical selections cross storage in one batch without losing select-all intent.
-func assertMCPAppOperationsGraphQLBatch(t *testing.T, fixture *appSelectionGraphQLTestStore) {
-	t.Helper()
-	// Both selections must cross the storage boundary in one batch, including select-all intent.
-	if len(fixture.operationSelections) != 2 || !fixture.operationSelections[0].SelectAll || fixture.operationSelections[1].OperationNames[0] != "tickets.create" {
-		t.Fatalf("unexpected physical operation batch: %#v", fixture.operationSelections)
-	}
-}
-
-// TestMergeMCPAppOperationsRejectsDuplicateInvocationNames keeps duplicate physical rows out of the allowlist.
-func TestMergeMCPAppOperationsRejectsDuplicateInvocationNames(t *testing.T) {
-	selection := models.SDKSelection{ServiceID: uuid.New(), ServiceVersionID: uuid.New()}
-	_, err := mergeMCPAppOperations([]models.SDKSelection{selection}, []store.ServiceContractEndpointMatch{{
-		SelectionIndex: 0, Endpoint: fusedobject.Endpoint{Name: "support.resolve"},
-	}, {
-		SelectionIndex: 0, Endpoint: fusedobject.Endpoint{Name: "support.resolve"},
-	}})
-	// A duplicate public name would route nondeterministically between physical selections.
-	if err == nil || !strings.Contains(err.Error(), "duplicated") {
-		t.Fatalf("duplicate MCP operation error = %v", err)
 	}
 }
 
@@ -1588,104 +1186,6 @@ func TestDeactivateAppMutationRejectsAnotherAccount(t *testing.T) {
 	}
 }
 
-func TestMcpAnalytics_ReturnsDashboardForOwnedScope(t *testing.T) {
-	accountID := uuid.New()
-	appID, familyID, tokenID := uuid.New(), uuid.New(), uuid.New()
-	now := time.Now().UTC()
-	s := &workspaceTestStore{
-		accountID: accountID,
-		apps:      map[uuid.UUID]store.App{appID: {AppID: appID, AppFamilyID: familyID, AccountID: accountID, Status: store.AppStatusActive}},
-		mockScopes: map[uuid.UUID]*store.AppRuntime{
-			appID: {AccountID: accountID, AppID: appID, Kind: "mcp"},
-		},
-		appTokens: []store.AppTokenMetadata{{
-			ID: tokenID, AppFamilyID: familyID, Name: "customer-agent",
-			BindingMode: store.AppTokenBindingFixed, Status: store.AppTokenStatusRevoked,
-			IssuedBySubjectID: &accountID, ExecutionCount: 7, SessionCount: 2,
-			CreatedAt: now, LastUsedAt: &now, TerminatedAt: &now, TerminationReason: "revoked",
-		}},
-		mcpAnalyticsDashboard: &models.MCPAnalyticsDashboard{
-			TotalRequests: 42, FailedRequests: 2, AverageLatencyMs: 123.5, ActiveAgents: 3,
-			ToolUsage: []models.MCPToolUsage{{ToolName: "listUsers", Count: 40, Failed: 2, AverageLatencyMs: 100}},
-			RecentSessions: []models.MCPSession{{
-				ID: uuid.New(), AppID: appID, AppTokenID: tokenID, SessionID: "session-1",
-				ProtocolVersion: "2025-06-18", StartedAt: now, LastActivityAt: now,
-				EndedAt: &now, EndReason: "client_terminated",
-			}},
-		},
-	}
-	h := mountMCPGraphQLTestHandler(t, s)
-
-	data := doMCPGraphQLRequest(t, h, `query { mcpAnalytics(app_id: "`+appID.String()+`") {
-		total_requests failed_requests active_agents
-		tool_usage { tool_name count failed average_latency }
-		recent_sessions { id app_token_id session_id protocol_version started_at last_activity_at ended_at end_reason }
-		token_activity { id name binding_mode status issued_by_subject_id execution_count session_count created_at last_used_at terminated_at termination_reason }
-	} }`)
-	assertMCPAnalyticsDashboard(t, data, accountID, tokenID)
-}
-
-func assertMCPAnalyticsDashboard(t *testing.T, data map[string]any, issuerID, tokenID uuid.UUID) {
-	t.Helper()
-	dashboard, ok := data["mcpAnalytics"].(map[string]any)
-	if !ok {
-		t.Fatalf("expected mcpAnalytics object, got %#v", data)
-	}
-	if dashboard["total_requests"] != float64(42) || dashboard["active_agents"] != float64(3) {
-		t.Errorf("unexpected totals: %#v", dashboard)
-	}
-	toolUsage, _ := dashboard["tool_usage"].([]any)
-	if len(toolUsage) != 1 {
-		t.Fatalf("tool_usage = %#v, want one entry", toolUsage)
-	}
-	entry := toolUsage[0].(map[string]any)
-	if entry["tool_name"] != "listUsers" || entry["count"] != float64(40) {
-		t.Errorf("unexpected tool usage entry: %#v", entry)
-	}
-	tokenActivity := graphQLList(t, dashboard["token_activity"], "mcpAnalytics.token_activity")
-	assertGraphQLLen(t, tokenActivity, 1, "mcpAnalytics.token_activity")
-	token := graphQLMap(t, tokenActivity[0], "mcpAnalytics.token_activity[0]")
-	assertGraphQLField(t, token, "id", tokenID.String(), "mcpAnalytics.token_activity[0]")
-	assertGraphQLField(t, token, "issued_by_subject_id", issuerID.String(), "mcpAnalytics.token_activity[0]")
-	assertGraphQLField(t, token, "execution_count", float64(7), "mcpAnalytics.token_activity[0]")
-	assertGraphQLField(t, token, "session_count", float64(2), "mcpAnalytics.token_activity[0]")
-	assertMCPRecentSession(t, dashboard, tokenID)
-}
-
-func assertMCPRecentSession(t *testing.T, dashboard map[string]any, tokenID uuid.UUID) {
-	t.Helper()
-	sessions := graphQLList(t, dashboard["recent_sessions"], "mcpAnalytics.recent_sessions")
-	assertGraphQLLen(t, sessions, 1, "mcpAnalytics.recent_sessions")
-	session := graphQLMap(t, sessions[0], "mcpAnalytics.recent_sessions[0]")
-	assertGraphQLField(t, session, "app_token_id", tokenID.String(), "mcpAnalytics.recent_sessions[0]")
-	assertGraphQLField(t, session, "protocol_version", "2025-06-18", "mcpAnalytics.recent_sessions[0]")
-	assertGraphQLField(t, session, "end_reason", "client_terminated", "mcpAnalytics.recent_sessions[0]")
-	assertGraphQLNonEmpty(t, session, "last_activity_at", "mcpAnalytics.recent_sessions[0]")
-}
-
-func TestMcpAnalytics_RejectsAnotherAccountsScope(t *testing.T) {
-	accountID := uuid.New()
-	otherAccountID := uuid.New()
-	appID := uuid.New()
-	s := &workspaceTestStore{
-		accountID: accountID,
-		mockScopes: map[uuid.UUID]*store.AppRuntime{
-			appID: {AccountID: otherAccountID, AppID: appID, Kind: "mcp"},
-		},
-	}
-	h := mountMCPGraphQLTestHandler(t, s)
-
-	body, _ := json.Marshal(map[string]string{"query": `query { mcpAnalytics(app_id: "` + appID.String() + `") { total_requests } }`})
-	req := httptest.NewRequest(http.MethodPost, "/engine/graphql", strings.NewReader(string(body)))
-	req.Header.Set("X-API-Key", "fsk_test")
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), "permission_denied") {
-		t.Fatalf("cross-account response = %d %s", rr.Code, rr.Body.String())
-	}
-}
-
 func TestAppExecutionActivityRejectsAnotherAccount(t *testing.T) {
 	accountID := uuid.New()
 	appID := uuid.New()
@@ -1798,69 +1298,3 @@ func TestAppExecutionActivityRejectsAnotherAccountsTombstone(t *testing.T) {
 type errWorkspaceNotFoundForTest struct{}
 
 func (errWorkspaceNotFoundForTest) Error() string { return "workspace not found (test)" }
-
-func TestMCPServerByName_ResolvesCorrectScope(t *testing.T) {
-	accountID := uuid.New()
-	appID := uuid.New()
-	s := &workspaceTestStore{
-		accountID: accountID,
-		mockScopes: map[uuid.UUID]*store.AppRuntime{
-			appID: {AccountID: accountID, AppID: appID, Kind: "mcp", Name: "my-mcp", Version: "1.0.0"},
-		},
-		getMCPScopeByNameFunc: func(ctx context.Context, acct uuid.UUID, name, version string) (*store.AppRuntime, error) {
-			if acct == accountID && name == "my-mcp" && (version == "" || version == "1.0.0") {
-				scope := store.AppRuntime{AccountID: accountID, AppID: appID, Kind: "mcp", Name: "my-mcp", Version: "1.0.0"}
-				return &scope, nil
-			}
-			return nil, store.ErrAppRuntimeNotFound
-		},
-	}
-	h := mountMCPGraphQLTestHandler(t, s)
-
-	t.Run("without version", func(t *testing.T) {
-		data := doMCPGraphQLRequest(t, h, `query { mcpServerByName(name: "my-mcp") { id name version } }`)
-		server := data["mcpServerByName"].(map[string]any)
-		if server["id"] != appID.String() || server["name"] != "my-mcp" || server["version"] != "1.0.0" {
-			t.Errorf("unexpected mcpServerByName result: %#v", server)
-		}
-	})
-
-	t.Run("with version", func(t *testing.T) {
-		data := doMCPGraphQLRequest(t, h, `query { mcpServerByName(name: "my-mcp", version: "1.0.0") { id name version } }`)
-		server := data["mcpServerByName"].(map[string]any)
-		if server["id"] != appID.String() {
-			t.Errorf("unexpected id: %v", server["id"])
-		}
-	})
-}
-
-func TestMCPServerByName_NotFound(t *testing.T) {
-	s := &workspaceTestStore{
-		accountID: uuid.New(),
-		getMCPScopeByNameFunc: func(ctx context.Context, acct uuid.UUID, name, version string) (*store.AppRuntime, error) {
-			return nil, store.ErrAppRuntimeNotFound
-		},
-	}
-	h := mountMCPGraphQLTestHandler(t, s)
-
-	body, _ := json.Marshal(map[string]any{"query": `query { mcpServerByName(name: "nonexistent") { id } }`})
-	req := httptest.NewRequest(http.MethodPost, "/engine/graphql", strings.NewReader(string(body)))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", "fsk_test")
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	var resp map[string]any
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-
-	errorsList, ok := resp["errors"].([]any)
-	if !ok || len(errorsList) == 0 {
-		t.Fatalf("expected errors list, got %#v", resp)
-	}
-	errObj := errorsList[0].(map[string]any)
-	if !strings.Contains(errObj["message"].(string), "no MCP server found with name nonexistent") {
-		t.Errorf("unexpected error message: %v", errObj["message"])
-	}
-}

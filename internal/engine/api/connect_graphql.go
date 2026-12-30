@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -211,52 +210,6 @@ var workspaceServicePageGraphQLType = graphql.NewObject(graphql.ObjectConfig{
 		"total": &graphql.Field{Type: graphql.NewNonNull(graphql.Int)},
 		"page":  &graphql.Field{Type: graphql.NewNonNull(graphql.Int)},
 		"limit": &graphql.Field{Type: graphql.NewNonNull(graphql.Int)},
-	},
-})
-
-var workspaceWebhookGraphQLType = graphql.NewObject(graphql.ObjectConfig{
-	Name: "WorkspaceWebhook",
-	Fields: graphql.Fields{
-		// Batch discovery uses persisted service identity rather than Registry enrichment.
-		"id":           &graphql.Field{Type: graphql.String},
-		"service_id":   &graphql.Field{Type: graphql.String},
-		"service_name": &graphql.Field{Type: graphql.String},
-		"service_ref":  &graphql.Field{Type: graphql.String},
-		"label":        &graphql.Field{Type: graphql.String},
-		"slug":         &graphql.Field{Type: graphql.String},
-		// Discovery projects only non-secret routing information under the existing service-read boundary.
-		"callback_url":  &graphql.Field{Type: graphql.String},
-		"delivery_mode": &graphql.Field{Type: graphql.String},
-		// Credential locations are separately gated by bucket and metadata read permissions.
-		"signing_secret": &graphql.Field{Type: graphql.NewObject(graphql.ObjectConfig{Name: "WebhookSigningSecretTarget", Fields: graphql.Fields{"bucket_id": &graphql.Field{Type: graphql.String}, "key_name": &graphql.Field{Type: graphql.String}}})},
-		"created_at":     &graphql.Field{Type: graphql.String},
-		// signature is "set"/"none" only -- never the secret_ref itself. This
-		// backs the CLI's `workspace service <slug> webhooks` SIGNATURE
-		// column, which exists purely so a user can tell at a glance whether
-		// a registration has a signing secret configured without a second
-		// lookup, not to expose the reference.
-		"signature": &graphql.Field{Type: graphql.String},
-	},
-})
-
-var appTokenGraphQLType = graphql.NewObject(graphql.ObjectConfig{
-	Name: "AppToken",
-	Fields: graphql.Fields{
-		"id":                      &graphql.Field{Type: graphql.String},
-		"app_family_id":           &graphql.Field{Type: graphql.String},
-		"name":                    &graphql.Field{Type: graphql.String},
-		"allow":                   &graphql.Field{Type: graphql.NewList(graphql.String)},
-		"binding_mode":            &graphql.Field{Type: graphql.String},
-		"status":                  &graphql.Field{Type: graphql.String},
-		"expires_at":              &graphql.Field{Type: graphql.String},
-		"created_at":              &graphql.Field{Type: graphql.String},
-		"last_used_at":            &graphql.Field{Type: graphql.String},
-		"execution_count":         &graphql.Field{Type: graphql.Float},
-		"session_count":           &graphql.Field{Type: graphql.Float},
-		"issued_by_subject_id":    &graphql.Field{Type: graphql.String},
-		"issued_by_credential_id": &graphql.Field{Type: graphql.String},
-		"terminated_at":           &graphql.Field{Type: graphql.String},
-		"termination_reason":      &graphql.Field{Type: graphql.String},
 	},
 })
 
@@ -893,33 +846,6 @@ func workspaceServicePageGraphQLField(s store.Store, verifier ServiceVerifier) *
 	}
 }
 
-func workspaceWebhooksGraphQLField(s store.Store) *graphql.Field {
-	return &graphql.Field{
-		Type: graphql.NewList(workspaceWebhookGraphQLType),
-		Args: graphql.FieldConfigArgument{
-			"service_id": &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.String)},
-		},
-		Resolve: func(p graphql.ResolveParams) (interface{}, error) {
-			ctx, span := otel.Tracer("engine").Start(p.Context, "engine.graphql.workspace_webhooks.list")
-			defer span.End()
-			actor, err := actorFromContext(p.Context)
-			if err != nil {
-				return nil, err
-			}
-			serviceID, err := requiredGraphQLUUIDArg(p, "service_id")
-			if err != nil {
-				return nil, err
-			}
-			span.SetAttributes(attribute.String("account_id", actor.accountID.String()), attribute.String("service_id", serviceID.String()))
-			webhooks, err := s.ListWorkspaceWebhooks(ctx, serviceID)
-			if err != nil {
-				return nil, fmt.Errorf("list workspace webhooks: %w", err)
-			}
-			return projectGraphQLWorkspaceWebhooks(webhooks, ctx), nil
-		},
-	}
-}
-
 // webhookActivityGraphQLField enforces account authentication, webhook filter
 // validation, and active workspace service checks for webhook history and summary queries.
 func webhookActivityGraphQLField(
@@ -1355,121 +1281,6 @@ func updateWorkspaceNotificationStatusGraphQLField(configStore store.ConfigRepos
 			}
 			items := workspaceNotificationInboxItems([]store.WorkspaceNotification{*note})
 			return projectGraphQLWorkspaceNotification(items[0]), nil
-		},
-	}
-}
-
-func appTokensGraphQLField(s store.Store) *graphql.Field {
-	return &graphql.Field{
-		Type: graphql.NewList(appTokenGraphQLType),
-		Args: graphql.FieldConfigArgument{
-			"app_family_id": &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.String)},
-		},
-		Resolve: func(p graphql.ResolveParams) (interface{}, error) {
-			ctx, span := otel.Tracer("engine").Start(p.Context, "engine.graphql.app_tokens.list")
-			defer span.End()
-			actor, err := actorFromContext(p.Context)
-			if err != nil {
-				return nil, err
-			}
-			appFamilyID, err := requiredGraphQLUUIDArg(p, "app_family_id")
-			if err != nil {
-				return nil, err
-			}
-			if _, err := appFamilyOwnedBy(ctx, s, actor.accountID, appFamilyID); err != nil {
-				return nil, err
-			}
-			span.SetAttributes(attribute.String("app.family_id", appFamilyID.String()))
-			tokens, err := s.ListAppTokens(ctx, appFamilyID)
-			if err != nil {
-				return nil, fmt.Errorf("list app tokens: %w", err)
-			}
-			return projectGraphQLAppTokens(tokens), nil
-		},
-	}
-}
-
-func appFamilyOwnedBy(ctx context.Context, s store.Store, accountID, appFamilyID uuid.UUID) (*store.AppFamily, error) {
-	family, err := s.GetAppFamily(ctx, appFamilyID)
-	if errors.Is(err, store.ErrAppFamilyNotFound) {
-		return nil, workspaceConfigHTTPError{status: http.StatusNotFound, message: "app family not found"}
-	}
-	if err != nil {
-		return nil, workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to load app family"}
-	}
-	if family.AccountID != accountID {
-		return nil, workspaceConfigHTTPError{status: http.StatusForbidden, message: "app family is not available in this workspace"}
-	}
-	return family, nil
-}
-
-// sdkBucketsGraphQLField exposes the credential bucket(s) linked to one SDK
-// scope. Runtime credential resolution uses the first linked bucket today, so
-// the SDK details UI can present that exact boundary instead of guessing from
-// the workspace default.
-func sdkBucketsGraphQLField(s store.Store) *graphql.Field {
-	return &graphql.Field{
-		Type: graphql.NewList(bucketGraphQLType),
-		Args: graphql.FieldConfigArgument{
-			"app_family_id": &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.String)},
-		},
-		Resolve: func(p graphql.ResolveParams) (interface{}, error) {
-			ctx, span := otel.Tracer("engine").Start(p.Context, "engine.graphql.sdk_buckets.list")
-			defer span.End()
-			actor, err := actorFromContext(p.Context)
-			if err != nil {
-				return nil, err
-			}
-			appFamilyID, err := requiredGraphQLUUIDArg(p, "app_family_id")
-			if err != nil {
-				return nil, err
-			}
-			if _, err := appFamilyOwnedBy(p.Context, s, actor.accountID, appFamilyID); err != nil {
-				return nil, err
-			}
-			span.SetAttributes(
-				attribute.String("account_id", actor.accountID.String()),
-				attribute.String("app.family_id", appFamilyID.String()),
-			)
-			authorized, err := graphQLAuthorizedScope(ctx, accesscontrol.PermissionBucketRead, accesscontrol.ResourceBucket)
-			if err != nil {
-				return nil, err
-			}
-			buckets, err := s.ListAuthorizedBucketsForAppFamily(ctx, appFamilyID, authorized)
-			if err != nil {
-				return nil, fmt.Errorf("list sdk buckets: %w", err)
-			}
-			return projectGraphQLBuckets(buckets), nil
-		},
-	}
-}
-
-func bucketSDKPageGraphQLField(s store.Store) *graphql.Field {
-	return &graphql.Field{
-		Type: bucketSDKSummaryPageGraphQLType,
-		Args: bucketIDPageArgs(),
-		Resolve: func(p graphql.ResolveParams) (interface{}, error) {
-			ctx, span := otel.Tracer("engine").Start(p.Context, "engine.graphql.bucket_sdks.list")
-			defer span.End()
-			bucketID, err := bucketIDFromArgs(p, s)
-			if err != nil {
-				return nil, err
-			}
-			limit, offset := bucketPageArgs(p)
-			span.SetAttributes(
-				attribute.String("bucket_id", bucketID.String()),
-				attribute.Int("limit", limit),
-				attribute.Int("offset", offset),
-			)
-			authorized, err := graphQLAuthorizedScope(ctx, accesscontrol.PermissionAppRead, accesscontrol.ResourceApp)
-			if err != nil {
-				return nil, err
-			}
-			scopes, total, err := s.ListAuthorizedAppRuntimesForBucket(ctx, bucketID, authorized, limit, offset)
-			if err != nil {
-				return nil, fmt.Errorf("list bucket sdks: %w", err)
-			}
-			return map[string]interface{}{"items": projectGraphQLBucketSDKSummaries(scopes), "total": total}, nil
 		},
 	}
 }
@@ -2924,63 +2735,6 @@ func authRequiredFields(authType string) []string {
 	}
 }
 
-// projectGraphQLWorkspaceWebhooks makes receiving URLs discoverable without exposing verification credentials.
-func projectGraphQLWorkspaceWebhooks(webhooks []store.WorkspaceWebhook, contexts ...context.Context) []map[string]interface{} {
-	items := make([]map[string]interface{}, 0, len(webhooks))
-	ctx := context.Background()
-	// Pure projections remain usable in tests; HTTP requests carry loaded deployment configuration.
-	if len(contexts) > 0 {
-		ctx = contexts[0]
-	}
-	// Every registration uses the same routing and metadata permission boundary.
-	for _, webhook := range webhooks {
-		callbackURL, deliveryMode := webhookDiscoveryDestination(ctx, webhook)
-		var signingSecret interface{}
-		// Existing projections without an actor remain metadata-free.
-		if len(contexts) > 0 {
-			// A typed nil map becomes an object of null fields in GraphQL; preserve a genuinely absent link.
-			if target := webhookSigningSecretTarget(contexts[0], webhook); target != nil {
-				signingSecret = target
-			}
-		}
-		items = append(items, map[string]interface{}{
-			"callback_url": callbackURL, "delivery_mode": deliveryMode,
-			"id": webhook.ID.String(), "label": webhook.Label, "slug": webhook.Slug, "created_at": formatGraphQLTime(webhook.CreatedAt),
-			"signature":      webhookSignatureStatus(webhook.SecretBucketID),
-			"signing_secret": signingSecret,
-		})
-	}
-	return items
-}
-
-// webhookSignatureStatus never surfaces SecretRef itself -- only whether one
-// is configured -- so this GraphQL field can never leak a bucket secret
-// reference to a client that only asked "is this signed."
-func webhookSignatureStatus(secretBucketID *uuid.UUID) string {
-	if secretBucketID == nil || *secretBucketID == uuid.Nil {
-		return "none"
-	}
-	return "set"
-}
-
-func projectGraphQLAppTokens(tokens []store.AppTokenMetadata) []map[string]interface{} {
-	items := make([]map[string]interface{}, 0, len(tokens))
-	for _, token := range tokens {
-		items = append(items, map[string]interface{}{
-			"id": token.ID.String(), "app_family_id": token.AppFamilyID.String(), "name": token.Name,
-			"allow":        projectTokenAllow(token.AllowAll, token.AllowedOperations),
-			"binding_mode": string(token.BindingMode), "status": string(token.Status),
-			"expires_at": formatOptionalGraphQLTime(token.ExpiresAt), "created_at": formatGraphQLTime(token.CreatedAt),
-			"last_used_at":    formatOptionalGraphQLTime(token.LastUsedAt),
-			"execution_count": float64(token.ExecutionCount), "session_count": float64(token.SessionCount),
-			"issued_by_subject_id":    formatOptionalGraphQLUUID(token.IssuedBySubjectID),
-			"issued_by_credential_id": formatOptionalGraphQLUUID(token.IssuedByCredentialID),
-			"terminated_at":           formatOptionalGraphQLTime(token.TerminatedAt), "termination_reason": token.TerminationReason,
-		})
-	}
-	return items
-}
-
 // projectGraphQLWebhookEvents preserves the UI's analytics shape while moving
 // the transport to Engine GraphQL; all filtering has already happened in SQL.
 func projectGraphQLWebhookEvents(events []models.WebhookEvent) []map[string]interface{} {
@@ -3095,11 +2849,11 @@ func projectGraphQLEngineExecutionEvents(events []models.EngineExecutionEvent) [
 	return items
 }
 
-// unifiedAppKind keeps ingress transport separate from immutable app kind;
-// REST receipts belong to SDK apps even though their transport remains rest.
+// unifiedAppKind maps REST execution receipts to the v1 Capability App kind.
 func unifiedAppKind(transport string) string {
+	// Keep REST transport receipts aligned with the single Capability App kind.
 	if transport == models.EngineExecutionTransportREST {
-		return string(store.AppKindSDK)
+		return string(store.AppKindUnifiedApp)
 	}
 	return transport
 }

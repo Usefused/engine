@@ -13,7 +13,6 @@ import (
 	"github.com/Usefused/engine/internal/engine/entitlement"
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
-	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
 )
 
@@ -24,7 +23,6 @@ const (
 	RegistrySourceHeader = "X-Fused-Registry-Source"
 
 	maxHybridGraphQLBodyBytes = 4 << 20  // 4 MiB ceiling for proxied GraphQL queries
-	maxHybridSDKBodyBytes     = 2 << 20  // 2 MiB ceiling for incoming SDK generation requests before snapshot enrichment
 	maxHybridImportBodyBytes  = 32 << 20 // 32 MiB ceiling for spec import payloads inspected for --cloud visibility
 )
 
@@ -59,11 +57,6 @@ func (p *HybridRegistryProxy) Forward(w http.ResponseWriter, r *http.Request, st
 	}
 	if isImportOrDiscoveryPath(r.URL.Path) {
 		p.forwardHybridImport(w, r, stripPrefix)
-		return
-	}
-	// Route SDK generation to Cloud only when every selected service is Cloud-pinned; otherwise compile on Local Registry.
-	if isSDKGeneratePath(r.Method, r.URL.Path) {
-		p.forwardHybridSDKGenerate(w, r, stripPrefix)
 		return
 	}
 	p.forwardHybridServiceREST(w, r, stripPrefix)
@@ -235,99 +228,6 @@ func cloudPermissionForMethod(method string) accesscontrol.Permission {
 	return accesscontrol.PermissionCatalogueCloudRead
 }
 
-// forwardHybridSDKGenerate keeps internal service contracts private by compiling mixed or Local SDKs on Local Registry.
-func (p *HybridRegistryProxy) forwardHybridSDKGenerate(w http.ResponseWriter, r *http.Request, stripPrefix string) {
-	if !requireLocalRegistryEntitled(w, r.Context()) {
-		return
-	}
-	body, ok := readBoundedProxyBody(w, r, maxHybridSDKBodyBytes, "invalid_sdk_generate_request", "The SDK generation request body could not be read.")
-	// Reject unreadable or oversized SDK generation payloads before dispatching upstream.
-	if !ok {
-		return
-	}
-	allCloud, cloudRefs := p.classifySDKGenerateSelections(r.Context(), body)
-	// Purely Cloud-pinned SDKs compile on Fused Cloud Registry when the caller has Cloud read permission.
-	if allCloud {
-		if !requireCloudPermission(w, r.Context(), accesscontrol.PermissionCatalogueCloudRead) {
-			return
-		}
-		sanitized := stripCallerInlineContracts(body)
-		w.Header().Set(RegistrySourceHeader, sandbox.RegistrySourceCloud)
-		p.cloud.Forward(w, cloneRequestWithBody(stripTargetHeader(r), sanitized), stripPrefix)
-		return
-	}
-	enriched, enrichErr := p.enrichSDKGenerateBodyWithCloudSnapshots(r.Context(), body, cloudRefs)
-	// Fail closed if a mixed SDK references a Cloud service whose local snapshot is unavailable.
-	if enrichErr != nil {
-		writeControlAPIError(w, r.Context(), http.StatusConflict, "sdk_cloud_snapshot_unavailable", "A Cloud-sourced service snapshot required for mixed SDK generation is unavailable.", "Refresh workspace services and retry SDK generation.")
-		return
-	}
-	w.Header().Set(RegistrySourceHeader, sandbox.RegistrySourceLocal)
-	p.local.Forward(w, cloneRequestWithBody(stripTargetHeader(r), enriched), stripPrefix)
-}
-
-// classifySDKGenerateSelections inspects SDK selections to detect pure-Cloud vs mixed Local+Cloud builds.
-func (p *HybridRegistryProxy) classifySDKGenerateSelections(ctx context.Context, body []byte) (bool, []store.ServiceContractMetadataRef) {
-	var req models.SDKGenerationRequest
-	// Leave malformed or empty selection lists for Local Registry's own request validator.
-	if json.Unmarshal(body, &req) != nil || len(req.Selections) == 0 {
-		return false, nil
-	}
-	regStore, ok := p.store.(store.WorkspaceServiceRegistryStore)
-	// Without a provenance store, keep SDK compilation strictly on Local Registry.
-	if !ok {
-		return false, nil
-	}
-	ids := make([]uuid.UUID, 0, len(req.Selections))
-	for _, sel := range req.Selections {
-		ids = append(ids, sel.ServiceID)
-	}
-	sources, err := regStore.GetWorkspaceServiceRegistrySources(ctx, ids)
-	// Treat lookup errors as Local-owned to prevent leaking internal identifiers to Cloud.
-	if err != nil {
-		return false, nil
-	}
-	var cloudRefs []store.ServiceContractMetadataRef
-	for _, sel := range req.Selections {
-		if sources[sel.ServiceID] == sandbox.RegistrySourceCloud {
-			cloudRefs = append(cloudRefs, store.ServiceContractMetadataRef{
-				ServiceID:        sel.ServiceID,
-				ServiceVersionID: sel.ServiceVersionID,
-			})
-		}
-	}
-	return len(cloudRefs) == len(req.Selections), cloudRefs
-}
-
-// enrichSDKGenerateBodyWithCloudSnapshots strips any untrusted client inline_contracts and embeds Engine-admitted Cloud snapshots.
-func (p *HybridRegistryProxy) enrichSDKGenerateBodyWithCloudSnapshots(ctx context.Context, body []byte, cloudRefs []store.ServiceContractMetadataRef) ([]byte, error) {
-	var req models.SDKGenerationRequest
-	if err := json.Unmarshal(body, &req); err != nil {
-		return body, nil
-	}
-	hadCallerInline := len(req.InlineContracts) > 0
-	// Never trust caller-supplied inline_contracts; Engine solely authors inline contracts from admitted local snapshots.
-	req.InlineContracts = nil
-	// Purely Local SDK builds require no inline snapshots, rewriting only if untrusted inline_contracts were stripped.
-	if len(cloudRefs) == 0 {
-		if hadCallerInline {
-			return json.Marshal(req)
-		}
-		return body, nil
-	}
-	inlineStore, ok := p.store.(store.InlineSDKContractStore)
-	// Mixed SDK builds must fail closed when the store cannot export admitted Cloud snapshots.
-	if !ok {
-		return nil, errors.New("inline SDK contract snapshot store unavailable")
-	}
-	contracts, err := inlineStore.BuildInlineSDKServiceContracts(ctx, cloudRefs)
-	if err != nil {
-		return nil, err
-	}
-	req.InlineContracts = contracts
-	return json.Marshal(req)
-}
-
 // forwardHybridGETWithFallback serves Local 2xx/non-404 responses directly and falls back to Cloud on 404 if permitted.
 func (p *HybridRegistryProxy) forwardHybridGETWithFallback(w http.ResponseWriter, r *http.Request, stripPrefix string) {
 	localRec := newBufferedResponseWriter()
@@ -454,25 +354,6 @@ func graphqlResponseIsMiss(body []byte) bool {
 	return checked > 0
 }
 
-// stripCallerInlineContracts removes any client-supplied inline_contracts field before forwarding an SDK build request.
-func stripCallerInlineContracts(body []byte) []byte {
-	var raw map[string]json.RawMessage
-	// Leave malformed JSON untouched so Registry's strict decoder rejects it cleanly.
-	if json.Unmarshal(body, &raw) != nil {
-		return body
-	}
-	// Skip re-encoding when the caller did not send an inline_contracts field.
-	if _, exists := raw["inline_contracts"]; !exists {
-		return body
-	}
-	delete(raw, "inline_contracts")
-	cleaned, err := json.Marshal(raw)
-	if err != nil {
-		return body
-	}
-	return cleaned
-}
-
 // jsonValueIsEmpty recognizes null, empty string, empty array, and empty pagination objects (items:[] or data:[]).
 func jsonValueIsEmpty(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
@@ -521,7 +402,7 @@ func extractIntegrationServiceID(path string) uuid.UUID {
 	return id
 }
 
-// normalizedRegistryTarget canonicalizes X-Fused-Registry-Target header values to 'local', 'cloud', or ''.
+// normalizedRegistryTarget canonicalizes X-Fused-Registry-Target header values to 'local', 'cloud', or ”.
 func normalizedRegistryTarget(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case sandbox.RegistrySourceLocal:

@@ -9,13 +9,12 @@ import (
 	"testing"
 
 	"github.com/Usefused/engine/internal/engine/sandbox"
-	"github.com/google/uuid"
 )
 
-// requireCompileIsolation requires the production process isolation boundary before integration checks.
+// requireCompileIsolation requires the QuickJS WASM sandbox before running compiler integration checks.
 func requireCompileIsolation(t *testing.T) {
 	t.Helper()
-	// OS-constrained developer hosts cannot run this integration; Linux CI must exercise it with isolation enabled.
+	// Verify QuickJS WASM inspection is available on this host.
 	if !sandbox.IsCapabilityWorkerAvailable(context.Background()) {
 		t.Skip("isolated execution worker is unavailable on this host")
 	}
@@ -70,25 +69,42 @@ func TestExecutionCompilerOutputAndFileBounds(t *testing.T) {
 	}
 }
 
-// TestExecutionCompilerTopLevelIsolation exercises the complete compiler and confined inspection path.
+// TestExecutionCompilerTopLevelIsolation exercises both AST static confinement and QuickJS WASM sandbox isolation.
 func TestExecutionCompilerTopLevelIsolation(t *testing.T) {
 	requireCompileIsolation(t)
 	t.Setenv("FUSED_EXECUTION_COMPILER", "../../../runtime/execution/dist/src/cli.js")
-	pins := []executionCompilerSelection{{Service: "greeting", Operation: "greet", ServiceID: uuid.NewString(), ServiceVersionID: uuid.NewString(), EndpointID: uuid.NewString()}}
-	base := `import {z} from "zod"; import {buildUnifiedApp} from "@fused/unified-app";
-export default buildUnifiedApp({input:z.object({}),output:z.object({}),async execute(){return {}}});`
-	probe := `const world = globalThis as any;
-if (typeof world.process !== "undefined" || typeof world.require !== "undefined" || typeof world.__fusedHost !== "undefined") throw new Error("ambient authority leaked");
-if (world.constructor.constructor("return typeof process")() !== "undefined") throw new Error("Node escape");
-`
-	artifact, err := runExecutionCompiler(context.Background(), probe+base, pins)
-	// Top-level code may declare an app but must have neither Engine effects nor Node ambient authority.
-	if err != nil || artifact == nil {
-		t.Fatalf("confined declaration failed: %v", err)
+	base := `import * as z from "zod/mini";
+import { app, useFunction } from "@fused/unified-app";
+export default app("confined-ops", { version: "1.0.0" }, () => {
+  const ping = useFunction({
+    description: "Confinement probe",
+    input: z.object({}),
+    output: z.object({ ok: z.boolean() }),
+    idempotency: "off",
+    async execute() { return { ok: true }; },
+  });
+  return { ping };
+});`
+	// 1. AST compiler must reject direct globalThis / process / require access at compile time.
+	if artifact, err := runExecutionCompiler(context.Background(), `const g = globalThis;`+base); err == nil || artifact != nil {
+		t.Fatalf("expected AST rejection of globalThis, got artifact=%#v err=%v", artifact, err)
 	}
-	artifact, err = runExecutionCompiler(context.Background(), `throw new Error("private authored failure");`+base, pins)
-	// Invalid declarations must not produce deployable artifacts or leak authored exception text.
-	if err == nil || artifact != nil || strings.Contains(err.Error(), "private authored failure") {
-		t.Fatalf("invalid declaration result: %v", err)
+	// 2. Top-level authored exceptions must fail compilation without leaking private error text.
+	if artifact, err := runExecutionCompiler(context.Background(), `throw new Error("private authored failure");`+base); err == nil || artifact != nil || strings.Contains(err.Error(), "private authored failure") {
+		t.Fatalf("invalid declaration result: artifact=%#v err=%v", artifact, err)
+	}
+	// 3. QuickJS WASM inspection must have zero Node/Engine ambient authority when inspecting compiled JS bundles.
+	probedBundle := `
+if (typeof process !== "undefined" || typeof require !== "undefined" || typeof __fusedHost !== "undefined") {
+  throw new Error("ambient authority leaked");
+}
+if ((function(){ return this; })() && typeof (function(){ return this; })().process !== "undefined") {
+  throw new Error("ambient process leaked");
+}
+globalThis.FusedExecutionManifest = {"schemaVersion":1,"kind":"capability_app","app":{"name":"confined-ops","version":"1.0.0"},"entries":{"ping":{"description":"Confinement probe","idempotency":"off","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"operations":[]}}};
+globalThis.FusedCapabilityApp = { kind: "capability_app", entryNames: ["ping"], invoke: async () => "{}" };
+`
+	if inspected, err := sandbox.InspectCapabilityBundle(context.Background(), []byte(probedBundle)); err != nil || len(inspected) == 0 {
+		t.Fatalf("confined QuickJS WASM bundle inspection failed: inspected=%q err=%v", string(inspected), err)
 	}
 }

@@ -13,12 +13,68 @@ import (
 	"github.com/google/uuid"
 )
 
+// trafficControlFixture is a self-contained in-memory Store and UnifiedAppPromotionStore for traffic control tests.
 type trafficControlFixture struct {
-	*unifiedAppBundleControlStore
+	store.Store
+	app      store.App
+	family   store.AppFamily
 	target   uuid.UUID
 	expected uuid.UUID
 	promoted uuid.UUID
 	failure  error
+}
+
+// newTrafficControlFixture constructs a fresh Capability App version and family fixture for traffic handler tests.
+func newTrafficControlFixture(failure error) *trafficControlFixture {
+	accountID := uuid.New()
+	familyID := uuid.New()
+	appID := uuid.New()
+	return &trafficControlFixture{
+		app: store.App{
+			AppID:       appID,
+			AppFamilyID: familyID,
+			AccountID:   accountID,
+			Version:     "1.0.0",
+			Status:      store.AppStatusActive,
+		},
+		family: store.AppFamily{
+			AppFamilyID:   familyID,
+			AccountID:     accountID,
+			Kind:          store.AppKindUnifiedApp,
+			CanonicalName: "billing-ops",
+			DisplayName:   "billing-ops",
+		},
+		failure: failure,
+	}
+}
+
+// VerifyWorkspaceOwner confirms the caller belongs to this fixture's workspace account.
+func (f *trafficControlFixture) VerifyWorkspaceOwner(_ context.Context, accountID uuid.UUID) error {
+	// Reject foreign workspace accounts fail-closed.
+	if accountID != f.app.AccountID {
+		return store.ErrWorkspaceOwnerMismatch
+	}
+	return nil
+}
+
+// GetApp returns the seeded Capability App version when appID matches.
+func (f *trafficControlFixture) GetApp(_ context.Context, appID uuid.UUID) (*store.App, error) {
+	// Return standard not-found sentinel for unknown version UUIDs.
+	if appID != f.app.AppID {
+		return nil, store.ErrAppNotFound
+	}
+	copied := f.app
+	return &copied, nil
+}
+
+// GetAppFamily returns the seeded Capability App family when familyID matches.
+func (f *trafficControlFixture) GetAppFamily(_ context.Context, familyID uuid.UUID) (*store.AppFamily, error) {
+	// Return standard not-found sentinel for unknown family UUIDs.
+	if familyID != f.family.AppFamilyID {
+		return nil, store.ErrAppFamilyNotFound
+	}
+	copied := f.family
+	return &copied, nil
 }
 
 // UnifiedAppTrafficTarget projects the stored pointer without deriving it from the selected version.
@@ -52,17 +108,17 @@ func TestUnifiedAppTrafficControl(t *testing.T) {
 	for _, tc := range cases {
 		// Each request gets fresh authorization and mutation state.
 		t.Run(tc.name, func(t *testing.T) {
-			base, _, _ := newUnifiedAppBundleControlFixture(t)
-			f := &trafficControlFixture{unifiedAppBundleControlStore: base, failure: tc.failure}
-			router := newControlTestRouter(base.app.AccountID)
+			f := newTrafficControlFixture(tc.failure)
+			router := newControlTestRouter(f.app.AccountID)
 			router.Post("/apps/{app_id}/promote", UnifiedAppTrafficHandler(f))
 			response := httptest.NewRecorder()
-			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/apps/"+base.app.AppID.String()+"/promote", strings.NewReader(tc.body)))
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/apps/"+f.app.AppID.String()+"/promote", strings.NewReader(tc.body)))
 			// Validation failures must not reach persistence; successful receipts name the selected exact version.
 			if response.Code != tc.want || (f.promoted != uuid.Nil) != tc.writes {
 				t.Fatalf("status=%d promoted=%s body=%s", response.Code, f.promoted, response.Body.String())
 			}
-			if tc.want == 200 && !strings.Contains(response.Body.String(), base.app.AppID.String()) {
+			// Successful promotion receipts must echo the promoted version UUID.
+			if tc.want == 200 && !strings.Contains(response.Body.String(), f.app.AppID.String()) {
 				t.Fatal("missing promoted target")
 			}
 		})
@@ -71,15 +127,14 @@ func TestUnifiedAppTrafficControl(t *testing.T) {
 
 // TestUnifiedAppTrafficAuthorization rejects unprivileged and foreign actors before mutation.
 func TestUnifiedAppTrafficAuthorization(t *testing.T) {
-	base, _, _ := newUnifiedAppBundleControlFixture(t)
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		// Both discovery and mutation require family access in the current workspace.
 		t.Run(method, func(t *testing.T) {
-			f := &trafficControlFixture{unifiedAppBundleControlStore: base}
+			f := newTrafficControlFixture(nil)
 			router := chi.NewRouter()
 			router.Method(method, "/apps/{app_id}/traffic", UnifiedAppTrafficHandler(f))
-			actor := accesscontrol.Actor{AccountID: base.app.AccountID, SubjectID: uuid.New(), WorkspaceID: uuid.New()}
-			request := httptest.NewRequest(method, "/apps/"+base.app.AppID.String()+"/traffic", strings.NewReader(`{"expected_active_app_id":""}`))
+			actor := accesscontrol.Actor{AccountID: f.app.AccountID, SubjectID: uuid.New(), WorkspaceID: uuid.New()}
+			request := httptest.NewRequest(method, "/apps/"+f.app.AppID.String()+"/traffic", strings.NewReader(`{"expected_active_app_id":""}`))
 			request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
 			response := httptest.NewRecorder()
 			router.ServeHTTP(response, request)
@@ -101,20 +156,19 @@ func TestUnifiedAppTrafficTypedGrants(t *testing.T) {
 		{"manager", http.MethodPost, accesscontrol.PermissionAppUnifiedAppManage, 200},
 		{"reader discovery", http.MethodGet, accesscontrol.PermissionAppUnifiedAppRead, 200},
 		{"reader mutation", http.MethodPost, accesscontrol.PermissionAppUnifiedAppRead, 403},
-		{"SDK manager", http.MethodPost, accesscontrol.PermissionAppSDKManage, 403},
+		{"unrelated capability", http.MethodPost, accesscontrol.PermissionServiceManage, 403},
 	}
 	for _, tc := range cases {
 		// Each test grants only the declared permission on this exact family.
 		t.Run(tc.name, func(t *testing.T) {
-			base, _, _ := newUnifiedAppBundleControlFixture(t)
-			f := &trafficControlFixture{unifiedAppBundleControlStore: base}
-			snapshot, err := accesscontrol.NewAuthorizationSnapshot(1, accesscontrol.Grant{Permission: tc.permission, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: base.app.AppFamilyID}})
+			f := newTrafficControlFixture(nil)
+			snapshot, err := accesscontrol.NewAuthorizationSnapshot(1, accesscontrol.Grant{Permission: tc.permission, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: f.app.AppFamilyID}})
 			// A malformed fixture must not be mistaken for a permission denial.
 			if err != nil {
 				t.Fatal(err)
 			}
-			actor := accesscontrol.Actor{AccountID: base.app.AccountID, SubjectID: uuid.New(), WorkspaceID: uuid.New(), Authorization: snapshot}
-			request := httptest.NewRequest(tc.method, "/apps/"+base.app.AppID.String()+"/traffic", strings.NewReader(`{"expected_active_app_id":""}`))
+			actor := accesscontrol.Actor{AccountID: f.app.AccountID, SubjectID: uuid.New(), WorkspaceID: uuid.New(), Authorization: snapshot}
+			request := httptest.NewRequest(tc.method, "/apps/"+f.app.AppID.String()+"/traffic", strings.NewReader(`{"expected_active_app_id":""}`))
 			request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
 			router := chi.NewRouter()
 			router.Method(tc.method, "/apps/{app_id}/traffic", UnifiedAppTrafficHandler(f))

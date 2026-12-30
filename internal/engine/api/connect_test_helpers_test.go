@@ -11,7 +11,6 @@ import (
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/credentialkeys"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
-	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
 )
 
@@ -26,6 +25,7 @@ type connectAdminFixture struct {
 // connectAdminMockStore provides bounded in-memory state for current consent and connection tests.
 type connectAdminMockStore struct {
 	store.Store
+	store.ServiceContractSnapshotStore
 	accountID            uuid.UUID
 	workspaceID          uuid.UUID
 	bucketID             uuid.UUID
@@ -54,16 +54,24 @@ type connectAdminMockStore struct {
 	connectBranding      store.ConnectBranding
 }
 
-// ResolveGenerationServiceIDsByKeys models the canonical set-based source identity resolver.
-func (s *connectAdminMockStore) ResolveGenerationServiceIDsByKeys(_ context.Context, keys []string) (map[string]uuid.UUID, error) {
-	resolved := map[string]uuid.UUID{}
-	// Only the explicit source fixture is admitted; unknown keys remain unresolved.
-	for _, key := range keys {
-		if key == "gmail" && s.sourceServiceID != uuid.Nil {
-			resolved[key] = s.sourceServiceID
-		}
+// ListWorkspaceServices exposes the explicit source service fixture for credential-source resolution.
+func (s *connectAdminMockStore) ListWorkspaceServices(_ context.Context, _ []string) ([]store.WorkspaceService, error) {
+	// Return no source services unless the fixture configured a sourceServiceID.
+	if s.sourceServiceID == uuid.Nil {
+		return nil, nil
 	}
-	return resolved, nil
+	versionID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("gmail:"+s.sourceVersion))
+	// Omit version ID when no source version is pinned so absent-version tests fail closed.
+	if s.sourceVersion == "" {
+		versionID = uuid.Nil
+	}
+	return []store.WorkspaceService{{
+		ServiceID:        s.sourceServiceID,
+		ServiceSlug:      "gmail",
+		ServiceName:      "gmail",
+		ServiceVersionID: versionID,
+		Version:          s.sourceVersion,
+	}}, nil
 }
 
 // ListAuthorizedWorkspaceServices projects only exact IDs supplied by the connect source resolver.
@@ -75,23 +83,16 @@ func (s *connectAdminMockStore) ListAuthorizedWorkspaceServices(_ context.Contex
 	return []store.WorkspaceService{{ServiceID: s.sourceServiceID, ServiceSlug: "gmail", Version: s.sourceVersion}}, nil
 }
 
-// ListGenerationAuthContracts returns the bounded source auth projection used by app planning.
-func (s *connectAdminMockStore) ListGenerationAuthContracts(_ context.Context, selections []store.GenerationAuthSelection, _ bool) ([]store.GenerationAuthContract, error) {
-	// One exact source/version request is required before auth metadata is exposed.
-	if len(selections) != 1 || selections[0].ServiceID != s.sourceServiceID || selections[0].Version != s.sourceVersion {
+// GetServiceContractMetadata returns the local snapshot auth config for the fixture's source service.
+func (s *connectAdminMockStore) GetServiceContractMetadata(_ context.Context, serviceID, serviceVersionID uuid.UUID) (*fusedobject.ServiceMetadata, error) {
+	expectedVersionID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("gmail:"+s.sourceVersion))
+	// Exact source service and pinned version IDs are required before auth metadata is exposed.
+	if serviceID != s.sourceServiceID || serviceVersionID != expectedVersionID || s.sourceVersion == "" {
 		return nil, store.ErrGenerationContractPinUnavailable
 	}
-	return []store.GenerationAuthContract{{GenerationAuthSelection: selections[0], AuthConfigs: fusedobject.AuthConfigs{{Type: "oauth2", Name: s.sourceAuthName}}}}, nil
-}
-
-// ListGenerationContractBindings is unused by connect tests but completes the shared planner store contract.
-func (s *connectAdminMockStore) ListGenerationContractBindings(context.Context, []models.ServiceVersionRef, bool) ([]models.SDKContractBinding, error) {
-	return nil, nil
-}
-
-// ValidateGenerationSelections is unused because standalone auth refs never select source operations.
-func (s *connectAdminMockStore) ValidateGenerationSelections(context.Context, []models.SDKSelection, bool) error {
-	return nil
+	return &fusedobject.ServiceMetadata{
+		AuthConfigs: fusedobject.AuthConfigs{{Type: "oauth2", Name: s.sourceAuthName}},
+	}, nil
 }
 
 // GetConnectBranding returns configured branding or the compiled fallback used by hosted-connect tests.
@@ -146,7 +147,7 @@ func newConnectAdminFixture() connectAdminFixture {
 // buildConnectAdminRouter mounts current workspace credential and consent routes for handler tests.
 func buildConnectAdminRouter(s store.Store, accountID uuid.UUID, masterKey []byte) http.Handler {
 	router := newControlTestRouter(accountID)
-	router.Mount("/workspace", WorkspaceHandler(s, &mockVerifier{}, masterKey, s, nil, "https://engine.example.com/workspace/connect/callback"))
+	router.Mount("/workspace", WorkspaceHandler(s, &mockVerifier{}, masterKey, nil, "https://engine.example.com/workspace/connect/callback"))
 	return router
 }
 

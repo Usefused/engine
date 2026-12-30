@@ -191,28 +191,6 @@ func existingConfigResourceID(current *store.ConfigState) *uuid.UUID {
 	return &id
 }
 
-func loadAuthorizedConfigPlanForApply(ctx context.Context, configStore store.ConfigRepository, s store.Store, call sdkApplyCall, expected store.ConfigType) (*store.ConfigPlan, error) {
-	plan, current, err := loadConfigPlanForApply(ctx, configStore, call, expected)
-	if err != nil {
-		return nil, err
-	}
-	if err := preflightStoredConfigPlan(ctx, s, call.actor, plan, current); err != nil {
-		return nil, err
-	}
-	return plan, nil
-}
-
-func loadAuthorizedSDKAppPlanForApply(ctx context.Context, configStore store.ConfigRepository, s store.Store, call sdkApplyCall) (*store.ConfigPlan, error) {
-	plan, current, err := loadSDKPlanForApply(ctx, configStore, call)
-	if err != nil {
-		return nil, err
-	}
-	if err := preflightStoredConfigPlan(ctx, s, call.actor, plan, current); err != nil {
-		return nil, err
-	}
-	return plan, nil
-}
-
 func deduplicateConfigRequirements(requirements []accesscontrol.Requirement) []accesscontrol.Requirement {
 	seen := make(map[accesscontrol.Requirement]struct{}, len(requirements))
 	result := make([]accesscontrol.Requirement, 0, len(requirements))

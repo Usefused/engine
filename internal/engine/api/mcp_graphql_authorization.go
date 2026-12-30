@@ -55,7 +55,6 @@ const (
 	// Collection roots pass the actor's complete authorized scope into SQL so
 	// filtering happens before pagination and totals are calculated.
 	graphQLScopeCollection graphQLScopeMode = "collection"
-	graphQLScopeDeployment graphQLScopeMode = "deployment"
 	graphQLScopeRelated    graphQLScopeMode = "related"
 	graphQLScopeConnection graphQLScopeMode = "connection"
 )
@@ -71,18 +70,12 @@ type graphQLAuthorizationPolicy struct {
 // policy is therefore a fail-closed server configuration error.
 var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 	queryRoots: map[string]graphQLFieldPolicy{
-		// Prompt may discover Registry operations before workspace activation, using the same catalogue grant as search.
-		"classifyPromptOperation": permissions(accesscontrol.PermissionCatalogueRead),
-		"appScaffoldRequirements": collectionPermissions(accesscontrol.ResourceService, accesscontrol.PermissionServiceRead),
-		"currentActorAccess":      authenticatedOnly(),
-		"app":                     collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
-		"apps":                    collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
-		// Family rows and totals obey the same app.read scope as exact versions.
-		"appFamilies": collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
-		"appVersions": collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
-		"appServices": collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
-		// Operation discovery is exact-version state, so preflight resolves the app ID to its family authorization boundary.
-		"mcpAppOperations":            appArgumentPermissions("app_id", accesscontrol.PermissionAppRead),
+		"currentActorAccess":          authenticatedOnly(),
+		"app":                         collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
+		"apps":                        collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
+		"appFamilies":                 collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
+		"appVersions":                 collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
+		"appServices":                 collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
 		"accessExplanation":           permissions(accesscontrol.PermissionAccessRead),
 		"auditEvents":                 permissions(accesscontrol.PermissionAuditRead),
 		"appBuildSelectors":           collectionPermissions(accesscontrol.ResourceWorkspace, accesscontrol.PermissionAppCreate),
@@ -93,6 +86,8 @@ var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 		"teamMembers":                 permissions(accesscontrol.PermissionAccessRead),
 		"teams":                       permissions(accesscontrol.PermissionAccessRead),
 		"team":                        permissions(accesscontrol.PermissionAccessRead),
+		"operationGrants":             excludeDelegatedClients(permissions(accesscontrol.PermissionAccessRead)),
+		"operationGrantImpact":        excludeDelegatedClients(permissions(accesscontrol.PermissionAccessRead)),
 		"workspaceShares":             permissions(accesscontrol.PermissionAccessRead),
 		"bucketReference":             collectionPermissions(accesscontrol.ResourceBucket, accesscontrol.PermissionBucketRead),
 		"serviceReference":            collectionPermissions(accesscontrol.ResourceService, accesscontrol.PermissionServiceRead),
@@ -100,10 +95,6 @@ var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 		"appFamilyReference":          collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
 		"workspaceConnectionProfile":  argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead),
 		"workspaceConnectionProfiles": permissions(accesscontrol.PermissionServiceRead),
-		"mcpServers":                  collectionPermissions(accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
-		"mcpServerByName":             permissions(accesscontrol.PermissionAppMCPRead),
-		"mcpAnalytics":                appArgumentPermissions("app_id", accesscontrol.PermissionAppRead, accesscontrol.PermissionAuditRead),
-		"mcpSessions":                 appArgumentPermissions("app_id", accesscontrol.PermissionAppRead, accesscontrol.PermissionAuditRead),
 		"bucketSummaries":             collectionPermissions(accesscontrol.ResourceBucket, accesscontrol.PermissionBucketRead),
 		"bucketSummary":               argumentPermissions(accesscontrol.ResourceBucket, "bucket_id", accesscontrol.PermissionBucketRead),
 		"bucketSummaryPage":           collectionPermissions(accesscontrol.ResourceBucket, accesscontrol.PermissionBucketRead),
@@ -111,11 +102,6 @@ var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 		"workspaceServices":           collectionPermissions(accesscontrol.ResourceService, accesscontrol.PermissionServiceRead),
 		"workspaceServiceIds":         collectionPermissions(accesscontrol.ResourceService, accesscontrol.PermissionServiceRead),
 		"workspaceServicePage":        collectionPermissions(accesscontrol.ResourceService, accesscontrol.PermissionServiceRead),
-		// Exact registration reads retain the service resource boundary before any storage lookup.
-		"workspaceWebhook":  argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead),
-		"workspaceWebhooks": argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead),
-		// The collection resolver passes the complete service scope into SQL before paging.
-		"workspaceWebhookPage":        collectionPermissions(accesscontrol.ResourceService, accesscontrol.PermissionServiceRead),
 		"webhookEvents":               argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead, accesscontrol.PermissionAuditRead),
 		"webhookAnalytics":            argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead, accesscontrol.PermissionAuditRead),
 		"engineExecutionEvents":       argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead, accesscontrol.PermissionAuditRead),
@@ -126,9 +112,6 @@ var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 		"publicServiceInsights":       argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead, accesscontrol.PermissionAuditRead),
 		"serviceConsumers":            argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead),
 		"workspaceNotifications":      permissions(accesscontrol.PermissionWorkspaceRead),
-		"appTokens":                   argumentPermissions(accesscontrol.ResourceApp, "app_family_id", accesscontrol.PermissionAppTokensManage),
-		"sdkBuckets":                  relatedCollectionPermissions(accesscontrol.ResourceApp, "app_family_id", accesscontrol.PermissionAppRead, accesscontrol.ResourceBucket, accesscontrol.PermissionBucketRead),
-		"bucketSDKPage":               relatedCollectionPermissions(accesscontrol.ResourceBucket, "bucket_id", accesscontrol.PermissionBucketRead, accesscontrol.ResourceApp, accesscontrol.PermissionAppRead),
 		"bucketServicePage":           relatedCollectionPermissions(accesscontrol.ResourceBucket, "bucket_id", accesscontrol.PermissionBucketRead, accesscontrol.ResourceService, accesscontrol.PermissionServiceRead),
 		"bucketValues":                argumentPermissions(accesscontrol.ResourceBucket, "bucket_id", accesscontrol.PermissionBucketValuesRead),
 		"bucketValuePage":             argumentPermissions(accesscontrol.ResourceBucket, "bucket_id", accesscontrol.PermissionBucketValuesRead),
@@ -144,6 +127,21 @@ var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 		// form; gate it the same as oauthClients so it's reachable wherever that
 		// page is, and never through a delegated OAuth token.
 		"oauthScopeCatalog": excludeDelegatedClients(permissions(accesscontrol.PermissionAccessRead)),
+		// Execution Grants and approvals admit both token.read/access.manage callers and active team approvers;
+		// resolvers enforce exact visibility and active team membership fail-closed.
+		"executionGrants":         authenticatedOnly(),
+		"executionGrant":          authenticatedOnly(),
+		"executionGrantTokens":    authenticatedOnly(),
+		"executionGrantApprovals": authenticatedOnly(),
+		// Trusted OIDC providers and Engine signing key metadata enforce workspace access.read.
+		"oidcProviders": permissions(accesscontrol.PermissionAccessRead),
+		"oidcProvider":  permissions(accesscontrol.PermissionAccessRead),
+		"signingKeys":   permissions(accesscontrol.PermissionAccessRead),
+		// Service ownership lookup resolves UUID or slug and enforces service.read/service.manage inside the resolver without existence oracles.
+		"workspaceServiceOwner": authenticatedOnly(),
+		// Published service catalogue reads live strictly on /engine/graphql and require workspace catalogue.read.
+		"publishedServices": permissions(accesscontrol.PermissionCatalogueRead),
+		"publishedService":  permissions(accesscontrol.PermissionCatalogueRead),
 	},
 	mutationRoots: map[string]graphQLFieldPolicy{
 		// User/team identity and access management, and credential issuance,
@@ -169,6 +167,8 @@ var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 		"revokeTeamBucketAccess":            excludeDelegatedClients(permissions(accesscontrol.PermissionAccessManage)),
 		"grantTeamAppAccess":                excludeDelegatedClients(permissions(accesscontrol.PermissionAccessManage)),
 		"revokeTeamAppAccess":               excludeDelegatedClients(permissions(accesscontrol.PermissionAccessManage)),
+		"grantOperationAccess":              excludeDelegatedClients(permissions(accesscontrol.PermissionAccessManage)),
+		"revokeOperationAccess":             excludeDelegatedClients(permissions(accesscontrol.PermissionAccessManage)),
 		"grantWorkspaceBucketAccess":        excludeDelegatedClients(permissions(accesscontrol.PermissionAccessManage)),
 		"revokeWorkspaceBucketAccess":       excludeDelegatedClients(permissions(accesscontrol.PermissionAccessManage)),
 		"grantWorkspaceAppAccess":           excludeDelegatedClients(permissions(accesscontrol.PermissionAccessManage)),
@@ -176,7 +176,6 @@ var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 		"setWorkspaceConnectionProfile":     argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceManage),
 		"resetWorkspaceConnectionProfile":   argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceManage),
 		"updateWorkspaceNotificationStatus": permissions(accesscontrol.PermissionNotificationUpdate),
-		"deployMcpServer":                   deploymentPermissions(accesscontrol.PermissionWorkspaceRead),
 		"deprecateApp":                      appArgumentPermissions("app_id", accesscontrol.PermissionAppManage),
 		"undeprecateApp":                    appArgumentPermissions("app_id", accesscontrol.PermissionAppManage),
 		"deactivateApp":                     appArgumentPermissions("app_id", accesscontrol.PermissionAppManage),
@@ -193,10 +192,7 @@ var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 		"revokeOAuthClient": excludeDelegatedClients(permissions(accesscontrol.PermissionAccessManage)),
 	},
 	protected: map[string]graphQLFieldPolicy{
-		// An MCP execution token is a credential, even when reached through a
-		// read-only root or a fragment, so selecting it requires token management.
-		"MCPServer.execution_token": excludeDelegatedClients(permissions(accesscontrol.PermissionAppMCPTokensManage)),
-		"BucketValue.value":         permissions(accesscontrol.PermissionBucketValuesRead),
+		"BucketValue.value": permissions(accesscontrol.PermissionBucketValuesRead),
 		// Literal connection bindings can contain configuration values that are
 		// more sensitive than the surrounding connection-profile metadata.
 		"WorkspaceConnectionBinding.literal_value": permissions(accesscontrol.PermissionCredentialsMetadataRead),
@@ -239,10 +235,6 @@ func appArgumentPermissions(argument string, values ...accesscontrol.Permission)
 
 func collectionPermissions(resource accesscontrol.ResourceType, values ...accesscontrol.Permission) graphQLFieldPolicy {
 	return graphQLFieldPolicy{permissions: values, scope: graphQLScopeCollection, resource: resource}
-}
-
-func deploymentPermissions(values ...accesscontrol.Permission) graphQLFieldPolicy {
-	return graphQLFieldPolicy{permissions: values, scope: graphQLScopeDeployment}
 }
 
 func connectionPermissions(argument string, values ...accesscontrol.Permission) graphQLFieldPolicy {
@@ -374,7 +366,7 @@ func validateProtectedValuePolicy(path string, policy graphQLFieldPolicy) error 
 
 func validatePolicyScope(path string, policy graphQLFieldPolicy) error {
 	switch policy.scope {
-	case graphQLScopeWorkspace, graphQLScopeDeployment:
+	case graphQLScopeWorkspace:
 		return nil
 	case graphQLScopeCollection:
 		return validateCollectionPolicyScope(path, policy)
@@ -434,7 +426,6 @@ type graphQLAuthorizationPlan struct {
 	requirements            []accesscontrol.Requirement
 	scopes                  []graphQLScopeRequest
 	rootFields              int
-	deployments             []sdkConfigDocument
 	connections             []graphQLConnectionRequirement
 	apps                    []graphQLAppRequirement
 	resolvedConnections     map[uuid.UUID]store.AuthConnection
@@ -467,7 +458,6 @@ type graphQLPlanBuilder struct {
 	workspaceID             uuid.UUID
 	introspection           bool
 	rootFields              int
-	deployments             []sdkConfigDocument
 	connections             []graphQLConnectionRequirement
 	apps                    []graphQLAppRequirement
 	excludesDelegatedClient bool
@@ -562,11 +552,6 @@ func (b *graphQLPlanBuilder) collectRootSelections(selectionSet *ast.SelectionSe
 			b.addScopeRequests(policy)
 			b.rootFields++
 			return accesscontrol.ResourceRef{Type: policy.resource}, nil
-		}
-		if policy.scope == graphQLScopeDeployment {
-			if err := b.collectDeployment(field); err != nil {
-				return accesscontrol.ResourceRef{}, err
-			}
 		}
 		if policy.scope == graphQLScopeConnection {
 			return b.collectConnection(field, policy)
@@ -674,29 +659,6 @@ func (b *graphQLPlanBuilder) collectConnection(field *ast.Field, policy graphQLF
 	// The connection's bucket is resolved in one batch before execution. An
 	// empty ID here prevents the opaque connection ID being mistaken for a bucket.
 	return accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket}, nil
-}
-
-func (b *graphQLPlanBuilder) collectDeployment(field *ast.Field) error {
-	for _, argument := range field.Arguments {
-		if argument.Name.Value != "config" {
-			continue
-		}
-		variable, ok := argument.Value.(*ast.Variable)
-		if !ok {
-			return fmt.Errorf("%w: deployMcpServer config must use a variable", errInvalidGraphQLRequest)
-		}
-		raw, err := json.Marshal(b.variables[variable.Name.Value])
-		if err != nil {
-			return fmt.Errorf("%w: invalid deployMcpServer config", errInvalidGraphQLRequest)
-		}
-		var document sdkConfigDocument
-		if err := json.Unmarshal(raw, &document); err != nil || strings.TrimSpace(document.Bucket) == "" {
-			return fmt.Errorf("%w: invalid deployMcpServer config", errInvalidGraphQLRequest)
-		}
-		b.deployments = append(b.deployments, document)
-		return nil
-	}
-	return fmt.Errorf("%w: deployMcpServer config is required", errInvalidGraphQLRequest)
 }
 
 func (b *graphQLPlanBuilder) addScopeRequests(policy graphQLFieldPolicy) {
@@ -897,7 +859,7 @@ func (b *graphQLPlanBuilder) plan() (graphQLAuthorizationPlan, error) {
 	})
 	return graphQLAuthorizationPlan{
 		requirements: requirements, scopes: scopes, rootFields: b.rootFields,
-		deployments: b.deployments, connections: b.connections, apps: b.apps,
+		connections: b.connections, apps: b.apps,
 		excludesDelegatedClient: b.excludesDelegatedClient,
 	}, nil
 }

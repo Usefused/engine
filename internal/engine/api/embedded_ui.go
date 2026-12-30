@@ -71,6 +71,7 @@ func isEmbeddedUIRuntimeBrowserRoute(rawPath string) bool {
 	switch rawPath {
 	case "/workspace/connect/input", "/workspace/connect/callback",
 		"/oauth/authorize", "/oauth/runtime/authorize", "/.well-known/oauth-authorization-server",
+		"/.well-known/jwks.json",
 		"/mcp/oauth/authorize", "/.well-known/oauth-authorization-server/mcp/oauth":
 		return true
 	default:

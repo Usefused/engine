@@ -7,7 +7,6 @@ import (
 	"net/http"
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
-	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
@@ -62,10 +61,7 @@ func UnifiedAppTrafficHandler(s store.Store) http.HandlerFunc {
 				writeAppLifecycleError(w, span, unifiedAppPromotionError(err))
 				return
 			}
-			// Close live transport sessions after the durable pointer and session rows commit.
-			if target != uuid.Nil && target != app.AppID {
-				sandbox.TerminateMCPSessionsForApp(target.String())
-			}
+			// Durable promotion updates the family's active Capability App target immediately.
 			target = app.AppID
 		}
 		span.SetAttributes(attribute.String("app.id", app.AppID.String()), attribute.String("app.family_id", app.AppFamilyID.String()), attribute.String("outcome", "succeeded"))

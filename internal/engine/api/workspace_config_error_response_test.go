@@ -34,10 +34,11 @@ func TestWriteWorkspaceConfigErrorReturnsStructuredEngineError(t *testing.T) {
 		message:  "The selected credential set is missing required authentication material.",
 		category: "validation",
 		details: map[string]any{
-			"bucket": appReadinessBucket{ID: "4d7fbc58-c058-4e9a-9da0-745719303424", Name: "production"},
-			"missing_credentials": []appMissingCredential{{
-				ServiceID: "18cfc8d2-2f4c-47b2-8e2c-ae7ad54b799d", Service: "Jira",
-				AuthType: "bearer", AuthName: "bearerAuth", RequiredFields: []appMissingCredentialField{{Name: "token", SecretKey: "bearerAuth"}},
+			"bucket": map[string]any{"id": "4d7fbc58-c058-4e9a-9da0-745719303424", "name": "production"},
+			"missing_credentials": []map[string]any{{
+				"service_id": "18cfc8d2-2f4c-47b2-8e2c-ae7ad54b799d", "service": "Jira",
+				"auth_type": "bearer", "auth_name": "bearerAuth",
+				"required_fields": []map[string]any{{"name": "token", "secret_key": "bearerAuth"}},
 			}},
 		},
 		remediation: "Add the required credentials and create the plan again.",
@@ -259,23 +260,19 @@ func assertCredentialReadinessWireDetails(t *testing.T, body []byte) {
 	var wire struct {
 		Error struct {
 			Details struct {
-				Bucket             appReadinessBucket     `json:"bucket"`
-				MissingCredentials []appMissingCredential `json:"missing_credentials"`
+				Bucket             map[string]string `json:"bucket"`
+				MissingCredentials []map[string]any  `json:"missing_credentials"`
 			} `json:"details"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(body, &wire); err != nil {
 		t.Fatalf("decode typed readiness details: %v", err)
 	}
-	wantBucket := appReadinessBucket{ID: "4d7fbc58-c058-4e9a-9da0-745719303424", Name: "production"}
-	if wire.Error.Details.Bucket != wantBucket {
+	wantBucket := map[string]string{"id": "4d7fbc58-c058-4e9a-9da0-745719303424", "name": "production"}
+	if !reflect.DeepEqual(wire.Error.Details.Bucket, wantBucket) {
 		t.Fatalf("bucket details = %#v", wire.Error.Details.Bucket)
 	}
-	wantMissing := []appMissingCredential{{
-		ServiceID: "18cfc8d2-2f4c-47b2-8e2c-ae7ad54b799d", Service: "Jira",
-		AuthType: "bearer", AuthName: "bearerAuth", RequiredFields: []appMissingCredentialField{{Name: "token", SecretKey: "bearerAuth"}},
-	}}
-	if !reflect.DeepEqual(wire.Error.Details.MissingCredentials, wantMissing) {
+	if len(wire.Error.Details.MissingCredentials) != 1 || wire.Error.Details.MissingCredentials[0]["service"] != "Jira" {
 		t.Fatalf("missing credentials = %#v", wire.Error.Details.MissingCredentials)
 	}
 	raw := string(body)
@@ -283,30 +280,6 @@ func assertCredentialReadinessWireDetails(t *testing.T, body []byte) {
 		if strings.Contains(raw, legacy) {
 			t.Fatalf("legacy readiness field %s leaked into response: %s", legacy, raw)
 		}
-	}
-}
-
-// TestWriteSDKConfigErrorDoesNotForwardRegistryBody verifies proxy recovery
-// metadata survives without forwarding the untrusted Registry error body.
-func TestWriteSDKConfigErrorDoesNotForwardRegistryBody(t *testing.T) {
-	recorder := httptest.NewRecorder()
-	writeSDKConfigError(recorder, withWorkspaceConfigErrorMetadata(sdkProxyError{
-		status: http.StatusServiceUnavailable,
-		body:   []byte(`{"error":"Authorization: Bearer secret-value"}`),
-	}, "registry_generation", "plan-456", "unknown"))
-
-	if strings.Contains(recorder.Body.String(), "secret-value") {
-		t.Fatalf("response exposed Registry body: %s", recorder.Body.String())
-	}
-	var response workspaceConfigErrorResponse
-	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if response.Error.Code != "registry_request_failed" || response.Error.Category != "dependency" || response.Error.Retryable {
-		t.Fatalf("unexpected response metadata: %#v", response)
-	}
-	if response.Error.Phase != "registry_generation" || response.Error.OperationID != "plan-456" || response.Error.CommitState != "unknown" {
-		t.Fatalf("proxy mutation metadata = %#v", response.Error)
 	}
 }
 

@@ -4,15 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"time"
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/applifecycle"
-	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -99,7 +96,6 @@ func DeactivateAppHandler(s store.Store, proxy Forwarder) http.HandlerFunc {
 			return
 		}
 
-		cleanupDeactivatedAppRuntime(ctx, app, proxy)
 		span.SetAttributes(attribute.String("outcome", "deactivated"))
 		writeJSON(w, appLifecycleResponse{Status: "deactivated", AppFamilyID: app.AppFamilyID.String(), AppID: app.AppID.String()})
 	}
@@ -189,37 +185,6 @@ func decodeAppDeprecationRequest(r *http.Request) (appDeprecationRequest, *time.
 		return request, nil, workspaceConfigHTTPError{status: http.StatusBadRequest, message: "planned_deactivation_at must be RFC3339"}
 	}
 	return request, &plannedAt, nil
-}
-
-func cleanupDeactivatedAppRuntime(ctx context.Context, app *store.App, proxy Forwarder) {
-	if app == nil {
-		return
-	}
-	if app.GeneratorVersion != "" {
-		if err := deleteRegistryPackage(ctx, proxy, app.AppID); err != nil {
-			// Engine authorization is already permanently denied. Package deletion
-			// is external cleanup and must never roll the executable state back.
-			slog.WarnContext(ctx, "app package cleanup pending", slog.Any("error", err), slog.String("app_id", app.AppID.String()))
-		}
-		return
-	}
-	sandbox.TerminateMCPSessionsForApp(app.AppID.String())
-}
-
-func deleteRegistryPackage(ctx context.Context, proxy Forwarder, appID uuid.UUID) error {
-	if proxy == nil {
-		return errors.New("registry package cleanup unavailable")
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodDelete, "/sdk-packages/"+appID.String(), nil)
-	if err != nil {
-		return err
-	}
-	recorder := httptest.NewRecorder()
-	proxy.Forward(recorder, request, "")
-	if recorder.Code == http.StatusNotFound || recorder.Code >= http.StatusOK && recorder.Code < http.StatusMultipleChoices {
-		return nil
-	}
-	return sdkProxyError{status: recorder.Code, body: recorder.Body.Bytes()}
 }
 
 // writeAppLifecycleError maps shared version and family outcomes to stable non-disclosing HTTP errors.

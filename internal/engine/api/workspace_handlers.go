@@ -26,7 +26,6 @@ import (
 )
 
 const (
-	appTokensRoute                    = "/app-tokens"
 	workspaceServiceActivationTimeout = 45 * time.Second
 )
 
@@ -57,7 +56,7 @@ type ServiceVerifier interface {
 //
 // Workspace membership lives in the Engine's own DB. Proxying it to the Registry would
 // serve stale or wrong data; the Engine is the authoritative source here.
-func WorkspaceHandler(s store.Store, verifier ServiceVerifier, masterKey []byte, tokenRevoker AppTokenRevoker, managedConnect *managedauthclient.ConnectClient, redirectURIs ...string) http.Handler {
+func WorkspaceHandler(s store.Store, verifier ServiceVerifier, masterKey []byte, managedConnect *managedauthclient.ConnectClient, redirectURIs ...string) http.Handler {
 	r := chi.NewRouter()
 	redirectURI := firstRedirectURI(redirectURIs)
 	r.Post("/services", addServiceHandler(s, verifier))
@@ -97,9 +96,6 @@ func WorkspaceHandler(s store.Store, verifier ServiceVerifier, masterKey []byte,
 	r.Put("/secrets", UpsertSecretHandler(s, masterKey))
 	r.Put("/secrets/bulk", UpsertSecretsHandler(s, masterKey))
 	r.Delete("/secrets", DeleteSecretHandler(s))
-
-	r.Post(appTokensRoute, GenerateAppTokenHandler(s))
-	r.Delete(appTokensRoute, RevokeAppTokenHandler(tokenRevoker))
 
 	return r
 }

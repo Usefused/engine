@@ -16,6 +16,11 @@ import (
 	"github.com/google/uuid"
 )
 
+// registryMCPCatalogFetcher is optionally implemented by Registry clients that serve persisted mcp_catalog snapshots.
+type registryMCPCatalogFetcher interface {
+	FetchServiceMCPCatalog(context.Context, uuid.UUID, uuid.UUID, string) (*store.MCPCatalogSnapshot, error)
+}
+
 type mcpDiscoveryInput struct {
 	URL        string `json:"url"`
 	BucketName string `json:"bucket_name,omitempty"`
