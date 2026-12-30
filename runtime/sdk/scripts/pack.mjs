@@ -16,7 +16,8 @@ const destination = resolve(args[1] ?? resolve(root, 'dist/package'));
 /** Hash the source inputs in stable path order so consumers can identify their Engine-owned build. */
 async function sourceDigest() {
   const hash = createHash('sha256');
-  const files = ['package.json', 'package-lock.json', 'tsconfig.json', 'README.md', '../../proto/engine/v1/engine.proto'];
+  // Include only self-contained runtime SDK files in the provenance source digest.
+  const files = ['package.json', 'package-lock.json', 'tsconfig.json', 'README.md'];
   for (const directory of ['src', 'scripts']) {
     const entries = await readdir(resolve(root, directory));
     files.push(...entries.map(entry => `${directory}/${entry}`));
