@@ -20,9 +20,9 @@ func TestPermissionCatalogueContainsUniqueValidNames(t *testing.T) {
 		}
 		seen[permission] = struct{}{}
 	}
-	// Agent card visibility and registration management remain explicit additions to the public catalogue.
-	if len(permissions) != 56 {
-		t.Fatalf("permission catalogue contains %d entries, want 56", len(permissions))
+	// Clean-slate v1 permission catalogue contains 37 explicit permissions across workspace, service, bucket, token, bridge, and Capability App scopes.
+	if len(permissions) != 37 {
+		t.Fatalf("permission catalogue contains %d entries, want 37", len(permissions))
 	}
 }
 
@@ -69,13 +69,56 @@ func TestValidateResourceType(t *testing.T) {
 	}
 }
 
-// TestDiagnosticsPermissionIsExplicit prevents ordinary app read/manage roles from gaining raw-body access.
-func TestDiagnosticsPermissionIsExplicit(t *testing.T) {
-	for _, role := range BuiltInRoles() {
-		for _, permission := range role.Permissions {
-			// Owner retains its intentional all-permissions contract; every other built-in needs a separate grant.
-			if permission == PermissionUnifiedAppDiagnosticsRead && role.Slug != RoleOwner {
-				t.Fatalf("%s implicitly grants diagnostics", role.Slug)
+// TestRetiredLegacyPermissionsAreRejected verifies legacy draft SDK/MCP/API/webhook/app-token permissions fail closed.
+func TestRetiredLegacyPermissionsAreRejected(t *testing.T) {
+	for _, retired := range []Permission{
+		"app.tokens.manage",
+		"app.sdk.create",
+		"app.mcp.create",
+		"app.api.create",
+		"app.webhook.create",
+		"app.unified_app.tokens.manage",
+		"app.unified_app.diagnostics.read",
+		"agent.read",
+		"agent.manage",
+	} {
+		// Legacy draft permission strings must never validate on the clean v1 catalogue.
+		if ValidatePermission(retired) == nil {
+			t.Fatalf("retired legacy permission %q was unexpectedly accepted", retired)
+		}
+	}
+}
+
+// TestExecutionTokenAndWebhookSubscribePermissionsEnforceScopes locks the new
+// workspace token and bucket webhook subscription permissions to their intended scopes and built-in roles.
+func TestExecutionTokenAndWebhookSubscribePermissionsEnforceScopes(t *testing.T) {
+	// Token read/manage are workspace-level grants and must not bind to narrow resource scopes.
+	for _, permission := range []Permission{PermissionTokenRead, PermissionTokenManage} {
+		if !permissionSupportsRoleScope(permission, ResourceWorkspace) || permissionSupportsRoleScope(permission, ResourceBucket) {
+			t.Fatalf("%s scope support invalid; expected workspace-only", permission)
+		}
+	}
+	// Bucket webhook subscription must support both workspace and individual bucket bindings without leaking into app scope.
+	if !permissionSupportsRoleScope(PermissionBucketWebhooksSubscribe, ResourceWorkspace) ||
+		!permissionSupportsRoleScope(PermissionBucketWebhooksSubscribe, ResourceBucket) ||
+		permissionSupportsRoleScope(PermissionBucketWebhooksSubscribe, ResourceApp) {
+		t.Fatal("bucket.webhooks.subscribe must bind to workspace and bucket scopes only")
+	}
+	for _, slug := range []string{RoleOwner, RoleAdmin} {
+		role := roleBySlug(t, slug)
+		// Owner and Admin receive full token management and bucket webhook subscription grants.
+		for _, permission := range []Permission{PermissionTokenRead, PermissionTokenManage, PermissionBucketWebhooksSubscribe} {
+			if !roleHasPermission(role, permission) {
+				t.Fatalf("role %q is missing %q", slug, permission)
+			}
+		}
+	}
+	for _, slug := range []string{RoleBuilder, RoleViewer} {
+		role := roleBySlug(t, slug)
+		// Builders and Viewers must not implicitly mint execution tokens or subscribe to buckets.
+		for _, permission := range []Permission{PermissionTokenRead, PermissionTokenManage, PermissionBucketWebhooksSubscribe} {
+			if roleHasPermission(role, permission) {
+				t.Fatalf("role %q unexpectedly grants %q", slug, permission)
 			}
 		}
 	}

@@ -17,14 +17,14 @@ func TestCheckAllRequiresEveryUniqueRequirement(t *testing.T) {
 	allowedServiceID := uuid.New()
 	deniedBucketID := uuid.New()
 	snapshot := mustSnapshot(t,
-		Grant{Permission: PermissionAppSDKCreate, Resource: ResourceRef{Type: ResourceWorkspace, ID: workspaceID}},
+		Grant{Permission: PermissionAppUnifiedAppCreate, Resource: ResourceRef{Type: ResourceWorkspace, ID: workspaceID}},
 		Grant{Permission: PermissionServiceConsume, Resource: ResourceRef{Type: ResourceService, ID: allowedServiceID}},
 	)
 	actor := Actor{Authorization: snapshot}
 	authorizer := SnapshotAuthorizer{}
 
 	requirements := []Requirement{
-		{Permission: PermissionAppSDKCreate, Resource: ResourceRef{Type: ResourceWorkspace, ID: workspaceID}},
+		{Permission: PermissionAppUnifiedAppCreate, Resource: ResourceRef{Type: ResourceWorkspace, ID: workspaceID}},
 		{Permission: PermissionServiceConsume, Resource: ResourceRef{Type: ResourceService, ID: allowedServiceID}},
 		{Permission: PermissionBucketUse, Resource: ResourceRef{Type: ResourceBucket, ID: deniedBucketID}},
 		{Permission: PermissionBucketUse, Resource: ResourceRef{Type: ResourceBucket, ID: deniedBucketID}},
