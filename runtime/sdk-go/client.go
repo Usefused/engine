@@ -16,16 +16,21 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
 
 // Client validation and transport bounds matching the canonical Fused HTTP runtime contract.
 const (
-	defaultTimeout          = 30 * time.Second
-	maxTimeout              = 600 * time.Second
-	defaultMaxResponseBytes = 4 * 1024 * 1024
-	maxResponseBytesLimit   = 64 * 1024 * 1024
+	defaultTimeout             = 30 * time.Second
+	maxTimeout                 = 600 * time.Second
+	defaultMaxResponseBytes    = 4 * 1024 * 1024
+	maxResponseBytesLimit      = 64 * 1024 * 1024
+	defaultMaxIdleConns        = 128
+	defaultMaxIdleConnsPerHost = 64
+	maxIdleConnsPerHostLimit   = 256
+	defaultIdleConnTimeout     = 90 * time.Second
 	maxInputBytes           = 1024 * 1024
 	maxErrorBodyBytes       = 64 * 1024
 	maxWaitSeconds          = 30
@@ -42,7 +47,11 @@ const (
 	maxUint32               = 0xFFFFFFFF
 )
 
-var rfc3339TimestampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$`)
+var (
+	rfc3339TimestampPattern    = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$`)
+	defaultPooledTransportOnce sync.Once
+	defaultPooledTransport     *http.Transport
+)
 
 // Client is a zero-dependency, goroutine-safe HTTP runtime client for Fused Engine.
 // It never exposes the bearer Execution Token and never auto-retries ambiguous network failures.
@@ -114,8 +123,12 @@ func newClientWithClock(cfg Config, nowFn func() time.Time) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Reject negative or excessive per-host idle connection limits before constructing transport pools.
+	if cfg.MaxIdleConnsPerHost < 0 || cfg.MaxIdleConnsPerHost > maxIdleConnsPerHostLimit {
+		return nil, errors.New("Invalid Fused max idle connections")
+	}
 
-	httpClient := buildFailClosedHTTPClient(cfg.HTTPClient)
+	httpClient := buildFailClosedHTTPClientWithPool(cfg.HTTPClient, cfg.MaxIdleConnsPerHost)
 	client := &Client{
 		origin:           origin,
 		token:            cfg.Token,
@@ -162,6 +175,15 @@ func (c *Client) GoString() string {
 		return "(*fused.Client)(nil)"
 	}
 	return "fused.Client{}"
+}
+
+// CloseIdleConnections closes any idle keep-alive sockets currently held by this client's HTTP transport.
+func (c *Client) CloseIdleConnections() {
+	// Guard nil clients or uninitialized transports defensively.
+	if c == nil || c.httpClient == nil {
+		return
+	}
+	c.httpClient.CloseIdleConnections()
 }
 
 // Executions returns the execution inspection and rerun sub-client.
@@ -338,12 +360,55 @@ func (t *TokensClient) CreateSubstitute(ctx context.Context, req CreateSubstitut
 	return parseSubstituteTokenResponse(envelope.payload, envelope.status)
 }
 
+// newPooledHTTPTransport clones http.DefaultTransport with an explicit per-host idle keep-alive ceiling
+// and automatic HTTP/2 over TLS so workloads can tune socket reuse without reimplementing transport defaults.
+func newPooledHTTPTransport(maxIdlePerHost int) *http.Transport {
+	maxIdleTotal := defaultMaxIdleConns
+	// Keep aggregate idle capacity at least twice the per-host cap so high custom ceilings are not clipped.
+	if maxIdlePerHost*2 > maxIdleTotal {
+		maxIdleTotal = maxIdlePerHost * 2
+	}
+	// Clone http.DefaultTransport when available so dialer, TLS, and proxy defaults stay intact.
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		cloned := base.Clone()
+		cloned.MaxIdleConns = maxIdleTotal
+		cloned.MaxIdleConnsPerHost = maxIdlePerHost
+		cloned.IdleConnTimeout = defaultIdleConnTimeout
+		cloned.ForceAttemptHTTP2 = true
+		return cloned
+	}
+	return &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConns:        maxIdleTotal,
+		MaxIdleConnsPerHost: maxIdlePerHost,
+		IdleConnTimeout:     defaultIdleConnTimeout,
+		ForceAttemptHTTP2:   true,
+	}
+}
+
+// sharedPooledHTTPTransport returns the lazily initialized default pooled http.Transport (64 idle conns/host).
+func sharedPooledHTTPTransport() *http.Transport {
+	defaultPooledTransportOnce.Do(func() {
+		defaultPooledTransport = newPooledHTTPTransport(defaultMaxIdleConnsPerHost)
+	})
+	return defaultPooledTransport
+}
+
 // buildFailClosedHTTPClient clones any custom *http.Client without mutating it and forces fail-closed redirects.
 func buildFailClosedHTTPClient(custom *http.Client) *http.Client {
+	return buildFailClosedHTTPClientWithPool(custom, 0)
+}
+
+// buildFailClosedHTTPClientWithPool builds a fail-closed *http.Client honoring an optional per-host idle pool cap.
+func buildFailClosedHTTPClientWithPool(custom *http.Client, maxIdlePerHost int) *http.Client {
 	var copied http.Client
-	// Preserve custom Transport while stripping cookie jars and client-level timeout in favor of request contexts.
-	if custom != nil {
+	// Preserve caller-provided Transport; otherwise use a custom-sized pool or the shared default pool.
+	if custom != nil && custom.Transport != nil {
 		copied.Transport = custom.Transport
+	} else if maxIdlePerHost > 0 {
+		copied.Transport = newPooledHTTPTransport(maxIdlePerHost)
+	} else {
+		copied.Transport = sharedPooledHTTPTransport()
 	}
 	// Always block HTTP 3xx redirects so Authorization headers can never be forwarded or downgraded.
 	copied.CheckRedirect = func(*http.Request, []*http.Request) error {

@@ -37,6 +37,8 @@ type Config struct {
 	Timeout time.Duration
 	// MaxResponseBytes bounds response body reads (1..64 MiB; defaults to 4 MiB when zero).
 	MaxResponseBytes int64
+	// MaxIdleConnsPerHost bounds idle keep-alive connections kept per Engine host (1..256; defaults to 64 when zero; ignored when HTTPClient.Transport is set).
+	MaxIdleConnsPerHost int
 	// HTTPClient optionally supplies custom transport settings; CheckRedirect is always overridden fail-closed.
 	HTTPClient *http.Client
 }
