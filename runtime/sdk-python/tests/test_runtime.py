@@ -902,6 +902,8 @@ class FusedRuntimeTest(unittest.TestCase):
             """Abruptly drop the TCP connection when drop_next is armed, else succeed."""
             # Trigger an abrupt mid-request socket drop to assert zero silent client retries.
             if drop_next["value"]:
+                # Signal HTTP/1.1 BaseHTTPRequestHandler to exit its keep-alive loop so rfile/wfile close the fd immediately.
+                req.close_connection = True
                 req.connection.close()
                 return
             _send_json(req, 200, {"executionId": "exec_ok", "status": "succeeded", "output": {"ok": True}})

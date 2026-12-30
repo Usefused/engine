@@ -4,17 +4,22 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import http.client
 import ipaddress
 import json
 import math
+import queue
 import re
+import select
 import socket
+import ssl
 import time
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
 
 from .oidc import (
     FusedAuthProvider,
@@ -68,6 +73,9 @@ MAX_EVENT_ACK_WAIT_MS = 300_000
 MAX_EVENT_NACK_DELAY_MS = 300_000
 MAX_EVENT_ACK_TOKEN_LENGTH = 4096
 _READ_CHUNK_BYTES = 16 * 1024
+DEFAULT_MAX_IDLE_CONNECTIONS = 16
+MAX_IDLE_CONNECTIONS_LIMIT = 256
+_POOL_IDLE_TIMEOUT_SEC = 60.0
 
 _ORIGIN_FORBIDDEN_PATTERN = re.compile(r"[\x00-\x20\x7f\\?#@%]")
 _HOSTNAME_ALLOWED_PATTERN = re.compile(r"\A[a-zA-Z0-9._-]+\Z", re.ASCII)
@@ -288,6 +296,17 @@ def _validate_max_response_bytes(limit: int | None) -> int:
     # Reject non-positive or unbounded memory limits before allocating buffers.
     if not _is_strict_int(limit) or limit < 1 or limit > MAX_RESPONSE_BYTES_LIMIT:
         raise ValueError("Invalid Fused response limit")
+    return limit
+
+
+def _validate_max_idle_connections(limit: int | None) -> int:
+    """Validate the per-client idle HTTP keep-alive connection pool ceiling (0 disables pooling)."""
+    # Default to 16 idle keep-alive sockets when callers omit an explicit cap.
+    if limit is None:
+        return DEFAULT_MAX_IDLE_CONNECTIONS
+    # Reject booleans, floats, negative values, or excessive pool caps before constructing sockets.
+    if not _is_strict_int(limit) or limit < 0 or limit > MAX_IDLE_CONNECTIONS_LIMIT:
+        raise ValueError("Invalid Fused max_idle_connections")
     return limit
 
 
@@ -718,6 +737,137 @@ def _build_http_opener() -> urllib.request.OpenerDirector:
     return opener
 
 
+def _close_idle_connection_queue(idle_queue: queue.LifoQueue[tuple[http.client.HTTPConnection, float]]) -> None:
+    """Drain and close every idle http.client connection remaining in a LifoQueue."""
+    while True:
+        try:
+            conn, _ = idle_queue.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _is_pooled_socket_usable(sock: Any) -> bool:
+    """Verify an idle pooled socket is still open with zero pending EOF/error bytes before sending a request."""
+    # Reject detached or already-closed sockets immediately.
+    if sock is None:
+        return False
+    try:
+        # Closed file descriptors cannot be reused safely.
+        if sock.fileno() < 0:
+            return False
+        # Discard TLS sockets holding unexpected buffered bytes rather than risking protocol desync.
+        pending_fn = getattr(sock, "pending", None)
+        if callable(pending_fn) and pending_fn() > 0:
+            return False
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        # An idle HTTP/1.1 keep-alive socket must have neither pending error nor readable FIN/EOF bytes.
+        if readable or errored:
+            return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _origin_uses_ambient_proxy(origin: str) -> bool:
+    """Return True when environment HTTP(S)_PROXY settings apply to this Engine origin."""
+    parsed = urllib.parse.urlsplit(origin)
+    proxies = urllib.request.getproxies()
+    # Direct pooled connections apply whenever no proxy is configured for this URL scheme.
+    if not proxies.get(parsed.scheme):
+        return False
+    hostname = parsed.hostname or ""
+    # Honor NO_PROXY / OS bypass lists so loopback and internal hosts stay on the fast keep-alive pool.
+    if hostname and urllib.request.proxy_bypass(hostname):
+        return False
+    return True
+
+
+class _KeepAliveConnectionPool:
+    """Thread-safe zero-dependency HTTP/1.1 keep-alive pool pinned to one validated Fused Engine origin."""
+
+    __slots__ = ("_scheme", "_host", "_port", "_ssl_context", "_max_idle", "_idle", "_closed", "_finalizer", "__weakref__")
+
+    def __init__(self, origin: str, max_idle: int = DEFAULT_MAX_IDLE_CONNECTIONS) -> None:
+        """Initialize a persistent connection pool pinned to a single validated origin."""
+        parsed = urllib.parse.urlsplit(origin)
+        self._scheme = parsed.scheme
+        self._host = parsed.hostname or ""
+        # Default port follows RFC 9110 for http (80) vs https (443) when omitted from normalized origin.
+        self._port = parsed.port if parsed.port is not None else (443 if self._scheme == "https" else 80)
+        # Share one SSLContext per client so CA bundles and TLS session tickets reuse across connections.
+        self._ssl_context = ssl.create_default_context() if self._scheme == "https" else None
+        self._max_idle = max_idle
+        # Allocate a bounded LifoQueue when pooling is enabled (max_idle == 0 keeps queue unused and closes on release).
+        self._idle: queue.LifoQueue[tuple[http.client.HTTPConnection, float]] = queue.LifoQueue(
+            maxsize=max(1, max_idle)
+        )
+        self._closed = False
+        self._finalizer = weakref.finalize(self, _close_idle_connection_queue, self._idle)
+
+    def checkout(self, timeout_sec: float) -> http.client.HTTPConnection:
+        """Return a live reusable HTTP(S) connection or open a fresh one without retrying transmitted requests."""
+        now = time.monotonic()
+        # Pop the most recently active socket first (LIFO) and discard any expired or server-closed sockets.
+        while not self._closed:
+            try:
+                conn, last_used = self._idle.get_nowait()
+            except queue.Empty:
+                break
+            # Evict sockets past the idle window or whose peer already closed before writing any bytes.
+            if (now - last_used) > _POOL_IDLE_TIMEOUT_SEC or not _is_pooled_socket_usable(conn.sock):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            conn.timeout = timeout_sec
+            try:
+                conn.sock.settimeout(timeout_sec)
+            except OSError:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                continue
+            return conn
+        # Construct a new persistent HTTP/1.1 connection pinned strictly to this client's origin.
+        if self._scheme == "https":
+            return http.client.HTTPSConnection(
+                self._host,
+                self._port,
+                timeout=timeout_sec,
+                context=self._ssl_context,
+            )
+        return http.client.HTTPConnection(self._host, self._port, timeout=timeout_sec)
+
+    def release(self, conn: http.client.HTTPConnection) -> None:
+        """Return a clean, fully drained HTTP/1.1 connection to the idle pool or close it if full/disabled/closed."""
+        # Close immediately when idle pooling is disabled (max_idle == 0), pool is closed, or socket is detached.
+        if self._max_idle == 0 or self._closed or conn.sock is None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        try:
+            self._idle.put_nowait((conn, time.monotonic()))
+        except queue.Full:
+            # Close overflow connections cleanly once the idle pool ceiling is reached.
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Mark the pool closed and release all idle keep-alive sockets immediately."""
+        self._closed = True
+        _close_idle_connection_queue(self._idle)
+
+
 def _default_retryable_for_status(status: int) -> bool:
     """Return default retryability from an HTTP status code when Engine omits an explicit flag."""
     # Timeout, rate-limit, and gateway errors are transient; auth and validation errors are not.
@@ -866,10 +1016,14 @@ def _extract_error_metadata(
     return code, retryable, execution_id
 
 
-def _parse_http_error(exc: urllib.error.HTTPError, max_bytes: int, deadline: float) -> FusedRuntimeError:
-    """Translate a non-2xx HTTPError into a bounded, sanitized FusedRuntimeError."""
-    status = exc.code
-    # Reject any 3xx redirect that reached HTTPError without exposing redirect headers or bodies.
+def _parse_http_error_response(
+    response: Any,
+    status: int,
+    max_bytes: int,
+    deadline: float,
+) -> FusedRuntimeError:
+    """Translate a non-2xx HTTP response stream into a bounded, sanitized FusedRuntimeError."""
+    # Reject any 3xx redirect without exposing redirect headers or bodies.
     if 300 <= status < 400:
         return FusedRuntimeError("RUNTIME_REDIRECT_REJECTED", status, False)
     fallback_code = f"HTTP_{status}"
@@ -877,12 +1031,17 @@ def _parse_http_error(exc: urllib.error.HTTPError, max_bytes: int, deadline: flo
     # Bound error-body reads even more tightly than data responses to guard against rogue error pages.
     error_cap = min(max_bytes, MAX_ERROR_BODY_BYTES)
     try:
-        text = _read_bounded_response_text(exc, status, error_cap, deadline)
+        text = _read_bounded_response_text(response, status, error_cap, deadline)
         code, retryable, execution_id = _extract_error_metadata(text, fallback_code, default_retryable)
         return FusedRuntimeError(code, status, retryable, execution_id)
     except Exception:
         # Discard unreadable, non-JSON, or oversized error bodies and fall back to status metadata.
         return FusedRuntimeError(fallback_code, status, default_retryable)
+
+
+def _parse_http_error(exc: urllib.error.HTTPError, max_bytes: int, deadline: float) -> FusedRuntimeError:
+    """Translate a non-2xx HTTPError into a bounded, sanitized FusedRuntimeError."""
+    return _parse_http_error_response(exc, exc.code, max_bytes, deadline)
 
 
 def _is_timeout_exception(exc: BaseException) -> bool:
@@ -1163,6 +1322,73 @@ def _parse_substitute_token_response(payload: Mapping[str, Any], status: int) ->
     )
 
 
+def _send_pooled_json_request(
+    pool: _KeepAliveConnectionPool,
+    method: str,
+    path: str,
+    body: bytes | None,
+    headers: Mapping[str, str],
+    max_response_bytes: int,
+    deadline: float,
+) -> tuple[int, dict[str, Any]]:
+    """Execute one bounded, non-retrying JSON HTTP/1.1 keep-alive request through the connection pool."""
+    remaining = deadline - time.monotonic()
+    # Fail fast if the deadline already expired before checking out a socket.
+    if remaining <= 0:
+        raise FusedRuntimeError("RUNTIME_TIMEOUT", 408, True)
+
+    conn = pool.checkout(remaining)
+    reusable = False
+    try:
+        conn.request(method, path, body=body, headers=dict(headers))
+        remaining = deadline - time.monotonic()
+        # Abort before awaiting response headers if writing the request exhausted the deadline.
+        if remaining <= 0:
+            raise FusedRuntimeError("RUNTIME_TIMEOUT", 408, True)
+        # Propagate the remaining request budget onto the live socket before reading headers.
+        if conn.sock is not None:
+            conn.sock.settimeout(remaining)
+        response = conn.getresponse()
+        status = int(response.status)
+        # Reject any HTTP 3xx redirect fail-closed without following Location.
+        if 300 <= status < 400:
+            raise FusedRuntimeError("RUNTIME_REDIRECT_REJECTED", status, False)
+        # Translate non-2xx responses into bounded sanitized errors while reusing clean 4xx keep-alive sockets.
+        if status < 200 or status >= 300:
+            runtime_err = _parse_http_error_response(response, status, max_response_bytes, deadline)
+            # Reuse the socket only when a clean non-timeout 4xx body drained to EOF on HTTP/1.1.
+            if status < 500 and status != 408 and not response.will_close and response.version == 11 and response.isclosed():
+                reusable = True
+            raise runtime_err
+        _assert_json_content_type(response.headers, status, response.close)
+        raw_text = _read_bounded_response_text(response, status, max_response_bytes, deadline)
+        # Return the connection to the pool only when HTTP/1.1 keep-alive is active and the body drained to EOF.
+        if not response.will_close and response.version == 11 and response.isclosed():
+            reusable = True
+        return status, _parse_json_object(raw_text, status)
+    except FusedRuntimeError:
+        # Preserve already-sanitized runtime errors raised by redirect, media, size, status, or JSON guards.
+        raise
+    except BaseException as exc:
+        # Never swallow interpreter shutdown or keyboard interrupts.
+        if not isinstance(exc, Exception):
+            raise
+        # Distinguish local deadline expiration from generic transport failures.
+        if _is_timeout_exception(exc):
+            raise FusedRuntimeError("RUNTIME_TIMEOUT", 408, True) from None
+        # Collapse raw transport errors to a stable code with zero ambiguous auto-retry.
+        raise FusedRuntimeError("RUNTIME_NETWORK_ERROR", 0, True) from None
+    finally:
+        # Either return a clean drained HTTP/1.1 socket to the pool or close it deterministically.
+        if reusable:
+            pool.release(conn)
+        else:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _send_single_json_request(
     opener: urllib.request.OpenerDirector,
     origin: str,
@@ -1173,8 +1399,9 @@ def _send_single_json_request(
     extra_headers: Mapping[str, str] | None,
     effective_timeout_ms: int,
     max_response_bytes: int,
+    pool: _KeepAliveConnectionPool | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Execute one bounded, non-retrying JSON HTTP attempt against Engine."""
+    """Execute one bounded, non-retrying JSON HTTP attempt against Engine (reusing pooled keep-alive sockets)."""
     deadline = time.monotonic() + (effective_timeout_ms / 1000.0)
     headers: dict[str, str] = {"Accept": "application/json"}
     # Attach Authorization only on authenticated endpoints (omitted for POST /v1/tokens/exchange).
@@ -1186,6 +1413,18 @@ def _send_single_json_request(
     # Attach JSON Content-Type only when sending a serialized request body.
     if body is not None:
         headers["Content-Type"] = "application/json"
+
+    # Prefer the persistent HTTP/1.1 keep-alive pool for all direct connections; fall back to urllib only for ambient proxies.
+    if pool is not None and not _origin_uses_ambient_proxy(origin):
+        return _send_pooled_json_request(
+            pool=pool,
+            method=method,
+            path=path,
+            body=body,
+            headers=headers,
+            max_response_bytes=max_response_bytes,
+            deadline=deadline,
+        )
 
     request = urllib.request.Request(
         url=f"{origin}{path}",
@@ -1236,6 +1475,7 @@ def _create_exchange_sender(
     origin: str,
     default_timeout_ms: int,
     max_response_bytes: int,
+    pool: _KeepAliveConnectionPool | None = None,
 ) -> Callable[[bytes, int | None], tuple[int, dict[str, Any]]]:
     """Create a private unauthenticated JSON POST sender for POST /v1/tokens/exchange."""
 
@@ -1252,6 +1492,7 @@ def _create_exchange_sender(
             extra_headers=None,
             effective_timeout_ms=effective_timeout,
             max_response_bytes=max_response_bytes,
+            pool=pool,
         )
 
     return send_exchange
@@ -1264,6 +1505,7 @@ def _create_sync_transport_sender(
     auth_session: _SyncBoundAuthSession | None,
     default_timeout_ms: int,
     max_response_bytes: int,
+    pool: _KeepAliveConnectionPool | None = None,
 ) -> Callable[[str, str, bytes | None, Mapping[str, str] | None, int | None], tuple[int, dict[str, Any]]]:
     """Create a private sync HTTP sender with bounded 1x 401 recovery only for dynamic auth providers."""
 
@@ -1291,6 +1533,7 @@ def _create_sync_transport_sender(
                     extra_headers=extra_headers,
                     effective_timeout_ms=effective_timeout_ms,
                     max_response_bytes=max_response_bytes,
+                    pool=pool,
                 )
             except FusedRuntimeError as err:
                 # Bounded 1x 401 recovery: evict the rejected dynamic token and re-exchange once before failing.
@@ -1310,6 +1553,7 @@ def _create_async_transport_sender(
     auth_session: _AsyncBoundAuthSession | None,
     default_timeout_ms: int,
     max_response_bytes: int,
+    pool: _KeepAliveConnectionPool | None = None,
 ) -> Callable[[str, str, bytes | None, Mapping[str, str] | None, int | None], Awaitable[tuple[int, dict[str, Any]]]]:
     """Create a private async HTTP sender coordinating asyncio auth singleflight with 1x 401 recovery."""
 
@@ -1338,6 +1582,7 @@ def _create_async_transport_sender(
                     extra_headers,
                     effective_timeout_ms,
                     max_response_bytes,
+                    pool,
                 )
             except FusedRuntimeError as err:
                 # Bounded 1x 401 recovery: evict rejected dynamic token and re-exchange once on the event loop.
@@ -1774,7 +2019,7 @@ class FusedTokensClient:
 class FusedClient:
     """Zero-dependency synchronous HTTP client for Fused Engine's single runtime surface."""
 
-    __slots__ = ("_send", "_open_stream", "executions", "tokens", "auth")
+    __slots__ = ("_pool", "_send", "_open_stream", "executions", "tokens", "auth")
 
     def __init__(
         self,
@@ -1784,15 +2029,19 @@ class FusedClient:
         auth: FusedAuthProvider | None = None,
         timeout_ms: int | None = None,
         max_response_bytes: int | None = None,
+        max_idle_connections: int | None = None,
     ) -> None:
         """Initialize a validated Fused runtime client without exposing bearer credentials on the instance."""
         origin = validate_engine_origin(engine_url)
         _validate_client_auth_exclusivity(token, auth)
         valid_timeout_ms = _validate_timeout_ms(timeout_ms, DEFAULT_TIMEOUT_MS)
         valid_max_bytes = _validate_max_response_bytes(max_response_bytes)
+        valid_max_idle = _validate_max_idle_connections(max_idle_connections)
 
         opener = _build_http_opener()
-        exchange_sender = _create_exchange_sender(opener, origin, valid_timeout_ms, valid_max_bytes)
+        pool = _KeepAliveConnectionPool(origin, max_idle=valid_max_idle)
+        self._pool = pool
+        exchange_sender = _create_exchange_sender(opener, origin, valid_timeout_ms, valid_max_bytes, pool=pool)
 
         valid_token: str | None = None
         bound_auth: _SyncBoundAuthSession | None = None
@@ -1809,6 +2058,7 @@ class FusedClient:
             auth_session=bound_auth,
             default_timeout_ms=valid_timeout_ms,
             max_response_bytes=valid_max_bytes,
+            pool=pool,
         )
 
         def open_stream_closure(
@@ -1879,12 +2129,17 @@ class FusedClient:
         """Return a safe representation that never reveals bearer token credentials."""
         return "FusedClient()"
 
+    def close(self) -> None:
+        """Close all pooled idle HTTP keep-alive connections held by this client."""
+        self._pool.close()
+
     def __enter__(self) -> FusedClient:
         """Support context-manager usage cleanly."""
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Exit context manager cleanly without suppressing exceptions."""
+        """Release pooled keep-alive sockets on context manager exit without suppressing exceptions."""
+        self.close()
         return None
 
     def _execute_with_envelope(
@@ -2117,7 +2372,7 @@ class AsyncFusedTokensClient:
 class AsyncFusedClient:
     """Zero-dependency asynchronous HTTP client with asyncio.Lock OIDC singleflight and 1x 401 recovery."""
 
-    __slots__ = ("_send", "_open_stream", "executions", "tokens", "auth")
+    __slots__ = ("_pool", "_send", "_open_stream", "executions", "tokens", "auth")
 
     def __init__(
         self,
@@ -2127,15 +2382,19 @@ class AsyncFusedClient:
         auth: FusedAuthProvider | None = None,
         timeout_ms: int | None = None,
         max_response_bytes: int | None = None,
+        max_idle_connections: int | None = None,
     ) -> None:
         """Initialize a validated async Fused client without exposing bearer credentials on the instance."""
         origin = validate_engine_origin(engine_url)
         _validate_client_auth_exclusivity(token, auth)
         valid_timeout_ms = _validate_timeout_ms(timeout_ms, DEFAULT_TIMEOUT_MS)
         valid_max_bytes = _validate_max_response_bytes(max_response_bytes)
+        valid_max_idle = _validate_max_idle_connections(max_idle_connections)
 
         opener = _build_http_opener()
-        exchange_sender = _create_exchange_sender(opener, origin, valid_timeout_ms, valid_max_bytes)
+        pool = _KeepAliveConnectionPool(origin, max_idle=valid_max_idle)
+        self._pool = pool
+        exchange_sender = _create_exchange_sender(opener, origin, valid_timeout_ms, valid_max_bytes, pool=pool)
 
         valid_token: str | None = None
         bound_auth: _AsyncBoundAuthSession | None = None
@@ -2152,6 +2411,7 @@ class AsyncFusedClient:
             auth_session=bound_auth,
             default_timeout_ms=valid_timeout_ms,
             max_response_bytes=valid_max_bytes,
+            pool=pool,
         )
 
         async def open_stream_async(
@@ -2223,12 +2483,17 @@ class AsyncFusedClient:
         """Return a safe representation that never reveals bearer token credentials."""
         return "AsyncFusedClient()"
 
+    async def aclose(self) -> None:
+        """Close all pooled idle HTTP keep-alive connections held by this async client."""
+        await asyncio.to_thread(self._pool.close)
+
     async def __aenter__(self) -> AsyncFusedClient:
         """Support async context-manager usage cleanly."""
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Exit async context manager cleanly without suppressing exceptions."""
+        """Release pooled keep-alive sockets on async context exit without suppressing exceptions."""
+        await self.aclose()
         return None
 
     async def _execute_with_envelope(
@@ -2372,6 +2637,7 @@ def create_fused(
     auth: FusedAuthProvider | None = None,
     timeout_ms: int | None = None,
     max_response_bytes: int | None = None,
+    max_idle_connections: int | None = None,
 ) -> FusedClient:
     """Create a zero-dependency synchronous Fused Engine HTTP runtime client."""
     return FusedClient(
@@ -2380,6 +2646,7 @@ def create_fused(
         auth=auth,
         timeout_ms=timeout_ms,
         max_response_bytes=max_response_bytes,
+        max_idle_connections=max_idle_connections,
     )
 
 
@@ -2390,6 +2657,7 @@ def create_async_fused(
     auth: FusedAuthProvider | None = None,
     timeout_ms: int | None = None,
     max_response_bytes: int | None = None,
+    max_idle_connections: int | None = None,
 ) -> AsyncFusedClient:
     """Create a zero-dependency asynchronous Fused Engine HTTP runtime client."""
     return AsyncFusedClient(
@@ -2398,4 +2666,5 @@ def create_async_fused(
         auth=auth,
         timeout_ms=timeout_ms,
         max_response_bytes=max_response_bytes,
+        max_idle_connections=max_idle_connections,
     )
