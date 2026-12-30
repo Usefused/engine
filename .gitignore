@@ -28,3 +28,7 @@ runtime/sdk/dist/
 
 # Local isolated checkouts may link existing UI dependencies.
 /ui/node_modules
+
+# Python bytecode cache
+__pycache__/
+*.py[cod]
