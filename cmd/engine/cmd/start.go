@@ -1713,10 +1713,22 @@ func startWebhookServer(ctx context.Context, r chi.Router) *http.Server {
 	return webhookSrv
 }
 
+// newEngineHTTPProtocols enables HTTP/1.1 alongside TLS HTTP/2 (h2) and cleartext HTTP/2 (h2c)
+// so both edge proxies and direct in-cluster callers can multiplex concurrent requests and SSE streams.
+func newEngineHTTPProtocols() *http.Protocols {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetHTTP2(true)
+	protocols.SetUnencryptedHTTP2(true)
+	return protocols
+}
+
+// newWebhookHTTPServer builds the dedicated inbound webhook HTTP server with bounded timeouts and h2/h2c support.
 func newWebhookHTTPServer(handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              ":" + webhookPort,
 		Handler:           handler,
+		Protocols:         newEngineHTTPProtocols(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -1724,10 +1736,12 @@ func newWebhookHTTPServer(handler http.Handler) *http.Server {
 	}
 }
 
+// startEngineHTTPServer starts the primary Engine HTTP server with keep-alive, HTTP/2 (h2), and cleartext HTTP/2 (h2c).
 func startEngineHTTPServer(ctx context.Context, r chi.Router) *http.Server {
 	srv := &http.Server{
 		Addr:         ":" + port,
 		Handler:      r,
+		Protocols:    newEngineHTTPProtocols(),
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 60 * time.Second,
 		IdleTimeout:  120 * time.Second,
