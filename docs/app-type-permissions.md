@@ -1,41 +1,32 @@
-# App permissions by type
+# Workspace & Resource Permissions
 
-Fused separates app authority by delivery type. An OAuth token with `app.mcp.create` can create MCP servers; it cannot create generated SDKs, REST APIs, or webhook ingress registrations.
+Fused v1 enforces fine-grained RBAC across workspace-wide and resource-scoped boundaries (`workspace`, `service`, `bucket`, and `app`). Control-plane access is cleanly separated from runtime execution authority (which is governed exclusively by **Execution Grants** and minted **Execution Tokens**).
 
-| Namespace | Actions |
-| --- | --- |
-| `app.sdk` | `create`, `read`, `use`, `manage`, `tokens.manage` |
-| `app.mcp` | `create`, `read`, `use`, `manage`, `tokens.manage` |
-| `app.api` | `create`, `read`, `use`, `manage`, `tokens.manage` |
-| `app.webhook` | `create`, `read`, `manage` |
+## Permission Catalogue
 
-Creation requires a workspace grant. Existing SDK, MCP, and REST API actions retain their stable app-family resource boundary. Webhook configuration retains its existing workspace management boundary; this change does not add webhook app families, runtime tokens, or a new webhook listing API. Existing service webhook catalogue discovery remains governed by its service permissions.
+| Domain | Permissions | Grantable Scopes |
+| --- | --- | --- |
+| **Workspace** | `workspace.read`, `workspace.update` | `workspace` |
+| **Services & Webhooks** | `service.read`, `service.consume`, `service.manage`, `service.webhook.diagnostics.read` | `workspace`, `service` |
+| **Buckets & Credentials** | `bucket.read`, `bucket.values.read`, `bucket.use`, `bucket.manage`, `bucket.webhooks.subscribe`, `credentials.metadata.read`, `credentials.manage`, `credentials.reveal`, `connection.read`, `connection.manage` | `workspace`, `bucket` |
+| **Apps** | `app.unified_app.read`, `app.unified_app.use`, `app.unified_app.create`, `app.unified_app.manage` | `workspace`, `app` |
+| **Execution Grants & Tokens** | `token.read`, `token.manage` | `workspace` |
+| **Catalogue & Registry** | `catalogue.read`, `catalogue.import`, `catalogue.manage`, `catalogue.cloud.read`, `catalogue.cloud.publish` | `workspace` |
+| **Bridge** | `bridge.read`, `bridge.manage` | `workspace` |
+| **Access, Audit & Account** | `access.read`, `access.manage`, `audit.read`, `account.read`, `account.manage`, `billing.read`, `billing.manage`, `notification.update` | `workspace` |
 
-The SDK adapter supports both generated packages and REST delivery. `kind: sdk` with `generate: false` requires `app.api.create`. Existing resources use stored family kind and delivery mode; saved-plan apply derives creation authority from the stored plan. Client-supplied labels cannot override either identity.
+## Key v1 Authorization Invariants
 
-## OAuth and effective grants
+1. **App permissions (`app.unified_app.*`):** Fused Apps are the single app primitive in Fused v1. Concrete grants use `app.unified_app.{read,use,create,manage}`. Internal dispatch template names (`app.read`, `app.use`, `app.create`, `app.manage`) are never accepted as external role grants or OAuth scopes.
+2. **Execution Grants & OIDC administration:**
+   - Creating, updating, revoking, or minting break-glass static tokens on Execution Grants requires `token.manage` alongside `bucket.use` (for outbound buckets), `bucket.webhooks.subscribe` (for inbound webhook-only buckets), and `service.consume` (or narrow `fused_operation_grants`) / `app.unified_app.use` for referenced targets.
+   - Registering or deleting external OIDC providers and rotating/revoking Engine signing keys requires `access.manage`.
+   - Reading Grants and approvals via `/engine/graphql` admits both workspace `token.read`/`access.manage` readers and members of owning or approving teams (with fail-closed existence-oracle suppression for unauthorized actors).
+   - Approving, rejecting, or withdrawing team approval on a locked service or App requires membership in the target's `owner_team_id` with `service.manage` (for services) or `app.unified_app.manage` (for Apps).
+3. **Bucket webhook subscription isolation (`bucket.webhooks.subscribe`):** Lets a project's Execution Grant subscribe to inbound events from an org-level shared webhook bucket without granting `bucket.use`, outbound API operations, or secret metadata visibility.
+4. **Private webhook diagnostics (`service.webhook.diagnostics.read`):** Raw captured inbound webhook payloads require an explicit service-scoped grant plus `service.read` and `audit.read`; ordinary readers and admins do not inherit it implicitly.
+5. **Zero hot-path team RBAC on runtime calls:** Runtime calls (`POST /v1/execute`, `POST /mcp`, `GET /v1/events/stream`) authorize strictly against the verified Execution Token, its Grant revision fence (`grant_rev`), and sealed App manifests — never running control-plane team RBAC queries on the execution hot path.
 
-Consent requires an explicit nonempty scope. Effective authority is bounded by the registered client scopes, requested consent, and the user's current resource grants. Owner privileges do not enlarge a narrow client request. The OAuth catalogue and consent descriptions expose the concrete scope names.
+## OAuth Control-Plane Consent & Caching
 
-Authorization snapshots are cached by credential ID and authorization revision. Two OAuth clients for one user cannot reuse each other's effective permission snapshot. Revocation, expiry, and revision invalidation retain their existing checks.
-
-Shared app collections resolve typed grants to eligible family IDs before pagination and totals. A narrow read grant can return an empty list. Internal shared-route templates such as `app.read` are resolved against persisted identity; these strings are not accepted as external grants or OAuth scopes. Read-only builder selectors can accept any concrete creation grant, while mutations always require their own type.
-
-CLI plan requirements and permission errors retain the exact identifiers. UI creation options, direct builder links, family management, activity access, and resource discovery use concrete permissions. Existing restrictions on delegated clients accessing protected credentials or access-management operations still apply.
-
-## Upgrade behavior
-
-1. Deploy Fused, CLI, and UI changes together. Normal bootstrap reconciliation updates built-in role permissions and authorization revision. Owner, Admin, and Builder retain their intended capabilities through explicit typed grants. App sharing roles remain bounded to the selected family.
-2. Recreate OAuth client registrations that used generic app scopes with the specific types and actions they need. Update authorization requests to send an explicit `scope`, then obtain fresh consent.
-3. Access tokens containing retired `app.read`, `app.use`, `app.create`, `app.manage`, or `app.tokens.manage` fail authentication. Authorization-code and refresh exchanges cannot reissue those scopes. They are never silently expanded into the new namespaces.
-4. Re-plan pending configurations created before the upgrade. Old generic creation requirements fail closed, and team-owner preflight rejects retired requirements. New plans record concrete permissions and remain subject to revision and ownership validation.
-
-The local implementation does not modify production permissions or deploy these changes.
-
-## Verification
-
-Regression coverage exercises all 16 grant/target combinations for creation through plan and saved-plan apply, explicit OAuth consent, both credential-cache ordering directions, and narrow reads of empty catalogues. PostgreSQL integration coverage authenticates a real MCP-scoped OAuth token, warms the Owner credential, and verifies the narrow token's family reads, management, token management, creation, mixed catalogue rows, and totals. Known foreign family IDs and retired token scopes are rejected.
-
-Local validation: access-control, OAuth provider, Fused API, command middleware, full PostgreSQL store suite, CLI API/command tests, 287 UI tests, and the UI production build passed. Standalone UI TypeScript checking remains blocked by eight unrelated errors in existing extraction, integration selection, connected-app, and app-list code.
-
-Live browser and CLI verification also exercised the scope picker, MCP-only consent and token exchange, typed creation menus, direct-link denials, filtered catalogues, and structured CLI plan denials in a disposable local control-plane fixture. The builder uses the shared workspace permission gate for loading, failure and access-denied states. See `work/permission-browser-20260919/README.md` in the parent workspace for the sanitized evidence and test limitations.
+Management OAuth clients must request an explicit non-empty scope subset from the concrete permissions above. Effective authority is bounded by the intersection of the client's registered scopes, consented scopes, and the user's live RBAC grants. Authorization snapshots are cached by `(credential_id, auth_revision)` so two OAuth clients belonging to the same user never share effective snapshots, and revoking a token or bumping authorization revision evicts cached snapshots immediately.

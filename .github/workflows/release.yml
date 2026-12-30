@@ -12,9 +12,6 @@ permissions:
   packages: write
 
 jobs:
-  agent-runtime:
-    uses: ./.github/workflows/agent-runtime.yml
-
   tag:
     # A main push owns version selection, while the dependent release job publishes the resulting immutable tag in this run.
     if: github.ref == 'refs/heads/main'
@@ -78,9 +75,9 @@ jobs:
           git push origin "$NEW_TAG"
 
   goreleaser:
-    needs: [tag, agent-runtime]
+    needs: [tag]
     # Main runs publish their newly created tag directly because GITHUB_TOKEN tag pushes intentionally do not start another workflow.
-    if: ${{ always() && needs.agent-runtime.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && needs.tag.result == 'success')) }}
+    if: ${{ always() && (startsWith(github.ref, 'refs/tags/v') || (github.ref == 'refs/heads/main' && needs.tag.result == 'success')) }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -102,14 +99,13 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      # GoReleaser hooks build MCP and UI assets; use the declared Node range instead of the runner default.
+      # GoReleaser hooks build UI assets; use the pinned Node version instead of the runner default.
       - name: Set up Node for release hooks
         uses: actions/setup-node@v4
         with:
-          node-version-file: runtime/mcp/package.json
+          node-version: '24.22.3'
           cache: npm
           cache-dependency-path: |
-            runtime/mcp/package-lock.json
             ui/package-lock.json
 
       - name: Set up QEMU
@@ -125,14 +121,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download verified agent runtime inputs
-        uses: actions/download-artifact@v4
-        with:
-          pattern: agent-runtime-*
-          path: agent-artifacts
-      - name: Stage agent and native runtime checksums
-        # Keep tracked development inputs unchanged so GoReleaser can validate the tagged checkout.
-        run: python3 .github/scripts/stage-engine-agent.py --input agent-artifacts --assets internal/agentbundle/release-assets
+      - name: Fetch pinned Harnest module
+        run: |
+          set -euo pipefail
+          rm -rf ../Harnest
+          git init ../Harnest
+          git -C ../Harnest remote add origin https://github.com/Usefused/harnest.git
+          git -C ../Harnest fetch --depth 1 origin 0dd4554a6dff42cd16e3413bb33e3a096fd5338e
+          git -C ../Harnest checkout --detach FETCH_HEAD
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v5

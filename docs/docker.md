@@ -1,17 +1,15 @@
 # Docker
 
-Fused publishes two image variants:
+Fused publishes two container image variants built from the single multi-stage `Dockerfile`:
 
-- `ghcr.io/usefused/engine:<version>`: Fused with embedded Admin UI.
-- `ghcr.io/usefused/engine:<version>-headless`: Fused API/runtime without the
-  embedded UI.
+- `ghcr.io/usefused/engine:<version>`: Fused Engine with the embedded Admin UI (including `/integrations/grants`).
+- `ghcr.io/usefused/engine:<version>-headless`: Fused Engine API and runtime compiled with `-tags headless` (no embedded UI).
 
-The moving tags `latest` and `headless` are convenient for testing. Production
-deployments should pin a version tag.
+The moving tags `latest` and `headless` are convenient for testing; production deployments should pin an immutable version tag.
 
 ```bash
-docker pull ghcr.io/usefused/engine:v0.0.1
-docker pull ghcr.io/usefused/engine:v0.0.1-headless
+docker pull ghcr.io/usefused/engine:v1.0.0
+docker pull ghcr.io/usefused/engine:v1.0.0-headless
 ```
 
 ## Local Builds
@@ -21,56 +19,25 @@ make docker-build
 make docker-build-headless
 ```
 
-The full image builds the UI and embeds `ui-build` into the Go binary. The
-headless image compiles with `-tags headless`.
+### What Is Inside the Image
 
-Both images build `runtime/mcp/dist/bundle.js` before Go compilation. The Go
-binary embeds that dependency-complete bundle, so MCP sessions still execute
-through a small Node process without installing `node_modules` at container
-startup or writing shared dependencies into `/app/data`.
+- **Single Go binary (`fused-engine`):** Built with Go `1.27.4` (`CGO_ENABLED=0`). Serves the single `/v1/*` runtime API, pure-Go `/mcp` Streamable HTTP endpoint, `/v1/tokens/exchange`, `/v1/events/stream`, `/engine/graphql`, inbound webhook ingress, embedded NATS (when `NATS_URL` is unset), and Bridge gRPC (`50051`).
+- **Embedded QuickJS WebAssembly sandbox:** Fused Apps execute in-process inside a capability-empty `wazero` + `quickjs-ng` WASM sandbox under Docker's default seccomp profile — no separate worker binary, custom seccomp profile, or Node MCP runtime is required.
+- **Pinned App compiler (`/app/runtime/execution/dist/src/cli.js`):** Node.js 24 (`node:24.22.3-bookworm-slim`) is included strictly to run the bundle-only TypeScript compiler during `plan`/`apply`. Tenant sandboxes receive only compiled JavaScript bytecode.
+- **Exposed ports:** `8081` (HTTP UI, runtime API, `/mcp`, SSE, `/engine/graphql`, webhooks) and `50051` (Bridge gRPC).
 
-Both images also contain the pinned Unified App TypeScript compiler at
-`/app/runtime/execution/dist/src/cli.js`. Fused invokes it while planning a
-reviewed app cart, before the app receives traffic. The compiler's `src`,
-`dist`, and production npm dependencies are built into the image; tenant
-workers receive only the compiled JavaScript bundle. Operators do not need to
-install the compiler in the CLI or at container startup.
+## Runtime Environment Variables
 
-## Runtime Requirements
+Required in every deployment:
 
-Containers need:
+- `FUSED_LICENSE_KEY`: Workspace license key.
+- `FUSED_DATABASE_URL`: PostgreSQL 16+ DSN. Engine creates and upgrades its schema automatically at startup.
+- `FUSED_ENCRYPTION_KEY`: 32-byte base64 master key (`openssl rand -base64 32`) used to wrap per-record DEKs for Bucket secrets, Ed25519 JWT signing keys (`fused_signing_keys`), encrypted operation cache entries (`fused_operation_cache`), and webhook diagnostics. Keep the exact same key across restarts and restores.
 
-- `FUSED_LICENSE_KEY`
-- `FUSED_DATABASE_URL`
-- `FUSED_DATABASE_MAX_CONNS` when the operator needs a ceiling lower than the
-  standalone default of `10`
-- `FUSED_DATABASE_MAX_CONN_IDLE_TIME` to release unused pool connections;
-  standalone defaults to `30m`, while hosted Fused deployments on the starter plan use `2m`
-- `FUSED_ENCRYPTION_KEY`
-- `FUSED_ENGINE_PUBLIC_URL` and `FUSED_ENGINE_PUBLIC_GRPC_URL` when the
-  embedded UI should show copy-ready external HTTP and gRPC addresses; these
-  values describe routes and do not create DNS or load-balancer configuration
-- `FUSED_REGISTRY_ENDPOINT` only when connecting an Enterprise Engine to a
-  self-hosted Local Registry (leave unset to use the built-in Fused Cloud Registry)
+Recommended for production & multi-replica setups:
 
-Fused accepts one standard PostgreSQL DSN and has no provider-specific
-database branching. It creates or upgrades its own tables through that
-connection during startup. Moving an existing database between providers is a
-separate operator-run data migration.
-
-External NATS is required when horizontally replicating Fused. Set `NATS_URL`
-without embedded credentials, then configure exactly one of
-`NATS_CREDS_FILE`, `NATS_NKEY_SEED_FILE`, `NATS_TOKEN`, or the paired
-`NATS_USERNAME`/`NATS_PASSWORD`. TLS uses `NATS_TLS_CA_FILE`, optional paired
-`NATS_TLS_CERT_FILE`/`NATS_TLS_KEY_FILE` for mTLS, and optional
-`NATS_TLS_SERVER_NAME`. Mount credential and TLS files read-only from the
-container secret mechanism; do not bake them into an image.
-
-Scheduled authorization, usage-report, package-lease, and public-insight
-probes share a short database gate. This lets one connection serve quiet
-maintenance while foreground requests can still expand the pool to its
-configured maximum; actual maintenance writes and Registry calls do not hold
-the gate.
-
-`FUSED_ENCRYPTION_KEY` must be a production secret. Do not use the checked-in
-example value outside local development.
+- `FUSED_ENGINE_PUBLIC_URL`: Canonical external HTTPS origin used as the JWT `iss` and default OIDC `expected_audience`, advertised webhook callback base URL, and UI links.
+- `FUSED_ENGINE_PUBLIC_GRPC_URL`: External Bridge gRPC address (if using Fused Bridge).
+- `FUSED_DATABASE_MAX_CONNS` (default `10`) and `FUSED_DATABASE_MAX_CONN_IDLE_TIME` (default `30m`).
+- `FUSED_REGISTRY_ENDPOINT`: Set only when connecting an Enterprise Engine to a self-hosted Local Registry (leave unset for Fused Cloud Registry).
+- **External NATS (required for horizontal scaling):** Set `NATS_URL` without embedded credentials, plus exactly one auth method (`NATS_CREDS_FILE`, `NATS_NKEY_SEED_FILE`, `NATS_TOKEN`, or paired `NATS_USERNAME`/`NATS_PASSWORD`) and optional TLS (`NATS_TLS_CA_FILE`, paired `NATS_TLS_CERT_FILE`/`NATS_TLS_KEY_FILE`, `NATS_TLS_SERVER_NAME`). Mount credential and TLS files read-only via your container orchestrator's secret store.

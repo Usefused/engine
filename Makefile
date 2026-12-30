@@ -1,13 +1,13 @@
-.PHONY: build build-headless ui-install build-ui embed-ui runtime-mcp-build run run-headless test test-headless tidy proto-gen release-local release release-with-tag docker-build docker-build-headless docker-push docker-push-headless docker-build-push docker-build-push-headless
+.PHONY: build build-headless ui-install build-ui embed-ui run run-headless test test-headless tidy proto-gen release-local release release-with-tag docker-build docker-build-headless docker-push docker-push-headless docker-build-push docker-build-push-headless
 
 VERSION ?= $(shell git describe --tags --always 2>/dev/null || echo "0.1.0")
 COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null || echo "dev")
 IMAGE_NAME ?= ghcr.io/usefused/engine
 
-build: embed-ui runtime-mcp-build
+build: embed-ui
 	go build -ldflags="-s -w -X github.com/Usefused/engine/cmd/engine/cmd.Version=$(VERSION) -X github.com/Usefused/engine/cmd/engine/cmd.BuildHash=$(COMMIT)" -o fused-engine ./cmd/engine
 
-build-headless: runtime-mcp-build
+build-headless:
 	go build -tags headless -ldflags="-s -w -X github.com/Usefused/engine/cmd/engine/cmd.Version=$(VERSION) -X github.com/Usefused/engine/cmd/engine/cmd.BuildHash=$(COMMIT)" -o fused-engine-headless ./cmd/engine
 
 ui-install:
@@ -20,21 +20,18 @@ embed-ui: build-ui
 	rm -rf ui-build
 	cp -R ui/build/client ui-build
 
-runtime-mcp-build:
-	cd runtime/mcp && npm ci && npm run build
-
 run: build
 	./fused-engine start --config engine.yaml
 
 run-headless: build-headless
 	./fused-engine-headless start --config engine.yaml
 
-# Go tests consume the generated runtime bundle, so rebuilding prevents a stale local artifact from masking sandbox changes.
-test: embed-ui runtime-mcp-build
+# Run the full Go test suite with embedded UI assets.
+test: embed-ui
 	go test ./...
 
-# Headless tests share the same generated runtime contract even without embedded UI assets.
-test-headless: runtime-mcp-build
+# Run the Go test suite in headless mode without embedded UI assets.
+test-headless:
 	go test -tags headless ./...
 
 tidy:

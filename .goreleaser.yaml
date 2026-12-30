@@ -3,16 +3,12 @@ project_name: fused
 
 before:
   hooks:
-    - make runtime-mcp-build
     - make embed-ui
 
 builds:
   - id: fused-engine
     main: ./cmd/engine
     binary: fused-engine
-    # Release builds consume verified generated assets, never the local-build fallback.
-    tags:
-      - fused_agent_release
     env:
       - CGO_ENABLED=0
     goos:
@@ -39,7 +35,6 @@ builds:
       - arm64
     tags:
       - headless
-      - fused_agent_release
     ldflags:
       - -s -w -X github.com/Usefused/engine/cmd/engine/cmd.Version={{.Version}} -X github.com/Usefused/engine/cmd/engine/cmd.BuildHash={{.FullCommit}}
 
@@ -217,8 +212,6 @@ archives:
           - zip
 
 release:
-  extra_files:
-    - glob: agent-release/runtime-*.tar.gz
   # Retrying a release on the same tag (e.g. a CI re-run after a partial
   # failure) re-uploads every asset -- without this, GitHub's API rejects
   # each one with 422 "already_exists" since the previous attempt already

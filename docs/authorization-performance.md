@@ -17,7 +17,7 @@ The authorization acceptance benchmarks cover the production PostgreSQL principa
 Use an isolated PostgreSQL database. The benchmark resets authorization and workspace fixture tables; do not point it at a development or shared database. The explicit reset acknowledgement prevents an accidental run.
 
 ```sh
-DATABASE_URL='postgres://opensync:password@localhost:5432/opensync_authz_benchmark?sslmode=disable' \
+DATABASE_URL='postgres://fused:password@localhost:5432/fused_authz_benchmark?sslmode=disable' \
 FUSED_BENCHMARK_ALLOW_DB_RESET=1 \
 go run ./cmd/authz-perf-report -samples 20 -benchtime 100x
 ```

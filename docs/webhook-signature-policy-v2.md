@@ -19,7 +19,7 @@ private bucket key resolver, HTTP ingress and JetStream publication path.
 For Slack, the reviewed recipe is HMAC-SHA256 over constant `v0`, the
 `X-Slack-Request-Timestamp` header and the raw body, separated by `:`. The digest
 is hex-encoded and must carry the `v0=` prefix in `X-Slack-Signature`. The signing
-key remains a bucket reference. The complete credential-free example is in
+key remains a bucket reference. The complete placeholder example (with no embedded credentials) is in
 [the shared fixture](../../contract-fixtures/signature/v2_authenticated_challenge.json).
 Its bucket and key names are test placeholders, not production configuration.
 

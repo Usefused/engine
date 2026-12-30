@@ -1,73 +1,47 @@
 # License Key
 
-`FUSED_LICENSE_KEY` is required to start Fused.
+`FUSED_LICENSE_KEY` is required to start Fused Engine.
 
-Fused is source-available under the PolyForm Noncommercial License
-1.0.0. Commercial or production use requires a separate written agreement with
-Fused in addition to a valid license key.
+Fused is source-available under the PolyForm Noncommercial License 1.0.0. Commercial or production use requires a separate written agreement with Fused in addition to a valid license key.
 
-The key identifies the licensed account/workspace that this Fused instance is
-allowed to serve. On startup, Fused sends it to Registry at
-`/api/engine/handshake`. Registry returns the account ID and workspace name;
-Fused mirrors that workspace in local Postgres and stores only the key's hash
-as the local bootstrap Owner credential.
+The license key identifies the licensed account/workspace served by this Engine instance. On startup, Engine calls Registry `/api/engine/handshake`, receives the account ID and workspace name, mirrors that workspace in local PostgreSQL, and stores only the key's hash as the local bootstrap Owner credential.
 
-## What Happens Without A Key
+## What Happens Without a Key
 
-Fused exits during startup before serving HTTP, webhook, or gRPC traffic.
-There is no unsupported local/offline mode that bypasses Registry.
+Engine exits during startup before serving HTTP, `/mcp`, webhook, or Bridge gRPC traffic. There is no unsupported offline mode that bypasses Registry verification.
 
-## What The Key Is Used For
+## What the License Key Is Used For
 
-Fused uses the license key for Fused-owned calls:
+Engine uses the license key strictly for Engine-owned Registry communication:
 
-- startup handshake
-- signed heartbeat checks that keep the workspace marked as a verified runtime
-- signed aggregate usage and public-service insight reports
-- service contract acquisition during workspace activation and refresh
-- service changelog polling when there is no caller request context
-- Registry-owned catalogue, configuration, import, generation, and proxy work
+- Startup handshake and signed heartbeat checks keeping the workspace verified
+- Signed aggregate commercial usage and public-service insight reports
+- Service contract acquisition during workspace activation and refresh
+- Service changelog polling and Registry-owned catalog/import proxy calls
 
-For caller-initiated Registry work, Fused first authenticates and authorizes the
-local control credential, removes it from the outbound request, and uses the
-license key for Registry authentication. Local control and app execution
-credentials are never forwarded to Registry.
+For caller-initiated control-plane requests proxied to Registry, Engine authenticates and authorizes the local control credential first, strips it from the outbound request, and authenticates to Registry with the license key. Local control credentials, Bucket secrets, and Execution Tokens are never forwarded to Registry.
 
-Runtime execution does not use the license key to recover missing contracts.
-SDK, MCP, and webhook calls resolve from exact Fused-local service-version
-snapshots. Missing or invalid local state fails closed and requires an explicit
-refresh or re-apply.
+Runtime execution (`POST /v1/execute`, `POST /mcp`, `GET /v1/events/stream`, inbound webhooks) never uses the license key to fetch missing contracts dynamically — it resolves strictly from exact Engine-local service-version snapshots and compiled App manifests, failing closed if local state is missing.
 
-## Runtime Verification And Cutoff
+## Runtime Verification & Cutoff
 
-When heartbeats are required, Registry supplies the heartbeat interval and the
-`heartbeat_stale_after_seconds` grace period. Older Registry versions default to
-a one-minute interval and five-minute grace period.
+When heartbeats are required, Registry supplies the heartbeat interval and `heartbeat_stale_after_seconds` grace period (defaulting to a 1-minute interval and 5-minute grace period). After a successful startup handshake, Engine seeds its local lease and resets it on every successful heartbeat.
 
-After a successful startup handshake, Fused seeds its local lease and sends a
-heartbeat immediately. Each successful heartbeat resets the lease. A failed
-heartbeat does not interrupt execution during the grace period. After the grace
-period elapses, Fused detects expiry on its next lease check, which runs no more
-than five seconds apart, and blocks runtime entry points until a heartbeat
-succeeds:
+If the grace period expires without a successful heartbeat, Engine detects lease expiry within five seconds and blocks runtime entry points until a heartbeat succeeds:
 
-- SDK unary and streaming gRPC calls return `Unavailable` with
-  `license verification expired`.
-- MCP, webhook ingress, and direct app execution calls return HTTP `503` with
-  `license verification expired`.
-- Health, authentication, administrative, and other control-plane routes remain
-  available for diagnosis and recovery.
+- HTTP runtime routes (`POST /v1/execute`, `POST /mcp`, `POST /v1/tokens/exchange`, `POST /v1/tokens/substitute`, `GET /v1/events/stream`, and inbound webhook ingress) return HTTP `503` with `license verification expired`.
+- Bridge gRPC calls return `Unavailable` with `license verification expired`.
+- `/health`, authentication, and administrative control-plane routes remain available for diagnosis and recovery.
 
-Registry also marks stale installations `unverified_runtime` for cloud and
-support surfaces. That Registry status does not itself block Registry requests;
-Fused-local lease controls the runtime cutoff. Registry suspension is a
-separate immediate gate that blocks every non-recovery Fused route.
+Registry account suspension acts as a separate immediate gate blocking every non-recovery route.
 
-## Storage
+## Storage & Resolution Order
 
-The license key resolves in this order: `--license-key`, `FUSED_LICENSE_KEY` in
-the local `.env`, `engine.license_key` in `engine.yaml`, then an inherited
-`FUSED_LICENSE_KEY` process environment variable. `FUSED_API_KEY` is never a
-Registry license source. Prefer a deployment-managed `.env` or secret-backed
-configuration in production, and do not commit production keys to
-`engine.yaml`.
+The license key resolves in this order:
+
+1. `--license-key` CLI flag
+2. `FUSED_LICENSE_KEY` in the local `.env`
+3. `engine.license_key` in `engine.yaml`
+4. Inherited `FUSED_LICENSE_KEY` environment variable
+
+`FUSED_API_KEY` is never read as a license key source. Store production keys in your deployment secret manager and do not commit them to `engine.yaml`.

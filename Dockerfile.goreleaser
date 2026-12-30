@@ -10,7 +10,7 @@ COPY runtime/execution/tsconfig.json ./
 COPY runtime/execution/src ./src
 RUN npm run build && npm prune --omit=dev
 
-# The optional pinned Python agent runtime requires glibc.
+# Debian slim hosts Node and the Capability App compiler alongside the statically linked Go Engine.
 FROM node:24.22.3-bookworm-slim AS engine-runtime
 
 WORKDIR /app
@@ -36,7 +36,7 @@ RUN groupadd --system fused && useradd --system --create-home --gid fused fused 
     mkdir -p /app/data/sandboxes && \
     chown -R fused:fused /app
 
-# The unprivileged process needs a writable home and persistent optional-agent cache.
+# The unprivileged process needs a writable home and cache directory.
 ENV HOME=/home/fused XDG_CACHE_HOME=/app/data/cache
 
 EXPOSE 8081 50051

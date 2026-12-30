@@ -1,5 +1,7 @@
 # Slack managed OAuth and signed-event acceptance
 
+> **Historical note:** This document is an archived pre-v1 live smoke-test verification record preserved for audit traceability. It reflects an earlier pre-v1 runtime snapshot; see [Execution Grants & OIDC](execution-grants-and-oidc.md) and [Webhook Remote Receivers](webhook-remote-receivers.md) for current Fused v1 architecture.
+
 Status: live managed Slack OAuth and signed webhook delivery passed on 2026-09-20
 between two independently running Fused deployments. A real user-authored `app_mention`
 passed broker verification, reached the consumer's existing WEBHOOKS stream, and
@@ -84,7 +86,7 @@ extension catalogue are updated.
 
 The broker now runs the compiled v2 verifier. The Registry test harness was
 restarted with its original validated license hashes, and serves the same
-credential-free metadata through the batch webhook query. Consumer, NATS and
+non-secret metadata through the batch webhook query. Consumer, NATS and
 tunnel processes were preserved. Both Fused deployments still report managed auth `ready`,
 and the preserved consumer token passed Slack `auth.test` again after the restart. Registration used the normal authenticated
 `/webhook-config/plan` and `/webhook-config/apply` routes with the existing private
