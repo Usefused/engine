@@ -500,3 +500,92 @@ func TestValidateCatalogOperationScopedProviderTargets(t *testing.T) {
 		t.Fatalf("unexpected inner calls: %+v", inner.calls)
 	}
 }
+
+// TestValidateCatalogOperationSlashOperationIDs verifies slash-separated OpenAPI operationIds are accepted
+// across ValidateCatalogOperation, ParseCapabilityAppManifest, ParseCatalogCallRequest, and EnforceEntryHost,
+// while path-traversal and malformed slash forms fail closed.
+func TestValidateCatalogOperationSlashOperationIDs(t *testing.T) {
+	validOps := []string{
+		"@fused-2/github:repos/get",
+		"@fused-2/github:pulls/create",
+		"@fused-2/github:apps/list-installations-for-authenticated-user",
+		"@fused-2/github@1.0.0:git/get-tree",
+		"github:v1/repos/get",
+		"@fused-2/github:repos/" + strings.Repeat("a", maxCatalogOpChars-len("repos/")),
+	}
+	for _, op := range validOps {
+		// Every valid slash-separated operationId must satisfy ValidateCatalogOperation cleanly.
+		if err := ValidateCatalogOperation(op); err != nil {
+			t.Fatalf("ValidateCatalogOperation(%q) failed: %v", op, err)
+		}
+	}
+
+	invalidOps := []string{
+		"@fused-2/github:../escape",
+		"@fused-2/github:repos/../escape",
+		"@fused-2/github:repos/..",
+		"@fused-2/github:repos/./get",
+		"@fused-2/github:repos/.",
+		"@fused-2/github:repos//get",
+		"@fused-2/github:/leading",
+		"@fused-2/github:trailing/",
+		"@fused-2/github:repos/a..b",
+		"@fused-2/github:123/get",
+		"@fused-2/github:repos/" + strings.Repeat("a", maxCatalogOpChars-len("repos/")+1),
+	}
+	for _, op := range invalidOps {
+		// Every path-traversal, empty-segment, leading/trailing slash, or oversized operationId must fail closed.
+		if err := ValidateCatalogOperation(op); !errors.Is(err, ErrInvalidCatalogCall) {
+			t.Fatalf("ValidateCatalogOperation(%q) err = %v, want ErrInvalidCatalogCall", op, err)
+		}
+	}
+
+	// Verify ParseCapabilityAppManifest, ParseCatalogCallRequest, and EnforceEntryHost accept slash operationIds end-to-end.
+	slashManifest := `{
+		"schemaVersion": 1,
+		"kind": "capability_app",
+		"app": { "name": "github-ops", "version": "1.0.0" },
+		"entries": {
+			"inspectRepo": {
+				"idempotency": "off",
+				"inputSchema": { "type": "object" },
+				"outputSchema": { "type": "object" },
+				"operations": [
+					"@fused-2/github:repos/get",
+					"@fused-2/github:apps/list-installations-for-authenticated-user"
+				]
+			}
+		}
+	}`
+	parsed, err := ParseCapabilityAppManifest([]byte(slashManifest))
+	// Valid slash-separated operationIds inside a v1 manifest must parse and sort deterministically.
+	if err != nil {
+		t.Fatalf("ParseCapabilityAppManifest(slash) failed: %v", err)
+	}
+	entry := parsed.Entries["inspectRepo"]
+	if len(entry.Operations) != 2 ||
+		entry.Operations[0] != "@fused-2/github:apps/list-installations-for-authenticated-user" ||
+		entry.Operations[1] != "@fused-2/github:repos/get" {
+		t.Fatalf("unexpected slash entry operations: %v", entry.Operations)
+	}
+	inner := &stubCatalogHost{}
+	host := EnforceEntryHost(entry, inner)
+	// Host bridge must admit approved slash operationIds cleanly.
+	if _, err := host.Fetch(context.Background(), json.RawMessage(`{"kind":"catalog_call","operation":"@fused-2/github:repos/get","input":{"owner":"acme","repo":"app"}}`)); err != nil {
+		t.Fatalf("EnforceEntryHost.Fetch(slash) failed: %v", err)
+	}
+	if len(inner.calls) != 1 || inner.calls[0].Operation != "@fused-2/github:repos/get" {
+		t.Fatalf("unexpected inner calls: %+v", inner.calls)
+	}
+	// Host bridge must fail closed on malformed slash payloads before checking entry allowlists.
+	if _, err := host.Fetch(context.Background(), json.RawMessage(`{"kind":"catalog_call","operation":"@fused-2/github:repos//get","input":{}}`)); !errors.Is(err, ErrInvalidCatalogCall) {
+		t.Fatalf("EnforceEntryHost.Fetch(double-slash) err = %v, want ErrInvalidCatalogCall", err)
+	}
+	// Manifests declaring malformed slash or traversal operationIds must fail closed.
+	for _, badOp := range []string{"@fused-2/github:../escape", "@fused-2/github:repos//get", "@fused-2/github:/leading", "@fused-2/github:trailing/"} {
+		badManifest := `{"schemaVersion":1,"kind":"capability_app","app":{"name":"github-ops","version":"1.0.0"},"entries":{"fn":{"idempotency":"off","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"operations":["` + badOp + `"]}}}`
+		if _, err := ParseCapabilityAppManifest([]byte(badManifest)); !errors.Is(err, ErrInvalidCapabilityManifest) {
+			t.Fatalf("ParseCapabilityAppManifest(%q) err = %v, want ErrInvalidCapabilityManifest", badOp, err)
+		}
+	}
+}

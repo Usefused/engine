@@ -1548,3 +1548,67 @@ test("validateCatalogOperation and AST accept scoped @provider/slug targets and 
   assertAstRejects(wrapSingleEntry(`await fused.call("@a/b/c:op", {});`), "invalid_operation");
   assertAstRejects(wrapSingleEntry(`await fused.call("@local/stripe@:op", {});`), "invalid_operation");
 });
+
+// Verify slash-separated OpenAPI operationIds are accepted while path-traversal and malformed slash forms fail closed.
+test("validateCatalogOperation and AST accept slash-separated operationIds and reject malformed slash forms", () => {
+  const validSlashOps = [
+    "@fused-2/github:repos/get",
+    "@fused-2/github:pulls/create",
+    "@fused-2/github:apps/list-installations-for-authenticated-user",
+    "@fused-2/github@1.0.0:git/get-tree",
+    "github:v1/repos/get",
+    `@fused-2/github:repos/${"a".repeat(122)}`,
+  ];
+  for (const op of validSlashOps) {
+    assert.equal(validateCatalogOperation(op), op);
+  }
+
+  const invalidSlashOps = [
+    "@fused-2/github:../escape",
+    "@fused-2/github:repos/../escape",
+    "@fused-2/github:repos/..",
+    "@fused-2/github:repos/./get",
+    "@fused-2/github:repos/.",
+    "@fused-2/github:repos//get",
+    "@fused-2/github:/leading",
+    "@fused-2/github:trailing/",
+    "@fused-2/github:repos/a..b",
+    "@fused-2/github:123/get",
+    `@fused-2/github:repos/${"a".repeat(123)}`,
+  ];
+  for (const op of invalidSlashOps) {
+    assert.throws(() => validateCatalogOperation(op), /Invalid Fused catalog operation key/);
+  }
+
+  // Confirm static AST analysis and manifest serialization accept slash-separated operationIds cleanly.
+  const slashSource = wrapSingleEntry(
+    `await fused.call("@fused-2/github:repos/get", { owner: "acme", repo: "app" });\nawait fused.call("@fused-2/github:apps/list-installations-for-authenticated-user", {});`,
+  );
+  const analysis = analyzeCapabilityAppSource(slashSource, "slash-ops.ts");
+  assert.deepEqual(analysis.entries.run.operations, [
+    "@fused-2/github:apps/list-installations-for-authenticated-user",
+    "@fused-2/github:repos/get",
+  ]);
+  const slashApp = app("slash-ops", { version: "1.0.0" }, () => ({
+    run: useFunction({
+      input: zm.object({}),
+      output: zm.object({ ok: zm.boolean() }),
+      // Stub execution handler for slash operation manifest validation.
+      execute: () => ({ ok: true }),
+    }),
+  }));
+  const manifest = toCapabilityManifest(slashApp, {
+    run: ["@fused-2/github:repos/get", "@fused-2/github:apps/list-installations-for-authenticated-user"],
+  });
+  const parsed = parseCapabilityManifest(manifest);
+  assert.deepEqual(parsed.entries.run.operations, [
+    "@fused-2/github:apps/list-installations-for-authenticated-user",
+    "@fused-2/github:repos/get",
+  ]);
+
+  // Malformed slash and path-traversal operationIds must fail closed during AST analysis.
+  assertAstRejects(wrapSingleEntry(`await fused.call("@fused-2/github:../escape", {});`), "invalid_operation");
+  assertAstRejects(wrapSingleEntry(`await fused.call("@fused-2/github:repos//get", {});`), "invalid_operation");
+  assertAstRejects(wrapSingleEntry(`await fused.call("@fused-2/github:/leading", {});`), "invalid_operation");
+  assertAstRejects(wrapSingleEntry(`await fused.call("@fused-2/github:trailing/", {});`), "invalid_operation");
+});

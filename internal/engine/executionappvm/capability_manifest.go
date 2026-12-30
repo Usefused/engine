@@ -48,8 +48,10 @@ const (
 	maxCatalogTargetSlugChars = 128
 	// maxCatalogTargetChars bounds `<target>` (<=128) + `@` (1) + `<version>` (<=64).
 	maxCatalogTargetChars = maxCatalogTargetSlugChars + 1 + maxSlugAndVersionChars
+	// maxCatalogOpChars bounds the `<operation>` segment on the right of `:`.
+	maxCatalogOpChars = 128
 	// maxCatalogOpTotalChars bounds `<target>` (<=193) + `:` (1) + `<op>` (<=128).
-	maxCatalogOpTotalChars = maxCatalogTargetChars + 1 + 128
+	maxCatalogOpTotalChars = maxCatalogTargetChars + 1 + maxCatalogOpChars
 	maxDescriptionChars    = 2048
 	maxSelectorChars       = 512
 	maxIdempotencyKeyChars = 256
@@ -72,7 +74,7 @@ var (
 	plainCatalogTargetPattern  = regexp.MustCompile(`^[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
 	scopedCatalogTargetPattern = regexp.MustCompile(`^@[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$`)
 	catalogVersionPinPattern   = regexp.MustCompile(`^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))?$`)
-	catalogOpPattern           = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,127}$`)
+	catalogOpPattern           = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$`)
 	unsignedIntPattern         = regexp.MustCompile(`^(0|[1-9]\d*)$`)
 
 	reservedCapabilityEntryNames = map[string]struct{}{
@@ -474,6 +476,16 @@ func isValidCatalogTarget(target string) bool {
 	return true
 }
 
+// isValidCatalogOperationKey validates a bounded operation key (allowing slash-separated segments like `repos/get`)
+// while rejecting path-traversal sequences, empty slash segments, and leading/trailing slashes fail-closed.
+func isValidCatalogOperationKey(opName string) bool {
+	// Enforce length bounds and reject dot-traversal or consecutive-slash sequences before regex matching.
+	if len(opName) == 0 || len(opName) > maxCatalogOpChars || strings.Contains(opName, "..") || strings.Contains(opName, "//") {
+		return false
+	}
+	return catalogOpPattern.MatchString(opName)
+}
+
 // ValidateCatalogOperation verifies a flat-catalog operation key (`<target>[@version]:<operation>`).
 func ValidateCatalogOperation(operation string) error {
 	// Bound total length upfront before slicing or regex matching untrusted strings.
@@ -489,8 +501,8 @@ func ValidateCatalogOperation(operation string) error {
 	if !isValidCatalogTarget(target) {
 		return fmt.Errorf("%w: invalid catalog target", ErrInvalidCatalogCall)
 	}
-	// Operation key must be a bounded identifier with no path traversal segments.
-	if !catalogOpPattern.MatchString(opName) || strings.Contains(opName, "..") {
+	// Operation key must be a bounded identifier with no path traversal segments or malformed slashes.
+	if !isValidCatalogOperationKey(opName) {
 		return fmt.Errorf("%w: invalid catalog operation key", ErrInvalidCatalogCall)
 	}
 	// Reject prototype and module reserved names as operation keys.

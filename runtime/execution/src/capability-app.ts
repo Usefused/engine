@@ -200,9 +200,10 @@ const ENTRY_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const PLAIN_CATALOG_TARGET_PATTERN = /^[a-z](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
 const SCOPED_CATALOG_TARGET_PATTERN = /^@[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?\/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/;
 const CATALOG_VERSION_PIN_PATTERN = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))?$/;
-const CATALOG_OP_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{0,127}$/;
+const CATALOG_OP_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]*(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/;
 const MAX_CATALOG_TARGET_SLUG_CHARS = 128;
 const MAX_CATALOG_VERSION_PIN_CHARS = 64;
+const MAX_CATALOG_OP_CHARS = 128;
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const WHITESPACE_PATTERN = /\s/;
 const ARRAY_INDEX_PATTERN = /^(0|[1-9]\d*)$/;
@@ -410,6 +411,21 @@ function isValidCatalogTarget(target: string): boolean {
   return isValidCatalogTargetBase(split.base) && isValidCatalogTargetVersion(split.version);
 }
 
+// Validate a bounded catalog operation key (allowing slash-separated segments like `repos/get` without traversal).
+function isValidCatalogOperationKey(opName: string): boolean {
+  // Enforce length cap and reject dot-traversal, consecutive slashes, or JS reserved names before regex matching.
+  if (
+    opName.length === 0 ||
+    opName.length > MAX_CATALOG_OP_CHARS ||
+    opName.includes("..") ||
+    opName.includes("//") ||
+    RESERVED_ENTRY_KEYS.has(opName)
+  ) {
+    return false;
+  }
+  return CATALOG_OP_PATTERN.test(opName);
+}
+
 // Validate a flat-catalog operation identifier (`<service|app|@provider/slug>[@version]:<operation>`).
 export function validateCatalogOperation(operation: unknown): string {
   // Operation identifiers must be strings carrying exactly one target/operation delimiter.
@@ -426,8 +442,8 @@ export function validateCatalogOperation(operation: unknown): string {
   if (!isValidCatalogTarget(target)) {
     throw new Error(`Invalid Fused catalog target in operation: ${operation}`);
   }
-  // Operation key must be a bounded identifier without traversal segments or prototype names.
-  if (!CATALOG_OP_PATTERN.test(opName) || opName.includes("..") || RESERVED_ENTRY_KEYS.has(opName)) {
+  // Operation key must be a bounded identifier without traversal segments, malformed slashes, or prototype names.
+  if (!isValidCatalogOperationKey(opName)) {
     throw new Error(`Invalid Fused catalog operation key: ${operation}`);
   }
   return operation;
