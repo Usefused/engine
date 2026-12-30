@@ -207,12 +207,8 @@ func isLoopbackRedirectHost(host string) bool {
 	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
 }
 
-// validateOAuthScopes isolates runtime consent from the management permission vocabulary.
+// validateOAuthScopes ensures every OAuth client scope belongs to the canonical control-plane permission catalogue.
 func validateOAuthScopes(scopes []string) error {
-	// Runtime-only clients cannot combine execution with control-plane grants.
-	if OAuthMCPOnly(scopes) || OAuthRuntimeOnly(scopes) {
-		return nil
-	}
 	// Bound management scopes before validation and duplicate detection.
 	if len(scopes) == 0 || len(scopes) > maxOAuthScopeCount {
 		return fmt.Errorf("%w: between 1 and %d scopes are required", ErrInvalidOAuthClient, maxOAuthScopeCount)

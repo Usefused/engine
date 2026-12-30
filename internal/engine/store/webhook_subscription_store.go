@@ -43,7 +43,7 @@ var (
 	ErrInvalidWebhookSubscriptionClaim = errors.New("invalid webhook subscription claim parameters")
 )
 
-// WebhookManagedConfig stores non-secret apply-time resolved lifecycle settings on fused_workspace_webhooks.
+// WebhookManagedConfig stores non-secret apply-time resolved lifecycle settings on fused_bucket_webhooks.
 type WebhookManagedConfig struct {
 	AuthType string         `json:"auth_type,omitempty"`
 	AuthName string         `json:"auth_name,omitempty"`
@@ -84,18 +84,18 @@ type WebhookSubscription struct {
 	UpdatedAt             time.Time
 }
 
-// WebhookSubscriptionClaim pairs a leased subscription with its owning workspace webhook row
+// WebhookSubscriptionClaim pairs a leased subscription with its owning bucket webhook row
 // so lifecycle workers execute hooks without per-subscription lookup fan-out.
 type WebhookSubscriptionClaim struct {
 	Subscription WebhookSubscription
-	Webhook      WorkspaceWebhook
+	Webhook      BucketWebhook
 }
 
-// WebhookHydrationClaim pairs a hydration-leased subscription with its owning workspace webhook row
+// WebhookHydrationClaim pairs a hydration-leased subscription with its owning bucket webhook row
 // so hydration workers fetch deltas and publish events in one batched claim query.
 type WebhookHydrationClaim struct {
 	Subscription WebhookSubscription
-	Webhook      WorkspaceWebhook
+	Webhook      BucketWebhook
 }
 
 // WebhookSubscriptionSummary aggregates non-secret subscription counts and health for one workspace webhook.
@@ -115,7 +115,7 @@ type WebhookSubscriptionSummary struct {
 type WebhookSubscriptionStore interface {
 	UpsertPendingWebhookSubscription(ctx context.Context, sub WebhookSubscription) (*WebhookSubscription, error)
 	BackfillConnectionWebhookSubscriptions(ctx context.Context, webhookID, serviceID, serviceVersionID, bucketID uuid.UUID) (int64, error)
-	ListManagedConnectionWebhooks(ctx context.Context, bucketID, serviceID uuid.UUID) ([]WorkspaceWebhook, error)
+	ListManagedConnectionWebhooks(ctx context.Context, bucketID, serviceID uuid.UUID) ([]BucketWebhook, error)
 	DrainWebhookSubscriptionsByWebhookID(ctx context.Context, webhookID uuid.UUID, now time.Time) (int64, error)
 	DrainWebhookSubscriptionsByConnectionID(ctx context.Context, connectionID uuid.UUID, now time.Time) (int64, error)
 	MarkConnectionWebhookSubscriptionsReconnectRequired(ctx context.Context, connectionID uuid.UUID, errorCode string, now time.Time) (int64, error)
@@ -165,26 +165,26 @@ func prefixedWebhookSubscriptionColumns(alias string) string {
 	)
 }
 
-// prefixedWorkspaceWebhookWithAccountColumns qualifies webhook and singleton workspace columns for claim joins.
-func prefixedWorkspaceWebhookWithAccountColumns(webhookAlias, workspaceAlias string) string {
+// prefixedBucketWebhookWithAccountColumns qualifies bucket webhook and singleton workspace columns for hydration claim joins.
+func prefixedBucketWebhookWithAccountColumns(webhookAlias, workspaceAlias string) string {
 	return fmt.Sprintf(`
-		%s.id, %s.service_id, %s.service_version_id,
-		%s.label, %s.slug,
+		%s.id, %s.bucket_id, %s.service_id, %s.service_version_id,
+		%s.name, %s.slug,
 		%s.auth_type, %s.auth_location, %s.auth_key_name,
 		%s.signature_header, %s.verification_headers, %s.event_extraction_path,
 		%s.signature_policy, %s.callback_url,
-		%s.secret_ref, %s.secret_bucket_id, %s.owning_config_key,
-		%s.created_at, %s.updated_at, %s.relay_config,
-		%s.lifecycle_policy, %s.managed_config, %s.managed_bucket_id,
+		%s.secret_ref, %s.owning_config_key,
+		%s.relay_config, %s.lifecycle_policy, %s.managed_config,
+		%s.created_at, %s.updated_at,
 		COALESCE(%s.account_id, '00000000-0000-0000-0000-000000000000'::uuid)`,
-		webhookAlias, webhookAlias, webhookAlias,
+		webhookAlias, webhookAlias, webhookAlias, webhookAlias,
 		webhookAlias, webhookAlias,
 		webhookAlias, webhookAlias, webhookAlias,
 		webhookAlias, webhookAlias, webhookAlias,
 		webhookAlias, webhookAlias,
+		webhookAlias, webhookAlias,
 		webhookAlias, webhookAlias, webhookAlias,
-		webhookAlias, webhookAlias, webhookAlias,
-		webhookAlias, webhookAlias, webhookAlias,
+		webhookAlias, webhookAlias,
 		workspaceAlias,
 	)
 }
@@ -286,17 +286,18 @@ func (s *postgresStore) BackfillConnectionWebhookSubscriptions(ctx context.Conte
 	return tag.RowsAffected(), nil
 }
 
-// ListManagedConnectionWebhooks returns all connection-scoped managed webhook registrations
+// ListManagedConnectionWebhooks returns all connection-scoped managed bucket webhook registrations
 // bound to the given (bucket_id, service_id) so OAuth completion hooks can enqueue subscriptions in one query.
-func (s *postgresStore) ListManagedConnectionWebhooks(ctx context.Context, bucketID, serviceID uuid.UUID) ([]WorkspaceWebhook, error) {
+func (s *postgresStore) ListManagedConnectionWebhooks(ctx context.Context, bucketID, serviceID uuid.UUID) ([]BucketWebhook, error) {
 	rows, err := s.db.Query(ctx,
-		selectWorkspaceWebhookSQL+`
-		WHERE managed_bucket_id = $1
+		`SELECT`+bucketWebhookSelectColumns+`
+		FROM fused_bucket_webhooks
+		WHERE bucket_id = $1
 		  AND service_id = $2
 		  AND lifecycle_policy IS NOT NULL
 		  AND managed_config IS NOT NULL
 		  AND lifecycle_policy->>'scope' = 'connection'
-		ORDER BY label, id`,
+		ORDER BY name, id`,
 		bucketID, serviceID,
 	)
 	// Fail explicitly on database errors rather than silently skipping connection subscription enrollment.
@@ -304,14 +305,14 @@ func (s *postgresStore) ListManagedConnectionWebhooks(ctx context.Context, bucke
 		return nil, fmt.Errorf("ListManagedConnectionWebhooks: query: %w", err)
 	}
 	defer rows.Close()
-	var out []WorkspaceWebhook
-	// Decode each matching registration row using the shared workspace webhook scanner.
+	var out []BucketWebhook
+	// Decode each matching registration row using the shared bucket webhook scanner.
 	for rows.Next() {
-		webhook, scanErr := scanWorkspaceWebhookRows(rows)
+		webhook, scanErr := scanBucketWebhook(rows, false)
 		if scanErr != nil {
 			return nil, fmt.Errorf("ListManagedConnectionWebhooks: scan: %w", scanErr)
 		}
-		out = append(out, webhook)
+		out = append(out, *webhook)
 	}
 	return out, rows.Err()
 }
@@ -478,10 +479,10 @@ func (s *postgresStore) ClaimDueWebhookSubscriptions(ctx context.Context, leaseO
 			RETURNING ` + prefixedWebhookSubscriptionColumns("sub") + `, sub.teardown_lifecycle_policy, sub.teardown_managed_config
 		)
 		SELECT ` + prefixedWebhookSubscriptionColumns("claimed") + `, ` +
-		prefixedClaimWorkspaceWebhookColumns("claimed", "w", "ws") + `
+		prefixedClaimBucketWebhookColumns("claimed", "w", "ws") + `
 		FROM claimed
-		LEFT JOIN fused_workspace_webhooks w ON w.id = claimed.webhook_id
-		LEFT JOIN fused_workspaces ws ON true
+		LEFT JOIN fused_bucket_webhooks w ON w.id = claimed.webhook_id
+		LEFT JOIN fused_workspaces ws ON ws.singleton_key = 1
 		ORDER BY claimed.next_action_at ASC, claimed.id ASC`
 	rows, err := s.db.Query(ctx, query, now, leaseOwner, leaseExpiresAt, limit)
 	// Fail explicitly on claim errors so the worker backs off instead of silently idling.
@@ -763,10 +764,10 @@ func (s *postgresStore) ClaimPendingWebhookHydrations(ctx context.Context, lease
 			RETURNING ` + prefixedWebhookSubscriptionColumns("sub") + `
 		)
 		SELECT ` + prefixedWebhookSubscriptionColumns("claimed") + `, ` +
-		prefixedWorkspaceWebhookWithAccountColumns("w", "ws") + `
+		prefixedBucketWebhookWithAccountColumns("w", "ws") + `
 		FROM claimed
-		JOIN fused_workspace_webhooks w ON w.id = claimed.webhook_id
-		LEFT JOIN fused_workspaces ws ON true
+		JOIN fused_bucket_webhooks w ON w.id = claimed.webhook_id
+		LEFT JOIN fused_workspaces ws ON ws.singleton_key = 1
 		ORDER BY claimed.updated_at ASC, claimed.id ASC`
 	rows, err := s.db.Query(ctx, query, now, leaseOwner, leaseExpiresAt, limit)
 	// Surface query errors explicitly so the worker retries on the next cycle.
@@ -852,35 +853,37 @@ func (s *postgresStore) ListWebhookSubscriptionSummaries(ctx context.Context, we
 	return summaries, rows.Err()
 }
 
-// prefixedClaimWorkspaceWebhookColumns coalesces webhook metadata with teardown snapshots when
-// a draining subscription's parent fused_workspace_webhooks row has already been pruned.
-func prefixedClaimWorkspaceWebhookColumns(subAlias, webhookAlias, workspaceAlias string) string {
+// prefixedClaimBucketWebhookColumns coalesces bucket webhook metadata with teardown snapshots when
+// a draining subscription's parent fused_bucket_webhooks row has already been deleted.
+func prefixedClaimBucketWebhookColumns(subAlias, webhookAlias, workspaceAlias string) string {
 	return fmt.Sprintf(`
 		COALESCE(%s.id, '00000000-0000-0000-0000-000000000000'::uuid),
+		COALESCE(%s.bucket_id, %s.bucket_id),
 		COALESCE(%s.service_id, %s.service_id),
 		COALESCE(%s.service_version_id, %s.service_version_id),
-		COALESCE(%s.label, ''), COALESCE(%s.slug, ''),
+		COALESCE(%s.name, ''), COALESCE(%s.slug, ''),
 		COALESCE(%s.auth_type, ''), COALESCE(%s.auth_location, ''), COALESCE(%s.auth_key_name, ''),
 		COALESCE(%s.signature_header, ''), COALESCE(%s.verification_headers, '{}'::text[]), COALESCE(%s.event_extraction_path, ''),
 		%s.signature_policy, COALESCE(%s.callback_url, ''),
-		COALESCE(%s.secret_ref, ''), %s.secret_bucket_id, COALESCE(%s.owning_config_key, ''),
-		COALESCE(%s.created_at, %s.created_at), COALESCE(%s.updated_at, %s.updated_at), %s.relay_config,
+		COALESCE(%s.secret_ref, ''), COALESCE(%s.owning_config_key, ''),
+		%s.relay_config,
 		COALESCE(%s.lifecycle_policy, %s.teardown_lifecycle_policy),
 		COALESCE(%s.managed_config, %s.teardown_managed_config),
-		COALESCE(%s.managed_bucket_id, %s.bucket_id),
+		COALESCE(%s.created_at, %s.created_at), COALESCE(%s.updated_at, %s.updated_at),
 		COALESCE(%s.account_id, '00000000-0000-0000-0000-000000000000'::uuid)`,
 		webhookAlias,
 		webhookAlias, subAlias,
 		webhookAlias, subAlias,
+		webhookAlias, subAlias,
 		webhookAlias, webhookAlias,
 		webhookAlias, webhookAlias, webhookAlias,
 		webhookAlias, webhookAlias, webhookAlias,
 		webhookAlias, webhookAlias,
-		webhookAlias, webhookAlias, webhookAlias,
-		webhookAlias, subAlias, webhookAlias, subAlias, webhookAlias,
+		webhookAlias, webhookAlias,
+		webhookAlias,
 		webhookAlias, subAlias,
 		webhookAlias, subAlias,
-		webhookAlias, subAlias,
+		webhookAlias, subAlias, webhookAlias, subAlias,
 		workspaceAlias,
 	)
 }
@@ -919,11 +922,11 @@ func scanWebhookSubscription(row rowScanner) (WebhookSubscription, error) {
 	return sub, nil
 }
 
-// scanWebhookClaimRow decodes a joined subscription + workspace webhook row for lifecycle or hydration claims.
-func scanWebhookClaimRow(row rowScanner) (WebhookSubscription, WorkspaceWebhook, error) {
+// scanWebhookClaimRow decodes a joined subscription + bucket webhook row for lifecycle or hydration claims.
+func scanWebhookClaimRow(row rowScanner) (WebhookSubscription, BucketWebhook, error) {
 	var sub WebhookSubscription
 	var webhookID *uuid.UUID
-	var w WorkspaceWebhook
+	var w BucketWebhook
 	var scopeText, statusText string
 	var stateBytes, signaturePolicy, lifecyclePolicy, managedConfig []byte
 	err := row.Scan(
@@ -934,21 +937,21 @@ func scanWebhookClaimRow(row rowScanner) (WebhookSubscription, WorkspaceWebhook,
 		&sub.AttemptCount, &sub.LastErrorCode, &sub.LastErrorAt,
 		&sub.HydratePending, &sub.HydrateLeaseOwner, &sub.HydrateLeaseExpiresAt,
 		&sub.SupersededBy, &sub.DrainUntil, &sub.CreatedAt, &sub.UpdatedAt,
-		&w.ID, &w.ServiceID, &w.ServiceVersionID,
-		&w.Label, &w.Slug,
+		&w.ID, &w.BucketID, &w.ServiceID, &w.ServiceVersionID,
+		&w.Name, &w.Slug,
 		&w.AuthType, &w.AuthLocation, &w.AuthKeyName,
 		&w.SignatureHeader, &w.VerificationHeaders, &w.EventExtractionPath,
 		&signaturePolicy, &w.CallbackURL,
-		&w.SecretRef, &w.SecretBucketID, &w.OwningConfigKey,
-		&w.CreatedAt, &w.UpdatedAt, &w.RelayConfig,
-		&lifecyclePolicy, &managedConfig, &w.ManagedBucketID,
+		&w.SecretRef, &w.OwningConfigKey,
+		&w.RelayConfig, &lifecyclePolicy, &managedConfig,
+		&w.CreatedAt, &w.UpdatedAt,
 		&w.AccountID,
 	)
 	// Propagate scan errors before decoding nested JSON policy columns.
 	if err != nil {
 		return sub, w, err
 	}
-	// Map nullable webhook_id (orphaned draining rows after parent prune) to uuid.Nil.
+	// Map nullable webhook_id (orphaned draining rows after parent delete) to uuid.Nil.
 	if webhookID != nil {
 		sub.WebhookID = *webhookID
 	}
@@ -960,7 +963,11 @@ func scanWebhookClaimRow(row rowScanner) (WebhookSubscription, WorkspaceWebhook,
 	} else {
 		sub.State = json.RawMessage(stateBytes)
 	}
-	return sub, w, decodeWorkspaceWebhookPolicies(signaturePolicy, lifecyclePolicy, managedConfig, nil, &w)
+	// Normalize nil verification headers so callers observe consistent empty slices.
+	if w.VerificationHeaders == nil {
+		w.VerificationHeaders = []string{}
+	}
+	return sub, w, decodeBucketWebhookPolicies(signaturePolicy, lifecyclePolicy, managedConfig, &w)
 }
 
 // collectWebhookSubscriptionClaims reads all rows from ClaimDueWebhookSubscriptions into claim structs.

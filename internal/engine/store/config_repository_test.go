@@ -40,7 +40,7 @@ func TestConfigRepositoryValidation(t *testing.T) {
 	repo := &postgresConfigRepository{}
 
 	_, err := repo.UpsertConfigState(context.Background(), UpsertConfigStateParams{
-		ConfigType: ConfigTypeSDK,
+		ConfigType: ConfigTypeUnifiedApp,
 		SourceHash: "sha256:test",
 	})
 	if !errors.Is(err, ErrConfigKeyRequired) {
@@ -48,7 +48,7 @@ func TestConfigRepositoryValidation(t *testing.T) {
 	}
 
 	_, err = repo.CreateConfigPlan(context.Background(), CreateConfigPlanParams{
-		ConfigKey:  "sdk:test",
+		ConfigKey:  "unified_app:test",
 		ConfigType: ConfigType("other"),
 		SourceHash: "sha256:test",
 	})
@@ -57,8 +57,8 @@ func TestConfigRepositoryValidation(t *testing.T) {
 	}
 
 	_, err = repo.CreateConfigPlan(context.Background(), CreateConfigPlanParams{
-		ConfigKey:  "sdk:test",
-		ConfigType: ConfigTypeSDK,
+		ConfigKey:  "unified_app:test",
+		ConfigType: ConfigTypeUnifiedApp,
 		SourceHash: "sha256:test",
 		Actions:    json.RawMessage(`{`),
 	})
@@ -67,8 +67,8 @@ func TestConfigRepositoryValidation(t *testing.T) {
 	}
 
 	_, err = repo.CreateConfigPlan(context.Background(), CreateConfigPlanParams{
-		ConfigKey:  "sdk:test",
-		ConfigType: ConfigTypeSDK,
+		ConfigKey:  "unified_app:test",
+		ConfigType: ConfigTypeUnifiedApp,
 		SourceHash: "sha256:test",
 		Actions:    json.RawMessage(`{"id":"force"}`),
 	})
@@ -77,8 +77,8 @@ func TestConfigRepositoryValidation(t *testing.T) {
 	}
 
 	_, err = repo.UpsertConfigState(context.Background(), UpsertConfigStateParams{
-		ConfigKey:    "sdk:test",
-		ConfigType:   ConfigTypeSDK,
+		ConfigKey:    "unified_app:test",
+		ConfigType:   ConfigTypeUnifiedApp,
 		SourceHash:   "sha256:test",
 		DesiredState: json.RawMessage(`["not-an-object"]`),
 	})
@@ -87,8 +87,8 @@ func TestConfigRepositoryValidation(t *testing.T) {
 	}
 
 	whitespacePlan := CreateConfigPlanParams{
-		ConfigKey:           "sdk:test",
-		ConfigType:          ConfigTypeSDK,
+		ConfigKey:           "unified_app:test",
+		ConfigType:          ConfigTypeUnifiedApp,
 		SourceHash:          "sha256:test",
 		Actions:             json.RawMessage(`  []`),
 		ResolvedPayload:     json.RawMessage(`  {"ok":true}`),
@@ -233,9 +233,9 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 		t.Fatalf("BootstrapOwner: %v", err)
 	}
 	t.Run("subject-owned artifact plan applies atomically", func(t *testing.T) {
-		configKey := "mcp:subject-owned:" + uuid.NewString()
+		configKey := "unified_app:subject-owned:" + uuid.NewString()
 		plan, err := repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-			ConfigKey: configKey, ConfigType: ConfigTypeMCP, OwnerSubjectID: &bootstrap.SubjectID,
+			ConfigKey: configKey, ConfigType: ConfigTypeUnifiedApp, OwnerSubjectID: &bootstrap.SubjectID,
 			SourceHash: "sha256:subject-owner", RequiredPermissions: requiredPermissions, CreatedBy: accountID,
 		})
 		if err != nil {
@@ -243,7 +243,7 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 		}
 		appID := uuid.New()
 		state, err := repo.ApplyConfigPlan(ctx, ApplyConfigPlanParams{
-			State:  UpsertConfigStateParams{ConfigKey: configKey, ConfigType: ConfigTypeMCP, SourceHash: plan.SourceHash, LatestResourceID: &appID, UpdatedBy: accountID},
+			State:  UpsertConfigStateParams{ConfigKey: configKey, ConfigType: ConfigTypeUnifiedApp, SourceHash: plan.SourceHash, LatestResourceID: &appID, UpdatedBy: accountID},
 			PlanID: plan.ID, BaseGeneration: plan.BaseGeneration, ExpectedRevision: plan.Revision,
 		})
 		if err != nil {
@@ -253,20 +253,10 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 			t.Fatalf("applied subject owner = %#v", state)
 		}
 	})
-	t.Run("database rejects an empty webhook owner", func(t *testing.T) {
-		_, err := pool.Exec(ctx, `
-			INSERT INTO fused_workspace_webhooks
-				(service_id, service_version_id, label, slug, owning_config_key)
-			VALUES ($1, $2, 'unowned', $3, '')
-		`, uuid.New(), uuid.New(), "unowned-"+uuid.NewString())
-		if err == nil {
-			t.Fatal("empty webhook owner bypassed the clean-schema constraint")
-		}
-	})
 	t.Run("state upsert increments generation", func(t *testing.T) {
 		params := UpsertConfigStateParams{
-			ConfigKey:        "sdk:security",
-			ConfigType:       ConfigTypeSDK,
+			ConfigKey:        "unified_app:security",
+			ConfigType:       ConfigTypeUnifiedApp,
 			OwnerTeamID:      &ownerTeamID,
 			SourceHash:       "sha256:first",
 			DesiredState:     json.RawMessage(`{"name":"security"}`),
@@ -296,7 +286,7 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 			t.Fatalf("create other team: %v", err)
 		}
 		params := UpsertConfigStateParams{
-			ConfigKey: "sdk:immutable", ConfigType: ConfigTypeSDK, OwnerTeamID: &ownerTeamID,
+			ConfigKey: "unified_app:immutable", ConfigType: ConfigTypeUnifiedApp, OwnerTeamID: &ownerTeamID,
 			SourceHash: "sha256:immutable", UpdatedBy: accountID,
 		}
 		if _, err := repo.UpsertConfigState(ctx, params); err != nil {
@@ -306,8 +296,8 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 		if _, err := repo.UpsertConfigState(ctx, params); !errors.Is(err, ErrConfigStateIdentityMismatch) {
 			t.Fatalf("owner replacement error = %v, want ErrConfigStateIdentityMismatch", err)
 		}
-		params.OwnerTeamID = &ownerTeamID
-		params.ConfigType = ConfigTypeMCP
+		params.OwnerTeamID = nil
+		params.ConfigType = ConfigTypeWorkspace
 		if _, err := repo.UpsertConfigState(ctx, params); !errors.Is(err, ErrConfigStateIdentityMismatch) {
 			t.Fatalf("type replacement error = %v, want ErrConfigStateIdentityMismatch", err)
 		}
@@ -315,15 +305,15 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 			t.Fatal("direct database owner replacement unexpectedly succeeded")
 		}
 		state, err := repo.GetConfigState(ctx, params.ConfigKey)
-		if err != nil || state.OwnerTeamID == nil || *state.OwnerTeamID != ownerTeamID || state.ConfigType != ConfigTypeSDK {
+		if err != nil || state.OwnerTeamID == nil || *state.OwnerTeamID != ownerTeamID || state.ConfigType != ConfigTypeUnifiedApp {
 			t.Fatalf("immutable state changed: %#v, %v", state, err)
 		}
 	})
 
 	t.Run("new plan supersedes previous pending", func(t *testing.T) {
 		first, err := repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-			ConfigKey:           "sdk:identity",
-			ConfigType:          ConfigTypeSDK,
+			ConfigKey:           "unified_app:identity",
+			ConfigType:          ConfigTypeUnifiedApp,
 			OwnerTeamID:         &ownerTeamID,
 			SourceHash:          "sha256:first",
 			Actions:             json.RawMessage(`[{"id":"remove-okta"}]`),
@@ -336,8 +326,8 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 			t.Fatalf("first CreateConfigPlan: %v", err)
 		}
 		second, err := repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-			ConfigKey:           "sdk:identity",
-			ConfigType:          ConfigTypeSDK,
+			ConfigKey:           "unified_app:identity",
+			ConfigType:          ConfigTypeUnifiedApp,
 			OwnerTeamID:         &ownerTeamID,
 			SourceHash:          "sha256:second",
 			RequiredPermissions: requiredPermissions,
@@ -372,20 +362,20 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("UpsertConfigState workspace: %v", err)
 		}
-		states, err := repo.ListConfigStates(ctx, ConfigTypeSDK)
+		states, err := repo.ListConfigStates(ctx, ConfigTypeUnifiedApp)
 		if err != nil {
 			t.Fatalf("ListConfigStates: %v", err)
 		}
 		for _, state := range states {
-			if state.ConfigType != ConfigTypeSDK {
-				t.Fatalf("expected only SDK states, got %#v", state)
+			if state.ConfigType != ConfigTypeUnifiedApp {
+				t.Fatalf("expected only unified_app states, got %#v", state)
 			}
 		}
 	})
 
-	t.Run("apply writes mcp state and closes plan atomically", func(t *testing.T) {
+	t.Run("apply writes unified_app state and closes plan atomically", func(t *testing.T) {
 		plan, err := repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-			ConfigKey: "test-mcp", ConfigType: ConfigTypeMCP, SourceHash: "sha256:mcp", DesiredState: json.RawMessage(`{"kind":"mcp"}`),
+			ConfigKey: "test-cap", ConfigType: ConfigTypeUnifiedApp, SourceHash: "sha256:cap", DesiredState: json.RawMessage(`{"kind":"unified_app"}`),
 			OwnerTeamID: &ownerTeamID,
 			CreatedBy:   accountID, SupersedeExisting: true,
 			RequiredPermissions: requiredPermissions,
@@ -396,7 +386,7 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 		runtimeID := uuid.New()
 		state, err := repo.ApplyConfigPlan(ctx, ApplyConfigPlanParams{
 			State: UpsertConfigStateParams{
-				ConfigKey: "test-mcp", ConfigType: ConfigTypeMCP,
+				ConfigKey: "test-cap", ConfigType: ConfigTypeUnifiedApp,
 				SourceHash: plan.SourceHash, DesiredState: plan.DesiredState,
 				LatestResourceID: &runtimeID, UpdatedBy: accountID,
 			},
@@ -409,14 +399,14 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 		if err != nil || applied.Status != ConfigPlanStatusApplied {
 			t.Fatalf("expected applied plan, got %#v, %v", applied, err)
 		}
-		if state.ConfigType != ConfigTypeMCP || state.LatestResourceID == nil || *state.LatestResourceID != runtimeID || state.OwnerTeamID == nil || *state.OwnerTeamID != ownerTeamID {
+		if state.ConfigType != ConfigTypeUnifiedApp || state.LatestResourceID == nil || *state.LatestResourceID != runtimeID || state.OwnerTeamID == nil || *state.OwnerTeamID != ownerTeamID {
 			t.Fatalf("unexpected applied state: %#v", state)
 		}
 		otherTeamID := uuid.New()
 		if _, err := pool.Exec(ctx, `INSERT INTO fused_teams (id, name, slug) VALUES ($1, 'Other owners', $2)`, otherTeamID, "other-owners-"+otherTeamID.String()); err != nil {
 			t.Fatalf("create other owner team: %v", err)
 		}
-		_, err = repo.CreateConfigPlan(ctx, CreateConfigPlanParams{ConfigKey: plan.ConfigKey, ConfigType: ConfigTypeMCP,
+		_, err = repo.CreateConfigPlan(ctx, CreateConfigPlanParams{ConfigKey: plan.ConfigKey, ConfigType: ConfigTypeUnifiedApp,
 			OwnerTeamID: &otherTeamID, SourceHash: "sha256:forged-owner", RequiredPermissions: requiredPermissions, CreatedBy: accountID, SupersedeExisting: true})
 		if !errors.Is(err, ErrAppOwnerMismatch) {
 			t.Fatalf("owner replacement error = %v, want ErrAppOwnerMismatch", err)
@@ -425,7 +415,7 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 
 	t.Run("apply rejects stale generation without closing plan", func(t *testing.T) {
 		plan, err := repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-			ConfigKey: "test-mcp", ConfigType: ConfigTypeMCP, SourceHash: "sha256:stale", DesiredState: json.RawMessage(`{"kind":"mcp"}`),
+			ConfigKey: "test-cap", ConfigType: ConfigTypeUnifiedApp, SourceHash: "sha256:stale", DesiredState: json.RawMessage(`{"kind":"unified_app"}`),
 			OwnerTeamID: &ownerTeamID,
 			CreatedBy:   accountID, SupersedeExisting: true,
 			RequiredPermissions: requiredPermissions,
@@ -434,7 +424,7 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 			t.Fatalf("CreateConfigPlan: %v", err)
 		}
 		_, err = repo.UpsertConfigState(ctx, UpsertConfigStateParams{
-			ConfigKey: "test-mcp", ConfigType: ConfigTypeMCP,
+			ConfigKey: "test-cap", ConfigType: ConfigTypeUnifiedApp,
 			OwnerTeamID: &ownerTeamID, SourceHash: "sha256:newer", UpdatedBy: accountID,
 		})
 		if err != nil {
@@ -442,7 +432,7 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 		}
 		_, err = repo.ApplyConfigPlan(ctx, ApplyConfigPlanParams{
 			State: UpsertConfigStateParams{
-				ConfigKey: "test-mcp", ConfigType: ConfigTypeMCP,
+				ConfigKey: "test-cap", ConfigType: ConfigTypeUnifiedApp,
 				SourceHash: plan.SourceHash, DesiredState: plan.DesiredState, UpdatedBy: accountID,
 			},
 			PlanID: plan.ID, BaseGeneration: plan.BaseGeneration, ExpectedRevision: plan.Revision,
@@ -692,308 +682,6 @@ func TestConfigRepositoryPostgres(t *testing.T) {
 		}
 		if err := repo.ReleaseConfigPlanApply(ctx, plan.ID, plan.Revision, replacementLease.ID); err != nil {
 			t.Fatalf("release replacement lease: %v", err)
-		}
-	})
-
-	t.Run("webhook apply persists a large reconciliation batch", func(t *testing.T) {
-		plan, err := repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-			ConfigKey: "webhook:large-batch", ConfigType: ConfigTypeWebhook, OwnerTeamID: &ownerTeamID,
-			SourceHash: "sha256:webhook-large-batch", DesiredState: json.RawMessage(`{"name":"large-batch"}`),
-			RequiredPermissions: requiredPermissions, CreatedBy: accountID, SupersedeExisting: true,
-		})
-		if err != nil {
-			t.Fatalf("CreateConfigPlan: %v", err)
-		}
-		const batchSize = 512
-		ownerKey := plan.ConfigKey
-		registrations := make([]WorkspaceWebhook, batchSize)
-		serviceIDs := make([]uuid.UUID, batchSize)
-		for i := range registrations {
-			serviceIDs[i] = uuid.New()
-			registrations[i] = WorkspaceWebhook{
-				ServiceID: serviceIDs[i], ServiceVersionID: uuid.New(), Label: "large-batch",
-				Slug: "large-" + uuid.NewString(), OwningConfigKey: ownerKey,
-			}
-		}
-		result, err := repo.ApplyWebhookConfigPlan(ctx, ApplyWebhookConfigPlanParams{
-			Plan: ApplyConfigPlanParams{
-				State: UpsertConfigStateParams{
-					ConfigKey: plan.ConfigKey, ConfigType: ConfigTypeWebhook, OwnerTeamID: &ownerTeamID,
-					SourceHash: plan.SourceHash, DesiredState: plan.DesiredState, UpdatedBy: accountID,
-				},
-				PlanID: plan.ID, BaseGeneration: plan.BaseGeneration, ExpectedRevision: plan.Revision,
-			},
-			Registrations: registrations, KeepServiceIDs: serviceIDs,
-		})
-		if err != nil {
-			t.Fatalf("ApplyWebhookConfigPlan: %v", err)
-		}
-		if len(result.Registrations) != batchSize || result.Registrations[0].ServiceID != serviceIDs[0] || result.Registrations[batchSize-1].ServiceID != serviceIDs[batchSize-1] {
-			t.Fatalf("large batch result did not preserve size/order: len=%d", len(result.Registrations))
-		}
-		var persisted int
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM fused_workspace_webhooks WHERE owning_config_key = $1`, plan.ConfigKey).Scan(&persisted); err != nil || persisted != batchSize {
-			t.Fatalf("persisted large batch = %d, %v; want %d", persisted, err, batchSize)
-		}
-	})
-
-	t.Run("concurrent webhook apply has one coherent winner", func(t *testing.T) {
-		plan, err := repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-			ConfigKey: "webhook:concurrent-" + uuid.NewString(), ConfigType: ConfigTypeWebhook, OwnerTeamID: &ownerTeamID,
-			SourceHash: "sha256:webhook-concurrent", DesiredState: json.RawMessage(`{"name":"concurrent"}`),
-			RequiredPermissions: requiredPermissions, CreatedBy: accountID, SupersedeExisting: true,
-		})
-		if err != nil {
-			t.Fatalf("CreateConfigPlan: %v", err)
-		}
-		serviceID := uuid.New()
-		params := ApplyWebhookConfigPlanParams{
-			Plan: ApplyConfigPlanParams{
-				State: UpsertConfigStateParams{
-					ConfigKey: plan.ConfigKey, ConfigType: ConfigTypeWebhook, OwnerTeamID: &ownerTeamID,
-					SourceHash: plan.SourceHash, DesiredState: plan.DesiredState, UpdatedBy: accountID,
-				},
-				PlanID: plan.ID, BaseGeneration: plan.BaseGeneration, ExpectedRevision: plan.Revision,
-			},
-			Registrations: []WorkspaceWebhook{{
-				ServiceID: serviceID, ServiceVersionID: uuid.New(), Label: "concurrent",
-				Slug: "concurrent-" + uuid.NewString(), OwningConfigKey: plan.ConfigKey,
-			}},
-			KeepServiceIDs: []uuid.UUID{serviceID},
-		}
-		start := make(chan struct{})
-		errs := make([]error, 2)
-		var wait sync.WaitGroup
-		for i := range errs {
-			wait.Add(1)
-			go func(index int) {
-				defer wait.Done()
-				<-start
-				local := params
-				local.Registrations = append([]WorkspaceWebhook(nil), params.Registrations...)
-				local.KeepServiceIDs = append([]uuid.UUID(nil), params.KeepServiceIDs...)
-				_, errs[index] = repo.ApplyWebhookConfigPlan(ctx, local)
-			}(i)
-		}
-		close(start)
-		wait.Wait()
-		succeeded := 0
-		for _, applyErr := range errs {
-			if applyErr == nil {
-				succeeded++
-				continue
-			}
-			if !errors.Is(applyErr, ErrConfigPlanNotFound) && !errors.Is(applyErr, ErrConfigPlanRevisionMismatch) && !strings.Contains(applyErr.Error(), "config generation changed") {
-				t.Fatalf("concurrent loser error = %v", applyErr)
-			}
-		}
-		if succeeded != 1 {
-			t.Fatalf("successful concurrent applies = %d, errors=%v", succeeded, errs)
-		}
-		var registrations, states, applied, generation int
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM fused_workspace_webhooks WHERE owning_config_key = $1`, plan.ConfigKey).Scan(&registrations); err != nil {
-			t.Fatal(err)
-		}
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*), COALESCE(MAX(generation), 0) FROM fused_config_states WHERE config_key = $1`, plan.ConfigKey).Scan(&states, &generation); err != nil {
-			t.Fatal(err)
-		}
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM fused_config_plans WHERE id = $1 AND status = 'applied'`, plan.ID).Scan(&applied); err != nil {
-			t.Fatal(err)
-		}
-		if registrations != 1 || states != 1 || generation != 1 || applied != 1 {
-			t.Fatalf("incoherent winner registrations=%d states=%d generation=%d applied=%d", registrations, states, generation, applied)
-		}
-	})
-
-	t.Run("competing webhook owners have one atomic winner", func(t *testing.T) {
-		serviceID := uuid.New()
-		plans := make([]*ConfigPlan, 2)
-		for i := range plans {
-			var err error
-			plans[i], err = repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-				ConfigKey: "webhook:competing-" + uuid.NewString(), ConfigType: ConfigTypeWebhook, OwnerTeamID: &ownerTeamID,
-				SourceHash: "sha256:webhook-competing", DesiredState: json.RawMessage(`{"name":"competing"}`),
-				RequiredPermissions: requiredPermissions, CreatedBy: accountID, SupersedeExisting: true,
-			})
-			if err != nil {
-				t.Fatalf("CreateConfigPlan[%d]: %v", i, err)
-			}
-		}
-
-		start := make(chan struct{})
-		errs := make([]error, len(plans))
-		var wait sync.WaitGroup
-		for i, plan := range plans {
-			wait.Add(1)
-			go func(index int, candidate *ConfigPlan) {
-				defer wait.Done()
-				<-start
-				_, errs[index] = repo.ApplyWebhookConfigPlan(ctx, ApplyWebhookConfigPlanParams{
-					Plan: ApplyConfigPlanParams{
-						State: UpsertConfigStateParams{
-							ConfigKey: candidate.ConfigKey, ConfigType: ConfigTypeWebhook, OwnerTeamID: &ownerTeamID,
-							SourceHash: candidate.SourceHash, DesiredState: candidate.DesiredState, UpdatedBy: accountID,
-						},
-						PlanID: candidate.ID, BaseGeneration: candidate.BaseGeneration, ExpectedRevision: candidate.Revision,
-					},
-					Registrations: []WorkspaceWebhook{{
-						ServiceID: serviceID, ServiceVersionID: uuid.New(), Label: "competing",
-						Slug: "competing-" + uuid.NewString(), OwningConfigKey: candidate.ConfigKey,
-					}},
-					KeepServiceIDs: []uuid.UUID{serviceID},
-				})
-			}(i, plan)
-		}
-		close(start)
-		wait.Wait()
-
-		winner := -1
-		for i, applyErr := range errs {
-			if applyErr == nil {
-				if winner >= 0 {
-					t.Fatalf("both competing owners succeeded: %v", errs)
-				}
-				winner = i
-				continue
-			}
-			if !errors.Is(applyErr, ErrWorkspaceWebhookOwnerConflict) {
-				t.Fatalf("competing loser error = %v, want owner conflict", applyErr)
-			}
-		}
-		if winner < 0 {
-			t.Fatalf("no competing owner succeeded: %v", errs)
-		}
-
-		var persistedOwner string
-		if err := pool.QueryRow(ctx, `SELECT owning_config_key FROM fused_workspace_webhooks WHERE service_id = $1 AND label = 'competing'`, serviceID).Scan(&persistedOwner); err != nil {
-			t.Fatalf("load winning webhook: %v", err)
-		}
-		if persistedOwner != plans[winner].ConfigKey {
-			t.Fatalf("persisted owner = %q, want %q", persistedOwner, plans[winner].ConfigKey)
-		}
-		loser := 1 - winner
-		var winnerStates, loserStates int
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM fused_config_states WHERE config_key = $1`, plans[winner].ConfigKey).Scan(&winnerStates); err != nil {
-			t.Fatal(err)
-		}
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM fused_config_states WHERE config_key = $1`, plans[loser].ConfigKey).Scan(&loserStates); err != nil {
-			t.Fatal(err)
-		}
-		loserPlan, err := repo.GetConfigPlan(ctx, plans[loser].ID)
-		if winnerStates != 1 || loserStates != 0 || err != nil || loserPlan.Status != ConfigPlanStatusPending {
-			t.Fatalf("competing rollback mismatch: winner_states=%d loser_states=%d loser_plan=%#v err=%v", winnerStates, loserStates, loserPlan, err)
-		}
-	})
-
-	t.Run("webhook batch rejects duplicate persisted identities", func(t *testing.T) {
-		plan, err := repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-			ConfigKey: "webhook:duplicate-batch", ConfigType: ConfigTypeWebhook, OwnerTeamID: &ownerTeamID,
-			SourceHash: "sha256:webhook-duplicate-batch", DesiredState: json.RawMessage(`{"name":"duplicate-batch"}`),
-			RequiredPermissions: requiredPermissions, CreatedBy: accountID, SupersedeExisting: true,
-		})
-		if err != nil {
-			t.Fatalf("CreateConfigPlan: %v", err)
-		}
-		ownerKey, serviceID := plan.ConfigKey, uuid.New()
-		firstSlug, discardedSlug := "first-"+uuid.NewString(), "second-"+uuid.NewString()
-		_, err = repo.ApplyWebhookConfigPlan(ctx, ApplyWebhookConfigPlanParams{
-			Plan: ApplyConfigPlanParams{
-				State: UpsertConfigStateParams{
-					ConfigKey: plan.ConfigKey, ConfigType: ConfigTypeWebhook, OwnerTeamID: &ownerTeamID,
-					SourceHash: plan.SourceHash, DesiredState: plan.DesiredState, UpdatedBy: accountID,
-				},
-				PlanID: plan.ID, BaseGeneration: plan.BaseGeneration, ExpectedRevision: plan.Revision,
-			},
-			Registrations: []WorkspaceWebhook{
-				{ServiceID: serviceID, ServiceVersionID: uuid.New(), Label: "duplicate", Slug: firstSlug, AuthType: "first", OwningConfigKey: ownerKey},
-				{ServiceID: serviceID, ServiceVersionID: uuid.New(), Label: "duplicate", Slug: discardedSlug, AuthType: "second", OwningConfigKey: ownerKey},
-			},
-			KeepServiceIDs: []uuid.UUID{serviceID},
-		})
-		if !errors.Is(err, ErrWorkspaceWebhookDuplicate) {
-			t.Fatalf("ApplyWebhookConfigPlan = %v, want ErrWorkspaceWebhookDuplicate", err)
-		}
-		var persisted int
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM fused_workspace_webhooks WHERE service_id = $1 AND label = 'duplicate'`, serviceID).Scan(&persisted); err != nil || persisted != 0 {
-			t.Fatalf("duplicate batch persisted %d rows: %v", persisted, err)
-		}
-	})
-
-	t.Run("webhook apply rolls back every registration when one conflicts", func(t *testing.T) {
-		plan, err := repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-			ConfigKey: "webhook:atomic", ConfigType: ConfigTypeWebhook, OwnerTeamID: &ownerTeamID,
-			SourceHash: "sha256:webhook-atomic", DesiredState: json.RawMessage(`{"name":"atomic"}`),
-			RequiredPermissions: requiredPermissions, CreatedBy: accountID, SupersedeExisting: true,
-		})
-		if err != nil {
-			t.Fatalf("CreateConfigPlan: %v", err)
-		}
-		firstServiceID, conflictServiceID := uuid.New(), uuid.New()
-		if _, err := pool.Exec(ctx, `
-			INSERT INTO fused_workspace_webhooks (service_id, service_version_id, label, slug, owning_config_key)
-			VALUES ($1, $2, 'atomic', $3, 'webhook:other')
-		`, conflictServiceID, uuid.New(), "existing-"+uuid.NewString()); err != nil {
-			t.Fatalf("seed conflicting webhook: %v", err)
-		}
-		ownerKey := plan.ConfigKey
-		_, err = repo.ApplyWebhookConfigPlan(ctx, ApplyWebhookConfigPlanParams{
-			Plan: ApplyConfigPlanParams{
-				State: UpsertConfigStateParams{
-					ConfigKey: plan.ConfigKey, ConfigType: ConfigTypeWebhook, OwnerTeamID: &ownerTeamID,
-					SourceHash: plan.SourceHash, DesiredState: plan.DesiredState, UpdatedBy: accountID,
-				},
-				PlanID: plan.ID, BaseGeneration: plan.BaseGeneration, ExpectedRevision: plan.Revision,
-			},
-			Registrations: []WorkspaceWebhook{
-				{ServiceID: firstServiceID, ServiceVersionID: uuid.New(), Label: "atomic", Slug: "first-" + uuid.NewString(), OwningConfigKey: ownerKey},
-				{ServiceID: conflictServiceID, ServiceVersionID: uuid.New(), Label: "atomic", Slug: "second-" + uuid.NewString(), OwningConfigKey: ownerKey},
-			},
-			KeepServiceIDs: []uuid.UUID{firstServiceID, conflictServiceID},
-		})
-		if !errors.Is(err, ErrWorkspaceWebhookOwnerConflict) {
-			t.Fatalf("ApplyWebhookConfigPlan error = %v, want owner conflict", err)
-		}
-		var firstCount, stateCount int
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM fused_workspace_webhooks WHERE service_id = $1`, firstServiceID).Scan(&firstCount); err != nil {
-			t.Fatal(err)
-		}
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM fused_config_states WHERE config_key = $1`, plan.ConfigKey).Scan(&stateCount); err != nil {
-			t.Fatal(err)
-		}
-		pending, fetchErr := repo.GetConfigPlan(ctx, plan.ID)
-		if firstCount != 0 || stateCount != 0 || fetchErr != nil || pending.Status != ConfigPlanStatusPending {
-			t.Fatalf("partial webhook apply persisted: webhook=%d state=%d plan=%#v err=%v", firstCount, stateCount, pending, fetchErr)
-		}
-	})
-
-	t.Run("webhook apply rejects archived owner before writes", func(t *testing.T) {
-		archivedTeamID := uuid.New()
-		if _, err := pool.Exec(ctx, `INSERT INTO fused_teams (id, name, slug, status) VALUES ($1, 'Archived owners', $2, 'archived')`, archivedTeamID, "archived-owners-"+archivedTeamID.String()); err != nil {
-			t.Fatalf("create archived owner: %v", err)
-		}
-		plan, err := repo.CreateConfigPlan(ctx, CreateConfigPlanParams{
-			ConfigKey: "webhook:archived", ConfigType: ConfigTypeWebhook, OwnerTeamID: &archivedTeamID,
-			SourceHash: "sha256:webhook-archived", DesiredState: json.RawMessage(`{"name":"archived"}`),
-			RequiredPermissions: requiredPermissions, CreatedBy: accountID, SupersedeExisting: true,
-		})
-		if err != nil {
-			t.Fatalf("CreateConfigPlan: %v", err)
-		}
-		ownerKey, serviceID := plan.ConfigKey, uuid.New()
-		_, err = repo.ApplyWebhookConfigPlan(ctx, ApplyWebhookConfigPlanParams{
-			Plan: ApplyConfigPlanParams{
-				State:  UpsertConfigStateParams{ConfigKey: plan.ConfigKey, ConfigType: ConfigTypeWebhook, OwnerTeamID: &archivedTeamID, SourceHash: plan.SourceHash, DesiredState: plan.DesiredState, UpdatedBy: accountID},
-				PlanID: plan.ID, BaseGeneration: plan.BaseGeneration, ExpectedRevision: plan.Revision,
-			},
-			Registrations:  []WorkspaceWebhook{{ServiceID: serviceID, ServiceVersionID: uuid.New(), Label: "archived", Slug: "archived-" + uuid.NewString(), OwningConfigKey: ownerKey}},
-			KeepServiceIDs: []uuid.UUID{serviceID},
-		})
-		if !errors.Is(err, ErrConfigOwnerInactive) {
-			t.Fatalf("ApplyWebhookConfigPlan error = %v, want inactive owner", err)
-		}
-		var count int
-		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM fused_workspace_webhooks WHERE owning_config_key = $1`, plan.ConfigKey).Scan(&count); err != nil || count != 0 {
-			t.Fatalf("inactive owner wrote %d registrations: %v", count, err)
 		}
 	})
 

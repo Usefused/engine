@@ -805,6 +805,20 @@ func validReferencedApplicationCredentialSource(serviceID uuid.UUID, authType, a
 	return serviceID != uuid.Nil && authType != "" && authName != "" && canonicalApplicationAuthType(authType) == targetAuthType
 }
 
+// canonicalApplicationAuthType normalizes OAuth2 and OpenID Connect spellings to their canonical family names.
+func canonicalApplicationAuthType(value string) string {
+	normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(value), "-", "_"))
+	// OAuth2 aliases map onto the canonical oauth family boundary.
+	if normalized == "oauth" || normalized == "oauth2" || normalized == "oauth2_authorization_code" {
+		return "oauth"
+	}
+	// OpenID Connect aliases map onto the canonical oidc family boundary.
+	if normalized == "oidc" || normalized == "openidconnect" || normalized == "open_id_connect" {
+		return "oidc"
+	}
+	return ""
+}
+
 // prepareAuthConnectionForPersistence enforces complete consent identity and
 // encrypted material before either callback persistence path reaches SQL.
 func prepareAuthConnectionForPersistence(conn *AuthConnection) error {

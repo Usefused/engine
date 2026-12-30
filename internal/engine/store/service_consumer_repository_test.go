@@ -5,10 +5,10 @@ import (
 	"testing"
 )
 
-// TestListServiceConsumersKeepsBuildingDependencies pins the removal guard for SDKs waiting on package generation.
-func TestListServiceConsumersKeepsBuildingDependencies(t *testing.T) {
-	// All lifecycle states that may still require the selected service must remain in the dependency projection.
-	if !strings.Contains(listServiceConsumersSQL, "app.status IN ('building', 'active', 'deprecated')") {
-		t.Fatalf("service consumer query does not retain building dependencies: %s", listServiceConsumersSQL)
+// TestListServiceConsumersIncludesExecutableStatuses pins the removal guard to active and deprecated Capability Apps.
+func TestListServiceConsumersIncludesExecutableStatuses(t *testing.T) {
+	// Executable Capability App statuses must remain in the dependency projection.
+	if !strings.Contains(listServiceConsumersSQL, "app.status IN ('active', 'deprecated')") {
+		t.Fatalf("service consumer query does not retain executable dependencies: %s", listServiceConsumersSQL)
 	}
 }

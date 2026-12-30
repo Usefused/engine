@@ -1078,20 +1078,15 @@ func seedConnectAuthFixture(t *testing.T, db execer, f connectAuthFixture) {
 	if _, err := db.Exec(f.ctx, `
 		INSERT INTO fused_app_families
 			(app_family_id, account_id, kind, canonical_name, display_name, target_language, owner_team_id)
-		VALUES ($1, $2, 'sdk', $3, 'Connect Auth SDK', 'typescript', $4)
+		VALUES ($1, $2, 'unified_app', $3, 'Connect Auth Capability App', 'typescript', $4)
 	`, f.appFamilyID, f.accountID, "connect-auth-"+f.appFamilyID.String(), f.ownerTeamID); err != nil {
 		t.Fatalf("seed connect auth app family: %v", err)
 	}
 	if _, err := db.Exec(f.ctx, `
 		INSERT INTO fused_apps (app_id, app_family_id, account_id, version, config_key, source_hash, status)
 		VALUES ($3, $1, $2, '1.0.0', $4, 'connect-auth', 'active')
-	`, f.appFamilyID, f.accountID, f.appID, "sdk:connect-auth:"+f.appFamilyID.String()); err != nil {
+	`, f.appFamilyID, f.accountID, f.appID, "unified_app:connect-auth:"+f.appFamilyID.String()); err != nil {
 		t.Fatalf("seed connect auth app runtime: %v", err)
-	}
-	if _, err := db.Exec(f.ctx, `
-		INSERT INTO fused_app_family_buckets (app_family_id, bucket_id) VALUES ($1, $2)
-	`, f.appFamilyID, f.bucketA); err != nil {
-		t.Fatalf("seed connect auth app bucket: %v", err)
 	}
 	// Every connection fixture is pinned to one enabled version so callbacks and refresh never float to Registry latest.
 	if _, err := db.Exec(f.ctx, `INSERT INTO fused_workspace_services (service_id, service_slug, service_name)

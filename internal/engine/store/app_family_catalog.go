@@ -10,12 +10,11 @@ import (
 	"github.com/google/uuid"
 )
 
-// AppFamilyCatalogItem describes one logical application and its latest presentation metadata without selecting execution.
+// AppFamilyCatalogItem describes one logical Capability App and its latest presentation metadata.
 type AppFamilyCatalogItem struct {
 	AppFamilyID     uuid.UUID
 	Name            string
 	Kind            AppKind
-	DeliveryMode    AppDeliveryMode
 	TargetLanguage  string
 	VersionCount    int
 	LatestAppID     uuid.UUID
@@ -23,8 +22,8 @@ type AppFamilyCatalogItem struct {
 	LatestStatus    AppStatus
 	LatestCreatedAt *time.Time
 	UpdatedAt       time.Time
-	StableAppID     uuid.UUID
-	StableVersion   string
+	ActiveAppID     uuid.UUID
+	ActiveVersion   string
 	ArchivedAt      *time.Time
 }
 
@@ -35,31 +34,19 @@ type AppFamilyCatalogRepository interface {
 
 const appFamilyCatalogWhere = `
  WHERE family.account_id = $1
- AND (
-   $2 = ''
-   OR ($2 = 'mcp' AND family.kind = 'mcp')
-   OR ($2 = 'sdk' AND family.kind = 'sdk' AND COALESCE(family.delivery_mode, 'sdk') = 'sdk')
-   OR ($2 = 'api' AND family.kind = 'sdk' AND family.delivery_mode = 'api')
-   OR ($2 = 'unified_app' AND family.kind = 'unified_app')
- )
+ AND ($2 = '' OR family.kind = $2)
  AND ($3 = '' OR family.display_name ILIKE '%' || $3 || '%')
  AND (($4 AND family.archived_at IS NOT NULL) OR (NOT $4 AND family.archived_at IS NULL))
  AND ($5 OR family.app_family_id = ANY($6::uuid[]))`
 
-// normalizeAppFamilyCatalogueView accepts the three user-facing catalogue tabs while preserving the two persisted app kinds.
+// normalizeAppFamilyCatalogueView admits only empty or Capability App kind filters.
 func normalizeAppFamilyCatalogueView(kind string) (string, bool) {
+	// Clean-slate v1 persists only Capability App families.
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "":
 		return "", true
-	case string(AppKindSDK):
-		return AppKindSDK.String(), true
-	case string(AppKindMCP):
-		return AppKindMCP.String(), true
 	case string(AppKindUnifiedApp):
 		return AppKindUnifiedApp.String(), true
-	case string(AppDeliveryModeAPI):
-		// Direct REST is a delivery mode of an SDK-kind family, not a third lifecycle kind.
-		return string(AppDeliveryModeAPI), true
 	default:
 		return "", false
 	}
@@ -86,17 +73,17 @@ func (s *postgresStore) ListAuthorizedAppFamilies(ctx context.Context, accountID
    FROM fused_apps app
    WHERE app.account_id = $1
  )
- SELECT family.app_family_id, family.display_name, family.kind, COALESCE(family.delivery_mode, ''), COALESCE(family.target_language, ''),
+ SELECT family.app_family_id, family.display_name, family.kind, COALESCE(family.target_language, ''),
  COALESCE(latest.version_count, 0),
  COALESCE(latest.app_id, '00000000-0000-0000-0000-000000000000'::uuid), COALESCE(latest.version, ''),
  COALESCE(latest.status, ''), latest.created_at,
- COALESCE(stable.app_id, '00000000-0000-0000-0000-000000000000'::uuid), COALESCE(stable.version, '')
-	, family.archived_at, GREATEST(family.updated_at, latest.created_at)
+ COALESCE(active.app_id, '00000000-0000-0000-0000-000000000000'::uuid), COALESCE(active.version, ''),
+ family.archived_at, GREATEST(family.updated_at, latest.created_at)
  FROM fused_app_families family
  LEFT JOIN version_catalog latest ON latest.app_family_id = family.app_family_id
    AND latest.account_id = family.account_id AND latest.version_rank = 1
- LEFT JOIN fused_apps stable ON stable.app_id = family.mcp_stable_app_id
-   AND stable.app_family_id = family.app_family_id AND stable.account_id = family.account_id
+ LEFT JOIN fused_apps active ON active.app_id = family.unified_active_app_id
+   AND active.app_family_id = family.app_family_id AND active.account_id = family.account_id
  `+appFamilyCatalogWhere+`
  -- Publication, family changes, and archival share one stable newest-first catalogue order.
  ORDER BY GREATEST(family.archived_at, family.updated_at, latest.created_at) DESC, family.app_family_id DESC
@@ -109,10 +96,10 @@ func (s *postgresStore) ListAuthorizedAppFamilies(ctx context.Context, accountID
 	items := make([]AppFamilyCatalogItem, 0)
 	for rows.Next() {
 		var item AppFamilyCatalogItem
-		// The fixed projection contains only family metadata and the explicit MCP promotion pointer.
-		if err := rows.Scan(&item.AppFamilyID, &item.Name, &item.Kind, &item.DeliveryMode, &item.TargetLanguage, &item.VersionCount,
+		// The fixed projection contains only Capability App family metadata and its active promoted pointer.
+		if err := rows.Scan(&item.AppFamilyID, &item.Name, &item.Kind, &item.TargetLanguage, &item.VersionCount,
 			&item.LatestAppID, &item.LatestVersion, &item.LatestStatus, &item.LatestCreatedAt,
-			&item.StableAppID, &item.StableVersion, &item.ArchivedAt, &item.UpdatedAt); err != nil {
+			&item.ActiveAppID, &item.ActiveVersion, &item.ArchivedAt, &item.UpdatedAt); err != nil {
 			return nil, 0, fmt.Errorf("scan app family: %w", err)
 		}
 		items = append(items, item)

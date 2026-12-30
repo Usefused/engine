@@ -62,18 +62,13 @@ func (s *postgresStore) RegisterOAuthClient(ctx context.Context, input OAuthClie
 	if err := limitOAuthRegistrations(ctx, tx); err != nil {
 		return OAuthClientMutationResult{}, err
 	}
-	manifest, err := runtimeRegistrationManifest(ctx, input.AllowedScopes)
-	// Runtime registration must carry the exact reviewed compiler request.
-	if err != nil {
-		return OAuthClientMutationResult{}, err
-	}
 	client, err := createOAuthClientTx(ctx, tx, input)
 	// Roll back the transaction when the client cannot be persisted.
 	if err != nil {
 		return OAuthClientMutationResult{}, err
 	}
-	// Dynamic provenance survives promotion after successful MCP consent.
-	if _, err := tx.Exec(ctx, `UPDATE fused_oauth_clients SET is_dynamic=true, runtime_manifest=$2 WHERE id=$1`, client.ID, manifest); err != nil {
+	// Record dynamic registration provenance for ephemeral clients.
+	if _, err := tx.Exec(ctx, `UPDATE fused_oauth_clients SET is_dynamic=true WHERE id=$1`, client.ID); err != nil {
 		return OAuthClientMutationResult{}, err
 	}
 	// A client identity must never outlive a failed registration audit.
@@ -85,6 +80,25 @@ func (s *postgresStore) RegisterOAuthClient(ctx context.Context, input OAuthClie
 		return OAuthClientMutationResult{}, fmt.Errorf("commit OAuth client registration: %w", err)
 	}
 	return OAuthClientMutationResult{Client: client}, nil
+}
+
+// limitOAuthRegistrations bounds pending dynamic OAuth clients across concurrent Engine replicas.
+func limitOAuthRegistrations(ctx context.Context, tx pgx.Tx) error {
+	// A table lock serializes count-and-insert without introducing another quota state store.
+	if _, err := tx.Exec(ctx, `LOCK TABLE fused_oauth_clients IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return err
+	}
+	var count int
+	err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM fused_oauth_clients WHERE is_dynamic AND expires_at IS NOT NULL AND expires_at > NOW() AND revoked_at IS NULL LIMIT 1000) pending`).Scan(&count)
+	// Storage failure must fail closed before issuing dynamic credentials.
+	if err != nil {
+		return err
+	}
+	// Bound provisional dynamic client storage to prevent unbounded table growth.
+	if count >= 1000 {
+		return ErrInvalidOAuthClient
+	}
+	return nil
 }
 
 // validOAuthRegistrationExpiry bounds provisional credentials until explicit browser consent.
@@ -240,24 +254,13 @@ func (s *postgresStore) GetOAuthUserConsent(ctx context.Context, clientID, subje
 // RecordOAuthConsentAndIssueCode persists (or refreshes) the user's consent
 // and mints the single-use authorization code in one transaction, so a code
 // is never issued without a matching consent record on file.
-// The reviewed MCP policy is committed with the code in that same transaction.
 func (s *postgresStore) RecordOAuthConsentAndIssueCode(ctx context.Context, consent OAuthConsentGrant, code OAuthAuthorizationCodeIssue) error {
-	rawGrant, err := oauthMCPCodeGrant(ctx, code.Scope)
-	// Missing or mismatched MCP consent cannot mint an executable code.
-	if err != nil {
-		return err
-	}
 	tx, err := s.db.Begin(ctx)
 	// Failed validation or persistence aborts this grant transaction.
 	if err != nil {
 		return fmt.Errorf("begin OAuth consent: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	runtimeGrant, err := runtimeConsentGrant(ctx, tx, code)
-	// Persist runtime scope only after the compiler request and published app have been bound.
-	if err != nil {
-		return err
-	}
 	// Serialize each user's grants so concurrent approvals cannot exceed the cap.
 	if err := enforceOAuthDynamicClientLimit(ctx, tx, consent); err != nil {
 		return err
@@ -275,10 +278,10 @@ func (s *postgresStore) RecordOAuthConsentAndIssueCode(ctx context.Context, cons
 	}
 	command, err := tx.Exec(ctx, `
 		INSERT INTO fused_oauth_authorization_codes (
-			id, client_id, subject_id, redirect_uri, scope, code_hash, code_challenge, expires_at, mcp_grant, runtime_grant
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			id, client_id, subject_id, redirect_uri, scope, code_hash, code_challenge, expires_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 	`, code.ID, code.ClientID, code.SubjectID, code.RedirectURI, nonNilStrings(code.Scope),
-		code.CodeHash, code.CodeChallenge, code.ExpiresAt, rawGrant, runtimeGrant)
+		code.CodeHash, code.CodeChallenge, code.ExpiresAt)
 	// Failed code persistence must roll back the accompanying consent.
 	if err != nil {
 		return fmt.Errorf("issue OAuth authorization code: %w", err)
@@ -287,14 +290,7 @@ func (s *postgresStore) RecordOAuthConsentAndIssueCode(ctx context.Context, cons
 	if command.RowsAffected() != 1 {
 		return ErrOAuthGrantDenied
 	}
-	// Reviewed runtime consent promotes its provisional client; failed consent leaves the hour-long expiry intact.
-	if OAuthMCPOnly(code.Scope) || OAuthRuntimeOnly(code.Scope) {
-		// Failed promotion must also roll back the code and consent.
-		if _, err := tx.Exec(ctx, `UPDATE fused_oauth_clients SET expires_at=NULL WHERE id=$1 AND is_dynamic`, code.ClientID); err != nil {
-			return err
-		}
-	}
-	// Commit code, grant, and client promotion together.
+	// Commit code and consent together.
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit OAuth consent: %w", err)
 	}
@@ -354,8 +350,6 @@ func enforceOAuthDynamicClientLimit(ctx context.Context, tx pgx.Tx, consent OAut
 }
 
 type lockedOAuthCode struct {
-	runtimeGrant  []byte
-	mcpGrant      []byte
 	id            uuid.UUID
 	clientID      uuid.UUID
 	subjectID     uuid.UUID
@@ -382,15 +376,15 @@ func (s *postgresStore) ExchangeOAuthAuthorizationCode(ctx context.Context, inpu
 	return metadata, nil
 }
 
-// exchangeOAuthAuthorizationCodeTx binds PKCE, audience, and runtime policy in one transaction.
+// exchangeOAuthAuthorizationCodeTx validates PKCE and consumes the single-use code atomically with token issuance.
 func exchangeOAuthAuthorizationCodeTx(ctx context.Context, tx pgx.Tx, input OAuthCodeExchange, at time.Time) (OAuthTokenMetadata, error) {
 	code, err := lockOAuthAuthorizationCode(ctx, tx, input.CodeHash)
 	// Failed validation or persistence aborts this grant transaction.
 	if err != nil {
 		return OAuthTokenMetadata{}, err
 	}
-	// Both protocol proof and resource identity must match before consumption.
-	if !validOAuthCodeForExchange(code, input, at) || validateOAuthMCPExchange(ctx, code.scope, code.mcpGrant) != nil {
+	// Client binding, redirect URI, expiry, and PKCE proof must all match before consumption.
+	if !validOAuthCodeForExchange(code, input, at) {
 		return OAuthTokenMetadata{}, ErrOAuthGrantDenied
 	}
 	// Single-use consumption must roll back if the complete exchange cannot commit.
@@ -402,14 +396,6 @@ func exchangeOAuthAuthorizationCodeTx(ctx context.Context, tx pgx.Tx, input OAut
 	if err != nil {
 		return OAuthTokenMetadata{}, err
 	}
-	// A runtime token must use the same atomic policy and fixed-binding store as manual tokens.
-	if err := issueOAuthMCPAppToken(ctx, tx, metadata, input.Issue, code.mcpGrant); err != nil {
-		return OAuthTokenMetadata{}, err
-	}
-	// Runtime credential issuance shares the single-use code transaction.
-	if err := issueRuntimeAppToken(ctx, tx, code, metadata.ID); err != nil {
-		return OAuthTokenMetadata{}, err
-	}
 	// A successful credential change must retain its audit record.
 	if err := auditOAuthTokenLifecycle(ctx, tx, code.clientID, code.subjectID, metadata.ID, "oauth.token.issue"); err != nil {
 		return OAuthTokenMetadata{}, err
@@ -417,19 +403,19 @@ func exchangeOAuthAuthorizationCodeTx(ctx context.Context, tx pgx.Tx, input OAut
 	return metadata, nil
 }
 
-// lockOAuthAuthorizationCode locks the code and its immutable consent snapshot together.
+// lockOAuthAuthorizationCode locks the authorization code row for single-use PKCE exchange.
 func lockOAuthAuthorizationCode(ctx context.Context, tx pgx.Tx, codeHash string) (lockedOAuthCode, error) {
 	var code lockedOAuthCode
 	err := tx.QueryRow(ctx, `
 		SELECT code.id, code.client_id, code.subject_id, code.redirect_uri, code.scope,
-			code.code_challenge, code.expires_at, code.consumed_at, code.mcp_grant, code.runtime_grant
+			code.code_challenge, code.expires_at, code.consumed_at
 		FROM fused_oauth_authorization_codes code
 		JOIN fused_oauth_clients client ON client.id = code.client_id AND client.revoked_at IS NULL
 		WHERE code.code_hash = $1
 		FOR UPDATE OF code
 	`, codeHash).Scan(
 		&code.id, &code.clientID, &code.subjectID, &code.redirectURI, &code.scope,
-		&code.codeChallenge, &code.expiresAt, &code.consumedAt, &code.mcpGrant, &code.runtimeGrant,
+		&code.codeChallenge, &code.expiresAt, &code.consumedAt,
 	)
 	// Unknown credentials are denied without revealing persistence details.
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -478,8 +464,6 @@ func markOAuthAuthorizationCodeConsumed(ctx context.Context, tx pgx.Tx, id uuid.
 }
 
 type lockedOAuthToken struct {
-	runtimeGrant     []byte
-	mcpGrant         []byte
 	id               uuid.UUID
 	clientID         uuid.UUID
 	subjectID        uuid.UUID
@@ -536,16 +520,6 @@ func rotateOAuthRefreshTokenTx(ctx context.Context, tx pgx.Tx, input OAuthRefres
 	if err != nil {
 		return OAuthTokenMetadata{}, err
 	}
-	// Deployment rotation carries the original app-family and permission ceiling unchanged.
-	if len(token.runtimeGrant) != 0 {
-		if _, err := tx.Exec(ctx, `UPDATE fused_oauth_tokens SET runtime_grant=$2 WHERE id=$1`, metadata.ID, token.runtimeGrant); err != nil {
-			return OAuthTokenMetadata{}, err
-		}
-	}
-	// Rotation copies the immutable allowlist; it never inherits newly published operations.
-	if err := issueOAuthMCPAppToken(ctx, tx, metadata, input.Issue, token.mcpGrant); err != nil {
-		return OAuthTokenMetadata{}, err
-	}
 	// A successful credential change must retain its audit record.
 	if err := auditOAuthTokenLifecycle(ctx, tx, token.clientID, token.subjectID, metadata.ID, "oauth.token.refresh"); err != nil {
 		return OAuthTokenMetadata{}, err
@@ -555,8 +529,8 @@ func rotateOAuthRefreshTokenTx(ctx context.Context, tx pgx.Tx, input OAuthRefres
 
 // validateOAuthRefreshGrant protects other clients before applying family-wide replay revocation.
 func validateOAuthRefreshGrant(ctx context.Context, tx pgx.Tx, token lockedOAuthToken, input OAuthRefreshExchange, at time.Time) error {
-	// Client and audience mismatches must not let an attacker revoke a victim's token family.
-	if token.revokedAt != nil || token.clientID != input.ClientID || validateOAuthMCPExchange(ctx, token.scope, token.mcpGrant) != nil {
+	// Client mismatches must not let an attacker revoke a victim's token family.
+	if token.revokedAt != nil || token.clientID != input.ClientID {
 		return ErrOAuthGrantDenied
 	}
 	// A previously consumed refresh token signals replay; the outer transaction commits this revocation.
@@ -574,17 +548,17 @@ func validateOAuthRefreshGrant(ctx context.Context, tx pgx.Tx, token lockedOAuth
 	return nil
 }
 
-// lockOAuthTokenByRefreshHash serializes refresh and carries its original consent snapshot.
+// lockOAuthTokenByRefreshHash serializes refresh token rotation on the exact token row.
 func lockOAuthTokenByRefreshHash(ctx context.Context, tx pgx.Tx, refreshTokenHash string) (lockedOAuthToken, error) {
 	var token lockedOAuthToken
 	err := tx.QueryRow(ctx, `
-		SELECT id, client_id, subject_id, token_family_id, scope, consumed_at, revoked_at, refresh_expires_at, mcp_grant, runtime_grant
+		SELECT id, client_id, subject_id, token_family_id, scope, consumed_at, revoked_at, refresh_expires_at
 		FROM fused_oauth_tokens
 		WHERE refresh_token_hash = $1
 		FOR UPDATE
 	`, refreshTokenHash).Scan(
 		&token.id, &token.clientID, &token.subjectID, &token.tokenFamilyID, &token.scope,
-		&token.consumedAt, &token.revokedAt, &token.refreshExpiresAt, &token.mcpGrant, &token.runtimeGrant,
+		&token.consumedAt, &token.revokedAt, &token.refreshExpiresAt,
 	)
 	// Unknown credentials are denied without revealing persistence details.
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -741,11 +715,7 @@ func revokeOAuthConnectedAppTx(ctx context.Context, tx pgx.Tx, clientID, subject
 	if command.RowsAffected() != 1 {
 		return 0, ErrOAuthConsentNotFound
 	}
-	// Independent runtime credentials must remain revoked even after this client later reconnects.
-	if err := revokeRuntimeConsentTokens(ctx, tx, clientID, subjectID); err != nil {
-		return 0, err
-	}
-	// OAuth credentials share the same terminal state as independent runtime credentials.
+	// Revoke all OAuth tokens minted for this client and user consent.
 	if _, err := tx.Exec(ctx, `
 		UPDATE fused_oauth_tokens SET revoked_at = NOW()
 		WHERE client_id = $1 AND subject_id = $2 AND revoked_at IS NULL

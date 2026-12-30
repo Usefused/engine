@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -19,6 +20,13 @@ import (
 
 var ErrServiceContractSnapshotNotFound = errors.New("service contract snapshot not found")
 var ErrServiceContractEndpointNotFound = errors.New("service contract endpoint not found")
+var ErrGenerationContractPinUnavailable = errors.New("generation_contract_pin_unavailable")
+var generationContractHashPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// ValidGenerationContractHash admits only the Registry's canonical immutable object digest format.
+func ValidGenerationContractHash(hash string) bool {
+	return generationContractHashPattern.MatchString(hash)
+}
 
 // A row bound keeps each JSONB statement predictable while avoiding one
 // database round trip per operation. Snapshot writes therefore use exactly
@@ -58,6 +66,7 @@ type serviceContractEndpointRow struct {
 	Method         string          `json:"method"`
 	Path           string          `json:"path"`
 	NormalizedPath string          `json:"normalized_path"`
+	StableKey      *string         `json:"stable_key,omitempty"`
 	OperationJSON  json.RawMessage `json:"operation_json"`
 }
 
@@ -378,9 +387,14 @@ func prepareServiceContractEndpointRows(endpoints []fusedobject.Endpoint) ([]ser
 		if err != nil {
 			return nil, fmt.Errorf("replace service contract endpoints: marshal %s: %w", endpoint.Name, err)
 		}
+		// Persist NULL instead of an empty string so the partial stable_key index stays sparse.
+		var stableKey *string
+		if trimmed := strings.TrimSpace(endpoint.StableKey); trimmed != "" {
+			stableKey = &trimmed
+		}
 		rows = append(rows, serviceContractEndpointRow{
 			EndpointID: endpoint.ID, Name: endpoint.Name, Method: endpoint.Method,
-			Path: endpoint.Path, NormalizedPath: endpoint.NormalizedPath, OperationJSON: payload,
+			Path: endpoint.Path, NormalizedPath: endpoint.NormalizedPath, StableKey: stableKey, OperationJSON: payload,
 		})
 	}
 	return rows, nil
@@ -437,13 +451,13 @@ func replaceServiceContractEndpoints(ctx context.Context, tx pgx.Tx, snapshotID 
 		`DELETE FROM fused_service_contract_endpoints WHERE snapshot_id = $1`,
 		`
 			INSERT INTO fused_service_contract_endpoints (
-				snapshot_id, endpoint_id, name, method, path, normalized_path, operation_json
+				snapshot_id, endpoint_id, name, method, path, normalized_path, stable_key, operation_json
 			)
 			SELECT $1, records.endpoint_id, records.name, records.method,
-			       records.path, records.normalized_path, records.operation_json
+			       records.path, records.normalized_path, records.stable_key, records.operation_json
 			FROM jsonb_to_recordset($2::jsonb) AS records(
 				endpoint_id uuid, name text, method text, path text,
-				normalized_path text, operation_json jsonb
+				normalized_path text, stable_key text, operation_json jsonb
 			)`,
 		rows,
 	)

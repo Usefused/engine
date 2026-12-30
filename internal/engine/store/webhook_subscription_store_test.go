@@ -52,92 +52,6 @@ func sampleConnectionLifecycleConfig() *webhooklifecycle.Config {
 	}
 }
 
-// TestValidateWebhookRegistrationEnforcesManagedBindingConsistency proves managed config,
-// lifecycle policy, and immutable managed bucket ID cannot be partially persisted.
-func TestValidateWebhookRegistrationEnforcesManagedBindingConsistency(t *testing.T) {
-	bucketID := uuid.New()
-	base := WorkspaceWebhook{
-		ServiceID: uuid.New(), ServiceVersionID: uuid.New(),
-		Label: "managed", Slug: uuid.NewString(), OwningConfigKey: "webhook:managed",
-	}
-	valid := base
-	valid.LifecyclePolicy = sampleWorkspaceLifecycleConfig()
-	valid.ManagedConfig = &WebhookManagedConfig{AuthType: "api_key", Events: []string{"charge.succeeded"}}
-	valid.ManagedBucketID = &bucketID
-	// A complete managed registration passes repository validation.
-	require.NoError(t, validateWebhookRegistration(valid, valid.OwningConfigKey))
-
-	cases := []struct {
-		name string
-		row  WorkspaceWebhook
-	}{
-		{
-			name: "managed config without bucket id",
-			row: func() WorkspaceWebhook {
-				v := valid
-				v.ManagedBucketID = nil
-				return v
-			}(),
-		},
-		{
-			name: "managed bucket id without managed config",
-			row: func() WorkspaceWebhook {
-				v := valid
-				v.ManagedConfig = nil
-				return v
-			}(),
-		},
-		{
-			name: "managed config without lifecycle policy",
-			row: func() WorkspaceWebhook {
-				v := valid
-				v.LifecyclePolicy = nil
-				return v
-			}(),
-		},
-		{
-			name: "invalid lifecycle policy",
-			row: func() WorkspaceWebhook {
-				v := valid
-				v.LifecyclePolicy = &webhooklifecycle.Config{Version: 99, Scope: webhooklifecycle.ScopeWorkspace}
-				return v
-			}(),
-		},
-	}
-	for _, tc := range cases {
-		// Every incomplete or invalid managed combination must fail closed before SQL execution.
-		t.Run(tc.name, func(t *testing.T) {
-			require.ErrorIs(t, validateWebhookRegistration(tc.row, tc.row.OwningConfigKey), ErrWorkspaceWebhookNotFound)
-		})
-	}
-}
-
-// TestMarshalWorkspaceWebhookBatchIncludesManagedLifecycleColumns verifies batch JSON serialization
-// carries lifecycle_policy, managed_config, and managed_bucket_id atomically.
-func TestMarshalWorkspaceWebhookBatchIncludesManagedLifecycleColumns(t *testing.T) {
-	bucketID := uuid.New()
-	raw, err := marshalWorkspaceWebhookBatch([]WorkspaceWebhook{{
-		ServiceID:        uuid.New(),
-		ServiceVersionID: uuid.New(),
-		Label:            "drive",
-		Slug:             "drive-slug",
-		OwningConfigKey:  "webhook:drive",
-		LifecyclePolicy:  sampleConnectionLifecycleConfig(),
-		ManagedConfig:    &WebhookManagedConfig{AuthType: "oauth", AuthName: "oauth2", Events: []string{"change"}, Params: map[string]any{"supportsAllDrives": true}},
-		ManagedBucketID:  &bucketID,
-	}})
-	require.NoError(t, err)
-	var rows []workspaceWebhookBatchRow
-	require.NoError(t, json.Unmarshal(raw, &rows))
-	require.Len(t, rows, 1)
-	require.NotNil(t, rows[0].LifecyclePolicy)
-	require.Equal(t, webhooklifecycle.ScopeConnection, rows[0].LifecyclePolicy.Scope)
-	require.NotNil(t, rows[0].ManagedConfig)
-	require.Equal(t, "oauth2", rows[0].ManagedConfig.AuthName)
-	require.NotNil(t, rows[0].ManagedBucketID)
-	require.Equal(t, bucketID, *rows[0].ManagedBucketID)
-}
-
 // TestWebhookSubscriptionStoreRejectsInvalidClaimArgs verifies lease validation guards fail
 // before touching PostgreSQL.
 func TestWebhookSubscriptionStoreRejectsInvalidClaimArgs(t *testing.T) {
@@ -198,32 +112,33 @@ func TestWebhookSubscriptionStorePostgresLifecycle(t *testing.T) {
 
 	serviceID := uuid.New()
 	versionID := uuid.New()
-	managedBucketID := bucket.ID
 
-	// Seed one workspace-scoped and one connection-scoped managed webhook registration.
-	saved, err := upsertWorkspaceWebhooks(ctx, pool, []WorkspaceWebhook{
-		{
-			ServiceID: serviceID, ServiceVersionID: versionID,
-			Label: "workspace-managed", Slug: "ws-" + uuid.NewString()[:8],
-			CallbackURL:     "https://engine.example.com/webhook/ws",
-			OwningConfigKey: "webhook:workspace-managed",
-			LifecyclePolicy: sampleWorkspaceLifecycleConfig(),
-			ManagedConfig:   &WebhookManagedConfig{AuthType: "api_key", Events: []string{"invoice.paid"}},
-			ManagedBucketID: &managedBucketID,
-		},
-		{
-			ServiceID: serviceID, ServiceVersionID: versionID,
-			Label: "conn-managed", Slug: "conn-" + uuid.NewString()[:8],
-			CallbackURL:     "https://engine.example.com/webhook/conn",
-			OwningConfigKey: "webhook:conn-managed",
-			LifecyclePolicy: sampleConnectionLifecycleConfig(),
-			ManagedConfig:   &WebhookManagedConfig{AuthType: "oauth", AuthName: "oauth2", Events: []string{"change"}},
-			ManagedBucketID: &managedBucketID,
-		},
+	// Seed one workspace-scoped and one connection-scoped managed bucket webhook registration.
+	bwRepo := s.BucketWebhooks()
+	wsWebhook, err := bwRepo.UpsertBucketWebhook(ctx, BucketWebhook{
+		BucketID:         bucket.ID,
+		ServiceID:        serviceID,
+		ServiceVersionID: versionID,
+		Name:             "workspace-managed",
+		Slug:             "ws-" + uuid.NewString()[:8],
+		CallbackURL:      "https://engine.example.com/webhook/ws",
+		OwningConfigKey:  "webhook:workspace-managed",
+		LifecyclePolicy:  sampleWorkspaceLifecycleConfig(),
+		ManagedConfig:    &WebhookManagedConfig{AuthType: "api_key", Events: []string{"invoice.paid"}},
 	})
 	require.NoError(t, err)
-	require.Len(t, saved, 2)
-	wsWebhook, connWebhook := saved[0], saved[1]
+	connWebhook, err := bwRepo.UpsertBucketWebhook(ctx, BucketWebhook{
+		BucketID:         bucket.ID,
+		ServiceID:        serviceID,
+		ServiceVersionID: versionID,
+		Name:             "conn-managed",
+		Slug:             "conn-" + uuid.NewString()[:8],
+		CallbackURL:      "https://engine.example.com/webhook/conn",
+		OwningConfigKey:  "webhook:conn-managed",
+		LifecyclePolicy:  sampleConnectionLifecycleConfig(),
+		ManagedConfig:    &WebhookManagedConfig{AuthType: "oauth", AuthName: "oauth2", Events: []string{"change"}},
+	})
+	require.NoError(t, err)
 
 	// ListManagedConnectionWebhooks must return only the connection-scoped webhook for (bucket, service).
 	connWebhooks, err := cached.ListManagedConnectionWebhooks(ctx, bucket.ID, serviceID)
@@ -445,9 +360,9 @@ func TestWebhookSubscriptionStorePostgresLifecycle(t *testing.T) {
 	require.GreaterOrEqual(t, connDrained, int64(1))
 }
 
-// TestWebhookSubscriptionStorePrunedParentRetainsTeardownClaim proves that pruning a parent
-// fused_workspace_webhooks row inside ApplyWebhookConfigPlan preserves its draining subscription
-// with teardown_lifecycle_policy and teardown_managed_config so workers can unregister remotely.
+// TestWebhookSubscriptionStorePrunedParentRetainsTeardownClaim proves that deleting a parent
+// fused_bucket_webhooks row preserves its draining subscription with teardown_lifecycle_policy
+// and teardown_managed_config so workers can unregister remotely.
 func TestWebhookSubscriptionStorePrunedParentRetainsTeardownClaim(t *testing.T) {
 	dbURL := os.Getenv("DATABASE_URL")
 	// Skip Postgres integration test when DATABASE_URL is not configured.
@@ -462,6 +377,7 @@ func TestWebhookSubscriptionStorePrunedParentRetainsTeardownClaim(t *testing.T) 
 
 	s := NewPostgresStore(pool)
 	subStore := s.(WebhookSubscriptionStore)
+	bwRepo := s.(BucketWebhookStore).BucketWebhooks()
 	bucket, err := s.CreateBucket(ctx, "prune-teardown-"+uuid.NewString(), false)
 	require.NoError(t, err)
 	serviceID := uuid.New()
@@ -471,7 +387,7 @@ func TestWebhookSubscriptionStorePrunedParentRetainsTeardownClaim(t *testing.T) 
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
 		_, _ = pool.Exec(cleanupCtx, "DELETE FROM fused_webhook_lifecycle_subscriptions WHERE service_id = $1", serviceID)
-		_, _ = pool.Exec(cleanupCtx, "DELETE FROM fused_workspace_webhooks WHERE service_id = $1", serviceID)
+		_, _ = pool.Exec(cleanupCtx, "DELETE FROM fused_bucket_webhooks WHERE service_id = $1", serviceID)
 		_, _ = pool.Exec(cleanupCtx, "DELETE FROM fused_buckets WHERE id = $1", bucket.ID)
 	}()
 
@@ -486,16 +402,16 @@ func TestWebhookSubscriptionStorePrunedParentRetainsTeardownClaim(t *testing.T) 
 		Unregister: &webhooklifecycle.OperationStep{OperationID: "DeleteWebhookEndpointsWebhookEndpoint"},
 	}
 	mc := &WebhookManagedConfig{AuthType: "bearer", AuthName: "bearerAuth", Events: []string{"invoice.paid"}}
-	saved, err := seedOwnedWorkspaceWebhooks(ctx, s, []WorkspaceWebhook{{
-		ServiceID: serviceID, ServiceVersionID: versionID, Label: "prune-teardown", Slug: "prune-" + uuid.NewString()[:12],
-		OwningConfigKey: configKey, LifecyclePolicy: lc, ManagedConfig: mc, ManagedBucketID: &bucket.ID,
-	}})
+	saved, err := bwRepo.UpsertBucketWebhook(ctx, BucketWebhook{
+		BucketID: bucket.ID, ServiceID: serviceID, ServiceVersionID: versionID,
+		Name: "prune-teardown", Slug: "prune-" + uuid.NewString()[:12],
+		OwningConfigKey: configKey, LifecyclePolicy: lc, ManagedConfig: mc,
+	})
 	require.NoError(t, err)
-	require.Len(t, saved, 1)
 
 	now := time.Now().UTC()
 	sub, err := subStore.UpsertPendingWebhookSubscription(ctx, WebhookSubscription{
-		WebhookID: saved[0].ID, ServiceID: serviceID, ServiceVersionID: versionID,
+		WebhookID: saved.ID, ServiceID: serviceID, ServiceVersionID: versionID,
 		BucketID: bucket.ID, Scope: webhooklifecycle.ScopeWorkspace,
 		Status: WebhookSubscriptionStatusPending, ChannelID: uuid.NewString(), NextActionAt: now,
 	})
@@ -503,18 +419,8 @@ func TestWebhookSubscriptionStorePrunedParentRetainsTeardownClaim(t *testing.T) 
 	_, err = pool.Exec(ctx, `UPDATE fused_webhook_lifecycle_subscriptions SET status='active', remote_id='we_prune_1', secret_ciphertext=$2 WHERE id=$1`, sub.ID, []byte("v1:cipher"))
 	require.NoError(t, err)
 
-	// Run the real reconcileWebhookRegistrations prune path inside a transaction.
-	tx, err := pool.Begin(ctx)
-	require.NoError(t, err)
-	defer func() { _ = tx.Rollback(ctx) }()
-	_, prunedIDs, err := reconcileWebhookRegistrations(ctx, tx, ApplyWebhookConfigPlanParams{
-		Plan:           ApplyConfigPlanParams{State: UpsertConfigStateParams{ConfigKey: configKey}},
-		Registrations:  nil,
-		KeepServiceIDs: []uuid.UUID{},
-	})
-	require.NoError(t, err)
-	require.Equal(t, []uuid.UUID{saved[0].ID}, prunedIDs)
-	require.NoError(t, tx.Commit(ctx))
+	// Delete the parent bucket webhook; teardown snapshots must move onto the draining subscription.
+	require.NoError(t, bwRepo.DeleteBucketWebhook(ctx, bucket.ID, saved.ID, configKey))
 
 	// Orphaned row must remain claimable with lifecycle policy and managed config from teardown snapshots.
 	claims, err := subStore.ClaimDueWebhookSubscriptions(ctx, "worker-prune", now.Add(time.Second), now.Add(time.Minute), 10)

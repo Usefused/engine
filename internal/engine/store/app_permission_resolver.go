@@ -9,15 +9,11 @@ import (
 	"github.com/google/uuid"
 )
 
-// AppPermissionType preserves the shared SDK adapter while separating REST API authority.
+// AppPermissionType returns the concrete permission namespace for a Capability App family.
 func AppPermissionType(family *AppFamily) string {
-	// Missing identities must never default to a grantable SDK kind.
+	// Missing identities must never default to a grantable kind.
 	if family == nil {
 		return ""
-	}
-	// REST delivery is immutable family identity, not a client-requested permission label.
-	if family.Kind == AppKindSDK && family.DeliveryMode == AppDeliveryModeAPI {
-		return "api"
 	}
 	return string(family.Kind)
 }
@@ -25,8 +21,7 @@ func AppPermissionType(family *AppFamily) string {
 // ResolveAppPermission resolves only account-owned family IDs, including families without live versions.
 func (s *postgresStore) ResolveAppPermission(ctx context.Context, accountID, familyID uuid.UUID, action accesscontrol.Permission) (accesscontrol.Permission, error) {
 	var appType string
-	err := s.db.QueryRow(ctx, `SELECT CASE WHEN kind = 'sdk' AND delivery_mode = 'api' THEN 'api' ELSE kind END
-		FROM fused_app_families WHERE account_id = $1 AND app_family_id = $2`, accountID, familyID).Scan(&appType)
+	err := s.db.QueryRow(ctx, `SELECT kind FROM fused_app_families WHERE account_id = $1 AND app_family_id = $2`, accountID, familyID).Scan(&appType)
 	// Opaque missing or foreign identities expose neither type nor authority.
 	if err != nil {
 		return "", accesscontrol.ErrPolicyDenied
@@ -54,7 +49,7 @@ func (s *postgresStore) ResolveAppPermissionScope(ctx context.Context, accountID
 	rows, err := s.db.Query(ctx, `SELECT family.app_family_id FROM fused_app_families family
 		WHERE family.account_id = $1 AND EXISTS (
 		 SELECT 1 FROM unnest($2::text[], $3::text[], $4::uuid[]) AS grant_row(permission, resource_type, resource_id)
-		 WHERE grant_row.permission = 'app.' || CASE WHEN family.kind = 'sdk' AND family.delivery_mode = 'api' THEN 'api' ELSE family.kind END || '.' || $5
+		 WHERE grant_row.permission = 'app.' || family.kind || '.' || $5
 		 AND (grant_row.resource_type = 'workspace' OR (grant_row.resource_type = 'app' AND grant_row.resource_id = family.app_family_id))
 		) ORDER BY family.app_family_id`, accountID, permissions, resourceTypes, resourceIDs, strings.TrimPrefix(string(action), "app."))
 	// Storage errors fail closed rather than dropping the type filter.

@@ -11,7 +11,6 @@ import (
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/executionevent"
-	"github.com/Usefused/engine/internal/shared/canonical"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -19,20 +18,14 @@ import (
 )
 
 type postgresStore struct {
-	db                           storeDatabase
-	executionResultRetentionDays *int
+	db storeDatabase
 }
 
 var ErrWorkspaceOwnerMismatch = errors.New("engine workspace belongs to a different Registry account")
 
-// NewPostgresStore applies operator-owned result retention independently of activity entitlements.
-func NewPostgresStore(db *pgxpool.Pool, options ...PostgresStoreOption) Store {
-	result := &postgresStore{db: db}
-	// Options are applied once before the store is shared by concurrent workers.
-	for _, option := range options {
-		option(result)
-	}
-	return result
+// NewPostgresStore creates a PostgreSQL-backed Engine store over the provided connection pool.
+func NewPostgresStore(db *pgxpool.Pool) Store {
+	return &postgresStore{db: db}
 }
 
 // LoadEngineInstallationID reads or pins the durable Engine installation UUID, honoring FUSED_INSTALLATION_ID on Fused Cloud pods.
@@ -175,55 +168,44 @@ func (s *postgresStore) GetLatestWorkspaceServiceVersionID(ctx context.Context, 
 	return versionID, nil
 }
 
-// appRuntimeSelectColumns is shared by GetAppRuntime/ListAppRuntimes/
-// ListMCPAppsByAccount so their SELECT lists and Scan order can't drift
-// apart from each other. Description stays in the applied immutable plan so
-// legacy rows need no schema backfill and every runtime reads its exact source hash.
-// Recover historical generated placeholders from that same plan's authored metadata,
-// preserving immutable payloads and never borrowing a different version's description.
+// appRuntimeSelectColumns keeps GetAppRuntime, ListAppRuntimes, and paginated
+// runtime queries aligned on the same projection and scan order.
 const appRuntimeSelectColumns = `a.account_id, a.app_family_id, a.app_id,
-COALESCE(f.mcp_stable_app_id, '00000000-0000-0000-0000-000000000000'::uuid),
 f.owner_subject_id, f.owner_team_id,
-fb.bucket_id, a.scope_schema_version, a.selections,
-a.status, f.kind, a.hosted_mcp, f.display_name,
+a.scope_schema_version, a.selections,
+a.status, f.kind, f.display_name,
 COALESCE((
-	SELECT ` + appliedAppDescriptionSQL + `
+	SELECT COALESCE(applied.resolved_payload->>'description', '')
 	FROM fused_config_plans applied
 	WHERE applied.config_key = a.config_key AND applied.source_hash = a.source_hash
 	  AND applied.status = 'applied'
 	ORDER BY applied.applied_at DESC NULLS LAST, applied.created_at DESC
 	LIMIT 1
-), ''), COALESCE((
-	SELECT (applied.resolved_payload->>'fused-intelligent-classifier')::boolean
-	FROM fused_config_plans applied
-	WHERE applied.config_key = a.config_key AND applied.source_hash = a.source_hash
-	  AND applied.status = 'applied'
-	ORDER BY applied.applied_at DESC NULLS LAST, applied.created_at DESC
-	LIMIT 1
-), false), a.version, a.config_key, a.created_at, COALESCE(a.bundle_digest, '')`
+), ''), a.version, a.config_key, a.created_at, COALESCE(a.bundle_digest, '')`
 
+// scanAppRuntime decodes a single AppRuntime projection row.
 func scanAppRuntime(row pgx.Row) (*AppRuntime, error) {
 	scope, _, err := scanAppRuntimeRow(row, false)
 	return scope, err
 }
 
+// scanAppRuntimeWithTotal decodes an AppRuntime projection row with trailing window total.
 func scanAppRuntimeWithTotal(row pgx.Row) (*AppRuntime, int, error) {
 	return scanAppRuntimeRow(row, true)
 }
 
-// scanAppRuntimeRow retains the immutable bundle digest so nested execution can verify the reviewed target identity.
+// scanAppRuntimeRow retains the immutable bundle digest so capability runtime reads verify exact bundle identity.
 func scanAppRuntimeRow(row pgx.Row, includeTotal bool) (*AppRuntime, int, error) {
 	var scope AppRuntime
-	var bucketID *uuid.UUID
 	var name *string
 	var version, configKey *string
 	var ownerSubjectID, ownerTeamID *uuid.UUID
 	total := 0
 	targets := []any{
-		&scope.AccountID, &scope.AppFamilyID, &scope.AppID, &scope.StableAppID, &ownerSubjectID, &ownerTeamID,
-		&bucketID, &scope.ScopeSchemaVersion, &scope.Selections,
+		&scope.AccountID, &scope.AppFamilyID, &scope.AppID, &ownerSubjectID, &ownerTeamID,
+		&scope.ScopeSchemaVersion, &scope.Selections,
 		&scope.Status,
-		&scope.Kind, &scope.HostedMCP, &name, &scope.Description, &scope.FusedIntelligentClassifier, &version, &configKey, &scope.CreatedAt, &scope.BundleDigest,
+		&scope.Kind, &name, &scope.Description, &version, &configKey, &scope.CreatedAt, &scope.BundleDigest,
 	}
 	// List queries append a count after the complete immutable runtime projection.
 	if includeTotal {
@@ -233,72 +215,68 @@ func scanAppRuntimeRow(row pgx.Row, includeTotal bool) (*AppRuntime, int, error)
 	if err := row.Scan(targets...); err != nil {
 		return nil, 0, err
 	}
-	applyAppRuntimeOptionals(&scope, ownerSubjectID, ownerTeamID, bucketID, name, version, configKey)
+	applyAppRuntimeOptionals(&scope, ownerSubjectID, ownerTeamID, name, version, configKey)
 	return &scope, total, nil
 }
 
+// applyAppRuntimeOptionals populates nullable runtime identity and label columns onto scope.
 func applyAppRuntimeOptionals(
 	scope *AppRuntime,
-	ownerSubjectID, ownerTeamID, bucketID *uuid.UUID,
+	ownerSubjectID, ownerTeamID *uuid.UUID,
 	name, version, configKey *string,
 ) {
+	// Populate owner user ID when the family has a user owner.
 	if ownerSubjectID != nil {
 		scope.OwnerSubjectID = *ownerSubjectID
 	}
+	// Populate owner team ID when the family is owned by a team.
 	if ownerTeamID != nil {
 		scope.OwnerTeamID = *ownerTeamID
 	}
-	if bucketID != nil {
-		scope.BucketID = *bucketID
-	}
+	// Populate display name when present.
 	if name != nil {
 		scope.Name = *name
 	}
+	// Populate immutable app version label when present.
 	if version != nil {
 		scope.Version = *version
 	}
+	// Populate owning config key when present.
 	if configKey != nil {
 		scope.ConfigKey = *configKey
 	}
 }
 
+// GetAppRuntime loads one executable Capability App version row by ID.
 func (s *postgresStore) GetAppRuntime(ctx context.Context, appID uuid.UUID) (*AppRuntime, error) {
 	query := `
 		SELECT ` + appRuntimeSelectColumns + `
 		FROM fused_apps a
 		JOIN fused_app_families f ON f.app_family_id = a.app_family_id AND f.account_id = a.account_id
-		-- service_id IS NULL keeps this the family default row even once per-service overrides exist for the family.
-		LEFT JOIN fused_app_family_buckets fb ON fb.app_family_id = f.app_family_id AND fb.service_id IS NULL
 		WHERE a.app_id = $1 AND a.status IN ('active', 'deprecated')
 	`
 	scope, err := scanAppRuntime(s.db.QueryRow(ctx, query, appID))
+	// Distinguish missing or deactivated app versions from database errors.
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrAppRuntimeNotFound
 		}
 		return nil, err
 	}
-	// Exact runtime reads fail closed before callers can cache or execute a row
-	// whose removed selection field decoded as a zero value.
-	if _, err := models.DecodeAppSelections(scope.ScopeSchemaVersion, scope.Selections); err != nil {
-		return nil, err
-	}
 	return scope, nil
 }
 
+// ListAppRuntimes batch-loads executable Capability App version rows by ID.
 func (s *postgresStore) ListAppRuntimes(ctx context.Context, appIDs []uuid.UUID) (map[uuid.UUID]*AppRuntime, error) {
 	out := make(map[uuid.UUID]*AppRuntime)
+	// Skip querying when no app IDs are requested.
 	if len(appIDs) == 0 {
 		return out, nil
 	}
-	// The bucket belongs to the family, so this batch projects it alongside each
-	// exact app version without issuing a query per app.
 	query := `
 		SELECT ` + appRuntimeSelectColumns + `
 		FROM fused_apps a
 		JOIN fused_app_families f ON f.app_family_id = a.app_family_id AND f.account_id = a.account_id
-		-- service_id IS NULL keeps this the family default row even once per-service overrides exist for the family.
-		LEFT JOIN fused_app_family_buckets fb ON fb.app_family_id = f.app_family_id AND fb.service_id IS NULL
 		WHERE a.app_id = ANY($1::uuid[]) AND a.status IN ('active', 'deprecated')
 	`
 	rows, err := s.db.Query(ctx, query, appIDs)
@@ -316,22 +294,14 @@ func (s *postgresStore) ListAppRuntimes(ctx context.Context, appIDs []uuid.UUID)
 	return out, rows.Err()
 }
 
-// ListMCPAppsByAccount is the read side of the MCP servers list page: every
-// kind='mcp' scope owned by accountID, newest first, paginated, plus the
-// total count. The window aggregate keeps pagination to one bounded query.
-func (s *postgresStore) ListMCPAppsByAccount(ctx context.Context, accountID uuid.UUID, limit, offset int) ([]AppRuntime, int, error) {
-	return s.ListAuthorizedMCPAppsByAccount(ctx, accountID, accesscontrol.AuthorizedScope{All: true}, limit, offset)
-}
-
-func (s *postgresStore) ListAuthorizedMCPAppsByAccount(ctx context.Context, accountID uuid.UUID, scope accesscontrol.AuthorizedScope, limit, offset int) ([]AppRuntime, int, error) {
-	return s.ListAuthorizedAppRuntimesByAccount(ctx, accountID, scope, AppKindMCP.String(), limit, offset)
-}
-
+// ListAuthorizedAppRuntimesByAccount returns one bounded page of authorized Capability App versions.
 func (s *postgresStore) ListAuthorizedAppRuntimesByAccount(ctx context.Context, accountID uuid.UUID, scope accesscontrol.AuthorizedScope, kind string, limit, offset int) ([]AppRuntime, int, error) {
+	// Empty non-wildcard authorization scope has zero visible apps.
 	if !scope.All && len(scope.IDs) == 0 {
 		return nil, 0, nil
 	}
 	kind, valid := normalizeAppKind(kind)
+	// Reject unknown or retired app kinds instead of returning empty pages silently.
 	if !valid {
 		return nil, 0, ErrInvalidAppKind
 	}
@@ -339,9 +309,7 @@ func (s *postgresStore) ListAuthorizedAppRuntimesByAccount(ctx context.Context, 
 		SELECT ` + appRuntimeSelectColumns + `, COUNT(*) OVER()
 		FROM fused_apps a
 		JOIN fused_app_families f ON f.app_family_id = a.app_family_id AND f.account_id = a.account_id
-		-- service_id IS NULL keeps this the family default row even once per-service overrides exist for the family.
-		LEFT JOIN fused_app_family_buckets fb ON fb.app_family_id = f.app_family_id AND fb.service_id IS NULL
-		WHERE a.account_id = $1 AND ($2 = '' OR f.kind = $2 OR ($2 = 'mcp' AND a.hosted_mcp))
+		WHERE a.account_id = $1 AND ($2 = '' OR f.kind = $2)
 		  AND a.status IN ('active', 'deprecated')
 		  AND ($3 OR a.app_family_id = ANY($4::uuid[]))
 		ORDER BY a.created_at DESC
@@ -368,51 +336,6 @@ func (s *postgresStore) ListAuthorizedAppRuntimesByAccount(ctx context.Context, 
 
 var _ AppRuntimePageRepository = (*postgresStore)(nil)
 
-func (s *postgresStore) GetMCPAppByName(ctx context.Context, accountID uuid.UUID, name, version string) (*AppRuntime, error) {
-	canonicalName, _, err := canonical.AppName(name)
-	if err != nil {
-		return nil, ErrAppRuntimeNotFound
-	}
-	query := `
-		SELECT ` + appRuntimeSelectColumns + `
-		FROM fused_apps a
-		JOIN fused_app_families f ON f.app_family_id = a.app_family_id AND f.account_id = a.account_id
-		-- service_id IS NULL keeps this the family default row even once per-service overrides exist for the family.
-		LEFT JOIN fused_app_family_buckets fb ON fb.app_family_id = f.app_family_id AND fb.service_id IS NULL
-		WHERE a.account_id = $1 AND f.kind = 'mcp' AND f.canonical_name = $2
-		  AND a.status IN ('active', 'deprecated')
-	`
-	args := []interface{}{accountID, canonicalName}
-	if version != "" {
-		query += ` AND a.version = $3`
-		args = append(args, version)
-	}
-	query += ` ORDER BY a.created_at DESC LIMIT 1`
-
-	rows, err := s.db.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	if !rows.Next() {
-		return nil, ErrAppRuntimeNotFound
-	}
-	return scanAppRuntime(rows)
-}
-
-func (s *postgresStore) GetSDKAccountID(ctx context.Context, appID uuid.UUID) (uuid.UUID, error) {
-	var accountID uuid.UUID
-	err := s.db.QueryRow(ctx, "SELECT account_id FROM fused_apps WHERE app_id = $1 AND status IN ('active', 'deprecated')", appID).Scan(&accountID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return uuid.Nil, errors.New("sdk not found")
-		}
-		return uuid.Nil, fmt.Errorf("query sdk account error: %w", err)
-	}
-	return accountID, nil
-}
-
 // VerifyWorkspaceOwner returns nil if the Engine's singleton workspace
 // belongs to the authenticated Registry account.
 func (s *postgresStore) VerifyWorkspaceOwner(ctx context.Context, accountID uuid.UUID) error {
@@ -427,155 +350,6 @@ func (s *postgresStore) VerifyWorkspaceOwner(ctx context.Context, accountID uuid
 		return err
 	}
 	return nil
-}
-
-// UpsertMCPSession merges lifecycle replay without moving the initial peer or regressing producer chronology.
-func (s *postgresStore) UpsertMCPSession(ctx context.Context, session *models.MCPSession) error {
-	query := `
-		INSERT INTO fused_mcp_sessions
-			(id, app_id, app_token_id, session_id, protocol_version, started_at, last_activity_at, ended_at, end_reason,
-			 client_name, client_version, initial_client_ip)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, ''), $10, $11, NULLIF($12, '')::inet)
-		ON CONFLICT (id) DO UPDATE SET
-			app_token_id = COALESCE(fused_mcp_sessions.app_token_id, EXCLUDED.app_token_id),
-			protocol_version = EXCLUDED.protocol_version,
-			started_at = LEAST(fused_mcp_sessions.started_at, EXCLUDED.started_at),
-			client_name = COALESCE(NULLIF(fused_mcp_sessions.client_name, ''), EXCLUDED.client_name),
-			client_version = COALESCE(NULLIF(fused_mcp_sessions.client_version, ''), EXCLUDED.client_version),
-			initial_client_ip = COALESCE(fused_mcp_sessions.initial_client_ip, EXCLUDED.initial_client_ip),
-			last_activity_at = GREATEST(fused_mcp_sessions.last_activity_at, EXCLUDED.last_activity_at),
-			ended_at = COALESCE(EXCLUDED.ended_at, fused_mcp_sessions.ended_at),
-			end_reason = COALESCE(EXCLUDED.end_reason, fused_mcp_sessions.end_reason)
-	`
-	_, err := s.db.Exec(ctx, query, session.ID, session.AppID, nullableUUID(session.AppTokenID),
-		session.SessionID, session.ProtocolVersion, session.StartedAt, session.LastActivityAt,
-		session.EndedAt, session.EndReason, session.ClientName, session.ClientVersion, session.InitialClientIP)
-	return err
-}
-
-// GetMCPAnalyticsDashboard uses SQL aggregation over canonical execution
-// events. Session lifecycle remains a separate concern because a connection
-// is not an execution and has different retention and update semantics.
-func (s *postgresStore) GetMCPAnalyticsDashboard(ctx context.Context, appID uuid.UUID) (*models.MCPAnalyticsDashboard, error) {
-	dashboard := &models.MCPAnalyticsDashboard{}
-
-	totalsQuery := `
-		SELECT COUNT(*), COUNT(*) FILTER (WHERE status = 'failed'), COALESCE(AVG(latency_ms), 0)
-		FROM fused_engine_execution_events WHERE app_id = $1 AND transport = 'mcp' AND execution_kind = 'physical'
-	`
-	if err := s.db.QueryRow(ctx, totalsQuery, appID).Scan(&dashboard.TotalRequests, &dashboard.FailedRequests, &dashboard.AverageLatencyMs); err != nil {
-		return nil, fmt.Errorf("query mcp analytics totals: %w", err)
-	}
-
-	activeQuery := `SELECT COUNT(*) FROM fused_mcp_sessions WHERE app_id = $1 AND ended_at IS NULL`
-	if err := s.db.QueryRow(ctx, activeQuery, appID).Scan(&dashboard.ActiveAgents); err != nil {
-		return nil, fmt.Errorf("query mcp active agents: %w", err)
-	}
-
-	toolUsage, err := queryMCPToolUsage(ctx, s.db, appID)
-	if err != nil {
-		return nil, err
-	}
-	dashboard.ToolUsage = toolUsage
-
-	serviceUsage, err := queryMCPServiceUsage(ctx, s.db, appID)
-	if err != nil {
-		return nil, err
-	}
-	dashboard.ServiceUsage = serviceUsage
-
-	recentSessions, err := queryRecentMCPSessions(ctx, s.db, appID)
-	if err != nil {
-		return nil, err
-	}
-	dashboard.RecentSessions = recentSessions
-
-	return dashboard, nil
-}
-
-// queryMCPUsage executes an aggregated MCP usage query returning (name, count,
-// failed, avg_latency_ms) tuples and projects each row via build.
-func queryMCPUsage[T any](
-	ctx context.Context,
-	db storeDatabase,
-	appID uuid.UUID,
-	label, query string,
-	build func(name string, count, failed int64, avgLatencyMs float64) T,
-) ([]T, error) {
-	rows, err := db.Query(ctx, query, appID)
-	// Preserve the dimension label on query errors for dashboard diagnostics.
-	if err != nil {
-		return nil, fmt.Errorf("query %s: %w", label, err)
-	}
-	defer rows.Close()
-
-	var usage []T
-	for rows.Next() {
-		var (
-			name         string
-			count        int64
-			failed       int64
-			avgLatencyMs float64
-		)
-		// Abort scanning if any row fails type conversion so partial metrics are not returned.
-		if err := rows.Scan(&name, &count, &failed, &avgLatencyMs); err != nil {
-			return nil, fmt.Errorf("scan %s: %w", label, err)
-		}
-		usage = append(usage, build(name, count, failed, avgLatencyMs))
-	}
-	return usage, rows.Err()
-}
-
-// queryMCPToolUsage counts provider receipts through the enclosing store's database executor, excluding logical wrappers that own children.
-func queryMCPToolUsage(ctx context.Context, db storeDatabase, appID uuid.UUID) ([]models.MCPToolUsage, error) {
-	query := `
-		SELECT endpoint_name, COUNT(*), COUNT(*) FILTER (WHERE status = 'failed'), COALESCE(AVG(latency_ms), 0)
-		FROM fused_engine_execution_events
-		WHERE app_id = $1 AND transport = 'mcp' AND endpoint_name <> '' AND execution_kind = 'physical'
-		GROUP BY endpoint_name
-		ORDER BY COUNT(*) DESC
-	`
-	return queryMCPUsage(ctx, db, appID, "mcp tool usage", query, func(name string, count, failed int64, avgLatencyMs float64) models.MCPToolUsage {
-		return models.MCPToolUsage{ToolName: name, Count: count, Failed: failed, AverageLatencyMs: avgLatencyMs}
-	})
-}
-
-// queryMCPServiceUsage preserves provider-only analytics through the enclosing store's database executor.
-func queryMCPServiceUsage(ctx context.Context, db storeDatabase, appID uuid.UUID) ([]models.MCPServiceUsage, error) {
-	query := `
-		SELECT COALESCE(workspace_service.service_name, NULLIF(lifecycle.service_name,''), event.service_id::text), COUNT(*),
-			COUNT(*) FILTER (WHERE event.status = 'failed'), COALESCE(AVG(event.latency_ms), 0)
-		FROM fused_engine_execution_events event
-		LEFT JOIN fused_workspace_services workspace_service ON workspace_service.service_id = event.service_id
-		LEFT JOIN fused_service_lifecycle lifecycle ON lifecycle.service_id=event.service_id
-		WHERE event.app_id = $1 AND event.transport = 'mcp' AND event.service_id IS NOT NULL AND event.execution_kind = 'physical'
-		GROUP BY COALESCE(workspace_service.service_name, NULLIF(lifecycle.service_name,''), event.service_id::text)
-		ORDER BY COUNT(*) DESC
-	`
-	return queryMCPUsage(ctx, db, appID, "mcp service usage", query, func(name string, count, failed int64, avgLatencyMs float64) models.MCPServiceUsage {
-		return models.MCPServiceUsage{ServiceName: name, Count: count, Failed: failed, AverageLatencyMs: avgLatencyMs}
-	})
-}
-
-// queryRecentMCPSessions uses the enclosing database executor and caps the UI summary at 10 rows.
-func queryRecentMCPSessions(ctx context.Context, db storeDatabase, appID uuid.UUID) ([]models.MCPSession, error) {
-	query := `
-		SELECT id, app_id, COALESCE(app_token_id, '00000000-0000-0000-0000-000000000000'::uuid),
-		       session_id, protocol_version, started_at, last_activity_at, ended_at, COALESCE(end_reason, ''),
-		       client_name, client_version, COALESCE(host(initial_client_ip), '')
-		FROM fused_mcp_sessions
-		WHERE app_id = $1
-		ORDER BY started_at DESC, id DESC
-		LIMIT 10
-	`
-	rows, err := db.Query(ctx, query, appID)
-	// A failed summary query must not appear as an empty session history.
-	if err != nil {
-		return nil, fmt.Errorf("query recent mcp sessions: %w", err)
-	}
-	defer rows.Close()
-
-	return collectMCPSessionRows(rows)
 }
 
 // BatchCreateEngineExecutionEvents persists canonical provider and logical receipts in one bounded worker batch.
@@ -1034,66 +808,6 @@ func (s *postgresStore) getAppServiceExecutionBreakdown(ctx context.Context, fil
 		items = append(items, item)
 	}
 	return items, rows.Err()
-}
-
-// GetIdempotentExecution returns retained results and refuses unresolved reservations rather than repeating effects.
-func (s *postgresStore) GetIdempotentExecution(ctx context.Context, appID uuid.UUID, keyHash, bodyHash string) (*models.IdempotentExecution, error) {
-	var exec models.IdempotentExecution
-	err := s.db.QueryRow(ctx, `SELECT id,app_id,idempotency_key_hash,COALESCE(request_body_hash,''),COALESCE(environment,''),response_body,response_status,response_media_family,created_at,expires_at,pending,run_id
- FROM fused_engine_idempotency_keys k WHERE app_id=$1 AND idempotency_key_hash=$2 AND `+retainedIdempotentExecution, appID, keyHash).Scan(
-		&exec.ID, &exec.AppID, &exec.IdempotencyKeyHash, &exec.RequestBodyHash, &exec.Environment, &exec.ResponseBody, &exec.ResponseStatus, &exec.ResponseMediaFamily, &exec.CreatedAt, &exec.ExpiresAt, &exec.Pending, &exec.RunID)
-	// A confirmed miss is the only read outcome that permits a new reservation.
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrIdempotentExecutionNotFound
-	}
-	// Database failures never imply that a provider was not called.
-	if err != nil {
-		return nil, fmt.Errorf("get idempotent execution: %w", err)
-	}
-	// Bind the entire admitted request, even when the caller reused a key accidentally.
-	if exec.RequestBodyHash != bodyHash {
-		return nil, ErrIdempotencyKeyConflict
-	}
-	// Another worker or a crashed write owns this key until its outcome is known.
-	if exec.Pending {
-		return nil, ErrIdempotencyInProgress
-	}
-	return &exec, nil
-}
-
-// SaveIdempotentExecution acknowledges only the reservation owner's durable response.
-func (s *postgresStore) SaveIdempotentExecution(ctx context.Context, exec *models.IdempotentExecution) error {
-	tag, err := s.db.Exec(ctx, saveIdempotentExecutionQuery, idempotentExecutionInsertArgs(exec)...)
-	// A lost reservation must not acknowledge a response that was never persisted.
-	if err == nil && tag.RowsAffected() != 1 {
-		return ErrIdempotencyInProgress
-	}
-	return err
-}
-
-const saveIdempotentExecutionQuery = `
- INSERT INTO fused_engine_idempotency_keys
- (id,app_id,idempotency_key_hash,request_body_hash,environment,response_body,response_status,response_media_family,created_at,expires_at)
- VALUES($1,$2,$3,$4,$5,$6,$7,$8,NOW(),$9)
- ON CONFLICT(app_id,idempotency_key_hash) DO UPDATE SET
- environment=EXCLUDED.environment,response_body=EXCLUDED.response_body,response_status=EXCLUDED.response_status,
- response_media_family=EXCLUDED.response_media_family,pending=false
- WHERE fused_engine_idempotency_keys.id=EXCLUDED.id AND fused_engine_idempotency_keys.pending
-`
-
-// idempotentExecutionInsertArgs keeps INSERT argument order aligned with the persisted replay media contract.
-func idempotentExecutionInsertArgs(exec *models.IdempotentExecution) []any {
-	return []any{
-		exec.ID,
-		exec.AppID,
-		exec.IdempotencyKeyHash,
-		exec.RequestBodyHash,
-		exec.Environment,
-		exec.ResponseBody,
-		exec.ResponseStatus,
-		exec.ResponseMediaFamily,
-		exec.ExpiresAt,
-	}
 }
 
 // ListSecretMeta projects export policy without loading credential values.

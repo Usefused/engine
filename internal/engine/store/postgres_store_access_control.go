@@ -58,18 +58,9 @@ func (s *postgresStore) loadControlCredentialPrincipal(ctx context.Context, cred
 	return s.queryControlPrincipal(ctx, "load control principal", query, credentialHash)
 }
 
-// loadOAuthTokenPrincipal mirrors loadControlCredentialPrincipal's shape
-// exactly (same output columns, so scanControlPrincipal is reused unchanged)
-// but resolves against fused_oauth_tokens and additionally intersects
-// effective_grants with the token's own granted scope: a delegated token
-// never authorizes anything beyond what its consent covered, even if the
-// authorizing user's own permissions have since grown.
+// loadOAuthTokenPrincipal resolves a delegated OAuth access token into an active control principal
+// intersected strictly with the token's consented permission scope.
 func (s *postgresStore) loadOAuthTokenPrincipal(ctx context.Context, credentialHash string) (accesscontrol.ControlPrincipal, error) {
-	return s.loadOAuthPrincipal(ctx, credentialHash, false)
-}
-
-// loadOAuthPrincipal exposes deployment actors only to the separately fenced deployment endpoint.
-func (s *postgresStore) loadOAuthPrincipal(ctx context.Context, credentialHash string, deployment bool) (accesscontrol.ControlPrincipal, error) {
 	// Enforce client expiry on every lookup and propagate it into the identity cache.
 	query := `
 		WITH candidate AS (
@@ -86,13 +77,12 @@ func (s *postgresStore) loadOAuthPrincipal(ctx context.Context, credentialHash s
 			JOIN fused_authorization_state state ON state.singleton_key = 1
 			WHERE t.access_token_hash = $1
 				AND t.revoked_at IS NULL
-				-- Runtime-only and retired broad app scopes cannot authenticate management.
-				AND (($2 AND t.scope=ARRAY['app.api.deploy']::text[] AND t.runtime_grant IS NOT NULL) OR (NOT $2 AND NOT (t.scope && ARRAY['mcp.execute','api.execute','app.api.deploy','app.read','app.use','app.create','app.manage','app.tokens.manage']::text[])))
+				AND NOT (t.scope && ARRAY['app.read','app.use','app.create','app.manage']::text[])
 				AND t.access_expires_at > NOW()
 				AND (client.expires_at IS NULL OR client.expires_at > NOW())
 				AND s.status = 'active'
-		)` + controlPrincipalGrantsSQL("candidate", "access_expires_at", "AND ($2 OR permission.permission = ANY(actor.token_scope))")
-	return s.queryControlPrincipal(ctx, "load OAuth token principal", query, credentialHash, deployment)
+		)` + controlPrincipalGrantsSQL("candidate", "access_expires_at", "AND permission.permission = ANY(actor.token_scope)")
+	return s.queryControlPrincipal(ctx, "load OAuth token principal", query, credentialHash)
 }
 
 // controlPrincipalGrantsSQL builds the shared principal-expansion and effective-grants

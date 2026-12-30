@@ -45,11 +45,6 @@ func assertUnifiedAppTrafficPromotion(t *testing.T, ctx context.Context, pool *p
 	if err != nil || target != firstID {
 		t.Fatalf("failed promotion changed target=%s err=%v", target, err)
 	}
-	// Stable and pinned MCP routing must agree with the restored serving pointer.
-	routes := NewPostgresStore(pool).(interface {
-		ResolveMCPRoute(context.Context, uuid.UUID) (*MCPRouteTarget, error)
-	})
-	assertUnifiedAppPromotedRoutes(t, ctx, routes, familyID, secondID, firstID)
 	// Corrupted retained code must not displace the current healthy version.
 	var saved string
 	if err := pool.QueryRow(ctx, `SELECT bundle_js FROM fused_unified_app_bundles WHERE app_id=$1`, secondID).Scan(&saved); err != nil {

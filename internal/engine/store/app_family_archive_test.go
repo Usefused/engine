@@ -3,23 +3,78 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// capabilityAppFamilyFixture holds an isolated PostgreSQL schema seeded with one Capability App family and active version.
+type capabilityAppFamilyFixture struct {
+	ctx        context.Context
+	pool       *pgxpool.Pool
+	repository *postgresStore
+	accountID  uuid.UUID
+	ownerTeam  uuid.UUID
+	familyID   uuid.UUID
+	appID      uuid.UUID
+}
+
+// newCapabilityAppFamilyFixture creates an isolated database schema with a seeded Capability App family for lifecycle tests.
+func newCapabilityAppFamilyFixture(t *testing.T) capabilityAppFamilyFixture {
+	t.Helper()
+	databaseURL := os.Getenv("DATABASE_URL")
+	// Skip PostgreSQL lifecycle tests when no local test database is configured.
+	if databaseURL == "" {
+		t.Skip("DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	pool := isolatedBootstrapPool(t, ctx, databaseURL)
+	t.Cleanup(pool.Close)
+	repository := NewPostgresStore(pool).(*postgresStore)
+	accountID := uuid.New()
+	ownerTeam := seedAppOwnerTeam(t, ctx, pool)
+	familyID, appID := uuid.New(), uuid.New()
+	_, err := pool.Exec(ctx, `
+		INSERT INTO fused_app_families
+			(app_family_id, account_id, kind, canonical_name, display_name, target_language, owner_team_id)
+		VALUES ($1, $2, 'unified_app', 'fixture-app', 'Fixture App', 'typescript', $3)
+	`, familyID, accountID, ownerTeam)
+	// Abort fixture setup immediately if family seeding fails.
+	if err != nil {
+		t.Fatalf("seed capability app family: %v", err)
+	}
+	_, err = pool.Exec(ctx, `
+		INSERT INTO fused_apps
+			(app_id, app_family_id, account_id, version, config_key, source_hash, status)
+		VALUES ($1, $2, $3, '1.0.0', $4, 'fixture-source', 'active')
+	`, appID, familyID, accountID, "unified_app:fixture-app:"+appID.String())
+	// Abort fixture setup immediately if initial version seeding fails.
+	if err != nil {
+		t.Fatalf("seed capability app version: %v", err)
+	}
+	return capabilityAppFamilyFixture{
+		ctx:        ctx,
+		pool:       pool,
+		repository: repository,
+		accountID:  accountID,
+		ownerTeam:  ownerTeam,
+		familyID:   familyID,
+		appID:      appID,
+	}
+}
 
 // TestArchiveAppFamilyReleasesNameAndRetainsCatalogueHistory verifies the delete/archive identity split on PostgreSQL.
 func TestArchiveAppFamilyReleasesNameAndRetainsCatalogueHistory(t *testing.T) {
-	fixture := newAppTokenPolicyFixture(t)
-	var accountID, ownerTeamID uuid.UUID
-	// The fixture supplies valid workspace and ownership identities for every archived dependency.
-	if err := fixture.pool.QueryRow(fixture.ctx, `SELECT account_id, owner_team_id FROM fused_app_families WHERE app_family_id = $1`, fixture.familyID).Scan(&accountID, &ownerTeamID); err != nil {
-		t.Fatal(err)
-	}
+	fixture := newCapabilityAppFamilyFixture(t)
+	accountID, ownerTeamID := fixture.accountID, fixture.ownerTeam
 	name := "reusable-" + uuid.NewString()
 	original, created, err := fixture.repository.CreateOrGetAppFamily(fixture.ctx, AppFamily{
-		AppFamilyID: uuid.New(), AccountID: accountID, Kind: AppKindSDK,
+		AppFamilyID: uuid.New(), AccountID: accountID, Kind: AppKindUnifiedApp,
 		CanonicalName: name, DisplayName: name, TargetLanguage: "typescript", OwnerTeamID: ownerTeamID,
 	})
 	// The test requires a fresh family so name reuse cannot pass through idempotency.
@@ -31,39 +86,12 @@ func TestArchiveAppFamilyReleasesNameAndRetainsCatalogueHistory(t *testing.T) {
 	if _, err := fixture.pool.Exec(fixture.ctx, `
 		INSERT INTO fused_apps (app_id, app_family_id, account_id, version, config_key, source_hash, status)
 		VALUES ($1, $2, $3, '1.0.0', $4, 'archive-test', 'active')
-		`, appID, original.AppFamilyID, accountID, "sdk:archive:"+uuid.NewString()); err != nil {
+		`, appID, original.AppFamilyID, accountID, "unified_app:archive:"+uuid.NewString()); err != nil {
 		t.Fatalf("create original app version: %v", err)
 	}
 	// Exact-version cleanup must complete before the family archive can proceed.
 	if err := fixture.repository.DeactivateAppVersion(fixture.ctx, appID, uuid.Nil); err != nil {
 		t.Fatalf("deactivate original app version: %v", err)
-	}
-	bucket, err := fixture.repository.CreateBucket(fixture.ctx, "archive-"+uuid.NewString(), false)
-	// The bucket is isolated so cleanup assertions cannot disturb existing workspace data.
-	if err != nil {
-		t.Fatalf("create family bucket: %v", err)
-	}
-	// Cleanup targets only random identities created by this test.
-	t.Cleanup(func() {
-		_, _ = fixture.pool.Exec(context.Background(), `DELETE FROM fused_apps WHERE app_family_id IN (SELECT app_family_id FROM fused_app_families WHERE canonical_name = $1)`, name)
-		_, _ = fixture.pool.Exec(context.Background(), `DELETE FROM fused_app_tombstones WHERE app_family_id IN (SELECT app_family_id FROM fused_app_families WHERE canonical_name = $1)`, name)
-		_, _ = fixture.pool.Exec(context.Background(), `DELETE FROM fused_app_families WHERE canonical_name = $1`, name)
-		_, _ = fixture.pool.Exec(context.Background(), `DELETE FROM fused_buckets WHERE id = $1`, bucket.ID)
-	})
-	// A persisted family binding proves archive cleanup releases the bucket dependency.
-	if _, err := fixture.pool.Exec(fixture.ctx, `
-		INSERT INTO fused_app_family_buckets (app_family_id, bucket_id)
-		VALUES ($1, $2)
-	`, original.AppFamilyID, bucket.ID); err != nil {
-		t.Fatalf("bind family bucket: %v", err)
-	}
-	tokenID := uuid.New()
-	// A live token exercises both executable-hash removal and history retention.
-	if _, err := fixture.repository.CreateAppToken(fixture.ctx, AppTokenIssue{
-		ID: tokenID, AppFamilyID: original.AppFamilyID, TokenHash: "archive-" + uuid.NewString(), Name: "archive-token",
-		Policy: AppTokenPolicy{AllowAll: true}, BindingMode: AppTokenBindingDynamic,
-	}); err != nil {
-		t.Fatalf("create family token: %v", err)
 	}
 	// A resource-scoped manager grant must be removed rather than inherited by the replacement family.
 	if _, err := fixture.pool.Exec(fixture.ctx, `
@@ -72,33 +100,29 @@ func TestArchiveAppFamilyReleasesNameAndRetainsCatalogueHistory(t *testing.T) {
 		`, ownerTeamID, original.AppFamilyID, accesscontrol.RoleAppManager); err != nil {
 		t.Fatalf("create family grant: %v", err)
 	}
-	// The mutation should atomically clean dependencies and retain historical identity.
+	// The mutation should atomically clean role bindings and retain historical tombstones.
 	if err := fixture.repository.ArchiveAppFamily(fixture.ctx, accountID, original.AppFamilyID); err != nil {
 		t.Fatalf("archive family: %v", err)
 	}
-	var activeTokens, bucketBindings, roleBindings, tombstones int
-	var tokenStatus AppTokenStatus
+	var roleBindings, tombstones int
 	// One query checks the complete post-archive persistence boundary.
 	if err := fixture.pool.QueryRow(fixture.ctx, `
 		SELECT
-			(SELECT COUNT(*) FROM fused_app_tokens WHERE app_family_id = $1),
-			(SELECT COUNT(*) FROM fused_app_family_buckets WHERE app_family_id = $1),
 			(SELECT COUNT(*) FROM fused_role_bindings WHERE resource_type = 'app' AND resource_id = $1),
-			(SELECT COUNT(*) FROM fused_app_tombstones WHERE app_family_id = $1),
-			(SELECT status FROM fused_app_token_history WHERE id = $2)
-	`, original.AppFamilyID, tokenID).Scan(&activeTokens, &bucketBindings, &roleBindings, &tombstones, &tokenStatus); err != nil {
+			(SELECT COUNT(*) FROM fused_app_tombstones WHERE app_family_id = $1)
+	`, original.AppFamilyID).Scan(&roleBindings, &tombstones); err != nil {
 		t.Fatalf("inspect archived family state: %v", err)
 	}
-	// Deletion removes every executable or authorization binding while retaining revoked token evidence.
-	if activeTokens != 0 || bucketBindings != 0 || roleBindings != 0 || tombstones != 1 || tokenStatus != AppTokenStatusRevoked {
-		t.Fatalf("archive cleanup active_tokens=%d bucket_bindings=%d role_bindings=%d tombstones=%d token_status=%s", activeTokens, bucketBindings, roleBindings, tombstones, tokenStatus)
+	// Archiving removes every authorization binding while retaining deactivation tombstones.
+	if roleBindings != 0 || tombstones != 1 {
+		t.Fatalf("archive cleanup role_bindings=%d tombstones=%d", roleBindings, tombstones)
 	}
 	// Operational lookups must not revive a retained historical family.
 	if _, err := fixture.repository.GetAppFamily(fixture.ctx, original.AppFamilyID); !errors.Is(err, ErrAppFamilyNotFound) {
 		t.Fatalf("archived family lookup error = %v", err)
 	}
 	replacement, created, err := fixture.repository.CreateOrGetAppFamily(fixture.ctx, AppFamily{
-		AppFamilyID: uuid.New(), AccountID: accountID, Kind: AppKindSDK,
+		AppFamilyID: uuid.New(), AccountID: accountID, Kind: AppKindUnifiedApp,
 		CanonicalName: name, DisplayName: name, TargetLanguage: "typescript", OwnerTeamID: ownerTeamID,
 	})
 	// Reuse must allocate a new authorization boundary rather than reviving the archived UUID.
@@ -106,12 +130,12 @@ func TestArchiveAppFamilyReleasesNameAndRetainsCatalogueHistory(t *testing.T) {
 		t.Fatalf("reuse family name: created=%t family=%#v err=%v", created, replacement, err)
 	}
 	all := accesscontrol.AuthorizedScope{All: true}
-	archived, total, err := fixture.repository.ListAuthorizedAppFamilies(fixture.ctx, accountID, all, "sdk", name, true, 20, 0)
+	archived, total, err := fixture.repository.ListAuthorizedAppFamilies(fixture.ctx, accountID, all, "unified_app", name, true, 20, 0)
 	// Archive discovery must return only the retained old identity with its deletion timestamp.
 	if err != nil || total != 1 || len(archived) != 1 || archived[0].AppFamilyID != original.AppFamilyID || archived[0].ArchivedAt == nil {
 		t.Fatalf("archive catalogue: items=%#v total=%d err=%v", archived, total, err)
 	}
-	live, total, err := fixture.repository.ListAuthorizedAppFamilies(fixture.ctx, accountID, all, "sdk", name, false, 20, 0)
+	live, total, err := fixture.repository.ListAuthorizedAppFamilies(fixture.ctx, accountID, all, "unified_app", name, false, 20, 0)
 	// Live discovery must resolve the replacement name without exposing the archived collision.
 	if err != nil || total != 1 || len(live) != 1 || live[0].AppFamilyID != replacement.AppFamilyID {
 		t.Fatalf("live catalogue: items=%#v total=%d err=%v", live, total, err)
@@ -120,14 +144,9 @@ func TestArchiveAppFamilyReleasesNameAndRetainsCatalogueHistory(t *testing.T) {
 
 // TestArchiveAppFamilyRejectsLiveVersions ensures the final logical delete cannot bypass exact-version cleanup.
 func TestArchiveAppFamilyRejectsLiveVersions(t *testing.T) {
-	fixture := newAppTokenPolicyFixture(t)
-	var accountID uuid.UUID
-	// The fixture family has one live version, making it an intentional conflict target.
-	if err := fixture.pool.QueryRow(fixture.ctx, `SELECT account_id FROM fused_app_families WHERE app_family_id = $1`, fixture.familyID).Scan(&accountID); err != nil {
-		t.Fatal(err)
-	}
+	fixture := newCapabilityAppFamilyFixture(t)
 	// Family deletion must direct callers back through exact-version deactivation.
-	if err := fixture.repository.ArchiveAppFamily(fixture.ctx, accountID, fixture.familyID); !errors.Is(err, ErrAppFamilyNotEmpty) {
+	if err := fixture.repository.ArchiveAppFamily(fixture.ctx, fixture.accountID, fixture.familyID); !errors.Is(err, ErrAppFamilyNotEmpty) {
 		t.Fatalf("archive populated family error = %v", err)
 	}
 }

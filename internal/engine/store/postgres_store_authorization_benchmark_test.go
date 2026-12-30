@@ -213,8 +213,10 @@ func resetAuthorizationBenchmarkDatabase(b *testing.B, pool *pgxpool.Pool) {
 	if _, err := pool.Exec(context.Background(), `
 		DELETE FROM fused_config_plans;
 		DELETE FROM fused_config_states;
-		DELETE FROM fused_app_tokens;
-		DELETE FROM fused_app_family_buckets;
+		DELETE FROM fused_triggers;
+		DELETE FROM fused_execution_tokens;
+		DELETE FROM fused_token_policies;
+		DELETE FROM fused_bucket_webhooks;
 		DELETE FROM fused_apps;
 		DELETE FROM fused_app_tombstones;
 		DELETE FROM fused_app_families;

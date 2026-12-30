@@ -174,7 +174,10 @@ func setupWorkspaceSecretsIntegrationFixture(t *testing.T) workspaceSecretsInteg
 	versionA, versionB := uuid.New(), uuid.New()
 
 	execWorkspaceSecretFixtureSQL(t, pool, ctx, "DELETE FROM fused_workspaces")
-	execWorkspaceSecretFixtureSQL(t, pool, ctx, "DELETE FROM fused_app_family_buckets")
+	execWorkspaceSecretFixtureSQL(t, pool, ctx, "DELETE FROM fused_triggers")
+	execWorkspaceSecretFixtureSQL(t, pool, ctx, "DELETE FROM fused_execution_tokens")
+	execWorkspaceSecretFixtureSQL(t, pool, ctx, "DELETE FROM fused_token_policies")
+	execWorkspaceSecretFixtureSQL(t, pool, ctx, "DELETE FROM fused_bucket_webhooks")
 	execWorkspaceSecretFixtureSQL(t, pool, ctx, "DELETE FROM fused_buckets")
 	execWorkspaceSecretFixtureSQL(t, pool, ctx, "INSERT INTO fused_workspaces (id, account_id, name, slug) VALUES ($1, $2, $3, $4)", workspaceID, accountID, "Test WS", "test-ws")
 	execWorkspaceSecretFixtureSQL(t, pool, ctx, "INSERT INTO fused_buckets (id, name) VALUES ($1, $2)", bucketID, "secrets-test-bucket-"+uuid.NewString())

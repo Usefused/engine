@@ -128,14 +128,12 @@ func createUnifiedAppBundleTx(ctx context.Context, tx pgx.Tx, bundle UnifiedAppB
 	return nil
 }
 
-// promoteUnifiedAppVersionTx selects one ready immutable version for all new calls in its family.
+// promoteUnifiedAppVersionTx selects one ready immutable Capability App version for all new calls in its family.
 func promoteUnifiedAppVersionTx(ctx context.Context, tx pgx.Tx, familyID, appID uuid.UUID) error {
 	result, err := tx.Exec(ctx, `
 		UPDATE fused_app_families family
 		SET unified_active_app_id = app.app_id,
 		    unified_target_initialized = true,
-		    mcp_stable_app_id = CASE WHEN app.hosted_mcp THEN app.app_id ELSE NULL END,
-		    mcp_stable_route_initialized = true,
 		    updated_at = CASE WHEN family.unified_active_app_id IS DISTINCT FROM app.app_id THEN NOW() ELSE family.updated_at END
 		FROM fused_apps app
 		JOIN fused_unified_app_bundles bundle ON bundle.app_id = app.app_id
@@ -148,18 +146,9 @@ func promoteUnifiedAppVersionTx(ctx context.Context, tx pgx.Tx, familyID, appID 
 	if err != nil {
 		return fmt.Errorf("promote unified app version: %w", err)
 	}
+	// Missing promotion targets indicate the bundle or active version disappeared concurrently.
 	if result.RowsAffected() != 1 {
 		return ErrUnifiedAppBundleNotFound
-	}
-	// Sessions pinned to a prior version cannot continue using its raw MCP tools.
-	if _, err := tx.Exec(ctx, `
-		UPDATE fused_mcp_sessions session
-		SET ended_at = COALESCE(session.ended_at, NOW())
-		FROM fused_apps app
-		WHERE app.app_id = session.app_id AND app.app_family_id = $1
-		  AND app.app_id <> $2 AND session.ended_at IS NULL
-	`, familyID, appID); err != nil {
-		return fmt.Errorf("retire previous unified app sessions: %w", err)
 	}
 	return nil
 }

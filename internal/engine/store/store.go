@@ -56,66 +56,36 @@ var (
 )
 
 type AppRuntime struct {
-	Agents  []models.AgentBinding
-	Bridges []models.BridgeBinding
-	// UnifiedApps contributes hosted delegation to immutable publication capability accounting.
-	UnifiedApps []models.UnifiedAppBinding
 	AccountID   uuid.UUID
 	AppFamilyID uuid.UUID
 	AppID       uuid.UUID
-	StableAppID uuid.UUID
-	// Exactly one owner is set. Subject ownership is the safe default derived
-	// from the authenticated actor; team ownership is an explicit sharing
-	// decision resolved from a stable team slug by the Engine.
+	ActiveAppID uuid.UUID
+	// Exactly one owner is set: subject ownership by default or explicit team ownership.
 	OwnerSubjectID     uuid.UUID
 	OwnerTeamID        uuid.UUID
-	BucketID           uuid.UUID
 	Selections         []byte
 	ScopeSchemaVersion int
-	// BundleDigest pins the compiled capability bytes at apply time; empty means no hosted code was approved.
+	// BundleDigest pins the compiled Capability App bytes at apply time.
 	BundleDigest string
-	// Status is projected from the exact app version. Hard-deactivated versions
-	// have no runtime row, while deprecated versions remain executable until
-	// their configured deactivation is applied.
-	Status AppStatus
-	// Kind labels how this scope is meant to be connected to: "sdk" (default)
-	// or "mcp". A scope's shape (selections+bucket) is identical either way --
-	// this is a listing/UI distinction (see ListMCPAppsByAccount), not an
-	// enforcement mechanism.
-	Kind AppKind
-	// HostedMCP marks an SDK/REST version that also serves the same scope over MCP.
-	HostedMCP bool
-	// Name is an optional user-supplied label (CLI --name flag, or a
-	// workspace config's name), surfaced on the MCP servers list page. Never
-	// set by a reactivate-only activate call (persistAppRuntime isn't invoked
-	// on that path), so it can be empty even for a scope in active use.
-	Name string
-	// Description is immutable authored MCP identity metadata projected from
-	// the applied config plan; an empty value makes an MCP version unrunnable.
-	Description string
-	// FusedIntelligentClassifier is recovered from the exact applied plan, preserving version consent.
-	FusedIntelligentClassifier bool
-	// Version and ConfigKey identify the immutable declaration that created a
-	// runtime scope; they are metadata only and never contain credentials.
-	Version   string
-	ConfigKey string
-	// CreatedAt is read-only, populated from the DB default -- never written
-	// by SaveAppRuntime.
-	CreatedAt time.Time
+	Status       AppStatus
+	Kind         AppKind
+	Name         string
+	Description  string
+	Version      string
+	ConfigKey    string
+	CreatedAt    time.Time
 }
 
-// --- App-family types ---
+// --- Capability App family types ---
 
-// AppFamily is the stable authorization and configuration boundary for an SDK
-// or MCP. One family represents the logical application across all its versions.
+// AppFamily is the stable authorization and ownership boundary for a Capability App across all versions.
 type AppFamily struct {
 	AppFamilyID    uuid.UUID
 	AccountID      uuid.UUID
 	Kind           AppKind
 	CanonicalName  string
 	DisplayName    string
-	TargetLanguage string // required for SDK, empty for MCP
-	DeliveryMode   AppDeliveryMode
+	TargetLanguage string
 	OwnerSubjectID uuid.UUID
 	OwnerTeamID    uuid.UUID
 	ArchivedAt     *time.Time
@@ -124,227 +94,33 @@ type AppFamily struct {
 	UpdatedAt      time.Time
 }
 
-// MCPRouteTarget resolves a public MCP route identifier to the immutable
-// version that must own one newly initialized session.
-type MCPRouteTarget struct {
-	AppFamilyID uuid.UUID
-	AppID       uuid.UUID
-	Stable      bool
-}
-
-// App is one immutable version within an AppFamily. Migration preserves the
-// existing version identity as AppID.
+// App is one immutable published version within a Capability App family.
 type App struct {
-	AppID       uuid.UUID
-	AppFamilyID uuid.UUID
-	AccountID   uuid.UUID
-	Version     string
-	ConfigKey   string
-	SourceHash  string
-	// BundleDigest is immutable code identity for an authored Unified App version.
-	BundleDigest       string
-	CapabilityHash     string
-	CapabilityKeys     []string
-	ScopeSchemaVersion int
-	Selections         []byte // jsonb
-	GeneratorVersion   string // SDK only, empty for MCP
-	// SDKGenerationJobID and SDKGenerationStatus retain only the durable,
-	// credential-free Registry job identity needed to recover a building SDK.
-	SDKGenerationJobID  string
-	SDKGenerationStatus string
-	// HostedMCP is immutable delivery identity for this exact version.
-	HostedMCP             bool
+	AppID                 uuid.UUID
+	AppFamilyID           uuid.UUID
+	AccountID             uuid.UUID
+	Version               string
+	ConfigKey             string
+	SourceHash            string
+	BundleDigest          string
+	CapabilityHash        string
+	CapabilityKeys        []string
+	ScopeSchemaVersion    int
+	Selections            []byte
+	GeneratorVersion      string
 	Status                AppStatus
 	DeprecationMessage    string
 	PlannedDeactivationAt *time.Time
 	CreatedBy             uuid.UUID
 	CreatedAt             time.Time
 	ActivatedAt           *time.Time
-	// ExpectedFamilyKind is a publication precondition, not another persisted
-	// copy of family.kind. It prevents an adapter from publishing into a family
-	// owned by the other runtime kind.
-	ExpectedFamilyKind AppKind
-}
-
-// SDKPackageLeaseStore lists package identities in bounded keyset pages.
-// The SQL implementation owns kind/status filtering so workers never load MCP,
-// building, or deactivated app data merely to discard it.
-type SDKPackageLeaseStore interface {
-	ListSDKPackageLeaseRenewals(ctx context.Context, after uuid.UUID, limit int) ([]models.SDKPackageLeaseRenewal, error)
-}
-
-// SDKPackageBuildStore reconstructs the immutable, credential-free generation
-// request for one runnable SDK app. Its SQL implementation joins the app to
-// the exact applied plan, so cache recovery never guesses from a name/version.
-type SDKPackageBuildStore interface {
-	GetSDKPackageBuildRequest(ctx context.Context, accountID, appID uuid.UUID) (*models.SDKGenerationRequest, error)
-}
-
-// SDKGenerationBuild is the durable pending package input recovered by the
-// Engine finalizer without treating Registry as app configuration storage.
-type SDKGenerationBuild struct {
-	Request   models.SDKGenerationRequest
-	AccountID uuid.UUID
-	JobID     string
-	Status    string
-}
-
-// SDKGenerationBuildStore owns the building-to-active SDK transition and
-// exposes bounded recovery pages to the Engine worker.
-type SDKGenerationBuildStore interface {
-	GetSDKGenerationBuild(context.Context, uuid.UUID, uuid.UUID) (*SDKGenerationBuild, error)
-	ListPendingSDKGenerationBuilds(context.Context, uuid.UUID, int) ([]SDKGenerationBuild, error)
-	CompleteSDKGeneration(context.Context, uuid.UUID, string, string) (bool, error)
-	FailSDKGeneration(context.Context, uuid.UUID, string, string) (bool, error)
+	ExpectedFamilyKind    AppKind
 }
 
 // EngineInstallationStore is intentionally narrower than Store because the
 // stable installation identity is needed only during process bootstrap.
 type EngineInstallationStore interface {
 	LoadEngineInstallationID(ctx context.Context) (uuid.UUID, error)
-}
-
-// AppTokenMetadata describes a family-scoped token without exposing its hash.
-// Hashes stay inside persistence and authorization paths because list callers
-// need only operational metadata, not credential material.
-type AppTokenMetadata struct {
-	ID          uuid.UUID
-	AppFamilyID uuid.UUID
-	Name        string
-	AppTokenPolicy
-	BindingMode          AppTokenBindingMode
-	Status               AppTokenStatus
-	IssuedBySubjectID    *uuid.UUID
-	IssuedByCredentialID *uuid.UUID
-	LastUsedAt           *time.Time
-	ExecutionCount       int64
-	SessionCount         int64
-	TerminatedAt         *time.Time
-	TerminationReason    string
-	CreatedAt            time.Time
-}
-
-// AppTokenRevocation is the secret-free identity needed to invalidate one
-// revoked token across Engine replicas. The token value, hash, and user label
-// deliberately never leave the persistence boundary.
-type AppTokenRevocation struct {
-	TokenID     uuid.UUID
-	AppFamilyID uuid.UUID
-	RevokedAt   time.Time
-}
-
-// AppTokenIssue is the persistence boundary for one executable credential.
-// Keeping the hash and its safe lifecycle evidence in one value makes it hard
-// for adapters to create a live token without the retained history row that
-// explains who issued it and what it could access.
-type AppTokenIssue struct {
-	ID                   uuid.UUID
-	AppFamilyID          uuid.UUID
-	TokenHash            string
-	Name                 string
-	Policy               AppTokenPolicy
-	BindingMode          AppTokenBindingMode
-	Bindings             []AppTokenBindingRequest
-	IssuedBySubjectID    *uuid.UUID
-	IssuedByCredentialID *uuid.UUID
-}
-
-// AppTokenBindingRequest names a connected-user grant without exposing its
-// provider credentials. Persistence resolves every request against the app
-// family's bucket in one set-based query before the token becomes usable.
-type AppTokenBindingRequest struct {
-	ServiceSlug string
-	AuthName    string
-	EndUserRef  string
-	ResourceID  *uuid.UUID
-}
-
-// AppTokenBinding is the resolved, Engine-owned identity used at execution.
-// The user reference is intentionally absent so runtime selection cannot drift
-// when a caller supplies a different selector after issuance.
-type AppTokenBinding struct {
-	TokenID          uuid.UUID
-	ServiceID        uuid.UUID
-	AuthName         string
-	AuthConnectionID uuid.UUID
-	ResourceID       *uuid.UUID
-}
-
-type AppTokenBindingMode string
-
-const (
-	AppTokenBindingDynamic AppTokenBindingMode = "dynamic"
-	AppTokenBindingFixed   AppTokenBindingMode = "fixed"
-)
-
-func (mode AppTokenBindingMode) Valid() bool {
-	return mode == AppTokenBindingDynamic || mode == AppTokenBindingFixed
-}
-
-type AppTokenStatus string
-
-const (
-	AppTokenStatusExpired AppTokenStatus = "expired"
-	AppTokenStatusRevoked AppTokenStatus = "revoked"
-)
-
-// AppTokenPolicy is the shared SDK/MCP execution-token authorization policy.
-// The API renders AllowAll with AppTokenAllowAllWildcard; storage keeps it
-// explicit so a wildcard can never collide with a provider operation ID.
-type AppTokenPolicy struct {
-	AllowAll          bool
-	AllowedOperations []string
-	ExpiresAt         *time.Time
-}
-
-const AppTokenAllowAllWildcard = "*"
-
-// IsUnrestricted is explicit so an absent or malformed policy fails closed.
-// Apply-time tokens persist AllowAll=true, while strict tokens name every grant.
-func (policy AppTokenPolicy) IsUnrestricted() bool {
-	return policy.AllowAll
-}
-
-func (policy AppTokenPolicy) AllowsOperation(operation string) bool {
-	if policy.IsUnrestricted() {
-		return true
-	}
-	for _, allowed := range policy.AllowedOperations {
-		if allowed == operation {
-			return true
-		}
-	}
-	return false
-}
-
-// AppFamilyBucket maps a family (optionally scoped to one service) to a
-// credential bucket. A row with no per-service override represents the
-// family's default bucket, which every service resolves through unless it
-// has its own override row.
-type AppFamilyBucket struct {
-	AppFamilyID uuid.UUID
-	BucketID    uuid.UUID
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
-}
-
-// AuthProjection is the minimal one-query result from family-token
-// authorization. Runtime scope remains in the object cache, so authentication
-// does not load selections or capability documents merely to discard them.
-type AuthProjection struct {
-	// OAuthGrantID relates rotated tokens without exposing a bearer value.
-	OAuthGrantID uuid.UUID
-	AccountID    uuid.UUID
-	AppFamilyID  uuid.UUID
-	AppID        uuid.UUID
-	TokenID      uuid.UUID
-	Version      string
-	Kind         AppKind
-	// HostedMCP is bound to the exact authorized version, never inferred from the request transport.
-	HostedMCP   bool
-	AppStatus   AppStatus
-	TokenPolicy AppTokenPolicy
-	BindingMode AppTokenBindingMode
 }
 
 type Bucket struct {
@@ -567,8 +343,10 @@ type WorkspaceExecutionPolicyOverride struct {
 	// which is where this takes effect.
 	BaseURL         *string
 	ServerVariables map[string]string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	// AfterHooks carries workspace-local ordered post-call PII tokenization hooks; never published to Registry.
+	AfterHooks []fusedobject.AfterHookPolicy
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
 }
 
 type WorkspaceExecutionPolicyRef struct {
@@ -871,26 +649,8 @@ type Store interface {
 	GetLatestWorkspaceServiceVersionIDByWorkspace(ctx context.Context, serviceID uuid.UUID) (uuid.UUID, error)
 	GetAppRuntime(ctx context.Context, appID uuid.UUID) (*AppRuntime, error)
 	ListAppRuntimes(ctx context.Context, appIDs []uuid.UUID) (map[uuid.UUID]*AppRuntime, error)
-	GetSDKAccountID(ctx context.Context, appID uuid.UUID) (uuid.UUID, error)
-	// ListMCPAppsByAccount is the read side of the MCP servers list page:
-	// paginated kind='mcp' scopes for accountID, newest first, plus the total
-	// count. Mirrors the Registry's removed sdks(target_type: "mcp") GraphQL
-	// query, but scoped to Engine-native scopes (SaveAppRuntime's kind column)
-	// instead of Registry-generated SDK rows.
-	ListMCPAppsByAccount(ctx context.Context, accountID uuid.UUID, limit, offset int) ([]AppRuntime, int, error)
-	ListAuthorizedMCPAppsByAccount(ctx context.Context, accountID uuid.UUID, scope accesscontrol.AuthorizedScope, limit, offset int) ([]AppRuntime, int, error)
 
-	// GetMCPAppByName looks up a specific MCP server by name, and optionally
-	// by version. If version is empty, it returns the most recently created one.
-	GetMCPAppByName(ctx context.Context, accountID uuid.UUID, name, version string) (*AppRuntime, error)
-
-	// GetMCPAnalyticsDashboard aggregates canonical execution events and MCP sessions
-	// for one SDK into the shape the MCP analytics page renders (overall
-	// totals, per-tool and per-service breakdowns, active session count, and
-	// recent sessions).
-	GetMCPAnalyticsDashboard(ctx context.Context, appID uuid.UUID) (*models.MCPAnalyticsDashboard, error)
-
-	// --- App-family methods (Phase 2) ---
+	// --- Capability App family methods ---
 
 	// AppFamily CRUD
 	CreateOrGetAppFamily(ctx context.Context, family AppFamily) (*AppFamily, bool, error)
@@ -902,41 +662,14 @@ type Store interface {
 
 	// App (version) CRUD
 	PublishAppVersion(ctx context.Context, app App) (*App, bool, error)
-	AssessAppCapabilityExpansion(ctx context.Context, appFamilyID uuid.UUID, capabilityKeys []string) (bool, int, error)
 	GetApp(ctx context.Context, appID uuid.UUID) (*App, error)
 	GetAppByFamilyAndVersion(ctx context.Context, appFamilyID uuid.UUID, version string) (*App, error)
 	ListApps(ctx context.Context, appFamilyID uuid.UUID) ([]App, error)
-	// ResolveMCPRoute accepts either an immutable Version ID or stable MCP ID and
-	// returns the exact runnable version selected at request admission.
-	ResolveMCPRoute(ctx context.Context, routeID uuid.UUID) (*MCPRouteTarget, error)
 
 	// App lifecycle
 	DeprecateApp(ctx context.Context, appID uuid.UUID, message string, plannedDeactivationAt *time.Time) error
 	UndeprecateApp(ctx context.Context, appID uuid.UUID) error
 	DeactivateAppVersion(ctx context.Context, appID, deactivatedBy uuid.UUID) error
-
-	// Family-token authorization joins the supplied token hash to one app family
-	// and returns the minimal runtime identity in a single bounded query.
-	AuthorizeApp(ctx context.Context, appID uuid.UUID, tokenHash string) (*AuthProjection, error)
-
-	// Family tokens
-	CreateAppToken(ctx context.Context, issue AppTokenIssue) (*AppTokenMetadata, error)
-	ListAppTokens(ctx context.Context, appFamilyID uuid.UUID) ([]AppTokenMetadata, error)
-	RevokeAppToken(ctx context.Context, appFamilyID uuid.UUID, name string) (*AppTokenRevocation, error)
-	ExpireAppTokens(ctx context.Context, limit int) (int, error)
-	GetAppTokenBinding(ctx context.Context, tokenID, serviceID uuid.UUID, authName string) (*AppTokenBinding, error)
-
-	// Family buckets
-	// SetAppFamilyServiceBucket manages a per-service override on top of the
-	// family default bucket; reverting an override is done by diffing and
-	// clearing the row during apply.
-	SetAppFamilyServiceBucket(ctx context.Context, appFamilyID, serviceID, bucketID uuid.UUID) error
-	// ResolveAppFamilyServiceBucket is the runtime-path lookup: override if
-	// present, else the family default.
-	ResolveAppFamilyServiceBucket(ctx context.Context, appFamilyID, serviceID uuid.UUID) (*AppFamilyBucket, error)
-	// ListAppFamilyServiceBuckets batches every override for a family, keyed
-	// by service ID, for plan/apply diffing without N+1 queries.
-	ListAppFamilyServiceBuckets(ctx context.Context, appFamilyID uuid.UUID) (map[uuid.UUID]AppFamilyBucket, error)
 
 	// App tombstones
 	AppTombstoneExists(ctx context.Context, appFamilyID uuid.UUID, version string) (bool, error)
@@ -957,12 +690,6 @@ type Store interface {
 	GetBucket(ctx context.Context, bucketID uuid.UUID) (*Bucket, error)
 	GetBucketByName(ctx context.Context, name string) (*Bucket, error)
 	DeleteBucket(ctx context.Context, name string, authorizedBucketID uuid.UUID) error
-
-	// SDK Bucket Link methods
-	ListBucketsForAppFamily(ctx context.Context, appFamilyID uuid.UUID) ([]Bucket, error)
-	ListAuthorizedBucketsForAppFamily(ctx context.Context, appFamilyID uuid.UUID, scope accesscontrol.AuthorizedScope) ([]Bucket, error)
-	ListAppRuntimesForBucket(ctx context.Context, bucketID uuid.UUID, limit, offset int) ([]AppRuntime, int, error)
-	ListAuthorizedAppRuntimesForBucket(ctx context.Context, bucketID uuid.UUID, scope accesscontrol.AuthorizedScope, limit, offset int) ([]AppRuntime, int, error)
 
 	// Bucket Value methods
 	UpsertBucketValue(ctx context.Context, val BucketValue) error
@@ -1053,32 +780,9 @@ type Store interface {
 	// Returns ErrWorkspaceServiceNotFound if no such row exists.
 	RemoveWorkspaceService(ctx context.Context, serviceID uuid.UUID) error
 	// IsWorkspaceServiceEnabled is a targeted single-row existence check -- not
-	// ListWorkspaceServices's full fetch -- for callers that only need a yes/no
-	// answer (the import/apply auto-register intercept, and the /sdks/generate
-	// workspace gate; engine_workspace_registration_plan.md, Task 2).
+	// ListWorkspaceServices's full fetch -- for callers that only need a yes/no answer.
 	IsWorkspaceServiceEnabled(ctx context.Context, serviceID uuid.UUID) (bool, error)
 
-	// GetWorkspaceWebhookBySlug is the Engine's indexed webhook ingress lookup.
-	GetWorkspaceWebhookBySlug(ctx context.Context, slug string) (*WorkspaceWebhook, error)
-	// GetWorkspaceWebhookByServiceAndLabel resolves the predictable default
-	// registration by workspace service slug + label (the /webhook/svc/{service}
-	// ingress), joining fused_workspace_services for the slug→service_id hop.
-	GetWorkspaceWebhookByServiceAndLabel(ctx context.Context, serviceSlug, label string) (*WorkspaceWebhook, error)
-	// ListWorkspaceWebhooks returns every registration a workspace holds for
-	// one service, for CLI/visibility output.
-	ListWorkspaceWebhooks(ctx context.Context, serviceID uuid.UUID) ([]WorkspaceWebhook, error)
-	// Page registrations directly with authorization applied before counting; no Registry lookup is needed.
-	ListAuthorizedWorkspaceWebhookPage(ctx context.Context, scope accesscontrol.AuthorizedScope, filter WorkspaceWebhookFilter, limit, offset int) ([]WorkspaceWebhookListing, int, error)
-	// WorkspaceWebhookOwnersByLabel resolves, in one query, which config_key
-	// (if any) already owns the (service_id, label) pair for every service in
-	// serviceIDs -- used by kind: webhook's plan step to detect a conflict
-	// (another desired configuration already claiming this label for one of
-	// its services) without
-	// a query per service. A service_id absent from the returned map has no
-	// existing registration for this label at all.
-	WorkspaceWebhookOwnersByLabel(ctx context.Context, serviceIDs []uuid.UUID, label string) (map[uuid.UUID]string, error)
-
-	UpsertMCPSession(ctx context.Context, session *models.MCPSession) error
 	BatchCreateEngineExecutionEvents(ctx context.Context, events []models.EngineExecutionEvent) error
 	// BatchCreateEngineExecutionEventsAndUsage atomically persists receipts and event-ID-deduplicated commercial counters.
 	BatchCreateEngineExecutionEventsAndUsage(ctx context.Context, events []models.EngineExecutionEvent, aggregateUsage bool) error
@@ -1098,22 +802,7 @@ type Store interface {
 	ListWebhookEventsByService(ctx context.Context, accountID, serviceID uuid.UUID, eventName string, limit, offset int, startDate, endDate *time.Time) ([]models.WebhookEvent, int64, error)
 	GetWebhookAnalytics(ctx context.Context, accountID, serviceID uuid.UUID, eventName string, startDate, endDate *time.Time) (models.WebhookAnalytics, error)
 
-	// GetIdempotentExecution looks up a cached response for (appID,
-	// idempotencyKeyHash). Returns ErrIdempotentExecutionNotFound if there's
-	// no retained row, ErrIdempotencyKeyConflict for different inputs, or
-	// ErrIdempotencyInProgress when the previous provider outcome is unresolved.
-	GetIdempotentExecution(ctx context.Context, appID uuid.UUID, idempotencyKeyHash, requestBodyHash string) (*models.IdempotentExecution, error)
-	// SaveIdempotentExecution durably completes an owned reservation for
-	// later replay. A different reservation owner cannot overwrite the response.
-	SaveIdempotentExecution(ctx context.Context, exec *models.IdempotentExecution) error
-	// ReserveIdempotentExecution claims a key before any provider effect.
-	ReserveIdempotentExecution(context.Context, *models.IdempotentExecution) error
-	// RetainIdempotentExecution attaches another run without duplicating response bytes.
-	RetainIdempotentExecution(context.Context, uuid.UUID, uuid.UUID) error
-	// ReleaseIdempotentExecution removes only the matching owner after safely repeatable work.
-	ReleaseIdempotentExecution(context.Context, uuid.UUID) error
-
-	// GetServiceChangelogCursor returns the poll cursor for one service --
+	// GetServiceChangelogCursor returns the poll cursor for one service.
 	// see plans/plan-service-changelog.md's "## Phase 2" for why this is one
 	// row per service (an explicit, deliberate trade-off) rather than a
 	// single global cursor. Returns the epoch (matching the column's own

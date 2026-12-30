@@ -96,39 +96,6 @@ func TestPostgresStore(t *testing.T) {
 			t.Fatalf("LoadDefaultBucketID = %s, %v", bucketID, err)
 		}
 	})
-
-	t.Run("GetSDKAccountID", func(t *testing.T) {
-		appFamilyID, appID := uuid.New(), uuid.New()
-		ownerTeamID := seedAppOwnerTeam(t, ctx, pool)
-		_, err := pool.Exec(ctx, `
-			INSERT INTO fused_app_families
-				(app_family_id, account_id, kind, canonical_name, display_name, target_language, owner_team_id)
-			VALUES ($1, $2, 'sdk', $3, 'Account lookup SDK', 'typescript', $4)
-		`, appFamilyID, accountID, "account-lookup-"+appFamilyID.String(), ownerTeamID)
-		if err != nil {
-			t.Fatalf("failed to insert test sdk family: %v", err)
-		}
-		_, err = pool.Exec(ctx, `
-			INSERT INTO fused_apps (app_id, app_family_id, account_id, version, config_key, source_hash, status)
-			VALUES ($3, $1, $2, '1.0.0', $4, 'account-lookup', 'active')
-		`, appFamilyID, accountID, appID, "sdk:account-lookup:"+appFamilyID.String())
-		if err != nil {
-			t.Fatalf("failed to insert test sdk: %v", err)
-		}
-
-		fetchedAccountID, err := s.GetSDKAccountID(ctx, appID)
-		if err != nil {
-			t.Fatalf("failed to get sdk account id: %v", err)
-		}
-		if fetchedAccountID != accountID {
-			t.Errorf("expected %s, got %s", accountID, fetchedAccountID)
-		}
-
-		_, err = s.GetSDKAccountID(ctx, uuid.New())
-		if err == nil {
-			t.Errorf("expected error for invalid sdk id, got nil")
-		}
-	})
 }
 
 func TestValidateWorkspaceOwner(t *testing.T) {

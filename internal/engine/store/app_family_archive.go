@@ -53,14 +53,6 @@ func archiveAppFamilyTx(ctx context.Context, tx pgx.Tx, accountID, appFamilyID u
 	if hasVersions {
 		return ErrAppFamilyNotEmpty
 	}
-	// Token history survives, but no active credential may outlive its logical app.
-	if err := revokeArchivedFamilyTokens(ctx, tx, appFamilyID); err != nil {
-		return err
-	}
-	// Bucket bindings are executable configuration and must not make archived history block bucket deletion.
-	if _, err := tx.Exec(ctx, `DELETE FROM fused_app_family_buckets WHERE app_family_id = $1`, appFamilyID); err != nil {
-		return fmt.Errorf("archive app family: remove bucket binding: %w", err)
-	}
 	bindingTag, err := tx.Exec(ctx, `DELETE FROM fused_role_bindings WHERE resource_type = 'app' AND resource_id = $1`, appFamilyID)
 	// Grants belong to the deleted live boundary and must never transfer to a same-name replacement.
 	if err != nil {
@@ -71,7 +63,6 @@ func archiveAppFamilyTx(ctx context.Context, tx pgx.Tx, accountID, appFamilyID u
 		UPDATE fused_app_families
 		SET archived_at = clock_timestamp(),
 		    archived_by_subject_id = NULLIF($2, '00000000-0000-0000-0000-000000000000'::uuid),
-		    mcp_stable_app_id = NULL,
 		    unified_active_app_id = NULL,
 		    updated_at = clock_timestamp()
 		WHERE app_family_id = $1 AND archived_at IS NULL
@@ -108,31 +99,6 @@ func lockLiveAppFamilyForArchive(ctx context.Context, tx pgx.Tx, accountID, appF
 	// Database failures remain distinct from an intentionally hidden identity.
 	if err != nil {
 		return fmt.Errorf("archive app family: lock: %w", err)
-	}
-	return nil
-}
-
-// revokeArchivedFamilyTokens removes every executable hash while retaining credential-free issuance history.
-func revokeArchivedFamilyTokens(ctx context.Context, tx pgx.Tx, appFamilyID uuid.UUID) error {
-	actor, _ := accesscontrol.ActorFromContext(ctx)
-	_, err := tx.Exec(ctx, `
-		WITH targets AS (
-			SELECT id FROM fused_app_tokens WHERE app_family_id = $1 FOR UPDATE
-		), retained AS (
-			UPDATE fused_app_token_history history
-			SET status = 'revoked', terminated_at = clock_timestamp(),
-			    termination_reason = 'revoked', terminated_by_subject_id = $2,
-			    terminated_by_credential_id = $3
-			FROM targets WHERE history.id = targets.id
-		), removed AS (
-			DELETE FROM fused_app_tokens active USING targets
-			WHERE active.id = targets.id RETURNING active.id
-		)
-		SELECT COUNT(*) FROM removed
-	`, appFamilyID, nullableUUID(actor.SubjectID), nullableUUID(actor.CredentialID))
-	// Token history and active-hash removal are atomic with the enclosing family transaction.
-	if err != nil {
-		return fmt.Errorf("archive app family: revoke tokens: %w", err)
 	}
 	return nil
 }

@@ -32,9 +32,10 @@ func (s *postgresStore) GetWorkspaceExecutionAnalytics(ctx context.Context, acco
 func (s *postgresStore) scanWorkspaceExecutionSummary(ctx context.Context, accountID uuid.UUID, startDate, endDate time.Time, analytics *models.WorkspaceExecutionAnalytics) error {
 	var mostUsedSDK, mostUsedService models.EngineExecutionBreakdown
 	var mostFailedService, mostUsedBucket models.EngineExecutionBreakdown
+	// Project app_token_id in the filtered CTE so bucket_usage can join fused_execution_tokens cleanly.
 	err := s.db.QueryRow(ctx, `
 		WITH filtered AS (
-			SELECT event.account_id, event.app_family_id, event.transport, event.direction,
+			SELECT event.account_id, event.app_family_id, event.app_token_id, event.transport, event.direction,
 			       event.service_id, event.status, event.latency_ms
 			FROM fused_engine_execution_events event
 			WHERE event.account_id = $1 AND event.started_at >= $2 AND event.started_at <= $3
@@ -73,17 +74,16 @@ func (s *postgresStore) scanWorkspaceExecutionSummary(ctx context.Context, accou
 			WHERE event.transport IN ('sdk', 'rest') AND event.app_family_id IS NOT NULL
 			GROUP BY event.app_family_id, family.display_name
 		), bucket_usage AS (
-			SELECT family_bucket.bucket_id::text AS key,
+			SELECT token.default_bucket_id::text AS key,
 			       COALESCE(NULLIF(bucket.name, ''), 'Bucket metadata unavailable') AS label,
 			       COUNT(*) AS total_calls,
 			       COUNT(*) FILTER (WHERE event.direction = 'inbound') AS inbound_calls,
 			       COUNT(*) FILTER (WHERE event.status = 'failed') AS failed_calls,
 			       COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY event.latency_ms), 0) AS p95_latency_ms
 			FROM filtered event
-			JOIN fused_app_family_buckets family_bucket ON family_bucket.app_family_id = event.app_family_id
-			JOIN fused_buckets bucket ON bucket.id = family_bucket.bucket_id
-			WHERE event.transport IN ('sdk', 'mcp', 'rest')
-			GROUP BY family_bucket.bucket_id, bucket.name
+			JOIN fused_execution_tokens token ON token.id = event.app_token_id AND token.default_bucket_id IS NOT NULL
+			JOIN fused_buckets bucket ON bucket.id = token.default_bucket_id
+			GROUP BY token.default_bucket_id, bucket.name
 		), most_used_sdk AS (
 			SELECT * FROM sdk_usage ORDER BY total_calls DESC, label, key LIMIT 1
 		), most_used_service AS (
