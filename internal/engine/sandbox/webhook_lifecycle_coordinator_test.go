@@ -81,7 +81,7 @@ func (s *webhookLifecycleTestStore) BackfillConnectionWebhookSubscriptions(conte
 }
 
 // ListManagedConnectionWebhooks satisfies store.WebhookSubscriptionStore.
-func (s *webhookLifecycleTestStore) ListManagedConnectionWebhooks(context.Context, uuid.UUID, uuid.UUID) ([]store.WorkspaceWebhook, error) {
+func (s *webhookLifecycleTestStore) ListManagedConnectionWebhooks(context.Context, uuid.UUID, uuid.UUID) ([]store.BucketWebhook, error) {
 	return nil, nil
 }
 
@@ -553,11 +553,12 @@ func TestWebhookLifecycleGoogleDriveEndToEnd(t *testing.T) {
 	webhookID := uuid.New()
 	initialChannelID := "chan-initial-1111"
 
-	webhook := store.WorkspaceWebhook{
+	webhook := store.BucketWebhook{
 		ID:               webhookID,
+		BucketID:         bucketID,
 		ServiceID:        uuid.New(),
 		ServiceVersionID: uuid.New(),
-		Label:            "drive-docs",
+		Name:             "drive-docs",
 		CallbackURL:      "https://engine.example.com/webhook/drive-docs",
 		LifecyclePolicy:  driveV3LifecycleContract(),
 		ManagedConfig: &store.WebhookManagedConfig{
@@ -566,7 +567,6 @@ func TestWebhookLifecycleGoogleDriveEndToEnd(t *testing.T) {
 			Events:   []string{"change"},
 			Params:   map[string]any{"includeItemsFromAllDrives": true},
 		},
-		ManagedBucketID: &bucketID,
 	}
 	sub := store.WebhookSubscription{
 		ID:               uuid.New(),
@@ -587,7 +587,7 @@ func TestWebhookLifecycleGoogleDriveEndToEnd(t *testing.T) {
 	var calls []string
 	var lastWatchParams map[string]any
 	var stopStatus = http.StatusNoContent
-	exec := func(_ context.Context, _ store.WorkspaceWebhook, _ store.WebhookSubscription, opID string, params map[string]any) (int, json.RawMessage, error) {
+	exec := func(_ context.Context, _ store.BucketWebhook, _ store.WebhookSubscription, opID string, params map[string]any) (int, json.RawMessage, error) {
 		calls = append(calls, opID)
 		switch opID {
 		case "drive.changes.getStartPageToken":
@@ -710,11 +710,12 @@ func TestWebhookLifecycleStripeWorkspaceRegisterAndUnregister(t *testing.T) {
 	bucketID := uuid.New()
 	webhookID := uuid.New()
 
-	webhook := store.WorkspaceWebhook{
+	webhook := store.BucketWebhook{
 		ID:               webhookID,
+		BucketID:         bucketID,
 		ServiceID:        uuid.New(),
 		ServiceVersionID: uuid.New(),
-		Label:            "stripe-billing",
+		Name:             "stripe-billing",
 		CallbackURL:      "https://engine.example.com/webhook/stripe-billing",
 		LifecyclePolicy:  stripeLifecycleContract(),
 		ManagedConfig: &store.WebhookManagedConfig{
@@ -722,7 +723,6 @@ func TestWebhookLifecycleStripeWorkspaceRegisterAndUnregister(t *testing.T) {
 			AuthName: "bearerAuth",
 			Events:   []string{"invoice.paid", "customer.subscription.deleted"},
 		},
-		ManagedBucketID: &bucketID,
 	}
 	sub := store.WebhookSubscription{
 		ID:               uuid.New(),
@@ -739,7 +739,7 @@ func TestWebhookLifecycleStripeWorkspaceRegisterAndUnregister(t *testing.T) {
 	memStore.putSub(sub)
 
 	var deletedEndpointID any
-	exec := func(_ context.Context, _ store.WorkspaceWebhook, _ store.WebhookSubscription, opID string, params map[string]any) (int, json.RawMessage, error) {
+	exec := func(_ context.Context, _ store.BucketWebhook, _ store.WebhookSubscription, opID string, params map[string]any) (int, json.RawMessage, error) {
 		switch opID {
 		case "PostWebhookEndpoints":
 			// Ensure native []string type is preserved for ${webhook.events}.
@@ -800,11 +800,12 @@ func TestWebhookLifecycleMSGraphPatchRenewal(t *testing.T) {
 	bucketID := uuid.New()
 	webhookID := uuid.New()
 
-	webhook := store.WorkspaceWebhook{
+	webhook := store.BucketWebhook{
 		ID:               webhookID,
+		BucketID:         bucketID,
 		ServiceID:        uuid.New(),
 		ServiceVersionID: uuid.New(),
-		Label:            "msgraph-mail",
+		Name:             "msgraph-mail",
 		CallbackURL:      "https://engine.example.com/webhook/msgraph-mail",
 		LifecyclePolicy:  msGraphLifecycleContract(),
 		ManagedConfig: &store.WebhookManagedConfig{
@@ -812,7 +813,6 @@ func TestWebhookLifecycleMSGraphPatchRenewal(t *testing.T) {
 			AuthName: "graphOAuth",
 			Params:   map[string]any{"resource": "me/mailFolders('Inbox')/messages"},
 		},
-		ManagedBucketID: &bucketID,
 	}
 	sub := store.WebhookSubscription{
 		ID:               uuid.New(),
@@ -833,7 +833,7 @@ func TestWebhookLifecycleMSGraphPatchRenewal(t *testing.T) {
 
 	patchStatus := http.StatusOK
 	var updateParams map[string]any
-	exec := func(_ context.Context, _ store.WorkspaceWebhook, _ store.WebhookSubscription, opID string, params map[string]any) (int, json.RawMessage, error) {
+	exec := func(_ context.Context, _ store.BucketWebhook, _ store.WebhookSubscription, opID string, params map[string]any) (int, json.RawMessage, error) {
 		switch opID {
 		case "subscriptions.update":
 			updateParams = params
@@ -899,13 +899,13 @@ func TestWebhookLifecycleAuthFailureTransitionsToReconnectRequired(t *testing.T)
 	bucketID := uuid.New()
 	webhookID := uuid.New()
 
-	webhook := store.WorkspaceWebhook{
-		ID:              webhookID,
-		ServiceID:       uuid.New(),
+	webhook := store.BucketWebhook{
+		ID:               webhookID,
+		BucketID:         bucketID,
+		ServiceID:        uuid.New(),
 		ServiceVersionID: uuid.New(),
-		CallbackURL:     "https://engine.example.com/webhook/drive",
-		LifecyclePolicy: driveV3LifecycleContract(),
-		ManagedBucketID: &bucketID,
+		CallbackURL:      "https://engine.example.com/webhook/drive",
+		LifecyclePolicy:  driveV3LifecycleContract(),
 	}
 	sub := store.WebhookSubscription{
 		ID:               uuid.New(),
@@ -936,7 +936,7 @@ func TestWebhookLifecycleAuthFailureTransitionsToReconnectRequired(t *testing.T)
 
 	coord := NewWebhookLifecycleCoordinator(memStore, masterKey,
 		WithWebhookLifecycleClock(func() time.Time { return now }),
-		WithWebhookLifecycleOperationExecutor(func(context.Context, store.WorkspaceWebhook, store.WebhookSubscription, string, map[string]any) (int, json.RawMessage, error) {
+		WithWebhookLifecycleOperationExecutor(func(context.Context, store.BucketWebhook, store.WebhookSubscription, string, map[string]any) (int, json.RawMessage, error) {
 			return http.StatusUnauthorized, nil, errors.New("unauthorized")
 		}),
 	)
@@ -960,12 +960,12 @@ func TestWebhookLifecycleAuthFailureTransitionsToReconnectRequired(t *testing.T)
 func TestWebhookLifecycleDrainingMissingConnectionStopsCleanly(t *testing.T) {
 	now := time.Date(2026, 9, 4, 11, 0, 0, 0, time.UTC)
 	memStore := newWebhookLifecycleTestStore()
-	webhook := store.WorkspaceWebhook{
-		ID:              uuid.New(),
-		ServiceID:       uuid.New(),
+	webhook := store.BucketWebhook{
+		ID:               uuid.New(),
+		ServiceID:        uuid.New(),
 		ServiceVersionID: uuid.New(),
-		CallbackURL:     "https://engine.example.com/webhook/drive",
-		LifecyclePolicy: driveV3LifecycleContract(),
+		CallbackURL:      "https://engine.example.com/webhook/drive",
+		LifecyclePolicy:  driveV3LifecycleContract(),
 	}
 	sub := store.WebhookSubscription{
 		ID:         uuid.New(),
@@ -982,7 +982,7 @@ func TestWebhookLifecycleDrainingMissingConnectionStopsCleanly(t *testing.T) {
 	providerCalled := false
 	coord := NewWebhookLifecycleCoordinator(memStore, testWebhookLifecycleMasterKey(),
 		WithWebhookLifecycleClock(func() time.Time { return now }),
-		WithWebhookLifecycleOperationExecutor(func(context.Context, store.WorkspaceWebhook, store.WebhookSubscription, string, map[string]any) (int, json.RawMessage, error) {
+		WithWebhookLifecycleOperationExecutor(func(context.Context, store.BucketWebhook, store.WebhookSubscription, string, map[string]any) (int, json.RawMessage, error) {
 			providerCalled = true
 			return http.StatusOK, nil, nil
 		}),
@@ -1069,11 +1069,11 @@ func TestWebhookLifecyclePinnedDispatcherAndHydrateExecution(t *testing.T) {
 		MetadataJSON:       []byte(`{"region":"us-east"}`),
 	}
 
-	webhook := store.WorkspaceWebhook{
+	webhook := store.BucketWebhook{
 		ID:               uuid.New(),
+		BucketID:         bucketID,
 		ServiceID:        serviceID,
 		ServiceVersionID: versionID,
-		ManagedBucketID:  &bucketID,
 		ManagedConfig:    &store.WebhookManagedConfig{AuthType: "oauth", AuthName: "oauth2"},
 	}
 	sub := store.WebhookSubscription{
@@ -1161,7 +1161,7 @@ func (s *authRefreshWebhookPropagationStore) BackfillConnectionWebhookSubscripti
 }
 
 // ListManagedConnectionWebhooks satisfies store.WebhookSubscriptionStore.
-func (s *authRefreshWebhookPropagationStore) ListManagedConnectionWebhooks(context.Context, uuid.UUID, uuid.UUID) ([]store.WorkspaceWebhook, error) {
+func (s *authRefreshWebhookPropagationStore) ListManagedConnectionWebhooks(context.Context, uuid.UUID, uuid.UUID) ([]store.BucketWebhook, error) {
 	return nil, nil
 }
 

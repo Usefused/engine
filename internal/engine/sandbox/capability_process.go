@@ -12,13 +12,15 @@ import (
 	"github.com/Usefused/engine/internal/engine/executionappvm/qjswasm"
 )
 
-// Bound transient inspection independently of resident app families and their per-family queues.
+// Bound transient bundle inspections independently of live runtime execution capacity.
 var capabilityProcessSlots = make(chan struct{}, 4)
 
-// ErrCapabilityWorkerUnavailable distinguishes a runtime initialization failure from invalid authored declarations.
-var ErrCapabilityWorkerUnavailable = errors.New("unified app worker is unavailable")
-
-type capabilityCallOrdinalKey struct{}
+var (
+	// ErrCapabilityWorkerUnavailable distinguishes a QuickJS WASM runtime init failure from invalid declarations.
+	ErrCapabilityWorkerUnavailable = errors.New("capability app worker is unavailable")
+	// ErrCapabilityWorkerOverloaded signals all transient inspection slots are currently busy.
+	ErrCapabilityWorkerOverloaded = errors.New("capability app worker queue is full")
+)
 
 var sharedWasmRuntime struct {
 	once   sync.Once
@@ -29,12 +31,7 @@ var sharedWasmRuntime struct {
 // capabilityWasmEngine initializes one shared compiled QuickJS WASM runtime for the Engine process.
 func capabilityWasmEngine() (*qjswasm.Engine, error) {
 	sharedWasmRuntime.once.Do(func() {
-		// Tie warm instance pool size to configured execution concurrency while keeping a small floor for transient inspections.
 		poolSize := max(runtime.GOMAXPROCS(0)*2, 8)
-		// Override the default pool bound when deployment admission limits are explicitly configured.
-		if gate, err := configuredCapabilityAdmission(); err == nil && gate.limit > 0 {
-			poolSize = min(max(gate.limit+cap(capabilityProcessSlots), 4), 64)
-		}
 		sharedWasmRuntime.engine, sharedWasmRuntime.err = qjswasm.NewEngine(context.Background(), poolSize)
 	})
 	// Surface initialization errors as unavailability so /health and API callers fail closed.
@@ -44,62 +41,44 @@ func capabilityWasmEngine() (*qjswasm.Engine, error) {
 	return sharedWasmRuntime.engine, nil
 }
 
-// IsCapabilityWorkerAvailable probes the real QuickJS WASM sandbox with a fixed, side-effect-free declaration.
+// IsCapabilityWorkerAvailable probes the real QuickJS WASM sandbox with a fixed, side-effect-free v1 capability declaration.
 func IsCapabilityWorkerAvailable(ctx context.Context) bool {
-	const probe = `globalThis.FusedExecutionManifest={schemaVersion:1,inputSchema:{},outputSchema:{},searchable:[],selectedOperations:[]};globalThis.FusedUnifiedApp={input:{parse(v){return v}},output:{parse(v){return v}},execute:async()=>({})};`
-	manifest, err := InspectCapabilityBundle(ctx, []byte(probe))
-	// Availability requires real WASM compilation and manifest evaluation to succeed.
-	return err == nil && string(manifest) == `{"schemaVersion":1,"inputSchema":{},"outputSchema":{},"searchable":[],"selectedOperations":[]}`
+	const probe = `globalThis.FusedExecutionManifest={schemaVersion:1,kind:"capability_app",app:{name:"health-probe",version:"1.0.0"},entries:{probe:{idempotency:"off",inputSchema:{type:"object"},outputSchema:{type:"object"},operations:[]}}};globalThis.FusedCapabilityApp={kind:"capability_app",entryNames:["probe"],invoke:async()=>"{}"};`
+	manifest, err := InspectCapabilityApp(ctx, []byte(probe))
+	// Availability requires real QuickJS WASM compilation and strict v1 capability manifest evaluation to succeed.
+	return err == nil && manifest.Kind == executionappvm.CapabilityAppKind && manifest.App.Name == "health-probe" && len(manifest.Entries) == 1
 }
 
-// CapabilityCallOrdinal returns the authored host-call order assigned by the interpreter.
+// CapabilityCallOrdinal returns the authored host-call order assigned by the QuickJS WASM host bridge.
 func CapabilityCallOrdinal(ctx context.Context) (int, bool) {
-	// Prefer the canonical executionappvm ordinal attached by the WASM host bridge.
-	if ordinal, ok := executionappvm.CallOrdinal(ctx); ok {
-		return ordinal, true
-	}
-	ordinal, ok := ctx.Value(capabilityCallOrdinalKey{}).(int)
-	// Replay treats missing or out-of-range sequence numbers as unauthenticated ordering.
-	if !ok || ordinal < 1 || ordinal > maxCapabilityHostCalls {
-		return 0, false
-	}
-	return ordinal, true
+	return executionappvm.CallOrdinal(ctx)
 }
 
-// runCapabilityInspect evaluates one bundle declaration inside the bounded QuickJS WASM sandbox.
-func runCapabilityInspect(ctx context.Context, bundle []byte) (json.RawMessage, error) {
+// runCapabilityInspect evaluates one v1 Capability App bundle inside the bounded QuickJS WASM sandbox.
+func runCapabilityInspect(ctx context.Context, bundle []byte) (executionappvm.CapabilityAppManifest, json.RawMessage, error) {
 	// Exhausted inspection capacity must reject work before acquiring a WASM instance.
 	select {
 	case capabilityProcessSlots <- struct{}{}:
 		defer func() { <-capabilityProcessSlots }()
 	default:
-		return nil, ErrCapabilityWorkerOverloaded
+		return executionappvm.CapabilityAppManifest{}, nil, ErrCapabilityWorkerOverloaded
 	}
 	engine, err := capabilityWasmEngine()
 	// Missing runtime availability must reject inspection rather than running unsandboxed code.
 	if err != nil {
-		return nil, err
+		return executionappvm.CapabilityAppManifest{}, nil, err
 	}
 	inspectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return engine.InspectSource(inspectCtx, bundle)
-}
-
-// runCapabilityOneShot compiles and executes one authored request inside the bounded QuickJS WASM sandbox.
-func runCapabilityOneShot(ctx context.Context, bundle []byte, input json.RawMessage, host CapabilityScriptHost, control CapabilityDeterminism) (json.RawMessage, error) {
-	// Exhausted one-shot capacity must reject work before acquiring a WASM instance.
-	select {
-	case capabilityProcessSlots <- struct{}{}:
-		defer func() { <-capabilityProcessSlots }()
-	default:
-		return nil, ErrCapabilityWorkerOverloaded
-	}
-	engine, err := capabilityWasmEngine()
-	// Missing runtime availability must reject execution rather than falling back unsandboxed.
+	manifest, err := engine.InspectCapabilityAppSource(inspectCtx, bundle)
+	// Reject malformed, legacy, or runtime-failing declarations before returning any manifest bytes.
 	if err != nil {
-		return nil, err
+		return executionappvm.CapabilityAppManifest{}, nil, err
 	}
-	runCtx, cancel := context.WithTimeout(ctx, capabilityWallTime)
-	defer cancel()
-	return engine.RunSource(runCtx, bundle, input, host, control)
+	encoded, err := json.Marshal(manifest)
+	// Marshal the validated v1 manifest so callers receive canonical schema-checked JSON.
+	if err != nil {
+		return executionappvm.CapabilityAppManifest{}, nil, err
+	}
+	return manifest, json.RawMessage(encoded), nil
 }

@@ -486,7 +486,7 @@ func TestMatchAndNotifyServiceChangelog_EndToEnd_CreatesNotificationWithDedupeMe
 		},
 	}
 	configStore := &matcherMockConfigStore{
-		states: []store.ConfigState{{ConfigKey: "sdk:test", ConfigType: store.ConfigTypeSDK, LatestResourceID: &appID}},
+		states: []store.ConfigState{{ConfigKey: "unified_app:test", ConfigType: store.ConfigTypeUnifiedApp, LatestResourceID: &appID}},
 	}
 	versions := []store.WorkspaceService{{ServiceID: serviceID, Version: versionName, ServiceVersionID: versionID}}
 	changelogID := uuid.New()
@@ -507,8 +507,8 @@ func TestMatchAndNotifyServiceChangelog_EndToEnd_CreatesNotificationWithDedupeMe
 	if n.Severity != store.WorkspaceNotificationSeverityNonBreaking {
 		t.Fatalf("expected non-breaking for a version/new entry, got %s", n.Severity)
 	}
-	if n.ConfigKey != "sdk:test" {
-		t.Fatalf("expected config_key sdk:test, got %q", n.ConfigKey)
+	if n.ConfigKey != "unified_app:test" {
+		t.Fatalf("expected config_key unified_app:test, got %q", n.ConfigKey)
 	}
 	var metadata map[string]string
 	if err := json.Unmarshal(n.Metadata, &metadata); err != nil {

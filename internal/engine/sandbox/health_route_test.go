@@ -18,7 +18,8 @@ func TestSandboxInitializationPreservesReadiness(t *testing.T) {
 		writer.WriteHeader(http.StatusServiceUnavailable)
 		_, _ = writer.Write([]byte(`{"unified_app_worker_ready":false}`))
 	})
-	sandbox.InitSandbox(router, nil, &config.Config{}, nil, nil, nil, nil, nil, nil, nil, "", nil)
+	sandbox.InitSandboxRuntime(nil, &config.Config{}, nil, nil, nil)
+	sandbox.InitWebhookRoutes(router)
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/health", nil))
 	// A static transport health response must not turn failed Engine readiness into HTTP 200.

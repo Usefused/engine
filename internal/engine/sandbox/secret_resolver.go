@@ -12,6 +12,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/authrouting"
 	"github.com/Usefused/engine/internal/shared/authselector"
+	"github.com/Usefused/engine/internal/shared/canonicaljson"
 	"github.com/Usefused/engine/internal/shared/connectionprofile"
 	"github.com/Usefused/engine/internal/shared/credentialkeys"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
@@ -22,7 +23,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // ErrCredentialExpired means a stored secret's expires_at has passed. The
@@ -50,9 +50,7 @@ type connectedAuthFailureRecorder interface {
 
 type CredentialRequest struct {
 	AccountID        uuid.UUID
-	AppID            uuid.UUID
-	TokenID          uuid.UUID
-	BindingMode      store.AppTokenBindingMode
+	BucketID         uuid.UUID
 	ServiceID        uuid.UUID
 	ServiceVersionID uuid.UUID
 	OperationID      string
@@ -94,32 +92,21 @@ func (r *secretResolver) ResolveExecutionCredentials(ctx context.Context, reques
 	ctx, span := otel.Tracer("engine").Start(ctx, "ResolveCredentials")
 	defer span.End()
 
-	scope, selections, err := r.loadExecutionScope(ctx, request.AppID)
-	if err != nil {
-		return nil, nil, err
+	bucketID := request.BucketID
+	// Fail closed when no explicit execution bucket was resolved by the caller.
+	if bucketID == uuid.Nil {
+		return nil, nil, errors.New("failed to resolve execution bucket: bucket_id is required")
 	}
-	// An authorized invocation bucket takes precedence for this run only;
-	// ordinary calls retain the service override then family-default routing.
-	familyBucket, err := resolveUnifiedAppExecutionBucket(ctx, r.db, scope.AppFamilyID, request)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to resolve execution bucket: %w", err)
-	}
-	bucketID := familyBucket.BucketID
 	bindings, err := r.loadBucketBindings(ctx, bucketID, request)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	bindings = appendInjectionBindings(bindings, selections, request.ServiceID)
-
 	finalCreds := copyPassthroughCredentials(request.Passthrough)
 	// Flow selection is configuration, not a per-call credential. Removing the
-	// caller value prevents an SDK request from bypassing the reviewed profile.
+	// caller value prevents a request from bypassing the reviewed workspace profile.
 	delete(finalCreds, "fused_oauth2_flow")
 	if err := r.applyWorkspaceOAuthProfile(ctx, request, finalCreds); err != nil {
-		return nil, nil, err
-	}
-	if err := r.applyAppTokenBinding(ctx, request, finalCreds); err != nil {
 		return nil, nil, err
 	}
 	// The dispatcher needs the exact resolved bucket only to derive the fallback
@@ -129,7 +116,7 @@ func (r *secretResolver) ResolveExecutionCredentials(ctx context.Context, reques
 		finalCreds["fused_resource_required"] = "true"
 	}
 	// All credential families and injected values use the same already-authorized invocation bucket.
-	return r.resolveBucketCredentialsAndValues(ctx, request, bucketID, selections, bindings, finalCreds)
+	return r.resolveBucketCredentialsAndValues(ctx, request, bucketID, nil, bindings, finalCreds)
 }
 
 // resolveBucketCredentialsAndValues keeps connected and static credentials bound to one selected bucket with no fallback.
@@ -240,54 +227,6 @@ func connectedApplicationCredentialAlternative(serviceID uuid.UUID, authType, au
 		return alternative, true
 	}
 	return alternative, true
-}
-
-// loadExecutionScope keeps the persisted contract check ahead of bucket and
-// secret reads while emitting only a bounded outcome on the execution span.
-func (r *secretResolver) loadExecutionScope(ctx context.Context, appID uuid.UUID) (*store.AppRuntime, []models.SDKSelection, error) {
-	scope, err := r.db.GetAppRuntime(ctx, appID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to load SDK scope for secrets: %w", err)
-	}
-	selections, err := models.DecodeAppSelections(scope.ScopeSchemaVersion, scope.Selections)
-	if err != nil {
-		span := trace.SpanFromContext(ctx)
-		span.SetAttributes(attribute.String("app.selection_schema.outcome", "rejected"))
-		span.SetStatus(codes.Error, "unsupported app selection schema")
-		return nil, nil, fmt.Errorf("failed to load SDK scope for secrets: unsupported app selection schema")
-	}
-	return scope, selections, nil
-}
-
-func (r *secretResolver) applyAppTokenBinding(ctx context.Context, request CredentialRequest, credentials map[string]any) error {
-	if request.BindingMode != store.AppTokenBindingFixed {
-		return nil
-	}
-	authName, err := selectedConnectedAuthName(credentials, request.Auths, request.Requirements)
-	if err != nil {
-		return err
-	}
-	if authName == "" {
-		return nil
-	}
-	binding, err := r.db.GetAppTokenBinding(ctx, request.TokenID, request.ServiceID, authName)
-	if err != nil {
-		return fmt.Errorf("resolve fixed app token binding: %w", err)
-	}
-	if binding == nil {
-		return store.ErrAppTokenBindingInvalid
-	}
-	// Fixed tokens ignore caller selectors by construction; only opaque IDs
-	// resolved and validated at issuance may reach connected-auth lookup.
-	delete(credentials, "fused_end_user_ref")
-	delete(credentials, "end_user_ref")
-	delete(credentials, "fused_resource_id")
-	credentials["fused_auth_name"] = binding.AuthName
-	credentials["fused_connection_id"] = binding.AuthConnectionID.String()
-	if binding.ResourceID != nil {
-		credentials["fused_resource_id"] = binding.ResourceID.String()
-	}
-	return nil
 }
 
 func (r *secretResolver) applyWorkspaceOAuthProfile(ctx context.Context, request CredentialRequest, credentials map[string]any) error {
@@ -640,6 +579,13 @@ func (r *secretResolver) resolveConnectedAuth(ctx context.Context, bucketID, ser
 	// The opaque connection ID stays inside Engine and lets post-dispatch
 	// diagnostics update exactly one row without repeating the user lookup.
 	credentials["fused_connection_id"] = conn.ID.String()
+	// Propagate normalized granted scopes inside Engine so operation caching isolates
+	// entries across scope changes without aliasing conn.Scopes or keeping stale values.
+	if scopes := canonicaljson.NormalizeSortedUniqueStrings(conn.Scopes); len(scopes) > 0 {
+		credentials["fused_granted_scopes"] = scopes
+	} else {
+		delete(credentials, "fused_granted_scopes")
+	}
 	token, err := decryptAuthConnectionAccessToken(r.masterKey, conn)
 	if err != nil {
 		return fmt.Errorf("failed to decrypt auth connection: %w", err)
@@ -1034,7 +980,7 @@ func credentialString(credentials map[string]any, key string) string {
 // secretRef is a ${bucket.<name>.secret.<key>} reference (plan item 4,
 // bracketed grammar shared with connectionprofile's ${resource.*}
 // expressions -- see internal/shared/secretref) -- stored verbatim on the
-// WorkspaceWebhook row alongside its resolved immutable bucket ID. The
+// BucketWebhook row alongside its resolved immutable bucket ID. The
 // reference supplies the key only: its human-readable bucket name can never
 // redirect runtime lookup. An empty ref and zero bucket ID mean no signing
 // secret is configured; the caller decides what that means for verification.

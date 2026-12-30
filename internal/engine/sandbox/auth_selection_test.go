@@ -5,7 +5,6 @@ import (
 
 	"github.com/Usefused/engine/internal/shared/authrouting"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
-	"github.com/Usefused/engine/internal/shared/models"
 )
 
 // TestStaticSecretKeysForMTLS documents the bucket secret contract for
@@ -21,51 +20,6 @@ func TestStaticSecretKeysForMTLS(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("got keys %#v, want %#v", got, want)
 		}
-	}
-}
-
-func TestCredentialsWithSelectionAuthAddsOnlyResolvedMetadata(t *testing.T) {
-	input := map[string]any{"fused_end_user_ref": "customer-42"}
-	secured := authrouting.Requirements{{Schemes: []authrouting.Requirement{{Scheme: "oauthAuth"}}}}
-	resolved := credentialsWithSelectionAuth(input, models.SDKSelection{AuthType: "oauth", AuthName: "oauthAuth"}, secured)
-	if resolved["fused_auth_type"] != "oauth" || resolved["fused_auth_name"] != "oauthAuth" {
-		t.Fatalf("selection auth was not injected: %#v", resolved)
-	}
-	if _, mutated := input["fused_auth_type"]; mutated {
-		t.Fatal("selection auth must not mutate a shared caller envelope")
-	}
-}
-
-func TestCredentialsWithSelectionAuthPreservesAnonymousOperation(t *testing.T) {
-	input := map[string]any{"fused_end_user_ref": "customer-42"}
-	requirements := authrouting.Requirements{
-		{Schemes: []authrouting.Requirement{}},
-		{Schemes: []authrouting.Requirement{{Scheme: "oauthAuth"}}},
-	}
-	resolved := credentialsWithSelectionAuth(input, models.SDKSelection{AuthType: "oauth", AuthName: "oauthAuth"}, requirements)
-	if _, exists := resolved["fused_auth_type"]; exists {
-		t.Fatalf("plan-inferred auth selector was injected into an anonymous operation: %#v", resolved)
-	}
-}
-
-func TestCredentialsWithSelectionAuthPreservesExplicitPerCallSelector(t *testing.T) {
-	input := map[string]any{"fused_auth_type": "basic", "fused_auth_name": "basicAuth"}
-	secured := authrouting.Requirements{{Schemes: []authrouting.Requirement{{Scheme: "oauthAuth"}}}}
-	resolved := credentialsWithSelectionAuth(input, models.SDKSelection{AuthType: "oauth", AuthName: "oauthAuth"}, secured)
-	if resolved["fused_auth_type"] != "basic" || resolved["fused_auth_name"] != "basicAuth" {
-		t.Fatalf("explicit per-call auth selector was overwritten: %#v", resolved)
-	}
-}
-
-func TestCredentialsWithSelectionAuthLeavesMixedPolicyUnpinned(t *testing.T) {
-	input := map[string]any{"fused_end_user_ref": "customer-42"}
-	secured := authrouting.Requirements{{Schemes: []authrouting.Requirement{{Scheme: "apiKey"}}}}
-	selection := models.SDKSelection{RequiredAuth: []models.SDKRequiredAuth{
-		{AuthType: "api_key", AuthName: "apiKey"}, {AuthType: "oauth", AuthName: "oauthAuth"},
-	}}
-	resolved := credentialsWithSelectionAuth(input, selection, secured)
-	if _, exists := resolved["fused_auth_name"]; exists {
-		t.Fatalf("mixed operation policy invented a runtime selector: %#v", resolved)
 	}
 }
 

@@ -3,10 +3,8 @@ package sandbox
 import (
 	"context"
 	"errors"
-	"net/http"
 
 	"github.com/Usefused/engine/internal/engine/store"
-	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
 )
 
@@ -310,97 +308,4 @@ func (c *HTTPRegistryClient) preflightHybridImport(ctx context.Context, applyBod
 		return nil, err
 	}
 	return c.local.PreflightImport(ctx, applyBody)
-}
-
-// generateHybridSDK compiles SDKs on Local Registry whenever any selection is Local, keeping internal contracts private.
-func (c *HTTPRegistryClient) generateHybridSDK(ctx context.Context, generation models.SDKGenerationRequest) (models.SDKGenerationResult, error) {
-	if err := c.checkLocalRegistryEntitled(); err != nil {
-		return models.SDKGenerationResult{}, err
-	}
-	// Route exclusively Cloud-owned SDKs to Fused Cloud Registry.
-	if c.allSelectionsCloudOwned(ctx, generation.Selections) {
-		return c.cloudClone().GenerateSDK(ctx, generation)
-	}
-	enriched, err := c.attachCloudInlineContracts(ctx, generation)
-	// Abort if any Cloud-pinned selection in a mixed SDK lacks an admitted local contract snapshot.
-	if err != nil {
-		return models.SDKGenerationResult{}, err
-	}
-	return c.local.GenerateSDK(ctx, enriched)
-}
-
-// attachCloudInlineContracts populates InlineContracts for any Cloud-pinned selection before sending a mixed build to Local Registry.
-func (c *HTTPRegistryClient) attachCloudInlineContracts(ctx context.Context, generation models.SDKGenerationRequest) (models.SDKGenerationRequest, error) {
-	// Skip lookup when the caller already attached inline contracts or no snapshot builder is wired.
-	if len(generation.InlineContracts) > 0 || c.inlineBuilder == nil || len(generation.Selections) == 0 {
-		return generation, nil
-	}
-	ids := make([]uuid.UUID, 0, len(generation.Selections))
-	for _, sel := range generation.Selections {
-		ids = append(ids, sel.ServiceID)
-	}
-	sources := c.resolveBatchSources(ctx, ids)
-	var cloudRefs []store.ServiceContractMetadataRef
-	for _, sel := range generation.Selections {
-		// Export only Cloud-pinned selections; Local Registry loads its own native services directly.
-		if sources[sel.ServiceID] == RegistrySourceCloud {
-			cloudRefs = append(cloudRefs, store.ServiceContractMetadataRef{
-				ServiceID:        sel.ServiceID,
-				ServiceVersionID: sel.ServiceVersionID,
-			})
-		}
-	}
-	// Purely Local SDKs need no inline contract payloads.
-	if len(cloudRefs) == 0 {
-		return generation, nil
-	}
-	contracts, err := c.inlineBuilder(ctx, cloudRefs)
-	// Fail closed if local snapshots for Cloud services are missing.
-	if err != nil {
-		return models.SDKGenerationRequest{}, err
-	}
-	generation.InlineContracts = contracts
-	return generation, nil
-}
-
-// allSelectionsCloudOwned reports whether a non-empty selection slice references exclusively Cloud-pinned services.
-func (c *HTTPRegistryClient) allSelectionsCloudOwned(ctx context.Context, selections []models.SDKSelection) bool {
-	if len(selections) == 0 {
-		return false
-	}
-	ids := make([]uuid.UUID, 0, len(selections))
-	for _, sel := range selections {
-		ids = append(ids, sel.ServiceID)
-	}
-	sources := c.resolveBatchSources(ctx, ids)
-	for _, sel := range selections {
-		if sources[sel.ServiceID] != RegistrySourceCloud {
-			return false
-		}
-	}
-	return true
-}
-
-// downloadHybridSDKPackage checks Local Registry first and falls back to Cloud Registry on 404 for Cloud-built SDKs.
-func (c *HTTPRegistryClient) downloadHybridSDKPackage(ctx context.Context, appID uuid.UUID) (*http.Response, error) {
-	if err := c.checkLocalRegistryEntitled(); err != nil {
-		return nil, err
-	}
-	res, err := c.local.DownloadSDKPackage(ctx, appID)
-	// Return any successful or non-404 response directly from Local Registry.
-	if err != nil || res.StatusCode != http.StatusNotFound {
-		return res, err
-	}
-	_ = res.Body.Close()
-	return c.cloudClone().DownloadSDKPackage(ctx, appID)
-}
-
-// renewHybridSDKPackageLeases renews active SDK cache leases on both Local and Cloud Registries.
-func (c *HTTPRegistryClient) renewHybridSDKPackageLeases(ctx context.Context, apps []models.SDKPackageLeaseRenewal) (int64, error) {
-	if err := c.checkLocalRegistryEntitled(); err != nil {
-		return 0, err
-	}
-	localRenewed, localErr := c.local.RenewSDKPackageLeases(ctx, apps)
-	cloudRenewed, _ := c.cloudClone().RenewSDKPackageLeases(ctx, apps)
-	return localRenewed + cloudRenewed, localErr
 }

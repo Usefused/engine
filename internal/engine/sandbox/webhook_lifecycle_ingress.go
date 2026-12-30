@@ -22,6 +22,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/executionevent"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/engine/webhookverify"
+	"github.com/Usefused/engine/internal/shared/messaging"
 	"github.com/Usefused/engine/internal/shared/observability"
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
 	"github.com/Usefused/engine/internal/shared/webhooklifecycle"
@@ -525,18 +526,29 @@ func applySubscriptionNATSHeaders(msg *nats.Msg, sub *store.WebhookSubscription)
 }
 
 // PublishHydratedWebhookEvent publishes one hydrated event payload onto the canonical
-// Engine NATS subject (webhooks.<account>.<service>.<label>.<event>) with subscription
-// attribution headers and synchronous JetStream ACK semantics.
+// 6-segment bucket-isolated NATS subject (webhooks.<account>.<bucket>.<service>.<name>.<event>)
+// with subscription attribution headers and synchronous JetStream ACK semantics.
 func PublishHydratedWebhookEvent(
 	ctx context.Context,
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	sub store.WebhookSubscription,
 	eventName string,
 	payload json.RawMessage,
 ) error {
 	trimmedEvent := strings.TrimSpace(eventName)
-	// Reject invalid tenant identities or unsafe NATS subject tokens before publishing.
-	if webhook.AccountID == uuid.Nil || webhook.ServiceID == uuid.Nil || trimmedEvent == "" || strings.ContainsAny(trimmedEvent, "*> \t\r\n") {
+	webhookName, nameErr := messaging.NormalizeBucketWebhookName(webhook.Name)
+	// Reject malformed webhook names before building the 6-segment NATS subject.
+	if nameErr != nil {
+		return errors.New("invalid hydrated webhook publish target")
+	}
+	bucketID := webhook.BucketID
+	// Fall back to the subscription's bucket_id if the webhook struct omitted BucketID.
+	if bucketID == uuid.Nil {
+		bucketID = sub.BucketID
+	}
+	subject, subjectErr := messaging.BuildBucketWebhookSubject(webhook.AccountID, bucketID, webhook.ServiceID, webhookName, trimmedEvent)
+	// Reject invalid tenant/bucket/service identities or unsafe NATS event tokens fail-closed.
+	if subjectErr != nil {
 		return errors.New("invalid hydrated webhook publish target")
 	}
 	eventData, err := buildHydratedDownstreamPayload(webhook, sub, trimmedEvent, payload)
@@ -546,12 +558,13 @@ func PublishHydratedWebhookEvent(
 	}
 
 	msgID := uuid.New().String()
-	subject := fmt.Sprintf("webhooks.%s.%s.%s.%s", webhook.AccountID.String(), webhook.ServiceID.String(), subjectSafeLabel(webhook.Label), trimmedEvent)
-
 	natsMsg := nats.NewMsg(subject)
 	natsMsg.Data = eventData
+	natsMsg.Header.Set(nats.MsgIdHdr, msgID)
 	natsMsg.Header.Set("X-Webhook-Msg-ID", msgID)
 	natsMsg.Header.Set("X-Webhook-Start-Time", currentWebhookLifecycleTime().Format(time.RFC3339Nano))
+	natsMsg.Header.Set("X-Fused-Bucket-ID", bucketID.String())
+	natsMsg.Header.Set("X-Fused-Webhook-Name", webhookName)
 	natsMsg.Header.Set("X-Fused-Service-Version-ID", webhook.ServiceVersionID.String())
 	natsMsg.Header.Set("X-Fused-Webhook-ID", webhook.ID.String())
 	natsMsg.Header.Set("X-Fused-Webhook-Provenance", "hydrated")
@@ -564,17 +577,18 @@ func PublishHydratedWebhookEvent(
 
 	publishAnalyticsIngestion(ctx, msgID, trimmedEvent, len(eventData), &webhookConfig{
 		RegistrationID:   webhook.ID,
+		BucketID:         bucketID,
 		AccountID:        webhook.AccountID.String(),
 		ServiceID:        webhook.ServiceID.String(),
 		ServiceVersionID: webhook.ServiceVersionID,
-		Label:            webhook.Label,
+		Name:             webhookName,
 	})
 	return nil
 }
 
 // buildHydratedDownstreamPayload wraps a hydrated item or batch JSON payload in the canonical
 // webhook delivery envelope including non-secret fused_connection attribution metadata.
-func buildHydratedDownstreamPayload(webhook store.WorkspaceWebhook, sub store.WebhookSubscription, eventName string, payload json.RawMessage) ([]byte, error) {
+func buildHydratedDownstreamPayload(webhook store.BucketWebhook, sub store.WebhookSubscription, eventName string, payload json.RawMessage) ([]byte, error) {
 	var bodyValue any
 	// Parse valid JSON payloads into structured values so downstream consumers receive native JSON objects.
 	if len(payload) > 0 {
@@ -640,7 +654,16 @@ func resolveManagedSignatureSecret(
 	if resolvedRef == "" {
 		return "", errors.New("webhook registration has no signing secret")
 	}
-	return globalSecretResolver.GetWebhookSecret(ctx, uuid.MustParse(config.AccountID), config.SecretBucketID, resolvedRef)
+	// Fail closed instead of panicking when process-wide secret resolution has not been initialized.
+	if globalSecretResolver == nil {
+		return "", errors.New("webhook secret resolver unavailable")
+	}
+	accountID, err := uuid.Parse(strings.TrimSpace(config.AccountID))
+	// Reject malformed or nil account IDs fail-closed rather than panicking with uuid.MustParse.
+	if err != nil || accountID == uuid.Nil {
+		return "", errors.New("invalid webhook account identity")
+	}
+	return globalSecretResolver.GetWebhookSecret(ctx, accountID, config.SecretBucketID, resolvedRef)
 }
 
 // resolveLegacyAuthSecret resolves the signing secret for legacy AuthType verification,
@@ -649,12 +672,22 @@ func resolveLegacyAuthSecret(ctx context.Context, config *webhookConfig) (string
 	// Managed inherited signing secrets decrypt from the primary workspace subscription.
 	if usesManagedInheritedSigningSecret(config) {
 		secret, sub, err := resolveManagedWorkspaceSigningSecret(ctx, config)
+		// Map unavailable managed subscription secrets to an authentication failure.
 		if err != nil {
 			return "", nil, http.StatusUnauthorized, webhookverify.CodeSecretUnavailable, err
 		}
 		return secret, sub, http.StatusOK, "", nil
 	}
-	secret, err := globalSecretResolver.GetWebhookSecret(ctx, uuid.MustParse(config.AccountID), config.SecretBucketID, config.SecretRef)
+	// Fail closed instead of panicking when process-wide secret resolution has not been initialized.
+	if globalSecretResolver == nil {
+		return "", nil, http.StatusInternalServerError, "internal config error", errors.New("webhook secret resolver unavailable")
+	}
+	accountID, err := uuid.Parse(strings.TrimSpace(config.AccountID))
+	// Reject malformed or nil account IDs fail-closed rather than panicking with uuid.MustParse.
+	if err != nil || accountID == uuid.Nil {
+		return "", nil, http.StatusInternalServerError, "internal config error", errors.New("invalid webhook account identity")
+	}
+	secret, err := globalSecretResolver.GetWebhookSecret(ctx, accountID, config.SecretBucketID, config.SecretRef)
 	// Preserve existing bucket-secret lookup failure behavior for manual registrations.
 	if err != nil {
 		return "", nil, http.StatusInternalServerError, "internal config error", err

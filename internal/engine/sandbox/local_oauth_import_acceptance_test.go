@@ -18,6 +18,33 @@ import (
 	"github.com/google/uuid"
 )
 
+// dispatchProfileMasterKey is a fixed 32-byte key for deterministic local OAuth fixture encryption.
+var dispatchProfileMasterKey = []byte("12345678901234567890123456789012")
+
+// dispatchEncryptedValue stores a wrapped DEK and encrypted plaintext values for test fixtures.
+type dispatchEncryptedValue struct {
+	dek    string
+	values []string
+}
+
+// dispatchEncrypt seals plaintexts with dispatchProfileMasterKey using Engine's envelope encryption.
+func dispatchEncrypt(t *testing.T, plaintexts ...string) dispatchEncryptedValue {
+	t.Helper()
+	wrappedDEK, dek, err := store.WrapDEK(dispatchProfileMasterKey)
+	if err != nil {
+		t.Fatalf("WrapDEK: %v", err)
+	}
+	values := make([]string, len(plaintexts))
+	for i, plaintext := range plaintexts {
+		ciphertext, err := store.EncryptWithDEK(dek, plaintext)
+		if err != nil {
+			t.Fatalf("EncryptWithDEK: %v", err)
+		}
+		values[i] = ciphertext
+	}
+	return dispatchEncryptedValue{dek: wrappedDEK, values: values}
+}
+
 type localOAuthAcceptanceVersion struct {
 	ServiceID        uuid.UUID `json:"service_id"`
 	ServiceVersionID uuid.UUID `json:"service_version_id"`

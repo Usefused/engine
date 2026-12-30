@@ -115,7 +115,7 @@ func TestOptionalAIHybridRouting(t *testing.T) {
 	cloud.SkipOptionalAI = true
 	local := NewLocalHTTPRegistryClient(server.URL, "fixture")
 	for client, want := range map[*HTTPRegistryClient]string{cloud: "true", cloud.cloudClone(): "true", local: ""} {
-		req, err := http.NewRequest(http.MethodPost, server.URL+"/sdks/generate", nil)
+		req, err := http.NewRequest(http.MethodPost, server.URL+"/graphql", nil)
 		// Only the loopback fixture should be addressed.
 		if err != nil {
 			t.Fatal(err)
