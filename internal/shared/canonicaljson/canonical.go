@@ -122,6 +122,46 @@ func HexSHA256(raw []byte) (string, error) {
 	return hex.EncodeToString(digest[:]), nil
 }
 
+// SHA256Hex JSON-encodes v and returns the lowercase SHA-256 hex digest of its canonical form.
+func SHA256Hex(v any) (string, error) {
+	encoded, err := json.Marshal(v)
+	// Reject unserializable values before attempting canonicalization.
+	if err != nil {
+		return "", err
+	}
+	return HexSHA256(encoded)
+}
+
+// NormalizeSortedUniqueStrings trims, filters empty items, deduplicates, and sorts strings
+// so lock ordering and policy digests remain deterministic across callers.
+func NormalizeSortedUniqueStrings(in []string) []string {
+	// Avoid allocating for empty inputs.
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		trimmed := strings.TrimSpace(s)
+		// Drop blank entries so callers never persist or match empty identifiers.
+		if trimmed == "" {
+			continue
+		}
+		// Keep only the first occurrence to guarantee uniqueness without extra sorting passes.
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	// Return nil when every input item was blank or whitespace-only.
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
 // HexSchemaSHA256 hashes schema envelopes with the same bytes and digest algorithm as ordinary JSON.
 func HexSchemaSHA256(raw []byte) (string, error) {
 	canonical, err := CanonicalizeSchema(raw)

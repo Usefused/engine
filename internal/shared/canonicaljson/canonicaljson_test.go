@@ -114,6 +114,48 @@ func TestSHA256UsesSemanticCanonicalForm(t *testing.T) {
 	}
 }
 
+// TestSHA256HexMatchesSemanticCanonicalForm verifies SHA256Hex produces identical digests
+// for semantically equal Go values and fails closed on unserializable values.
+func TestSHA256HexMatchesSemanticCanonicalForm(t *testing.T) {
+	left, err := SHA256Hex(map[string]any{"b": 1, "a": true})
+	// Valid Go maps must serialize and canonicalize without error.
+	if err != nil {
+		t.Fatalf("SHA256Hex(left): %v", err)
+	}
+	right, err := SHA256Hex(struct {
+		A bool `json:"a"`
+		B int  `json:"b"`
+	}{A: true, B: 1})
+	// Equivalent JSON structs must hash identically to maps regardless of field declaration order.
+	if err != nil {
+		t.Fatalf("SHA256Hex(right): %v", err)
+	}
+	if left != right {
+		t.Fatalf("expected identical digests, got %q vs %q", left, right)
+	}
+	// Channels cannot be serialized to JSON and must fail closed.
+	if _, err := SHA256Hex(make(chan int)); err == nil {
+		t.Fatal("expected unserializable value to fail SHA256Hex")
+	}
+}
+
+// TestNormalizeSortedUniqueStrings verifies trimming, blank removal, deduplication, and sorting.
+func TestNormalizeSortedUniqueStrings(t *testing.T) {
+	got := NormalizeSortedUniqueStrings([]string{" b ", "", "a", "b", "   ", "a "})
+	// Trimmed unique strings must be emitted in ascending lexicographical order.
+	if len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("unexpected normalized slice: %#v", got)
+	}
+	// All-whitespace slices collapse cleanly to nil rather than an empty allocated slice.
+	if out := NormalizeSortedUniqueStrings([]string{"", "   "}); out != nil {
+		t.Fatalf("expected nil for all-blank input, got %#v", out)
+	}
+	// Nil inputs stay nil without allocation.
+	if out := NormalizeSortedUniqueStrings(nil); out != nil {
+		t.Fatalf("expected nil for nil input, got %#v", out)
+	}
+}
+
 // localConformanceFixture selects high-value ordering, numeric, and Unicode
 // vectors without importing a sibling repository's complete golden corpus.
 func localConformanceFixture() conformanceFixture {

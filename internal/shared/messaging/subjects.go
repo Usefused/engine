@@ -14,10 +14,13 @@ const (
 	// only as an eventual projection.
 	ProviderRateLimitBucket = "FUSED_PROVIDER_RATE_LIMITS"
 
-	FusedEngineSessionWildcard   = "fused_engine.session.>"
-	EngineExecutionEventsSubject = "engine.execution.events.v1"
-	EngineAuthEventsSubject      = "engine.auth.events.v1"
-	AppTokenInvalidatedSubject   = "engine.app_token.invalidated.v1"
+	FusedEngineSessionWildcard       = "fused_engine.session.>"
+	EngineExecutionEventsSubject     = "engine.execution.events.v1"
+	EngineAuthEventsSubject          = "engine.auth.events.v1"
+	ExecutionTokenInvalidatedSubject = "engine.execution_token.invalidated.v1"
+	ExecutionGrantInvalidatedSubject = "engine.execution_grant.invalidated.v1"
+	SigningKeyUpdatedSubject         = "engine.signing_key.updated.v1"
+	OIDCProviderInvalidatedSubject   = "engine.oidc_provider.invalidated.v1"
 	// AuthWebhookSubjectMarker reserves a non-UUID service segment for
 	// Engine-owned events so user-created provider webhook labels cannot collide.
 	AuthWebhookSubjectMarker = "fused-auth"
@@ -45,7 +48,10 @@ func FusedEngineStreamSubjects() []string {
 		FusedEngineSessionWildcard,
 		EngineExecutionEventsSubject,
 		EngineAuthEventsSubject,
-		AppTokenInvalidatedSubject,
+		ExecutionTokenInvalidatedSubject,
+		ExecutionGrantInvalidatedSubject,
+		SigningKeyUpdatedSubject,
+		OIDCProviderInvalidatedSubject,
 	}
 }
 
