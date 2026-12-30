@@ -33,13 +33,12 @@ import (
 	"github.com/Usefused/engine/internal/engine/connectauth"
 	entitlementpkg "github.com/Usefused/engine/internal/engine/entitlement"
 	"github.com/Usefused/engine/internal/engine/executionevent"
-	enginev1 "github.com/Usefused/engine/internal/engine/grpc/v1"
 	"github.com/Usefused/engine/internal/engine/managedauth"
 	"github.com/Usefused/engine/internal/engine/managedauthbroker"
 	"github.com/Usefused/engine/internal/engine/managedauthclient"
-	"github.com/Usefused/engine/internal/engine/mcpskill"
 	enginemiddleware "github.com/Usefused/engine/internal/engine/middleware"
 	"github.com/Usefused/engine/internal/engine/oauthprovider"
+	"github.com/Usefused/engine/internal/engine/oidcverify"
 	"github.com/Usefused/engine/internal/engine/ratelimitcoordinator"
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
@@ -150,7 +149,7 @@ func runEngine(cmd *cobra.Command) {
 	envLicense := requireRegistryLicense(ctx)
 
 	// ─── Engine Bootstrap ───
-	postgresStore := store.NewPostgresStore(database, store.WithExecutionResultRetentionDays(cfg.Engine.ExecutionResultRetentionDays))
+	postgresStore := store.NewPostgresStore(database)
 	masterKey := loadMasterKey(ctx)
 	connectRedirectURI, err := configuredConnectRedirectURI(cfg.Engine.PublicURL)
 	// A configured public identity must be safe because request hosts never participate in OAuth redirects.
@@ -158,24 +157,8 @@ func runEngine(cmd *cobra.Command) {
 		slog.ErrorContext(ctx, "FATAL: Engine public URL is invalid", slog.String("error_code", "engine_public_url_invalid"))
 		os.Exit(1)
 	}
-	if err := runLegacyConnectConfigCutover(ctx, postgresStore, masterKey); err != nil {
-		// Connect and refresh cannot start while application credentials have competing storage paths.
-		slog.ErrorContext(ctx, "FATAL: OAuth application credential cutover failed", slog.String("error_code", "oauth_application_credential_cutover_failed"))
-		os.Exit(1)
-	}
 	webhookStreams := webhookstream.NewRegistry()
 	engineStore := store.NewCachedStoreWithAppRuntimeInvalidator(postgresStore, natsClient, webhookStreams)
-	tokenValidator := auth.NewTokenValidator(engineStore)
-	runtimeTokenInvalidator := apptokeninvalidation.NewFanoutInvalidator(
-		tokenValidator, sandbox.MCPSessionTokenInvalidator{}, webhookStreams,
-	)
-	tokenRevoker, err := apptokeninvalidation.NewService(
-		engineStore, runtimeTokenInvalidator, apptokeninvalidation.NewPublisher(natsClient),
-	)
-	if err != nil {
-		slog.ErrorContext(ctx, "FATAL: Failed to initialize app-token invalidation", slog.String("error_code", "app_token_invalidation_init_failed"))
-		os.Exit(1)
-	}
 	rateLimits := requireProviderRateLimitCoordinator(ctx, rateLimitKV, postgresStore)
 	defer func() { _ = rateLimits.Close() }()
 	cloudRegistryEndpoint := cfg.Engine.EffectiveCloudRegistryEndpoint()
@@ -187,7 +170,7 @@ func runEngine(cmd *cobra.Command) {
 		os.Exit(1)
 	}
 
-	entitlement, authorizationRevision, managedAuthBrokerURL := bootstrapRegistryIdentity(ctx, engineStore, registryClient, envLicense)
+	accountID, entitlement, authorizationRevision, managedAuthBrokerURL := bootstrapRegistryIdentity(ctx, engineStore, registryClient, envLicense)
 	// Load the persisted entitlement into the in-memory cache so runtime limit checks
 	// (sandbox concurrency, bucket creation, service limits) read from memory instead
 	// of the database on every request.
@@ -212,16 +195,8 @@ func runEngine(cmd *cobra.Command) {
 	}
 	configureHybridLocalRegistryClient(ctx, localRegistryEndpoint, envLicense, entitlement, engineStore, registryClient)
 	backgroundStore := newSerializedBackgroundStore(engineStore)
-	engineWorkers := startEngineWorkers(ctx, engineStore, natsClient, cfg.Engine, runtimeTokenInvalidator, masterKey)
+	engineWorkers := startEngineWorkers(ctx, engineStore, natsClient, cfg.Engine, masterKey)
 	engineWorkers.providerRateLimits = startProviderRateLimitProjection(ctx, postgresStore, natsClient)
-	engineWorkers.packageLeases = startSDKPackageLeaseRenewal(ctx, backgroundStore, registryClient)
-	sdkGenerationStore, err := backgroundStore.sdkGenerationCapability()
-	// Accepted asynchronous builds require a durable startup recovery owner.
-	if err != nil {
-		slog.ErrorContext(ctx, "FATAL: SDK generation finalizer store is unavailable", slog.String("error_code", "sdk_generation_finalizer_store_unavailable"))
-		os.Exit(1)
-	}
-	engineWorkers.sdkGenerations = startSDKGenerationFinalizer(ctx, sdkGenerationStore, registryClient, engineStore)
 	engineWorkers.publicInsights = startPublicServiceInsightReporting(ctx, backgroundStore, registryClient)
 	controlAuthenticator := newControlAuthenticator(ctx, engineStore, authorizationRevision)
 	startAuthorizationRevisionPolling(ctx, backgroundStore, controlAuthenticator)
@@ -285,6 +260,153 @@ func runEngine(cmd *cobra.Command) {
 			slog.String("error_code", "connected_auth_refresh_worker_start_failed"))
 		os.Exit(1)
 	}
+	effectiveJWTIssuer := effectiveEngineJWTIssuer(cfg)
+	oidcJWKSCache := oidcverify.NewJWKSCache(oidcverify.JWKSCacheOptions{})
+	var signingKeyRing *auth.SigningKeyRing
+	if signingStore, ok := engineStore.(store.SigningKeyStore); ok {
+		signingKeyRing = auth.NewSigningKeyRing(signingStore)
+		// Bootstrap or load Engine's Ed25519 JWT signing key ring atomically before opening runtime listeners.
+		if err := signingKeyRing.BootstrapAndLoad(ctx); err != nil {
+			slog.ErrorContext(ctx, "FATAL: Failed to initialize Engine signing key ring", slog.String("error_code", "signing_key_ring_init_failed"), slog.Any("error", err))
+			os.Exit(1)
+		}
+	}
+
+	var executionTokenValidator auth.ExecutionTokenValidator
+	var executionTokenRevoker *apptokeninvalidation.ExecutionTokenRevokerService
+	var executionTokenInvalidator *apptokeninvalidation.FanoutInvalidator
+	var executionTokenPublisher *apptokeninvalidation.ExecutionTokenPublisher
+	var grantBroadcaster *apptokeninvalidation.ExecutionGrantBroadcaster
+	var signingKeyPublisher *apptokeninvalidation.SigningKeyPublisher
+	var signingKeyInvalidator api.SigningKeyCacheInvalidator
+	var oidcProviderPublisher *apptokeninvalidation.OIDCProviderPublisher
+	var tokenRuntimeExecutor *sandbox.TokenRuntimeExecutor
+	var tokenMCPHandler *sandbox.TokenMCPHandler
+	var eventStreamHandler *api.EventStreamHandler
+	eventStreamShutdownCtx, cancelEventStreams := context.WithCancel(ctx)
+	engineWorkers.eventStreamCancel = cancelEventStreams
+	// Wire workspace execution token + minted Ed25519 JWT validation, single flat-catalog runtime (/v1/execute, /v1/catalog, /mcp),
+	// real QuickJS WASM capability execution, SSE webhook streaming (/v1/events/stream), and unified token/Grant revocation fanout.
+	if execTokenStore, ok := engineStore.(store.ExecutionTokenStore); ok && execTokenStore.ExecutionTokens() != nil {
+		staticTokenValidator := auth.NewExecutionTokenValidator(execTokenStore.ExecutionTokens())
+		var mintedJWTValidator *auth.MintedJWTValidator
+		// Wire zero-DB-hot-path minted Ed25519 JWT validation whenever ExecutionGrantStore and SigningKeyRing are active.
+		if grantStore, okGrant := engineStore.(store.ExecutionGrantStore); okGrant && signingKeyRing != nil {
+			grantStateCache := auth.NewGrantStateCache(grantStore)
+			mintedJWTValidator = auth.NewMintedJWTValidator(auth.MintedJWTValidatorOptions{
+				KeyRing:          signingKeyRing,
+				GrantCache:       grantStateCache,
+				RevokedLoader:    grantStore,
+				ExpectedIssuer:   effectiveJWTIssuer,
+				ExpectedAudience: effectiveJWTIssuer,
+			})
+			// Hydrate unexpired short-lived JTI tombstones from Postgres on startup.
+			if hydrateErr := mintedJWTValidator.HydrateRevokedJTIs(ctx); hydrateErr != nil {
+				slog.WarnContext(ctx, "Initial revoked minted JTI hydration failed; validator will retry lazily", slog.Any("error", hydrateErr))
+			}
+		}
+		compositeValidator := auth.NewCompositeExecutionTokenValidator(staticTokenValidator, mintedJWTValidator)
+		executionTokenValidator = compositeValidator
+		signingKeyInvalidator = compositeValidator
+
+		tokenQuotaLimiter := auth.NewTokenQuotaLimiter()
+		tokenDispatcher := engine.NewDispatcherWithProviderRateLimits(rateLimits)
+		flatCatalog := sandbox.NewFlatCatalogResolver(engineStore, accountID)
+		piiVault := sandbox.NewPIIVault()
+		engineWorkers.piiVault = piiVault
+		tokenPhysical := sandbox.NewTokenPhysicalExecutor(engineStore, masterKey, tokenDispatcher, authRefreshCoordinator, accountID)
+		tokenPhysical.SetPIIRuntime(piiVault, flatCatalog)
+		opCache, opCacheSub := startOperationCacheCoordinator(ctx, engineStore, natsClient, masterKey)
+		tokenPhysical.SetOperationCache(opCache)
+		// Wire fused_published_services cache(ttl, { stale, clearedBy }) policies onto live native and capability calls.
+		tokenPhysical.SetCachePolicyResolver(sandbox.NewPublishedServiceCachePolicyResolver(engineStore))
+		engineWorkers.operationCache = opCache
+		engineWorkers.operationCacheSub = opCacheSub
+		var tokenCapability sandbox.CapabilityEntryExecutor
+		sharedQJS, qjsErr := sandbox.SharedCapabilityWasmEngine()
+		// Wire production QuickJS WASM capability execution when initialized; fail closed on app:fn if unavailable.
+		if qjsErr != nil {
+			slog.WarnContext(ctx, "QuickJS WASM capability runtime unavailable for token execution", slog.Any("error", qjsErr))
+		} else {
+			tokenCapability = sandbox.NewTokenCapabilityExecutor(sharedQJS, flatCatalog, tokenPhysical, sandbox.WithCapabilityPIIVault(piiVault))
+		}
+		tokenRuntimeExecutor = sandbox.NewTokenRuntimeExecutor(flatCatalog, tokenPhysical, tokenCapability, tokenQuotaLimiter)
+		tokenRuntimeExecutor.SetPIIVault(piiVault)
+		tokenMCPHandler = sandbox.NewTokenMCPHandler(executionTokenValidator, tokenRuntimeExecutor)
+		tokenMCPHandler.SetPIIVault(piiVault)
+		engineWorkers.tokenMCPHandler = tokenMCPHandler
+
+		eventStreamHandler = api.NewEventStreamHandler(api.EventStreamConfig{
+			AccountID:       accountID,
+			Validator:       executionTokenValidator,
+			ServiceResolver: api.NewStoreEventStreamServiceResolver(engineStore),
+			Broker:          api.NewNATSEventStreamBroker(natsClient),
+			AckSigningKey:   api.DeriveEventAckSigningKey(masterKey),
+		})
+
+		// CRITICAL ORDERING: compositeValidator MUST remain FIRST so Grant/token cache eviction completes
+		// before live MCP session, SSE event stream hub, and ephemeral PII vault teardown begins.
+		executionTokenInvalidator = apptokeninvalidation.NewFanoutInvalidator(
+			compositeValidator,
+			tokenMCPHandler,
+			eventStreamHandler,
+			piiVault,
+		)
+		executionTokenPublisher = apptokeninvalidation.NewExecutionTokenPublisher(natsClient)
+		executionTokenRevoker, err = apptokeninvalidation.NewExecutionTokenRevokerService(
+			execTokenStore.ExecutionTokens(),
+			executionTokenInvalidator,
+			executionTokenPublisher,
+		)
+		// Fail closed at startup if execution-token revocation propagation cannot be constructed.
+		if err != nil {
+			slog.ErrorContext(ctx, "FATAL: Failed to initialize execution-token invalidation", slog.String("error_code", "execution_token_invalidation_init_failed"))
+			os.Exit(1)
+		}
+		execInvalidations, execWorkerErr := apptokeninvalidation.StartExecutionTokenWorker(natsClient.JS, executionTokenInvalidator)
+		// Fail closed if peer parent-token revocation fanout cannot subscribe to JetStream.
+		if execWorkerErr != nil {
+			slog.ErrorContext(ctx, "FATAL: Failed to start execution-token invalidation subscriber", slog.Any("error", execWorkerErr))
+			os.Exit(1)
+		}
+		engineWorkers.executionTokenInvalidations = execInvalidations
+
+		// Wire cross-replica Execution Grant invalidation broadcaster and subscriber.
+		grantPublisher := apptokeninvalidation.NewExecutionGrantPublisher(natsClient)
+		grantBroadcaster = apptokeninvalidation.NewExecutionGrantBroadcaster(executionTokenInvalidator, grantPublisher)
+		grantInvalidations, grantWorkerErr := apptokeninvalidation.StartExecutionGrantWorker(natsClient.JS, executionTokenInvalidator)
+		if grantWorkerErr != nil {
+			slog.ErrorContext(ctx, "FATAL: Failed to start execution-grant invalidation subscriber", slog.Any("error", grantWorkerErr))
+			os.Exit(1)
+		}
+		engineWorkers.executionGrantInvalidations = grantInvalidations
+
+		// Wire cross-replica signing key rotation and emergency compromise revocation propagation.
+		signingKeyPublisher = apptokeninvalidation.NewSigningKeyPublisher(natsClient)
+		if signingKeyRing != nil {
+			keyWorker, keyWorkerErr := apptokeninvalidation.StartSigningKeyWorker(natsClient.JS, func(cbCtx context.Context, event apptokeninvalidation.SigningKeyUpdatedEvent) {
+				api.HandleSigningKeyPeerUpdate(cbCtx, signingKeyRing, signingKeyInvalidator, event)
+			})
+			if keyWorkerErr != nil {
+				slog.ErrorContext(ctx, "FATAL: Failed to start signing-key update subscriber", slog.Any("error", keyWorkerErr))
+				os.Exit(1)
+			}
+			engineWorkers.signingKeyUpdates = keyWorker
+		}
+
+		// Wire cross-replica OIDC provider JWKS cache invalidation so provider updates/deletes evict peer replicas immediately.
+		oidcProviderPublisher = apptokeninvalidation.NewOIDCProviderPublisher(natsClient)
+		oidcWorker, oidcWorkerErr := apptokeninvalidation.StartOIDCProviderWorker(natsClient.JS, func(providerID string) {
+			if oidcJWKSCache != nil {
+				oidcJWKSCache.Invalidate(providerID)
+			}
+		})
+		if oidcWorkerErr != nil {
+			slog.ErrorContext(ctx, "FATAL: Failed to start oidc-provider invalidation subscriber", slog.Any("error", oidcWorkerErr))
+			os.Exit(1)
+		}
+		engineWorkers.oidcProviderInvalidations = oidcWorker
+	}
 	browserCookies, browserSessionService := newBrowserSessionService(ctx, engineStore, registryClient, controlAuthenticator, masterKey)
 	managedLoginService := newManagedLoginService(ctx, engineStore, registryClient, controlAuthenticator, masterKey)
 	cliLoginService := newCLILoginService(ctx, engineStore, controlAuthenticator)
@@ -305,35 +427,48 @@ func runEngine(cmd *cobra.Command) {
 		return
 	}
 	r := buildEngineRouter(engineRouterDeps{
-		bridgeHost:               bridgeHost,
-		workers:                  &engineWorkers,
-		ctx:                      ctx,
-		cfg:                      cfg,
-		natsClient:               natsClient,
-		engineStore:              engineStore,
-		registryClient:           registryClient,
-		registryProxy:            registryProxy,
-		localObjectCache:         localObjectCache,
-		configStore:              configStore,
-		masterKey:                masterKey,
-		connectRedirectURI:       connectRedirectURI,
-		controlAuth:              controlAuthenticator,
-		managedLogin:             managedLoginService,
-		cliLogin:                 cliLoginService,
-		browserSession:           browserSessionService,
-		browserCookies:           browserCookies,
-		providerRateLimits:       rateLimits,
-		tokenValidator:           tokenValidator,
-		appTokenRevoker:          tokenRevoker,
-		oauthProvider:            oauthProviderService,
-		managedWebhookBroker:     managedWebhookBroker,
-		managedAuthBroker:        managedAuthBroker.service,
-		managedAuthConnect:       managedAuthBroker.connect,
-		managedAuthCatalog:       managedAuthBroker.catalog,
-		managedAuthInstalls:      managedAuthBroker.installs,
-		managedAuthAdminKey:      cfg.Engine.ManagedAuthBrokerAdminKey,
-		managedAuthClient:        managedAuthClientDependencies.service,
-		managedAuthConnectClient: managedAuthClientDependencies.connect,
+		bridgeHost:                bridgeHost,
+		workers:                   &engineWorkers,
+		ctx:                       ctx,
+		cfg:                       cfg,
+		natsClient:                natsClient,
+		engineStore:               engineStore,
+		registryClient:            registryClient,
+		registryProxy:             registryProxy,
+		localObjectCache:          localObjectCache,
+		configStore:               configStore,
+		masterKey:                 masterKey,
+		connectRedirectURI:        connectRedirectURI,
+		controlAuth:               controlAuthenticator,
+		managedLogin:              managedLoginService,
+		cliLogin:                  cliLoginService,
+		browserSession:            browserSessionService,
+		browserCookies:            browserCookies,
+		providerRateLimits:        rateLimits,
+		executionTokenValidator:   executionTokenValidator,
+		executionTokenRevoker:     executionTokenRevoker,
+		executionTokenInvalidator: executionTokenInvalidator,
+		executionTokenPublisher:   executionTokenPublisher,
+		signingKeyRing:            signingKeyRing,
+		signingKeyInvalidator:     signingKeyInvalidator,
+		signingKeyPublisher:       signingKeyPublisher,
+		oidcProviderPublisher:     oidcProviderPublisher,
+		oidcJWKSCache:             oidcJWKSCache,
+		grantBroadcaster:          grantBroadcaster,
+		effectiveJWTIssuer:        effectiveJWTIssuer,
+		tokenRuntimeExecutor:      tokenRuntimeExecutor,
+		tokenMCPHandler:           tokenMCPHandler,
+		eventStreamHandler:        eventStreamHandler,
+		eventStreamShutdownCtx:    eventStreamShutdownCtx,
+		oauthProvider:             oauthProviderService,
+		managedWebhookBroker:      managedWebhookBroker,
+		managedAuthBroker:         managedAuthBroker.service,
+		managedAuthConnect:        managedAuthBroker.connect,
+		managedAuthCatalog:        managedAuthBroker.catalog,
+		managedAuthInstalls:       managedAuthBroker.installs,
+		managedAuthAdminKey:       cfg.Engine.ManagedAuthBrokerAdminKey,
+		managedAuthClient:         managedAuthClientDependencies.service,
+		managedAuthConnectClient:  managedAuthClientDependencies.connect,
 	})
 
 	// Managed webhook lifecycle and hydration workers start after InitSandbox wires NATS
@@ -351,9 +486,21 @@ func runEngine(cmd *cobra.Command) {
 	engineWorkers.webhookLifecycle = webhookLifecycleWorker
 	engineWorkers.webhookHydrate = webhookHydrateWorker
 
+	// Decoupled webhook and cron trigger dispatch workers start after runtime executors are wired
+	// and before HTTP/gRPC servers accept new trigger registrations or provider webhooks.
+	triggerDispatchWorker, err := startTriggerDispatchWorker(ctx, accountID, engineStore, natsClient, tokenRuntimeExecutor, masterKey)
+	// Invalid trigger dispatch wiring must fail startup rather than silently dropping webhook or cron triggers.
+	if err != nil {
+		slog.ErrorContext(ctx, "FATAL: Failed to start trigger dispatch worker",
+			slog.String("error_code", "trigger_dispatch_worker_start_failed"),
+			slog.Any("error", err))
+		os.Exit(1)
+	}
+	engineWorkers.triggerDispatch = triggerDispatchWorker
+
 	webhookSrv := startWebhookServer(ctx, r)
 	srv := startEngineHTTPServer(ctx, r)
-	grpcServer := startEngineGRPCServer(ctx, engineStore, registryClient, masterKey, configStore, natsClient, tokenValidator, webhookStreams, managedAuthClientDependencies.connect, connectRedirectURI, bridgeHost)
+	grpcServer := startEngineGRPCServer(ctx, bridgeHost)
 
 	waitForEngineShutdown(ctx, cancel, srv, webhookSrv, grpcServer)
 }
@@ -376,10 +523,6 @@ func configureHybridLocalRegistryClient(ctx context.Context, localEndpoint, lice
 		resolver = regStore.GetWorkspaceServiceRegistrySources
 	}
 	registryClient.ConfigureHybridLocalRegistry(localClient, resolver, api.ActorHasCloudReadPermission)
-	// Enable mixed Local+Cloud SDK compilation using admitted Engine snapshots for Cloud-pinned services.
-	if inlineStore, ok := engineStore.(store.InlineSDKContractStore); ok {
-		registryClient.SetInlineSDKContractBuilder(inlineStore.BuildInlineSDKServiceContracts)
-	}
 	slog.InfoContext(ctx, "Configured Enterprise Hybrid Local Registry", slog.String("local_registry_endpoint", trimmed))
 }
 
@@ -419,31 +562,6 @@ func configuredConnectRedirectURI(publicURL string) (string, error) {
 		return "", nil
 	}
 	return connectauth.CanonicalCallbackURI(publicURL)
-}
-
-// runLegacyConnectConfigCutover gates runtime startup on the permanent master-key-aware migration.
-func runLegacyConnectConfigCutover(ctx context.Context, repository store.Store, masterKey []byte) error {
-	migrator, ok := repository.(store.LegacyConnectConfigCutoverStore)
-	// Missing migration capability would allow an old credential table to compete with runtime secrets.
-	if !ok {
-		return errors.New("legacy connect-config cutover is unavailable")
-	}
-	ctx, span := otel.Tracer("engine").Start(ctx, "engine.migration.oauth_application_credentials")
-	defer span.End()
-	result, err := migrator.MigrateLegacyConnectConfigs(ctx, masterKey, 100)
-	// Migration telemetry is aggregate-only and never includes identifiers, key names, URLs, or raw errors.
-	if err != nil {
-		span.SetAttributes(attribute.String("outcome", "failed"))
-		return errors.New("OAuth application credential cutover failed")
-	}
-	span.SetAttributes(
-		attribute.String("outcome", "succeeded"),
-		attribute.Int("rows_migrated", result.MigratedRows),
-		attribute.Int("rows_skipped", result.SkippedRows),
-		attribute.Int("batch_count", result.BatchCount),
-		attribute.Bool("already_done", result.AlreadyDone),
-	)
-	return nil
 }
 
 func newProviderRateLimitCoordinator(kv nats.KeyValue, repository store.Store) (*ratelimitcoordinator.Coordinator, error) {
@@ -551,21 +669,25 @@ func requireRegistryLicense(ctx context.Context) string {
 }
 
 type engineWorkers struct {
-	unifiedAppWebhooks    *api.UnifiedAppWebhookWorker
-	unifiedAppSchedules   *api.UnifiedAppScheduleWorker
-	appTokenInvalidations *apptokeninvalidation.Worker
-	appTokenExpiry        *worker.AppTokenExpiryWorker
-	executionEvents       *worker.ExecutionEventWorker
-	retention             *worker.ExecutionRetentionWorker
-	unifiedAppCleanup     *worker.UnifiedAppCleanupWorker
-	publicInsights        *worker.PublicInsightWorker
-	packageLeases         *worker.SDKPackageLeaseWorker
-	sdkGenerations        *worker.SDKGenerationFinalizer
-	providerRateLimits    *worker.ProviderRateLimitProjectionWorker
-	connectedAuthRefresh  *worker.ConnectedAuthRefreshWorker
-	webhookLifecycle      *worker.WebhookLifecycleWorker
-	webhookHydrate        *worker.WebhookHydrateWorker
-	authEventWebhooks     *worker.AuthEventWebhookWorker
+	triggerDispatch             *worker.TriggerDispatchWorker
+	tokenRuntimeHandler         *api.TokenRuntimeHandler
+	executionTokenInvalidations *apptokeninvalidation.ExecutionTokenWorker
+	executionGrantInvalidations *apptokeninvalidation.ExecutionGrantWorker
+	signingKeyUpdates           *apptokeninvalidation.SigningKeyWorker
+	oidcProviderInvalidations   *apptokeninvalidation.OIDCProviderWorker
+	tokenMCPHandler             *sandbox.TokenMCPHandler
+	piiVault                    *sandbox.PIIVault
+	operationCache              *sandbox.OperationCache
+	operationCacheSub           *nats.Subscription
+	eventStreamCancel           context.CancelFunc
+	executionEvents             *worker.ExecutionEventWorker
+	retention                   *worker.ExecutionRetentionWorker
+	operationCacheCleanup       *worker.OperationCacheCleanupWorker
+	publicInsights              *worker.PublicInsightWorker
+	providerRateLimits          *worker.ProviderRateLimitProjectionWorker
+	connectedAuthRefresh        *worker.ConnectedAuthRefreshWorker
+	webhookLifecycle            *worker.WebhookLifecycleWorker
+	webhookHydrate              *worker.WebhookHydrateWorker
 }
 
 // Stop cancels every Engine-owned background worker and lets each one honor the
@@ -577,21 +699,50 @@ func (w engineWorkers) Stop(ctx context.Context) {
 
 // stopRuntimeWorkers drains workers that enforce or project live Engine runtime state.
 func (w engineWorkers) stopRuntimeWorkers(ctx context.Context) {
-	// Automatic app invocations drain while result publication and NATS are still available.
-	if w.unifiedAppWebhooks != nil {
-		w.unifiedAppWebhooks.Stop(ctx)
+	// Decoupled webhook and cron trigger dispatchers drain in-flight capability runs before NATS and runtime close.
+	if w.triggerDispatch != nil {
+		w.triggerDispatch.Stop(ctx)
 	}
-	// Scheduled calls drain before canonical execution reporting shuts down.
-	if w.unifiedAppSchedules != nil {
-		w.unifiedAppSchedules.Stop(ctx)
+	// Cancel and drain tracked Prefer: respond-async executions so indeterminate receipts commit before database.Close().
+	if w.tokenRuntimeHandler != nil {
+		_ = w.tokenRuntimeHandler.Stop(ctx)
 	}
-	// Token invalidation owns no blocking drain and can stop before the bounded workers.
-	if w.appTokenInvalidations != nil {
-		w.appTokenInvalidations.Stop()
+	// Execution-token invalidation unsubscribes its peer fanout consumer cleanly.
+	if w.executionTokenInvalidations != nil {
+		w.executionTokenInvalidations.Stop()
 	}
-	// Token expiry finishes its current bounded deletion batch before shutdown returns.
-	if w.appTokenExpiry != nil {
-		w.appTokenExpiry.Stop(ctx)
+	// Execution-grant invalidation unsubscribes its peer fanout consumer cleanly.
+	if w.executionGrantInvalidations != nil {
+		w.executionGrantInvalidations.Stop()
+	}
+	// Signing-key peer update worker unsubscribes cleanly during shutdown.
+	if w.signingKeyUpdates != nil {
+		w.signingKeyUpdates.Stop()
+	}
+	// OIDC-provider peer JWKS invalidation worker unsubscribes cleanly during shutdown.
+	if w.oidcProviderInvalidations != nil {
+		w.oidcProviderInvalidations.Stop()
+	}
+	// Close live Streamable HTTP /mcp sessions and disarm expiry/idle timers centrally during runtime shutdown.
+	if w.tokenMCPHandler != nil {
+		w.tokenMCPHandler.Close()
+	}
+	// Stop the ephemeral PII vault sweeper and purge retained session mappings after runtime handlers drain.
+	if w.piiVault != nil {
+		w.piiVault.Close()
+	}
+	// Detach peer operation-cache invalidation listener before NATS closes.
+	if w.operationCacheSub != nil {
+		_ = w.operationCacheSub.Unsubscribe()
+	}
+	// Drain in-flight stale-while-revalidate refreshes before closing database connections.
+	if w.operationCache != nil {
+		w.operationCache.WaitPendingRefreshes()
+		sandbox.ResetOperationCache()
+	}
+	// Cancel active token-authenticated SSE event streams so clients and NATS subscriptions detach cleanly.
+	if w.eventStreamCancel != nil {
+		w.eventStreamCancel()
 	}
 	// Provider quota state projection drains before execution reporting consumers stop.
 	if w.providerRateLimits != nil {
@@ -605,17 +756,13 @@ func (w engineWorkers) stopRuntimeWorkers(ctx context.Context) {
 	if w.webhookLifecycle != nil {
 		w.webhookLifecycle.Stop(ctx)
 	}
-	// Connected-auth refresh stops producing transitions before their webhook projector is drained.
+	// Connected-auth refresh stops after lifecycle teardown finishes.
 	if w.connectedAuthRefresh != nil {
 		w.connectedAuthRefresh.Stop(ctx)
 	}
-	// Auth-event projection stops after producers so its bounded poll can finish without accepting new transitions.
-	if w.authEventWebhooks != nil {
-		w.authEventWebhooks.Stop(ctx)
-	}
 }
 
-// stopReportingWorkers drains durable execution, usage, retention, insight, and package-lease work.
+// stopReportingWorkers drains durable execution, retention, and insight reporting work.
 func (w engineWorkers) stopReportingWorkers(ctx context.Context) {
 	// Execution persistence commits receipts and usage together before retention stops.
 	if w.executionEvents != nil {
@@ -625,21 +772,13 @@ func (w engineWorkers) stopReportingWorkers(ctx context.Context) {
 	if w.retention != nil {
 		w.retention.Stop(ctx)
 	}
-	// Capability data expires only after its own minimum retention window and active execution work drains.
-	if w.unifiedAppCleanup != nil {
-		w.unifiedAppCleanup.Stop(ctx)
+	// Expired operation-cache pruning stops cleanly before the database pool closes.
+	if w.operationCacheCleanup != nil {
+		w.operationCacheCleanup.Stop(ctx)
 	}
 	// Public insight reporting completes its current bounded send attempt.
 	if w.publicInsights != nil {
 		w.publicInsights.Stop(ctx)
-	}
-	// Generation finalization stops after ordinary reporting so an in-flight bounded activation can settle during shutdown.
-	if w.sdkGenerations != nil {
-		w.sdkGenerations.Stop(ctx)
-	}
-	// Package lease renewal stops last because it is independent from event persistence and generation activation.
-	if w.packageLeases != nil {
-		w.packageLeases.Stop(ctx)
 	}
 }
 
@@ -664,34 +803,10 @@ type runtimeEntitlementStore interface {
 	GetRuntimeEntitlement(ctx context.Context) (models.RuntimeEntitlement, error)
 }
 
-// startEngineWorkers wires stream publishers before starting consumers that can produce lifecycle transitions.
-func startEngineWorkers(ctx context.Context, engineStore store.Store, natsClient *messaging.NATSClient, cfg config.EngineConfig, tokenInvalidator apptokeninvalidation.Invalidator, masterKey []byte) engineWorkers {
-	appTokenInvalidations, err := apptokeninvalidation.StartWorker(natsClient.JS, tokenInvalidator)
-	// Cross-replica token revocation must be available before accepting Engine work.
-	if err != nil {
-		slog.ErrorContext(ctx, "FATAL: Failed to start app-token invalidation subscriber", slog.Any("error", err))
-		os.Exit(1)
-	}
+// startEngineWorkers wires stream publishers, bucket webhook ingress, execution persistence, and retention workers.
+func startEngineWorkers(ctx context.Context, engineStore store.Store, natsClient *messaging.NATSClient, cfg config.EngineConfig, masterKey []byte) engineWorkers {
 	// Auth transitions publish directly to the shared Engine stream after their database commits.
 	authevent.SetPublisher(authevent.NewPublisher(natsClient))
-	// Every replica listens because only the process retaining the exact MCP
-	// session can turn a completed browser grant into a protocol notification.
-	if err := sandbox.StartMCPAuthCompletionSubscriber(ctx, natsClient); err != nil {
-		slog.ErrorContext(ctx, "FATAL: Failed to start MCP auth completion subscriber", slog.String("error_code", "mcp_auth_completion_subscriber_failed"))
-		os.Exit(1)
-	}
-	authEventResolver, ok := engineStore.(store.AuthEventAppFamilyResolver)
-	// SDK delivery requires set-based current/tombstone family resolution; startup fails closed if the store cannot provide it.
-	if !ok {
-		slog.ErrorContext(ctx, "FATAL: Auth-event app-family resolver is unavailable")
-		os.Exit(1)
-	}
-	authEventWebhooks, err := worker.StartAuthEventWebhookWorker(ctx, authEventResolver, natsClient)
-	// The projector is required once canonical auth transitions are enabled so published internal events reach SDK receivers.
-	if err != nil {
-		slog.ErrorContext(ctx, "FATAL: Failed to start auth-event webhook projection", slog.Any("error", err))
-		os.Exit(1)
-	}
 	executionevent.SetPublisher(executionevent.NewPublisher(natsClient))
 	executionEventWorker, err := worker.StartExecutionEventWorker(ctx, engineStore, natsClient, func() bool {
 		// The consumer evaluates the latest Registry entitlement at commit time so reporting changes need no restart.
@@ -702,33 +817,82 @@ func startEngineWorkers(ctx context.Context, engineStore store.Store, natsClient
 		slog.ErrorContext(ctx, "FATAL: Failed to start execution event persistence", slog.Any("error", err))
 		os.Exit(1)
 	}
-	sandbox.SetIdempotencyStore(engineStore)
-	// Webhook ingress resolves slugs against the Engine's own table so
+	// Webhook ingress resolves slugs directly against fused_bucket_webhooks so
 	// delivery keeps working even when Registry is only used as the control
 	// plane for catalogue data.
-	sandbox.SetWebhookConfigStore(engineStore)
+	if bwStore, ok := engineStore.(store.BucketWebhookStore); ok {
+		sandbox.SetWebhookConfigStore(bwStore)
+	}
 	wireWebhookLifecycleIngress(ctx, engineStore, masterKey)
-	worker.StartMCPSessionWorker(ctx, engineStore, natsClient)
 	retentionWorker := worker.StartDynamicExecutionRetentionWorker(ctx, engineStore, func() int {
 		return engineExecutionRetentionDays(entitlementpkg.LiveEntitlement.Load(), cfg.ExecutionRetentionDays)
 	}, cfg.ExecutionCleanupBatch)
-	cleanupStore, cleanupAvailable := engineStore.(interface {
-		store.ExecutionResultStore
-		store.ExecutionReplayEvidenceStore
-		store.ExecutionResultRecoveryStore
-	})
-	// Exact-result cleanup must run only when both result and evidence deletion share the same store.
-	var unifiedAppCleanup *worker.UnifiedAppCleanupWorker
-	if cleanupAvailable {
-		unifiedAppCleanup = worker.StartUnifiedAppCleanupWorker(ctx, cleanupStore)
+	var operationCacheCleanupWorker *worker.OperationCacheCleanupWorker
+	// Prune expired fused_operation_cache entries periodically whenever durable cache storage is wired.
+	if opCacheStore, ok := engineStore.(store.OperationCacheStore); ok {
+		operationCacheCleanupWorker = worker.StartOperationCacheCleanupWorker(ctx, opCacheStore, 0, cfg.ExecutionCleanupBatch)
 	}
-	// A short bounded cleanup keeps credential hashes out of the active table
-	// soon after expiry while the separate history row remains auditable.
-	tokenExpiryWorker := worker.StartAppTokenExpiryWorker(ctx, engineStore, 250)
 	return engineWorkers{
-		appTokenInvalidations: appTokenInvalidations, appTokenExpiry: tokenExpiryWorker,
-		executionEvents: executionEventWorker, retention: retentionWorker, unifiedAppCleanup: unifiedAppCleanup, authEventWebhooks: authEventWebhooks,
+		executionEvents:       executionEventWorker,
+		retention:             retentionWorker,
+		operationCacheCleanup: operationCacheCleanupWorker,
 	}
+}
+
+// startOperationCacheCoordinator initializes the process operation cache coordinator with encrypted
+// durable storage and cross-replica NATS core generation invalidation fanout.
+func startOperationCacheCoordinator(
+	ctx context.Context,
+	engineStore store.Store,
+	natsClient *messaging.NATSClient,
+	masterKey []byte,
+) (*sandbox.OperationCache, *nats.Subscription) {
+	opCacheStore, _ := engineStore.(store.OperationCacheStore)
+	var publish func(sandbox.OperationCacheInvalidationEvent)
+	// Broadcast authoritative generation bumps across replicas whenever NATS is connected.
+	if natsClient != nil && natsClient.Conn != nil {
+		conn := natsClient.Conn
+		publish = func(evt sandbox.OperationCacheInvalidationEvent) {
+			payload, err := json.Marshal(evt)
+			// Skip publishing only on unexpected serialization failure.
+			if err != nil {
+				slog.Warn("Failed to serialize operation cache invalidation event", slog.Any("error", err))
+				return
+			}
+			if err := conn.Publish(sandbox.OperationCacheInvalidationSubject, payload); err != nil {
+				slog.Warn("Failed to publish operation cache invalidation event", slog.Any("error", err))
+			}
+		}
+	}
+	opCache := sandbox.NewOperationCache(sandbox.OperationCacheConfig{
+		MasterKey:           masterKey,
+		Store:               opCacheStore,
+		PublishInvalidation: publish,
+	})
+	sandbox.SetOperationCache(opCache)
+
+	var sub *nats.Subscription
+	// Subscribe to peer invalidation events so local LRU entries evict immediately on remote writes.
+	if natsClient != nil && natsClient.Conn != nil {
+		var err error
+		sub, err = natsClient.Conn.Subscribe(sandbox.OperationCacheInvalidationSubject, func(msg *nats.Msg) {
+			var evt sandbox.OperationCacheInvalidationEvent
+			// Ignore malformed invalidation payloads rather than crashing peer replicas.
+			if unmarshalErr := json.Unmarshal(msg.Data, &evt); unmarshalErr != nil {
+				return
+			}
+			// Require both connection scope and operation key before applying peer invalidation.
+			if strings.TrimSpace(evt.ConnectionScopeKey) == "" || strings.TrimSpace(evt.OperationKey) == "" {
+				return
+			}
+			opCache.ApplyInvalidationEvent(evt.ConnectionScopeKey, evt.OperationKey, evt.NewGeneration)
+		})
+		if err != nil {
+			slog.WarnContext(ctx, "Failed to subscribe to operation cache invalidation subject; peers will rely on DB generations", slog.Any("error", err))
+			sub = nil
+		}
+	}
+	return opCache, sub
 }
 
 // engineExecutionRetentionDays applies positive Registry retention limits while deferring absent or unlimited (-1) values to engine.yaml.
@@ -738,37 +902,6 @@ func engineExecutionRetentionDays(entitlement models.RuntimeEntitlement, fallbac
 		return fallback
 	}
 	return *entitlement.ExecutionRetentionDays
-}
-
-func startSDKPackageLeaseRenewal(ctx context.Context, engineStore store.Store, registryClient *sandbox.HTTPRegistryClient) *worker.SDKPackageLeaseWorker {
-	leaseStore, ok := engineStore.(worker.SDKPackageLeaseStore)
-	if !ok {
-		slog.WarnContext(ctx, "SDK package lease store unavailable; package retention renewal disabled")
-		return nil
-	}
-	leaseWorker := worker.NewSDKPackageLeaseWorker(leaseStore, registryClient, worker.SDKPackageLeaseOptions{})
-	// Start is non-blocking, but its goroutine completes the startup pass before
-	// arming the periodic timer. Registry availability never gates Engine runtime.
-	leaseWorker.Start(ctx)
-	return leaseWorker
-}
-
-// startSDKGenerationFinalizer launches startup recovery and binds the exact
-// activation winner to the shared runtime-cache invalidation path.
-func startSDKGenerationFinalizer(ctx context.Context, buildStore worker.SDKGenerationBuildStore, registryClient sandbox.SDKGenerationClient, runtimeStore store.Store) *worker.SDKGenerationFinalizer {
-	finalizer := worker.NewSDKGenerationFinalizer(buildStore, registryClient, worker.SDKGenerationFinalizerOptions{
-		OnActivated: func(invalidationCtx context.Context, appID uuid.UUID) {
-			notifier, ok := runtimeStore.(interface {
-				NotifyAppRuntimeChanged(context.Context, uuid.UUID)
-			})
-			// The durable activation remains valid even when an alternate test store has no volatile cache.
-			if ok {
-				notifier.NotifyAppRuntimeChanged(invalidationCtx, appID)
-			}
-		},
-	})
-	finalizer.Start(ctx)
-	return finalizer
 }
 
 // startConnectedAuthRefreshWorker constructs and starts the managed OAuth
@@ -849,7 +982,63 @@ func startWebhookLifecycleWorkers(
 	return lifecycleWorker, hydrateWorker, nil
 }
 
-func bootstrapRegistryIdentity(ctx context.Context, engineStore store.Store, registryClient *sandbox.HTTPRegistryClient, envLicense string) (models.RuntimeEntitlement, int64, string) {
+// startTriggerDispatchWorker constructs and launches the decoupled webhook + cron trigger worker
+// backed by PostgreSQL delivery fences and the shared token-authenticated TokenRuntimeExecutor.
+func startTriggerDispatchWorker(
+	ctx context.Context,
+	accountID uuid.UUID,
+	engineStore store.Store,
+	natsClient *messaging.NATSClient,
+	executor *sandbox.TokenRuntimeExecutor,
+	masterKey []byte,
+) (*worker.TriggerDispatchWorker, error) {
+	// Skip startup cleanly when the single workspace runtime executor is not wired.
+	if executor == nil {
+		return nil, nil
+	}
+	bwStore, okBW := engineStore.(store.BucketWebhookStore)
+	trStore, okTR := engineStore.(store.TriggerStore)
+	tokStore, okTok := engineStore.(store.ExecutionTokenStore)
+	reqStore, okReq := engineStore.(store.ExecutionRequestStore)
+	// Require every durable trigger repository before enabling automatic cross-replica dispatch.
+	if !okBW || !okTR || !okTok || !okReq ||
+		bwStore.BucketWebhooks() == nil || trStore.Triggers() == nil ||
+		tokStore.ExecutionTokens() == nil || reqStore.ExecutionRequests() == nil {
+		slog.WarnContext(ctx, "Trigger dispatch store capabilities unavailable; decoupled trigger worker disabled")
+		return nil, nil
+	}
+	var js nats.JetStreamContext
+	// Wire JetStream webhook trigger consumption whenever a JetStream context is connected.
+	if natsClient != nil {
+		js = natsClient.JS
+	}
+	reqRepo := reqStore.ExecutionRequests()
+	dispatchWorker, err := worker.NewTriggerDispatchWorker(worker.TriggerDispatchOptions{
+		AccountID:       accountID,
+		BucketWebhooks:  bwStore.BucketWebhooks(),
+		Triggers:        trStore.Triggers(),
+		ExecutionTokens: tokStore.ExecutionTokens(),
+		Deliveries:      reqRepo,
+		ScheduleLister:  reqRepo,
+		RequestCleaner:  reqRepo,
+		Executor:        executor,
+		JetStream:       js,
+		MasterKey:       masterKey,
+	})
+	// Surface invalid trigger dispatch options immediately rather than running unstarted.
+	if err != nil {
+		return nil, err
+	}
+	// Fail startup closed if the durable JetStream webhook consumer cannot be bound.
+	if err := dispatchWorker.Start(ctx); err != nil {
+		return nil, err
+	}
+	return dispatchWorker, nil
+}
+
+// bootstrapRegistryIdentity handshakes with Registry, initializes the singleton workspace,
+// and returns the workspace account ID alongside entitlement and identity metadata.
+func bootstrapRegistryIdentity(ctx context.Context, engineStore store.Store, registryClient *sandbox.HTTPRegistryClient, envLicense string) (uuid.UUID, models.RuntimeEntitlement, int64, string) {
 	slog.InfoContext(ctx, "FUSED_LICENSE_KEY present. Attempting Registry Handshake...")
 	handshake, err := registryClient.HandshakeWithEntitlements(ctx)
 	if err != nil {
@@ -907,7 +1096,7 @@ func bootstrapRegistryIdentity(ctx context.Context, engineStore store.Store, reg
 		slog.Int("owned_services_restored", ownedServices.Activated),
 		slog.Int("owned_services_already_active", ownedServices.AlreadyActive),
 	)
-	return entitlement, accessBootstrap.Revision, handshake.ManagedAuthBrokerURL
+	return accUUID, entitlement, accessBootstrap.Revision, handshake.ManagedAuthBrokerURL
 }
 
 func newControlAuthenticator(ctx context.Context, engineStore store.Store, revision int64) *accesscontrol.Authenticator {
@@ -1138,35 +1327,48 @@ func loadMasterKey(ctx context.Context) []byte {
 }
 
 type engineRouterDeps struct {
-	bridgeHost               *bridgehost.Server
-	workers                  *engineWorkers
-	ctx                      context.Context
-	cfg                      *config.Config
-	natsClient               *messaging.NATSClient
-	engineStore              store.Store
-	registryClient           *sandbox.HTTPRegistryClient
-	registryProxy            api.Forwarder
-	localObjectCache         sandbox.ObjectCache
-	configStore              store.ConfigRepository
-	masterKey                []byte
-	connectRedirectURI       string
-	controlAuth              *accesscontrol.Authenticator
-	managedLogin             api.ManagedLoginService
-	cliLogin                 api.CLILoginService
-	browserSession           api.BrowserSessionService
-	browserCookies           *browserauth.CookieManager
-	providerRateLimits       store.ProviderRateLimitStore
-	tokenValidator           auth.TokenValidator
-	appTokenRevoker          api.AppTokenRevoker
-	oauthProvider            api.OAuthProviderService
-	managedAuthBroker        *managedauthbroker.Service
-	managedAuthConnect       *managedauthbroker.ConnectService
-	managedAuthCatalog       *managedauthbroker.CatalogStore
-	managedAuthAdminKey      string
-	managedAuthInstalls      *managedauthbroker.Store
-	managedAuthClient        *managedauthclient.Service
-	managedAuthConnectClient *managedauthclient.ConnectClient
-	managedWebhookBroker     *webhookrelay.Broker
+	bridgeHost                *bridgehost.Server
+	workers                   *engineWorkers
+	ctx                       context.Context
+	cfg                       *config.Config
+	natsClient                *messaging.NATSClient
+	engineStore               store.Store
+	registryClient            *sandbox.HTTPRegistryClient
+	registryProxy             api.Forwarder
+	localObjectCache          sandbox.ObjectCache
+	configStore               store.ConfigRepository
+	masterKey                 []byte
+	connectRedirectURI        string
+	controlAuth               *accesscontrol.Authenticator
+	managedLogin              api.ManagedLoginService
+	cliLogin                  api.CLILoginService
+	browserSession            api.BrowserSessionService
+	browserCookies            *browserauth.CookieManager
+	providerRateLimits        store.ProviderRateLimitStore
+	executionTokenValidator   auth.ExecutionTokenValidator
+	executionTokenRevoker     api.ExecutionTokenRevoker
+	executionTokenInvalidator apptokeninvalidation.Invalidator
+	executionTokenPublisher   *apptokeninvalidation.ExecutionTokenPublisher
+	signingKeyRing            *auth.SigningKeyRing
+	signingKeyInvalidator     api.SigningKeyCacheInvalidator
+	signingKeyPublisher       *apptokeninvalidation.SigningKeyPublisher
+	oidcProviderPublisher     *apptokeninvalidation.OIDCProviderPublisher
+	oidcJWKSCache             *oidcverify.JWKSCache
+	grantBroadcaster          api.ExecutionGrantInvalidationBroadcaster
+	effectiveJWTIssuer        string
+	tokenRuntimeExecutor      *sandbox.TokenRuntimeExecutor
+	tokenMCPHandler           *sandbox.TokenMCPHandler
+	eventStreamHandler        *api.EventStreamHandler
+	eventStreamShutdownCtx    context.Context
+	oauthProvider             api.OAuthProviderService
+	managedAuthBroker         *managedauthbroker.Service
+	managedAuthConnect        *managedauthbroker.ConnectService
+	managedAuthCatalog        *managedauthbroker.CatalogStore
+	managedAuthAdminKey       string
+	managedAuthInstalls       *managedauthbroker.Store
+	managedAuthClient         *managedauthclient.Service
+	managedAuthConnectClient  *managedauthclient.ConnectClient
+	managedWebhookBroker      *webhookrelay.Broker
 }
 
 // probeExecutionWorkerReadiness reports actual isolation availability even on optional-worker installations.
@@ -1206,8 +1408,6 @@ func buildEngineRouter(deps engineRouterDeps) chi.Router {
 	}))
 	// Serve the static sign-in/settings shell during suspension; API and execution traffic still pass through the license gate.
 	r.Use(enginemiddleware.LicenseEnforcement)
-	// MCP clients discover the runtime issuer before supplying an execution credential.
-	r.Use(api.MCPAuthDiscovery(deps.cfg.Engine.PublicURL, deps.engineStore))
 	auditRecorder, _ := deps.engineStore.(accesscontrol.AuditRecorder)
 	r.Use(controlActorMiddlewareWithAudit(deps.controlAuth, auditRecorder, deps.browserCookies))
 	r.Use(controlGraphQLAuditMiddleware(auditRecorder))
@@ -1222,8 +1422,8 @@ func buildEngineRouter(deps engineRouterDeps) chi.Router {
 	api.MountManagedIdentityRoutes(r, deps.managedLogin, deps.browserCookies)
 	api.MountCLILoginRoutes(r, deps.cliLogin, deps.browserSession)
 	api.MountOAuthProviderRoutes(r, deps.oauthProvider, deps.engineStore, deps.browserSession, deps.browserCookies, "/login", deps.cfg.Engine.PublicURL)
-	api.MountMCPOAuthRoutes(r, deps.oauthProvider, deps.engineStore, deps.browserSession, deps.browserCookies, deps.cfg.Engine.PublicURL)
-	api.MountRuntimeOAuthRoutes(r, deps.oauthProvider, deps.engineStore, deps.configStore, deps.registryClient, deps.browserSession, deps.browserCookies, deps.cfg.Engine.PublicURL)
+	// Public RFC 7517 Ed25519 JWKS endpoint serves Engine's active and retiring verification keys without authentication.
+	api.MountPublicDiscoveryJWKSRoutes(r, deps.signingKeyRing)
 	if deps.managedAuthBroker != nil {
 		managedauthbroker.MountRoutes(r, deps.managedAuthBroker)
 		managedauthbroker.MountConnectRoutes(r, deps.managedAuthConnect, deps.managedAuthInstalls)
@@ -1272,54 +1472,41 @@ func buildEngineRouter(deps engineRouterDeps) chi.Router {
 	secretResolver := sandbox.NewSecretResolver(deps.engineStore, deps.masterKey)
 	// Ingress retains bounded encrypted evidence separately from ordinary execution receipts.
 	sandbox.SetWebhookDiagnosticsStore(deps.engineStore, deps.masterKey)
-
-	// One server instance owns REST and MCP Unified adapters so both call the
-	// same preflight, scheduler, physical runtime, and token validator.
-	executionServer := api.NewEngineGRPCServer(
-		deps.engineStore, deps.registryClient, deps.masterKey, deps.configStore, deps.natsClient, deps.tokenValidator, deps.managedAuthConnectClient, deps.connectRedirectURI,
-	)
-	executionServer.ConfigureBridgeHost(deps.bridgeHost)
-	// Config.Load has already validated this policy; pass the same resolved YAML to every HTTP/MCP app adapter.
-	if err := executionServer.ConfigureUnifiedAppAdmission(deps.cfg.Engine.UnifiedApps); err != nil {
-		// Invalid embedded startup wiring must never leave an executor silently using different limits.
-		slog.Error("FATAL: Failed to configure Unified App admission", "error", err)
-		panic(err)
+	// Initialize shared NATS, local contract cache, credential resolver, rate limits, and inbound webhook routes.
+	sandbox.InitSandboxRuntime(deps.natsClient, deps.cfg, deps.localObjectCache, secretResolver, deps.providerRateLimits)
+	sandbox.InitWebhookRoutes(r)
+	// Depth-1 substitute token derivation, RFC 8693 OIDC token exchange, and minted JWT self-revocation
+	// authenticate via their own runtime/OIDC boundaries outside control-plane auth.
+	api.MountExecutionTokenRuntimeRoutesWithSigner(r, deps.engineStore, deps.executionTokenValidator, deps.signingKeyRing, deps.effectiveJWTIssuer)
+	api.MountTokenExchangeRoutes(r, api.TokenExchangeDeps{
+		Store:          deps.engineStore,
+		KeyRing:        deps.signingKeyRing,
+		Validator:      deps.executionTokenValidator,
+		Invalidator:    deps.executionTokenInvalidator,
+		TokenPublisher: deps.executionTokenPublisher,
+		JWKSCache:      deps.oidcJWKSCache,
+		PublicURL:      deps.effectiveJWTIssuer,
+	})
+	// Single workspace execution runtime (/v1/execute, /v1/catalog, /v1/executions/*) and /mcp share one flat-catalog executor and quota limiter.
+	var runtimeReceipts api.RuntimeReceiptStore
+	// Prefer durable PostgreSQL execution requests when available so idempotency and async receipts survive across replicas.
+	if reqStore, ok := deps.engineStore.(store.ExecutionRequestStore); ok && reqStore.ExecutionRequests() != nil {
+		runtimeReceipts = api.NewPostgresRuntimeReceiptStore(reqStore.ExecutionRequests(), 0, nil)
 	}
-	// Production startup keeps promoted Unified Apps resident only while their plan permits it.
-	if deps.ctx != nil {
-		executionServer.StartUnifiedAppWarmReconciler(deps.ctx)
+	tokenRuntimeHandler := api.NewTokenRuntimeHandler(api.TokenRuntimeHandlerDeps{
+		Validator: deps.executionTokenValidator,
+		Executor:  deps.tokenRuntimeExecutor,
+		Receipts:  runtimeReceipts,
+	})
+	tokenRuntimeHandler.MountRoutes(r)
+	// Attach the runtime handler to engineWorkers so shutdown drains tracked async executions before DB close.
+	if deps.workers != nil {
+		deps.workers.tokenRuntimeHandler = tokenRuntimeHandler
 	}
-	// Hosted MCP tools invoke the same durable command on this exact Engine server instance.
-	sandbox.SetMCPCapabilityAdapter(executionServer)
-	// Discovery reuses the licensed Registry client without introducing provider credentials in Engine.
-	sandbox.SetMCPOperationClassifier(deps.registryClient)
-	// MCP skill prose uses the Registry LLM only when the operator opts in; otherwise every skill uses the template.
-	if deps.cfg.Engine.MCPSkillPolish {
-		mcpskill.SetPolisher(deps.registryClient)
-		slog.Info("MCP skill prose polishing enabled", "source", "engine.mcp_skill_polish")
-	}
-	sandbox.InitSandbox(
-		r, deps.natsClient, deps.cfg, deps.localObjectCache, deps.tokenValidator, deps.engineStore, deps.engineStore, deps.configStore, secretResolver,
-		deps.providerRateLimits, port, executionServer.StartConnectSession,
-	)
-	// Automatic webhook triggers start only after the shared physical dispatcher and cache are available.
-	if deps.ctx != nil && deps.workers != nil {
-		deps.workers.unifiedAppWebhooks = startUnifiedAppWebhookExecution(deps.ctx, executionServer)
-		deps.workers.unifiedAppSchedules = startUnifiedAppScheduleExecution(deps.ctx, executionServer)
-	}
-	// Runtime REST execution reuses the same process-wide sandbox cache and
-	// dispatcher initialized above; it never loops back through network gRPC.
-	api.MountAppExecutionRoute(r, executionServer)
-	// Direct A2A and app discovery share the same live registry and authorization evaluator.
-	api.MountAgentRuntimeRoutes(r, executionServer, deps.cfg.Engine.PublicURL)
-	// Hosted capabilities share this server's family-token authority and physical dispatcher.
-	api.MountUnifiedAppRoutes(r, executionServer)
-	// Execution reads use the handle issued by the hosted capability route above.
-	api.MountExecutionResultRoutes(r, executionServer)
-	// SDK and MCP webhook delivery uses EngineGRPCServer.SubscribeWebhooks.
-	// Engine-native MCP GraphQL surface (list/deploy/kill/reactivate/delete +
-	// analytics) -- a distinct endpoint from POST /graphql, which is a pure
-	// Registry forward-proxy with no resolvers of its own (graphql_proxy.go).
+	sandbox.MountTokenMCPRoutes(r, deps.tokenMCPHandler)
+	// Token-authenticated SSE webhook stream inherits Engine's runtime shutdown cancellation cleanly.
+	mountEventStreamRoutesWithShutdown(r, deps.eventStreamHandler, deps.eventStreamShutdownCtx)
+	// Engine-native GraphQL surface (workspace, buckets, connections, RBAC, audit, analytics, Capability Apps).
 	if err := api.MountMCPGraphQLRoute(r, deps.configStore, deps.engineStore, deps.registryClient, deps.registryClient, deps.masterKey, deps.connectRedirectURI, deps.oauthProvider, deps.managedAuthConnectClient, deps.controlAuth); err != nil {
 		slog.Error("failed to mount mcp graphql route", slog.Any("error", err))
 		os.Exit(1)
@@ -1332,6 +1519,29 @@ func buildEngineRouter(deps engineRouterDeps) chi.Router {
 		http.NotFound(w, req)
 	})
 	return r
+}
+
+// mountEventStreamRoutesWithShutdown mounts GET /v1/events/stream and links Engine's runtime shutdown
+// context onto each SSE request so stopRuntimeWorkers terminates active streams without interrupting unrelated drains.
+func mountEventStreamRoutesWithShutdown(r chi.Router, handler *api.EventStreamHandler, shutdownCtx context.Context) {
+	// Mount directly when test fixtures omit an explicit runtime shutdown context.
+	if shutdownCtx == nil {
+		api.MountEventStreamRoutes(r, handler)
+		return
+	}
+	r.Group(func(sr chi.Router) {
+		sr.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				reqCtx, cancel := context.WithCancel(req.Context())
+				defer cancel()
+				// Propagate Engine shutdown into the SSE request context with zero extra goroutines.
+				stop := context.AfterFunc(shutdownCtx, cancel)
+				defer stop()
+				next.ServeHTTP(w, req.WithContext(reqCtx))
+			})
+		})
+		api.MountEventStreamRoutes(sr, handler)
+	})
 }
 
 func newManagedLoginService(
@@ -1535,10 +1745,11 @@ func serveHTTPServer(ctx context.Context, srv *http.Server, startMessage string,
 	}
 }
 
-// startEngineGRPCServer injects the same canonical callback identity used by HTTP and GraphQL consent flows.
-func startEngineGRPCServer(ctx context.Context, engineStore store.Store, registryClient *sandbox.HTTPRegistryClient, masterKey []byte, configStore store.ConfigRepository, natsClient *messaging.NATSClient, tokenValidator auth.TokenValidator, webhookStreams *webhookstream.Registry, managedConnect *managedauthclient.ConnectClient, redirectURI string, bridgeHost *bridgehost.Server) *grpc.Server {
+// startEngineGRPCServer starts the Engine gRPC listener serving Bridge reverse connections.
+func startEngineGRPCServer(ctx context.Context, bridgeHost *bridgehost.Server) *grpc.Server {
 	listenAddress := engineGRPCListenAddress(grpcHost, grpcPort)
 	lis, err := net.Listen("tcp", listenAddress)
+	// Fail startup cleanly if the configured gRPC address cannot be bound.
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to listen for gRPC", slog.Any("error", err))
 		os.Exit(1)
@@ -1549,13 +1760,8 @@ func startEngineGRPCServer(ctx context.Context, engineStore store.Store, registr
 		grpc.UnaryInterceptor(enginemiddleware.UnaryLicenseEnforcement),
 		grpc.StreamInterceptor(enginemiddleware.StreamLicenseEnforcement),
 	)
-	// Bridge owns its installation authentication independently of app execution tokens.
+	// Bridge owns its installation authentication independently of workspace execution tokens.
 	bridgev1.RegisterBridgeServiceServer(grpcServer, bridgeHost)
-	// SubscribeWebhooks needs both dependencies to resolve the configured
-	// attachment and bridge its durable JetStream consumer to the gRPC stream.
-	executionServer := api.NewEngineGRPCServerWithWebhookStreams(engineStore, registryClient, masterKey, configStore, natsClient, tokenValidator, webhookStreams, managedConnect, redirectURI)
-	executionServer.ConfigureBridgeHost(bridgeHost)
-	enginev1.RegisterEngineServiceServer(grpcServer, executionServer)
 
 	go serveGRPCServer(ctx, grpcServer, lis, listenAddress)
 	return grpcServer
@@ -1654,4 +1860,25 @@ func shutdownGRPCServer(ctx context.Context, server *grpc.Server) {
 		server.Stop()
 		<-drained
 	}
+}
+
+// effectiveEngineJWTIssuer resolves Engine's canonical configured JWT issuer and audience origin.
+// It prefers FUSED_ENGINE_PUBLIC_URL / engine.public_url and falls back to loopback ONLY when
+// development or loopback OIDC mode is explicitly enabled (never deriving from untrusted Host headers).
+func effectiveEngineJWTIssuer(cfg *config.Config) string {
+	// Always prefer the operator's explicit public_url configuration when provided.
+	if cfg != nil {
+		if trimmed := strings.TrimRight(strings.TrimSpace(cfg.Engine.PublicURL), "/"); trimmed != "" {
+			return trimmed
+		}
+	}
+	// Allow local development loopback origin only when explicitly running in development/loopback OIDC mode.
+	if api.AllowLoopbackOIDC() {
+		listenPort := strings.TrimSpace(port)
+		if listenPort == "" {
+			listenPort = "8080"
+		}
+		return "http://127.0.0.1:" + listenPort
+	}
+	return ""
 }

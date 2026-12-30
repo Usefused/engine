@@ -19,8 +19,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/api"
 	"github.com/Usefused/engine/internal/engine/store"
-	"github.com/Usefused/engine/internal/shared/models"
-	"github.com/Usefused/engine/internal/shared/secretref"
+	"github.com/Usefused/engine/internal/shared/canonical"
 )
 
 const maxAuthorizationBodyBytes = 16 << 20
@@ -123,8 +122,21 @@ func (r *storeBackedControlRequirementResolver) ResolveControlRequirements(
 		return r.workspacePlanRequirements(ctx, actor, request)
 	case dynamicAppAccess:
 		return r.appAccessRequirements(ctx, actor, params, request)
-	case dynamicAppTokenAccess:
-		return r.appTokenAccessRequirements(ctx, actor, request)
+	case dynamicExecutionGrantWrite:
+		// Execution Grant creation and updates authorize all outbound and webhook buckets declared in the body AND bound on an existing Grant during PUT.
+		return r.executionGrantWriteRequirements(ctx, params, request)
+	case dynamicGrantOIDCBindingWrite:
+		// Grant-backed static token creation and OIDC trust binding attachment authorize all buckets bound on the target Execution Grant.
+		return r.grantExistingBucketRequirements(ctx, params)
+	case dynamicGrantConfigPlan:
+		// Declarative Grant planning authorizes buckets declared in the config document AND any buckets already bound on an existing Grant of the same name.
+		return r.grantConfigPlanRequirements(ctx, request)
+	case dynamicGrantConfigApply:
+		// Declarative Grant apply pins the authorized plan revision and authorizes planned AND existing live Grant buckets.
+		return r.grantConfigApplyRequirements(ctx, request)
+	case dynamicTriggerWrite:
+		// Trigger creation authorizes outbound and webhook buckets bound on the target Execution Token.
+		return r.triggerWriteRequirements(ctx, request)
 	default:
 		return r.resolveDesiredConfigRequirements(ctx, actor, kind, params, request)
 	}
@@ -138,14 +150,12 @@ func (r *storeBackedControlRequirementResolver) resolveDesiredConfigRequirements
 		return r.desiredConfigPlanRequestRequirements(ctx, actor, request)
 	case dynamicDesiredConfigApply:
 		return r.desiredConfigApplyRequirements(ctx, actor, request)
-	case dynamicSDKGenerate:
-		return r.sdkGenerateRequirements(ctx, actor, request)
 	default:
 		return nil, accesscontrol.ErrPolicyDenied
 	}
 }
 
-// appAccessRequirements separates ordinary reads, receipt messages, private source and schedules, and diagnostics at the persisted family boundary.
+// appAccessRequirements resolves an exact Capability App version ID to its owning family boundary.
 func (r *storeBackedControlRequirementResolver) appAccessRequirements(ctx context.Context, actor accesscontrol.Actor, params map[string]string, request *http.Request) ([]accesscontrol.Requirement, error) {
 	appID, err := uuid.Parse(params["app_id"])
 	// Malformed immutable identity must not fall back to a broader workspace permission.
@@ -153,47 +163,409 @@ func (r *storeBackedControlRequirementResolver) appAccessRequirements(ctx contex
 		return nil, accesscontrol.ErrPolicyDenied
 	}
 	permission := accesscontrol.PermissionAppManage
-	// Private config and saved schedule inputs require management even on GET.
-	if request.Method == http.MethodGet && !strings.HasSuffix(request.URL.Path, "/config") && !strings.HasSuffix(request.URL.Path, "/schedules") {
+	// Read-only traffic discovery requires only family-scoped app.read.
+	if request.Method == http.MethodGet {
 		permission = accesscontrol.PermissionAppRead
 	}
-	requirements, err := r.appFamilyRequirement(ctx, actor.AccountID, appID, permission)
-	// Resolve ownership before selecting the diagnostics grant; an untrusted URL cannot supply family identity.
-	if err != nil {
-		return nil, err
-	}
-	// Diagnostic access is independently grantable and must not inherit ordinary app read authority.
-	if request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/diagnostics") {
-		requirements[0].Permission = accesscontrol.PermissionUnifiedAppDiagnosticsRead
-	}
-	// Match the message handler's two grants without requiring access to private diagnostic payloads.
-	if request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/failure") {
-		requirements[0].Permission = accesscontrol.PermissionAppUnifiedAppRead
-		requirements = append(requirements, accesscontrol.Requirement{
-			Permission: accesscontrol.PermissionAuditRead,
-			Resource:   requirements[0].Resource,
-		})
-	}
-	return requirements, nil
+	return r.appFamilyRequirement(ctx, actor.AccountID, appID, permission)
 }
 
-// appTokenAccessRequirements derives concrete type-specific authority from the trusted app configuration or family.
-func (r *storeBackedControlRequirementResolver) appTokenAccessRequirements(ctx context.Context, actor accesscontrol.Actor, request *http.Request) ([]accesscontrol.Requirement, error) {
-	familyID, err := uuid.Parse(request.URL.Query().Get("app_family_id"))
-	if err != nil {
+// grantConfigPlanRequirements inspects the {"config_key", "config"} envelope for POST /grant-config/plan
+// and authorizes every outbound and webhook bucket referenced in config AND on any existing Grant with the same name.
+func (r *storeBackedControlRequirementResolver) grantConfigPlanRequirements(ctx context.Context, request *http.Request) ([]accesscontrol.Requirement, error) {
+	var envelope struct {
+		ConfigKey string          `json:"config_key,omitempty"`
+		Config    json.RawMessage `json:"config"`
+	}
+	// Restore the request body after inspecting config buckets so the downstream handler reads the exact payload.
+	if err := decodeAndRestoreAuthorizationBody(request, &envelope); err != nil {
+		return nil, err
+	}
+	// Reject empty config bodies fail-closed before evaluating bucket permissions.
+	if len(bytes.TrimSpace(envelope.Config)) == 0 {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
+	var cfg struct {
+		Name            string            `json:"name"`
+		DefaultBucketID *string           `json:"default_bucket_id"`
+		DefaultBucket   string            `json:"default_bucket"`
+		ServiceBuckets  map[string]string `json:"service_buckets"`
+		WebhookBuckets  map[string]string `json:"webhook_buckets"`
+	}
+	if err := json.Unmarshal(envelope.Config, &cfg); err != nil {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+
+	outboundBuckets := make(map[uuid.UUID]struct{})
+	webhookBuckets := make(map[uuid.UUID]struct{})
+
+	// When updating an existing Execution Grant by name, also require authorization on every bucket currently bound to it.
+	if name := strings.TrimSpace(cfg.Name); name != "" {
+		if err := r.collectExistingGrantBucketsForAuthz(ctx, name, outboundBuckets, webhookBuckets); err != nil {
+			return nil, err
+		}
+	}
+	// Authorize default_bucket_id, default_bucket, service_buckets, and webhook_buckets declared in the config document.
+	if cfg.DefaultBucketID != nil && strings.TrimSpace(*cfg.DefaultBucketID) != "" {
+		id, err := r.resolveExecutionTokenBucketRef(ctx, *cfg.DefaultBucketID)
+		if err != nil {
+			return nil, err
+		}
+		outboundBuckets[id] = struct{}{}
+	}
+	if strings.TrimSpace(cfg.DefaultBucket) != "" {
+		id, err := r.resolveExecutionTokenBucketRef(ctx, cfg.DefaultBucket)
+		if err != nil {
+			return nil, err
+		}
+		outboundBuckets[id] = struct{}{}
+	}
+	for _, ref := range cfg.ServiceBuckets {
+		id, err := r.resolveExecutionTokenBucketRef(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		outboundBuckets[id] = struct{}{}
+	}
+	for _, ref := range cfg.WebhookBuckets {
+		id, err := r.resolveExecutionTokenBucketRef(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		webhookBuckets[id] = struct{}{}
+	}
+	return buildExecutionTokenBucketRequirements(outboundBuckets, webhookBuckets), nil
+}
+
+// grantConfigApplyRequirements loads the reviewed Grant ConfigPlan, pins its exact revision into request context,
+// and authorizes every bucket in the planned spec AND on the live existing Grant (if updating).
+func (r *storeBackedControlRequirementResolver) grantConfigApplyRequirements(ctx context.Context, request *http.Request) ([]accesscontrol.Requirement, error) {
+	plan, err := r.planFromRequest(ctx, request)
+	// Reject missing plans or plans of another config type fail-closed.
+	if err != nil || plan == nil || plan.ConfigType != store.ConfigTypeGrant {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	// Pin the exact plan revision authorized here into context so the apply handler cannot apply a drifted revision.
+	*request = *request.WithContext(api.ContextWithAuthorizedPlanRevision(request.Context(), plan.Revision))
+
+	var resolved struct {
+		ExistingGrantID *uuid.UUID `json:"existing_grant_id"`
+		Spec            struct {
+			DefaultBucketID *uuid.UUID           `json:"default_bucket_id"`
+			ServiceBuckets  map[string]uuid.UUID `json:"service_buckets"`
+			WebhookBuckets  map[string]uuid.UUID `json:"webhook_buckets"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(plan.ResolvedPayload, &resolved); err != nil {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+
+	outboundBuckets := make(map[uuid.UUID]struct{})
+	webhookBuckets := make(map[uuid.UUID]struct{})
+	if resolved.Spec.DefaultBucketID != nil && *resolved.Spec.DefaultBucketID != uuid.Nil {
+		outboundBuckets[*resolved.Spec.DefaultBucketID] = struct{}{}
+	}
+	for _, id := range resolved.Spec.ServiceBuckets {
+		if id != uuid.Nil {
+			outboundBuckets[id] = struct{}{}
+		}
+	}
+	for _, id := range resolved.Spec.WebhookBuckets {
+		if id != uuid.Nil {
+			webhookBuckets[id] = struct{}{}
+		}
+	}
+	// Also authorize every bucket currently bound on the live Grant when applying an update plan.
+	if resolved.ExistingGrantID != nil && *resolved.ExistingGrantID != uuid.Nil {
+		if err := r.collectExistingGrantBucketsForAuthz(ctx, resolved.ExistingGrantID.String(), outboundBuckets, webhookBuckets); err != nil {
+			return nil, err
+		}
+	}
+	return buildExecutionTokenBucketRequirements(outboundBuckets, webhookBuckets), nil
+}
+
+// executionGrantWriteRequirements authorizes every outbound and webhook bucket referenced in a Grant create/update body
+// AND (for PUT /v1/grants/{grant_id}) every bucket already bound on the existing Grant so updates cannot inherit unpermitted buckets.
+func (r *storeBackedControlRequirementResolver) executionGrantWriteRequirements(
+	ctx context.Context,
+	params map[string]string,
+	request *http.Request,
+) ([]accesscontrol.Requirement, error) {
+	var payload struct {
+		DefaultBucketID *string           `json:"default_bucket_id"`
+		DefaultBucket   string            `json:"default_bucket"`
+		ServiceBuckets  map[string]string `json:"service_buckets"`
+		WebhookBuckets  map[string]string `json:"webhook_buckets"`
+	}
+	// Restore the request body after inspecting bucket references so the downstream handler reads the exact payload.
+	if err := decodeAndRestoreAuthorizationBody(request, &payload); err != nil {
+		return nil, err
+	}
+
+	outboundBuckets := make(map[uuid.UUID]struct{})
+	webhookBuckets := make(map[uuid.UUID]struct{})
+
+	// On PUT updates, merge every bucket already bound on the existing Grant so callers cannot mutate a Grant backed by buckets they lack access to.
+	if request != nil && request.Method == http.MethodPut {
+		if err := r.collectExistingGrantBucketsForAuthz(ctx, params["grant_id"], outboundBuckets, webhookBuckets); err != nil {
+			return nil, err
+		}
+	}
+
+	// Authorize default_bucket_id when provided in the request body.
+	if payload.DefaultBucketID != nil && strings.TrimSpace(*payload.DefaultBucketID) != "" {
+		id, err := r.resolveExecutionTokenBucketRef(ctx, *payload.DefaultBucketID)
+		if err != nil {
+			return nil, err
+		}
+		outboundBuckets[id] = struct{}{}
+	}
+	// Authorize friendly default_bucket name references identically to default_bucket_id.
+	if strings.TrimSpace(payload.DefaultBucket) != "" {
+		id, err := r.resolveExecutionTokenBucketRef(ctx, payload.DefaultBucket)
+		if err != nil {
+			return nil, err
+		}
+		outboundBuckets[id] = struct{}{}
+	}
+	// Authorize every per-service outbound bucket supplied in the request body.
+	for _, ref := range payload.ServiceBuckets {
+		id, err := r.resolveExecutionTokenBucketRef(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		outboundBuckets[id] = struct{}{}
+	}
+	// Authorize every webhook bucket supplied in the request body.
+	for _, ref := range payload.WebhookBuckets {
+		id, err := r.resolveExecutionTokenBucketRef(ctx, ref)
+		if err != nil {
+			return nil, err
+		}
+		webhookBuckets[id] = struct{}{}
+	}
+
+	return buildExecutionTokenBucketRequirements(outboundBuckets, webhookBuckets), nil
+}
+
+// grantExistingBucketRequirements requires bucket.use / bucket.webhooks.subscribe on every bucket currently bound to the target Grant.
+func (r *storeBackedControlRequirementResolver) grantExistingBucketRequirements(
+	ctx context.Context,
+	params map[string]string,
+) ([]accesscontrol.Requirement, error) {
+	outboundBuckets := make(map[uuid.UUID]struct{})
+	webhookBuckets := make(map[uuid.UUID]struct{})
+	// Fail closed unless existing Grant buckets can be resolved cleanly.
+	if err := r.collectExistingGrantBucketsForAuthz(ctx, params["grant_id"], outboundBuckets, webhookBuckets); err != nil {
+		return nil, err
+	}
+	return buildExecutionTokenBucketRequirements(outboundBuckets, webhookBuckets), nil
+}
+
+// collectExistingGrantBucketsForAuthz loads an existing Execution Grant by UUID or name and records all its bound buckets.
+func (r *storeBackedControlRequirementResolver) collectExistingGrantBucketsForAuthz(
+	ctx context.Context,
+	rawGrantRef string,
+	outboundBuckets, webhookBuckets map[uuid.UUID]struct{},
+) error {
+	grantRef := strings.TrimSpace(rawGrantRef)
+	// Reject empty Grant references fail-closed.
+	if grantRef == "" {
+		return accesscontrol.ErrPolicyDenied
+	}
+	if decoded, err := url.PathUnescape(grantRef); err == nil {
+		grantRef = strings.TrimSpace(decoded)
+	}
+	grantStore, ok := r.store.(store.ExecutionGrantStore)
+	// Fail closed if Execution Grant lookup storage is unavailable.
+	if !ok {
+		return accesscontrol.ErrPolicyDenied
+	}
+	grant, err := grantStore.GetExecutionGrant(ctx, grantRef)
+	// Allow missing Grants to reach the handler for a clean 404 after static token.manage RBAC passes; fail closed on storage errors.
+	if errors.Is(err, store.ErrExecutionGrantNotFound) {
+		return nil
+	}
+	if err != nil || grant == nil {
+		return accesscontrol.ErrPolicyDenied
+	}
+	// Require bucket.use on the existing Grant's default outbound bucket when set.
+	if grant.DefaultBucketID != nil && *grant.DefaultBucketID != uuid.Nil {
+		outboundBuckets[*grant.DefaultBucketID] = struct{}{}
+	}
+	// Require bucket.use on every existing per-service outbound bucket.
+	for _, id := range grant.ServiceBuckets {
+		if id != uuid.Nil {
+			outboundBuckets[id] = struct{}{}
+		}
+	}
+	// Require bucket.webhooks.subscribe on every existing webhook bucket.
+	for _, id := range grant.WebhookBuckets {
+		if id != uuid.Nil {
+			webhookBuckets[id] = struct{}{}
+		}
+	}
+	return nil
+}
+
+// triggerWriteRequirements resolves the execution_token_id and (for webhook triggers) bucket_webhook_id
+// referenced by POST /v1/triggers, requiring bucket.use on outbound token buckets and
+// bucket.webhooks.subscribe on both webhook-only token buckets and the referenced webhook's owning bucket.
+func (r *storeBackedControlRequirementResolver) triggerWriteRequirements(ctx context.Context, request *http.Request) ([]accesscontrol.Requirement, error) {
+	var payload struct {
+		Kind             store.TriggerKind `json:"kind"`
+		BucketWebhookID  *string           `json:"bucket_webhook_id"`
+		ExecutionTokenID string            `json:"execution_token_id"`
+	}
+	// Restore the request body after inspecting trigger references so the downstream handler decodes the exact payload.
+	if err := decodeAndRestoreAuthorizationBody(request, &payload); err != nil {
+		return nil, err
+	}
+	kind := store.TriggerKind(strings.ToLower(strings.TrimSpace(string(payload.Kind))))
+	// Reject missing or unrecognized trigger kinds fail-closed so webhook authorization can never be bypassed.
+	if !kind.Valid() {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	tokenID, err := uuid.Parse(strings.TrimSpace(payload.ExecutionTokenID))
+	// Reject missing, malformed, or nil execution_token_id references fail-closed.
+	if err != nil || tokenID == uuid.Nil {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	execStore, ok := r.store.(store.ExecutionTokenStore)
+	// Fail closed when execution token lookup storage is unavailable.
+	if !ok || execStore.ExecutionTokens() == nil {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	token, err := execStore.ExecutionTokens().GetToken(ctx, tokenID)
+	// Deny trigger writes targeting nonexistent or revoked execution tokens before reaching the handler.
+	if err != nil || token == nil || token.RevokedAt != nil {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+
+	outboundBuckets := make(map[uuid.UUID]struct{})
+	webhookBuckets := make(map[uuid.UUID]struct{})
+	// Require bucket.use on the execution token's default outbound bucket when set.
+	if token.DefaultBucketID != nil && *token.DefaultBucketID != uuid.Nil {
+		outboundBuckets[*token.DefaultBucketID] = struct{}{}
+	}
+	// Require bucket.use on every per-service outbound bucket bound on the execution token.
+	for _, id := range token.ServiceBuckets {
+		// Ignore defensive nil UUID entries without widening authorization.
+		if id != uuid.Nil {
+			outboundBuckets[id] = struct{}{}
+		}
+	}
+	// Require bucket.webhooks.subscribe on webhook-only buckets bound on the execution token.
+	for _, id := range token.WebhookBuckets {
+		// Ignore defensive nil UUID entries without widening authorization.
+		if id != uuid.Nil {
+			webhookBuckets[id] = struct{}{}
+		}
+	}
+	// Webhook triggers must additionally authorize bucket.webhooks.subscribe on the referenced webhook's owning bucket
+	// to prevent cross-bucket subscription bypasses when bucket_webhook_id belongs to a different bucket than the token.
+	if kind == store.TriggerKindWebhook {
+		hookBucketID, err := r.resolveTriggerWebhookBucket(ctx, payload.BucketWebhookID)
+		// Fail closed when bucket_webhook_id is missing, invalid, unknown, or webhook storage is unavailable.
+		if err != nil {
+			return nil, err
+		}
+		webhookBuckets[hookBucketID] = struct{}{}
+	}
+	return buildExecutionTokenBucketRequirements(outboundBuckets, webhookBuckets), nil
+}
+
+// resolveTriggerWebhookBucket loads the owning bucket_id for a webhook trigger's bucket_webhook_id fail-closed.
+func (r *storeBackedControlRequirementResolver) resolveTriggerWebhookBucket(ctx context.Context, rawWebhookID *string) (uuid.UUID, error) {
+	// Webhook triggers require an explicit non-empty bucket_webhook_id UUID.
+	if rawWebhookID == nil || strings.TrimSpace(*rawWebhookID) == "" {
+		return uuid.Nil, accesscontrol.ErrPolicyDenied
+	}
+	webhookID, err := uuid.Parse(strings.TrimSpace(*rawWebhookID))
+	// Reject malformed or all-zero nil webhook UUIDs fail-closed.
+	if err != nil || webhookID == uuid.Nil {
+		return uuid.Nil, accesscontrol.ErrPolicyDenied
+	}
+	bwStore, ok := r.store.(store.BucketWebhookStore)
+	// Fail closed when bucket-webhook storage is absent on the Engine store.
+	if !ok || bwStore.BucketWebhooks() == nil {
+		return uuid.Nil, accesscontrol.ErrPolicyDenied
+	}
+	reader, ok := bwStore.BucketWebhooks().(store.BucketWebhookByIDReader)
+	// Fail closed when the repository cannot resolve webhooks by global primary key ID.
+	if !ok {
+		return uuid.Nil, accesscontrol.ErrPolicyDenied
+	}
+	hook, err := reader.GetBucketWebhookByID(ctx, webhookID)
+	// Unknown webhooks or records lacking a valid bucket_id fail closed at middleware authorization.
+	if err != nil || hook == nil || hook.BucketID == uuid.Nil {
+		return uuid.Nil, accesscontrol.ErrPolicyDenied
+	}
+	return hook.BucketID, nil
+}
+
+// resolveExecutionTokenBucketRef resolves a bucket UUID or workspace bucket name fail-closed.
+func (r *storeBackedControlRequirementResolver) resolveExecutionTokenBucketRef(ctx context.Context, raw string) (uuid.UUID, error) {
+	trimmed := strings.TrimSpace(raw)
+	// Empty bucket references cannot be authorized.
+	if trimmed == "" {
+		return uuid.Nil, accesscontrol.ErrPolicyDenied
+	}
+	// Accept explicit UUID bucket identifiers directly while rejecting the all-zero nil UUID.
+	if parsed, err := uuid.Parse(trimmed); err == nil {
+		if parsed == uuid.Nil {
+			return uuid.Nil, accesscontrol.ErrPolicyDenied
+		}
+		return parsed, nil
+	}
+	// Resolve friendly bucket names through the authoritative store.
 	if r.store == nil {
-		return nil, accesscontrol.ErrPolicyDenied
+		return uuid.Nil, accesscontrol.ErrPolicyDenied
 	}
-	family, err := r.store.GetAppFamily(ctx, familyID)
-	if err != nil || family == nil || family.AccountID != actor.AccountID {
-		return nil, accesscontrol.ErrPolicyDenied
+	bucket, err := r.store.GetBucketByName(ctx, trimmed)
+	// Deny unresolvable bucket names or malformed store records fail-closed.
+	if err != nil || bucket == nil || bucket.ID == uuid.Nil {
+		return uuid.Nil, accesscontrol.ErrPolicyDenied
 	}
-	return []accesscontrol.Requirement{{
-		Permission: accesscontrol.AppPermission(store.AppPermissionType(family), accesscontrol.PermissionAppTokensManage),
-		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID},
-	}}, nil
+	return bucket.ID, nil
+}
+
+// buildExecutionTokenBucketRequirements emits sorted bucket.use grants for outbound buckets
+// and bucket.webhooks.subscribe grants for buckets bound solely for webhook delivery.
+func buildExecutionTokenBucketRequirements(outboundBuckets, webhookBuckets map[uuid.UUID]struct{}) []accesscontrol.Requirement {
+	outboundIDs := sortedUUIDSet(outboundBuckets)
+	webhookOnly := make(map[uuid.UUID]struct{}, len(webhookBuckets))
+	for id := range webhookBuckets {
+		// Buckets already requiring outbound bucket.use do not additionally require webhook-only subscription grants.
+		if _, isOutbound := outboundBuckets[id]; !isOutbound {
+			webhookOnly[id] = struct{}{}
+		}
+	}
+	webhookOnlyIDs := sortedUUIDSet(webhookOnly)
+	requirements := make([]accesscontrol.Requirement, 0, len(outboundIDs)+len(webhookOnlyIDs))
+	for _, id := range outboundIDs {
+		requirements = append(requirements, accesscontrol.Requirement{
+			Permission: accesscontrol.PermissionBucketUse,
+			Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: id},
+		})
+	}
+	for _, id := range webhookOnlyIDs {
+		requirements = append(requirements, accesscontrol.Requirement{
+			Permission: accesscontrol.PermissionBucketWebhooksSubscribe,
+			Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: id},
+		})
+	}
+	return requirements
+}
+
+// sortedUUIDSet returns deterministic lexical ordering of a UUID set for reproducible authorization checks.
+func sortedUUIDSet(values map[uuid.UUID]struct{}) []uuid.UUID {
+	out := make([]uuid.UUID, 0, len(values))
+	for id := range values {
+		out = append(out, id)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out
 }
 
 // appFamilyRequirement derives concrete type-specific authority from the trusted app configuration or family.
@@ -214,47 +586,6 @@ func (r *storeBackedControlRequirementResolver) appFamilyRequirement(ctx context
 		Permission: accesscontrol.AppPermission(store.AppPermissionType(family), permission),
 		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: app.AppFamilyID},
 	}}, nil
-}
-
-func (r *storeBackedControlRequirementResolver) sdkGenerateRequirements(ctx context.Context, actor accesscontrol.Actor, request *http.Request) ([]accesscontrol.Requirement, error) {
-	var payload struct {
-		Selections []struct {
-			ServiceID uuid.UUID `json:"service_id"`
-		} `json:"selections"`
-		BucketID string `json:"bucket_id"`
-		Bucket   string `json:"bucket"`
-	}
-	if err := decodeAndRestoreAuthorizationBody(request, &payload); err != nil {
-		return nil, err
-	}
-	requirements := make([]accesscontrol.Requirement, 0, len(payload.Selections)+1)
-	for _, selection := range payload.Selections {
-		if selection.ServiceID == uuid.Nil {
-			return nil, accesscontrol.ErrPolicyDenied
-		}
-		requirements = append(requirements, accesscontrol.Requirement{
-			Permission: accesscontrol.PermissionServiceConsume,
-			Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: selection.ServiceID},
-		})
-	}
-	if request.URL.Path == "/sdks/generate" && len(payload.Selections) == 0 {
-		return nil, accesscontrol.ErrPolicyDenied
-	}
-	if payload.BucketID != "" {
-		bucket, err := oneResourceRequirement(accesscontrol.PermissionBucketUse, accesscontrol.ResourceBucket, payload.BucketID)
-		if err != nil {
-			return nil, err
-		}
-		return append(requirements, bucket...), nil
-	}
-	if payload.Bucket != "" {
-		bucket, err := r.bucketNameRequirements(ctx, actor.WorkspaceID, []string{payload.Bucket}, accesscontrol.PermissionBucketUse)
-		if err != nil {
-			return nil, err
-		}
-		requirements = append(requirements, bucket...)
-	}
-	return requirements, nil
 }
 
 func serviceCreateRequirements(request *http.Request) ([]accesscontrol.Requirement, error) {
@@ -351,15 +682,7 @@ func (r *storeBackedControlRequirementResolver) configPlanActionRequirements(
 		return nil, accesscontrol.ErrPolicyDenied
 	}
 	if plan.ConfigType != store.ConfigTypeWorkspace {
-		requirements, err := r.desiredConfigPlanRequirements(ctx, actor.WorkspaceID, plan)
-		if err != nil {
-			return nil, err
-		}
-		selections, err := storedDesiredConfigSelectionRequirements(plan, actor.WorkspaceID, accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse)
-		if err != nil {
-			return nil, err
-		}
-		return append(requirements, selections...), nil
+		return r.desiredConfigPlanRequirements(ctx, actor.AccountID, actor.WorkspaceID, plan)
 	}
 	var payload struct {
 		Actions json.RawMessage `json:"actions"`
@@ -370,78 +693,74 @@ func (r *storeBackedControlRequirementResolver) configPlanActionRequirements(
 	return workspaceActionRequirements(actor.WorkspaceID, payload.Actions)
 }
 
-// desiredConfigApplyRequirements binds publication to the reviewed plan and current caller authority.
+// desiredConfigApplyRequirements binds Capability App publication to the reviewed plan and caller authority.
 func (r *storeBackedControlRequirementResolver) desiredConfigApplyRequirements(ctx context.Context, actor accesscontrol.Actor, request *http.Request) ([]accesscontrol.Requirement, error) {
 	plan, err := r.planFromRequest(ctx, request)
+	// Reject workspace plans or missing plans at the Capability App apply boundary.
 	if err != nil || plan.ConfigType == store.ConfigTypeWorkspace {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
+	// Reject plan kinds that do not match the invoked control endpoint.
 	if !requestMatchesConfigType(request.URL.Path, plan.ConfigType) {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
 	// Bind the exact plan revision inspected here to the downstream handler.
-	// A concurrent action replacement must not make apply execute a different
-	// permission snapshot from the one authorized at this boundary.
 	*request = *request.WithContext(api.ContextWithAuthorizedPlanRevision(request.Context(), plan.Revision))
-	requirements, err := r.desiredConfigPlanRequirements(ctx, actor.WorkspaceID, plan)
-	if err != nil {
-		return nil, err
-	}
-	selections, err := storedDesiredConfigSelectionRequirements(plan, actor.WorkspaceID, accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse)
-	if err != nil {
-		return nil, err
-	}
-	return append(requirements, selections...), nil
+	return r.desiredConfigPlanRequirements(ctx, actor.AccountID, actor.WorkspaceID, plan)
 }
 
-// desiredConfigPlanRequestRequirements maps registered routes to canonical config kinds before authorizing mutation and selection.
+// desiredConfigPlanRequestRequirements enforces workspace create or family manage authority for Capability App plans.
 func (r *storeBackedControlRequirementResolver) desiredConfigPlanRequestRequirements(ctx context.Context, actor accesscontrol.Actor, request *http.Request) ([]accesscontrol.Requirement, error) {
 	var envelope struct {
-		ConfigKey string          `json:"config_key"`
+		ConfigKey string          `json:"config_key,omitempty"`
 		Config    json.RawMessage `json:"config"`
 	}
-	// Unreadable envelopes cannot establish a trustworthy authorization target.
-	if err := decodeAndRestoreAuthorizationBody(request, &envelope); err != nil {
+	// Strictly validate the {"config": {...}, "config_key": "..."} envelope so middleware and handler share one contract.
+	if err := decodeStrictAndRestoreAuthorizationBody(request, &envelope); err != nil {
 		return nil, err
 	}
-	configType := strings.TrimSuffix(strings.TrimPrefix(request.URL.Path, "/"), "-config/plan")
-	// The public Unified App URL uses hyphens, but its stored config kind and permission namespace use an underscore.
-	if configType == "unified-app" {
-		configType = string(store.ConfigTypeUnifiedApp)
-	}
-	appType, err := accesscontrol.AppTypeFromConfig(configType, envelope.Config)
-	// Reject mismatched route/document types before looking up resources.
-	if err != nil {
-		return nil, err
-	}
-	mutation, err := r.desiredConfigPlanMutationRequirement(ctx, actor.WorkspaceID, envelope.ConfigKey, appType)
-	// App ownership must resolve before selection diagnostics are considered.
-	if err != nil {
-		return nil, err
-	}
-	selections, err := r.desiredConfigDocumentRequirements(ctx, actor, store.ConfigType(configType), envelope.Config, accesscontrol.PermissionServiceRead, accesscontrol.PermissionBucketRead)
-	return append(mutation, selections...), err
-}
-
-// desiredConfigPlanMutationRequirement derives concrete type-specific authority from the trusted app configuration or family.
-func (r *storeBackedControlRequirementResolver) desiredConfigPlanMutationRequirement(ctx context.Context, workspaceID uuid.UUID, configKey string, appType string) ([]accesscontrol.Requirement, error) {
-	if r.configStore == nil || strings.TrimSpace(configKey) == "" {
+	// Only POST /unified-app-config/plan is admitted on this route family.
+	if request.URL.Path != "/unified-app-config/plan" {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
-	state, err := r.configStore.GetConfigState(ctx, configKey)
+	trimmedConfig := bytes.TrimSpace(envelope.Config)
+	// Reject envelopes missing a non-null config document fail-closed.
+	if len(trimmedConfig) == 0 || bytes.Equal(trimmedConfig, []byte("null")) {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	appType, err := accesscontrol.AppTypeFromConfig(string(store.ConfigTypeUnifiedApp), trimmedConfig)
+	// Reject mismatched document kinds before touching storage.
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		APIVersion  string `json:"apiVersion"`
+		Kind        string `json:"kind"`
+		Name        string `json:"name"`
+		Version     string `json:"version"`
+		Description string `json:"description,omitempty"`
+		Source      string `json:"source,omitempty"`
+		OwnerTeam   string `json:"owner_team,omitempty"`
+	}
+	// Reject legacy, bundle_digest, or unknown fields inside config so retired schemas fail closed at authorization.
+	if err := decodeOneStrictAuthorizationJSON(trimmedConfig, &doc); err != nil {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	// Require non-empty app name and version to derive canonical family and config-key identities.
+	if strings.TrimSpace(doc.Name) == "" || strings.TrimSpace(doc.Version) == "" {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	canonicalName, _, err := canonical.AppName(doc.Name)
+	// Reject invalid app names fail-closed before family lookup.
 	if err != nil {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
-	// Engine state, not a client-supplied app ID, decides whether this is
-	// a create or update. The handler repeats this distinction during ownership
-	// preflight before persisting a plan.
-	if state == nil {
-		return []accesscontrol.Requirement{workspaceAccessRequirement(workspaceID, accesscontrol.AppPermission(appType, accesscontrol.PermissionAppCreate))}, nil
+	expectedConfigKey := "unified_app:" + canonicalName + ":" + strings.TrimSpace(doc.Version)
+	// Reject caller-supplied config_key values that disagree with the canonical document identity.
+	if providedKey := strings.TrimSpace(envelope.ConfigKey); providedKey != "" && providedKey != expectedConfigKey {
+		return nil, accesscontrol.ErrPolicyDenied
 	}
-	if state.LatestResourceID != nil && *state.LatestResourceID != uuid.Nil {
-		return r.appFamilyRequirement(ctx, uuid.Nil, *state.LatestResourceID, accesscontrol.PermissionAppManage)
-	}
-	return []accesscontrol.Requirement{workspaceAccessRequirement(workspaceID, accesscontrol.AppPermission(appType, accesscontrol.PermissionAppManage))}, nil
+	return r.unifiedAppFamilyOrCreateRequirements(ctx, actor.AccountID, actor.WorkspaceID, appType, canonicalName)
 }
 
 func (r *storeBackedControlRequirementResolver) workspacePlanRequirements(ctx context.Context, actor accesscontrol.Actor, request *http.Request) ([]accesscontrol.Requirement, error) {
@@ -697,200 +1016,6 @@ func jsonValuesEqual(first, second json.RawMessage) bool {
 	return reflect.DeepEqual(left, right)
 }
 
-// desiredConfigDocumentRequirements resolves each submitted key through the
-// canonical matcher and keeps validation separate from actual grant denials.
-func (r *storeBackedControlRequirementResolver) desiredConfigDocumentRequirements(
-	ctx context.Context,
-	actor accesscontrol.Actor,
-	configType store.ConfigType,
-	raw json.RawMessage,
-	servicePermission accesscontrol.Permission,
-	bucketPermission accesscontrol.Permission,
-) ([]accesscontrol.Requirement, error) {
-	var doc struct {
-		Bucket   string `json:"bucket"`
-		Services map[string]struct {
-			Secret string `json:"secret"`
-		} `json:"services"`
-		UnifiedApps map[string]models.UnifiedAppReference `json:"unified_apps"`
-		Bridges     map[string]models.BridgeReference     `json:"bridges"`
-		Agents      map[string]models.AgentReference      `json:"agents"`
-	}
-	// Incomplete documents cannot safely establish service authorization targets.
-	if json.Unmarshal(raw, &doc) != nil || r.store == nil {
-		return nil, accesscontrol.ErrPolicyDenied
-	}
-	// Registered agents and other attachments provide explicit scope without provider services.
-	if !hasDesiredExecutionScope(len(doc.Services), len(doc.UnifiedApps), len(doc.Bridges), len(doc.Agents)) {
-		return nil, accesscontrol.ErrPolicyDenied
-	}
-	attachments, err := r.desiredAppAttachmentRequirements(ctx, actor, configType, doc.UnifiedApps, len(doc.Bridges))
-	// Unavailable or cross-account dependencies cannot establish authorization scope.
-	if err != nil {
-		return nil, err
-	}
-	agents, err := agentWorkspaceRequirements(configType, actor.WorkspaceID, len(doc.Agents))
-	// Agent selections require catalogue visibility, never a caller grant during creation.
-	if err != nil {
-		return nil, err
-	}
-	attachments = append(attachments, agents...)
-	// Attachment-only consumers need bucket authority only for an explicitly named binding.
-	if len(doc.Services) == 0 {
-		return r.appendDesiredConfigBucketRequirements(ctx, actor.WorkspaceID, attachments, doc.Bucket, doc.Services, bucketPermission)
-	}
-	serviceNames := mapKeys(doc.Services)
-	services, err := r.store.ResolveWorkspaceServiceIDsByKeys(ctx, serviceNames)
-	// Store outages are retryable dependency failures, never evidence of a typo.
-	if err != nil {
-		return nil, serviceResolutionUnavailable()
-	}
-	requirements, unresolved := desiredServiceRequirements(serviceNames, services, servicePermission)
-	requirements = append(requirements, attachments...)
-	requirements, err = r.appendDesiredConfigBucketRequirements(ctx, actor.WorkspaceID, requirements, doc.Bucket, doc.Services, bucketPermission)
-	// Invalid bucket references still fail closed before any diagnostic is emitted.
-	if err != nil {
-		return nil, err
-	}
-	// Only unresolved keys are echoed; no workspace candidates or hidden names are disclosed.
-	if len(unresolved) > 0 {
-		return requirements, unresolvedConfigServices(unresolved)
-	}
-	return r.appendDesiredServiceCandidateRequirements(ctx, serviceNames, requirements, servicePermission)
-}
-
-func (r *storeBackedControlRequirementResolver) appendDesiredConfigBucketRequirements(
-	ctx context.Context,
-	workspaceID uuid.UUID,
-	requirements []accesscontrol.Requirement,
-	defaultBucket string,
-	services map[string]struct {
-		Secret string `json:"secret"`
-	},
-	bucketPermission accesscontrol.Permission,
-) ([]accesscontrol.Requirement, error) {
-	bucketNames, err := desiredConfigBucketNames(defaultBucket, services)
-	if err != nil || len(bucketNames) == 0 {
-		if err != nil {
-			return nil, err
-		}
-		return requirements, nil
-	}
-	buckets, err := r.bucketNameRequirements(ctx, workspaceID, bucketNames, bucketPermission)
-	if err != nil {
-		return nil, err
-	}
-	return append(requirements, buckets...), nil
-}
-
-func desiredConfigBucketNames(topLevel string, services map[string]struct {
-	Secret string `json:"secret"`
-}) ([]string, error) {
-	names := make(map[string]struct{})
-	if strings.TrimSpace(topLevel) != "" {
-		names[topLevel] = struct{}{}
-	}
-	for _, service := range services {
-		if strings.TrimSpace(service.Secret) == "" {
-			continue
-		}
-		ref, err := secretref.Parse(service.Secret)
-		if err != nil || ref.Kind != secretref.KindSecret {
-			return nil, accesscontrol.ErrPolicyDenied
-		}
-		names[ref.Bucket] = struct{}{}
-	}
-	return mapKeys(names), nil
-}
-
-// storedDesiredConfigSelectionRequirements authorizes every saved dependency, including agent-only scope, at apply time.
-func storedDesiredConfigSelectionRequirements(
-	plan *store.ConfigPlan,
-	workspaceID uuid.UUID,
-	servicePermission accesscontrol.Permission,
-	bucketPermission accesscontrol.Permission,
-) ([]accesscontrol.Requirement, error) {
-	// Webhook plans have their own ingress permission projection.
-	if plan.ConfigType == store.ConfigTypeWebhook {
-		return storedWebhookSelectionRequirements(plan, servicePermission, bucketPermission)
-	}
-	var payload struct {
-		BucketID   uuid.UUID `json:"bucket_id"`
-		Selections []struct {
-			ServiceID uuid.UUID `json:"service_id"`
-		} `json:"selections"`
-		UnifiedApps []models.UnifiedAppBinding `json:"unified_apps"`
-		Bridges     []models.BridgeBinding     `json:"bridges"`
-		Agents      []models.AgentBinding      `json:"agents"`
-	}
-	// Never infer a service-free plan from an unreadable authorization snapshot.
-	if json.Unmarshal(plan.ResolvedPayload, &payload) != nil {
-		return nil, accesscontrol.ErrPolicyDenied
-	}
-	// Use the same service boundary as planning and persistence before evaluating attachment grants.
-	if payload.BucketID == uuid.Nil && store.AppKind(plan.ConfigType).RequiresBucket(len(payload.Selections)) {
-		return nil, accesscontrol.ErrPolicyDenied
-	}
-	// Saved agent and attachment scope permits publication while empty apps remain invalid.
-	if !hasDesiredExecutionScope(len(payload.Selections), len(payload.UnifiedApps), len(payload.Bridges), len(payload.Agents)) {
-		return nil, accesscontrol.ErrPolicyDenied
-	}
-	requirements, err := storedAppAttachmentRequirements(plan.ConfigType, payload.UnifiedApps, payload.Bridges)
-	// Invalid hosted identities cannot be skipped even when physical selections are also present.
-	if err != nil {
-		return nil, err
-	}
-	agents, err := agentWorkspaceRequirements(plan.ConfigType, workspaceID, len(payload.Agents))
-	// Apply rechecks catalogue authority without granting runtime access to selected agents.
-	if err != nil {
-		return nil, err
-	}
-	requirements = append(requirements, agents...)
-	for _, selection := range payload.Selections {
-		// Every physical grant must target a real, already-resolved service identity.
-		if selection.ServiceID == uuid.Nil {
-			return nil, accesscontrol.ErrPolicyDenied
-		}
-		requirements = append(requirements, accesscontrol.Requirement{
-			Permission: servicePermission,
-			Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: selection.ServiceID},
-		})
-	}
-	// Service-free apps can omit a bucket. Explicit legacy bindings still require permission on that exact ID.
-	if payload.BucketID == uuid.Nil {
-		return requirements, nil
-	}
-	return append(requirements, accesscontrol.Requirement{
-		Permission: bucketPermission,
-		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: payload.BucketID},
-	}), nil
-}
-
-func storedWebhookSelectionRequirements(plan *store.ConfigPlan, servicePermission, bucketPermission accesscontrol.Permission) ([]accesscontrol.Requirement, error) {
-	// Webhook references are name-shaped in YAML but identity-shaped in the
-	// stored server snapshot. Apply must authorize those immutable IDs rather
-	// than re-resolving a same-name bucket that could have been recreated.
-	stored, err := accesscontrol.UnmarshalRequiredPermissions(plan.RequiredPermissions)
-	if err != nil {
-		return nil, accesscontrol.ErrPolicyDenied
-	}
-	selected := make([]accesscontrol.Requirement, 0, len(stored))
-	serviceCount := 0
-	for _, requirement := range stored {
-		switch {
-		case requirement.Permission == servicePermission && requirement.Resource.Type == accesscontrol.ResourceService:
-			selected = append(selected, requirement)
-			serviceCount++
-		case requirement.Permission == bucketPermission && requirement.Resource.Type == accesscontrol.ResourceBucket:
-			selected = append(selected, requirement)
-		}
-	}
-	if serviceCount == 0 {
-		return nil, accesscontrol.ErrPolicyDenied
-	}
-	return selected, nil
-}
-
 func (r *storeBackedControlRequirementResolver) bucketNameRequirements(ctx context.Context, workspaceID uuid.UUID, names []string, permission accesscontrol.Permission) ([]accesscontrol.Requirement, error) {
 	if len(names) == 0 {
 		return nil, nil
@@ -916,42 +1041,89 @@ func mapKeys[V any](values map[string]V) []string {
 	return slices.Sorted(maps.Keys(values))
 }
 
+// requestMatchesConfigType verifies a plan apply route matches the stored Capability App config type.
 func requestMatchesConfigType(path string, configType store.ConfigType) bool {
-	switch {
-	case path == "/sdk-config/apply":
-		return configType == store.ConfigTypeSDK
-	case path == "/unified-app-config/apply":
-		return configType == store.ConfigTypeUnifiedApp
-	case path == "/mcp-config/apply":
-		return configType == store.ConfigTypeMCP
-	case path == "/webhook-config/apply":
-		return configType == store.ConfigTypeWebhook
-	default:
-		return false
-	}
+	return path == "/unified-app-config/apply" && configType == store.ConfigTypeUnifiedApp
 }
 
 // desiredConfigPlanRequirements derives concrete type-specific authority from the trusted app configuration or family.
-func (r *storeBackedControlRequirementResolver) desiredConfigPlanRequirements(ctx context.Context, workspaceID uuid.UUID, plan *store.ConfigPlan) ([]accesscontrol.Requirement, error) {
+func (r *storeBackedControlRequirementResolver) desiredConfigPlanRequirements(ctx context.Context, accountID, workspaceID uuid.UUID, plan *store.ConfigPlan) ([]accesscontrol.Requirement, error) {
 	appType, err := accesscontrol.AppTypeFromConfig(string(plan.ConfigType), plan.DesiredState)
 	// Apply uses the immutable stored document rather than a caller-supplied type.
 	if err != nil {
 		return nil, err
 	}
+	// Generation 0 covers both brand-new families and new immutable versions (v2+) on an existing family.
 	if plan.BaseGeneration == 0 {
+		// Check whether the Capability App family already exists so v2+ publishes require family manage rather than workspace create.
+		if plan.ConfigType == store.ConfigTypeUnifiedApp {
+			return r.unifiedAppPlanIdentityRequirements(ctx, accountID, workspaceID, appType, plan.DesiredState)
+		}
 		return []accesscontrol.Requirement{workspaceAccessRequirement(workspaceID, accesscontrol.AppPermission(appType, accesscontrol.PermissionAppCreate))}, nil
 	}
+	// Non-zero generations require reading persisted state to resolve the owning family resource.
 	if r.configStore == nil {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
 	state, err := r.configStore.GetConfigState(ctx, plan.ConfigKey)
+	// Missing or unreadable config state for a non-zero generation fails closed.
 	if err != nil || state == nil {
 		return nil, accesscontrol.ErrPolicyDenied
 	}
+	// Fall back to workspace manage when config state does not reference a published version resource yet.
 	if state.LatestResourceID == nil || *state.LatestResourceID == uuid.Nil {
 		return []accesscontrol.Requirement{workspaceAccessRequirement(workspaceID, accesscontrol.AppPermission(appType, accesscontrol.PermissionAppManage))}, nil
 	}
 	return r.appFamilyRequirement(ctx, uuid.Nil, *state.LatestResourceID, accesscontrol.PermissionAppManage)
+}
+
+// unifiedAppPlanIdentityRequirements extracts the canonical app name from stored desired state
+// and selects family-scoped manage authority for existing families or workspace create for new ones.
+func (r *storeBackedControlRequirementResolver) unifiedAppPlanIdentityRequirements(
+	ctx context.Context,
+	accountID, workspaceID uuid.UUID,
+	appType string,
+	desiredState json.RawMessage,
+) ([]accesscontrol.Requirement, error) {
+	var doc struct {
+		Name string `json:"name"`
+	}
+	// Reject malformed stored desired state or missing app names fail-closed.
+	if json.Unmarshal(desiredState, &doc) != nil || strings.TrimSpace(doc.Name) == "" {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	canonicalName, _, err := canonical.AppName(doc.Name)
+	// Reject invalid stored app slugs fail-closed before family lookup.
+	if err != nil {
+		return nil, accesscontrol.ErrPolicyDenied
+	}
+	return r.unifiedAppFamilyOrCreateRequirements(ctx, accountID, workspaceID, appType, canonicalName)
+}
+
+// unifiedAppFamilyOrCreateRequirements checks whether canonicalName already belongs to a live family,
+// returning family-scoped manage when present or workspace-scoped create when absent.
+func (r *storeBackedControlRequirementResolver) unifiedAppFamilyOrCreateRequirements(
+	ctx context.Context,
+	accountID, workspaceID uuid.UUID,
+	appType string,
+	canonicalName string,
+) ([]accesscontrol.Requirement, error) {
+	// Query existing family ownership only when a backing store is wired into the resolver.
+	if r.store != nil {
+		family, err := r.store.GetAppFamilyByIdentity(ctx, accountID, store.AppKindUnifiedApp.String(), canonicalName)
+		// Existing families require family-scoped app.unified_app.manage rather than workspace-wide create.
+		if err == nil && family != nil {
+			return []accesscontrol.Requirement{{
+				Permission: accesscontrol.AppPermission(appType, accesscontrol.PermissionAppManage),
+				Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: family.AppFamilyID},
+			}}, nil
+		}
+		// Propagate unexpected lookup errors as denials instead of falling back to create authority.
+		if err != nil && !errors.Is(err, store.ErrAppFamilyNotFound) {
+			return nil, accesscontrol.ErrPolicyDenied
+		}
+	}
+	return []accesscontrol.Requirement{workspaceAccessRequirement(workspaceID, accesscontrol.AppPermission(appType, accesscontrol.PermissionAppCreate))}, nil
 }
 
 func (r *storeBackedControlRequirementResolver) planFromRequest(ctx context.Context, request *http.Request) (*store.ConfigPlan, error) {
@@ -1030,6 +1202,41 @@ func decodeAndRestoreAuthorizationBody(request *http.Request, destination any) e
 		return accesscontrol.ErrPolicyDenied
 	}
 	if err := json.Unmarshal(body, destination); err != nil {
+		return accesscontrol.ErrPolicyDenied
+	}
+	return nil
+}
+
+// decodeStrictAndRestoreAuthorizationBody reads and restores request.Body while rejecting unknown fields or trailing tokens.
+func decodeStrictAndRestoreAuthorizationBody(request *http.Request, destination any) error {
+	// Missing request bodies cannot prove a valid authorization payload.
+	if request.Body == nil {
+		return accesscontrol.ErrPolicyDenied
+	}
+	body, err := io.ReadAll(io.LimitReader(request.Body, maxAuthorizationBodyBytes+1))
+	// Unreadable request bodies fail closed before inspecting policy targets.
+	if err != nil {
+		return accesscontrol.ErrPolicyDenied
+	}
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	// Reject oversized payloads fail-closed rather than silently truncating JSON.
+	if len(body) > maxAuthorizationBodyBytes {
+		return accesscontrol.ErrPolicyDenied
+	}
+	return decodeOneStrictAuthorizationJSON(body, destination)
+}
+
+// decodeOneStrictAuthorizationJSON parses exactly one JSON object without unknown fields or trailing tokens.
+func decodeOneStrictAuthorizationJSON(raw []byte, destination any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	// Fail closed on syntax errors or disallowed envelope/document fields.
+	if err := decoder.Decode(destination); err != nil {
+		return accesscontrol.ErrPolicyDenied
+	}
+	var trailing any
+	// Reject trailing tokens so concatenated JSON cannot smuggle alternate fields past middleware.
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
 		return accesscontrol.ErrPolicyDenied
 	}
 	return nil

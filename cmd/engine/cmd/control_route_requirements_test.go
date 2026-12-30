@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -36,7 +37,7 @@ type controlRequirementStoreStub struct {
 	families          map[uuid.UUID]store.AppFamily
 }
 
-// TestAppAccessRequirementsUseFamilyBoundary ensures version routes resolve family identity and keep diagnostics separately scoped.
+// TestAppAccessRequirementsUseFamilyBoundary ensures Capability App version routes resolve to their owning family boundary.
 func TestAppAccessRequirementsUseFamilyBoundary(t *testing.T) {
 	accountID, appID, familyID := uuid.New(), uuid.New(), uuid.New()
 	stores := &controlRequirementStoreStub{apps: map[uuid.UUID]store.App{
@@ -50,92 +51,67 @@ func TestAppAccessRequirementsUseFamilyBoundary(t *testing.T) {
 		path       string
 		permission accesscontrol.Permission
 	}{
-		{method: http.MethodPost, path: "/apps/" + appID.String() + "/deprecate", permission: accesscontrol.PermissionAppSDKManage},
-		// Bundle attachment must inherit the same exact family management boundary.
-		{method: http.MethodPost, path: "/apps/" + appID.String() + "/bundle", permission: accesscontrol.PermissionAppSDKManage},
-		// New traffic routes inherit the persisted family kind rather than granting a generic app permission.
-		{method: http.MethodPost, path: "/apps/" + appID.String() + "/promote", permission: accesscontrol.PermissionAppSDKManage},
-		{method: http.MethodGet, path: "/apps/" + appID.String() + "/traffic", permission: accesscontrol.PermissionAppSDKRead},
-		// Reading private payloads requires the dedicated grant, never the ordinary app-read grant.
-		{method: http.MethodGet, path: "/apps/" + appID.String() + "/executions/" + uuid.NewString() + "/diagnostics", permission: accesscontrol.PermissionUnifiedAppDiagnosticsRead},
-		{method: http.MethodGet, path: "/sdks/" + appID.String() + "/download", permission: accesscontrol.PermissionAppSDKRead},
-		{method: http.MethodGet, path: "/apps/" + appID.String() + "/openapi", permission: accesscontrol.PermissionAppSDKRead},
+		{method: http.MethodPost, path: "/apps/" + appID.String() + "/deprecate", permission: accesscontrol.PermissionAppUnifiedAppManage},
+		// Promotion, undeprecation, and version deletion inherit the persisted family kind.
+		{method: http.MethodPost, path: "/apps/" + appID.String() + "/promote", permission: accesscontrol.PermissionAppUnifiedAppManage},
+		{method: http.MethodPost, path: "/apps/" + appID.String() + "/undeprecate", permission: accesscontrol.PermissionAppUnifiedAppManage},
+		{method: http.MethodDelete, path: "/apps/" + appID.String() + "/", permission: accesscontrol.PermissionAppUnifiedAppManage},
+		{method: http.MethodGet, path: "/apps/" + appID.String() + "/traffic", permission: accesscontrol.PermissionAppUnifiedAppRead},
 	}
 	for _, test := range tests {
 		request := httptest.NewRequest(test.method, test.path, nil)
 		request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
 		requirements, _, ok := resolveControlRESTPolicy(request, resolver)
+		// Every version route must resolve to exactly one family-scoped requirement.
 		if !ok || len(requirements) != 1 {
 			t.Fatalf("%s %s requirements = %#v, ok=%v", test.method, test.path, requirements, ok)
 		}
 		want := accesscontrol.Requirement{Permission: test.permission, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID}}
+		// Resolved grant must target the owning family UUID rather than the version UUID.
 		if requirements[0] != want {
 			t.Fatalf("%s %s requirement = %#v, want %#v", test.method, test.path, requirements[0], want)
 		}
 	}
-}
-
-// TestExecutionFailurePolicyRequiresReceiptGrants protects message reads at the middleware boundary without private diagnostic access.
-func TestExecutionFailurePolicyRequiresReceiptGrants(t *testing.T) {
-	accountID, appID, familyID := uuid.New(), uuid.New(), uuid.New()
-	stores := &controlRequirementStoreStub{apps: map[uuid.UUID]store.App{
-		appID: {AppID: appID, AppFamilyID: familyID, AccountID: accountID},
-	}}
-	resolver := newControlRequirementResolver(stores, nil)
-	actor := accesscontrol.Actor{AccountID: accountID}
-	request := httptest.NewRequest(http.MethodGet, "/apps/"+appID.String()+"/executions/"+uuid.NewString()+"/failure", nil)
-	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
-	requirements, _, ok := resolveControlRESTPolicy(request, resolver)
-	// An admitted route must enforce both grants before the handler can read a retained result.
-	if !ok || len(requirements) != 2 {
-		t.Fatalf("requirements = %#v, admitted=%v", requirements, ok)
-	}
-	for i, permission := range []accesscontrol.Permission{accesscontrol.PermissionAppUnifiedAppRead, accesscontrol.PermissionAuditRead} {
-		want := accesscontrol.Requirement{Permission: permission, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID}}
-		// Version identifiers must resolve to the stored family for each grant.
-		if requirements[i] != want {
-			t.Fatalf("requirement = %#v, want %#v", requirements[i], want)
-		}
-	}
-	actor.AccountID = uuid.New()
-	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
-	_, _, ok = resolveControlRESTPolicy(request, resolver)
-	// Cross-account lookups must fail before any retained error can be read.
-	if ok {
-		t.Fatal("failure route admitted a foreign account")
+	// Removed external bundle upload route must not resolve in the control REST policy table.
+	removedBundleReq := httptest.NewRequest(http.MethodPost, "/apps/"+appID.String()+"/bundle", nil)
+	removedBundleReq = removedBundleReq.WithContext(accesscontrol.ContextWithActor(removedBundleReq.Context(), actor))
+	if _, _, ok := resolveControlRESTPolicy(removedBundleReq, resolver); ok {
+		t.Fatal("removed POST /apps/{app_id}/bundle route still matches control REST policy")
 	}
 }
 
-// TestAppTokenAccessRequirementsUseFamilyBoundary keeps token management tied to the family rather than a version identifier.
-func TestAppTokenAccessRequirementsUseFamilyBoundary(t *testing.T) {
-	accountID, familyID := uuid.New(), uuid.New()
-	stores := &controlRequirementStoreStub{families: map[uuid.UUID]store.AppFamily{
-		familyID: {AppFamilyID: familyID, AccountID: accountID},
-	}}
-	resolver := newControlRequirementResolver(stores, nil)
-	request := httptest.NewRequest(http.MethodPost, "/workspace/app-tokens?app_family_id="+familyID.String(), nil)
-	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), accesscontrol.Actor{AccountID: accountID}))
-	requirements, _, ok := resolveControlRESTPolicy(request, resolver)
-	want := accesscontrol.Requirement{Permission: accesscontrol.PermissionAppSDKTokensManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID}}
-	if !ok || len(requirements) != 1 || requirements[0] != want {
-		t.Fatalf("requirements = %#v, ok=%v, want %#v", requirements, ok, want)
-	}
-}
-
-// GetAppFamily provides durable SDK identity for older fixtures that only declared versions.
+// GetAppFamily provides durable Capability App family identity for fixtures that only declared versions.
 func (s *controlRequirementStoreStub) GetAppFamily(_ context.Context, familyID uuid.UUID) (*store.AppFamily, error) {
 	if family, ok := s.families[familyID]; ok {
 		copy := family
-		// Historical fixtures omitted the adapter; those fixtures represent generated SDKs.
+		// Fixtures that omit Kind default to v1 Capability Apps.
 		if copy.Kind == "" {
-			copy.Kind = store.AppKindSDK
+			copy.Kind = store.AppKindUnifiedApp
 		}
 		return &copy, nil
 	}
 	for _, app := range s.apps {
 		// Materialize only the family explicitly referenced by a fixture version.
 		if app.AppFamilyID == familyID {
-			return &store.AppFamily{AppFamilyID: familyID, AccountID: app.AccountID, Kind: store.AppKindSDK}, nil
+			return &store.AppFamily{AppFamilyID: familyID, AccountID: app.AccountID, Kind: store.AppKindUnifiedApp}, nil
+		}
+	}
+	return nil, store.ErrAppFamilyNotFound
+}
+
+// GetAppFamilyByIdentity looks up a seeded Capability App family by account, kind, and canonical name.
+func (s *controlRequirementStoreStub) GetAppFamilyByIdentity(_ context.Context, accountID uuid.UUID, kind, name string) (*store.AppFamily, error) {
+	for _, family := range s.families {
+		familyKind := family.Kind
+		// Normalize blank fixture kinds to unified_app to mirror GetAppFamily.
+		if familyKind == "" {
+			familyKind = store.AppKindUnifiedApp
+		}
+		// Match only families within the caller's account and requested canonical identity.
+		if family.AccountID == accountID && familyKind.String() == kind && family.CanonicalName == name {
+			copy := family
+			copy.Kind = familyKind
+			return &copy, nil
 		}
 	}
 	return nil, store.ErrAppFamilyNotFound
@@ -316,40 +292,24 @@ func TestDynamicWorkspaceApplyBatchesPlanActionResolution(t *testing.T) {
 	}
 }
 
+// TestDynamicDesiredConfigApplyBindsAuthorizedPlanRevision ensures Capability App apply pins the authorized plan revision on context.
 func TestDynamicDesiredConfigApplyBindsAuthorizedPlanRevision(t *testing.T) {
-	for _, test := range []struct {
-		configType store.ConfigType
-		path       string
-	}{
-		{configType: store.ConfigTypeSDK, path: "/sdk-config/apply"},
-		{configType: store.ConfigTypeUnifiedApp, path: "/unified-app-config/apply"},
-		{configType: store.ConfigTypeMCP, path: "/mcp-config/apply"},
-		{configType: store.ConfigTypeWebhook, path: "/webhook-config/apply"},
-	} {
-		t.Run(string(test.configType), func(t *testing.T) {
-			workspaceID, planID, serviceID, bucketID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-			required, _ := accesscontrol.MarshalRequiredPermissions([]accesscontrol.Requirement{{
-				Permission: accesscontrol.PermissionServiceConsume,
-				Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID},
-			}})
-			configStore := &controlConfigRepositoryStub{plan: &store.ConfigPlan{
-				ID: planID, ConfigType: test.configType, Revision: 9,
-				ResolvedPayload:     []byte(`{"bucket_id":"` + bucketID.String() + `","selections":[{"service_id":"` + serviceID.String() + `"}]}`),
-				DesiredState:        []byte(`{"services":{"github":{}}}`),
-				RequiredPermissions: required,
-			}}
-			stores := &controlRequirementStoreStub{services: []store.WorkspaceService{{ServiceID: serviceID, ServiceName: "github"}}}
-			resolver := newControlRequirementResolver(stores, configStore)
-			request := httptest.NewRequest(http.MethodPost, test.path, strings.NewReader(`{"plan_id":"`+planID.String()+`"}`))
+	workspaceID, planID := uuid.New(), uuid.New()
+	configStore := &controlConfigRepositoryStub{plan: &store.ConfigPlan{
+		ID: planID, ConfigType: store.ConfigTypeUnifiedApp, Revision: 9,
+		DesiredState: []byte(`{"kind":"unified_app","name":"billing-ops","version":"1.0.0"}`),
+	}}
+	resolver := newControlRequirementResolver(&controlRequirementStoreStub{}, configStore)
+	request := httptest.NewRequest(http.MethodPost, "/unified-app-config/apply", strings.NewReader(`{"plan_id":"`+planID.String()+`"}`))
 
-			_, err := resolver.ResolveControlRequirements(context.Background(), accesscontrol.Actor{WorkspaceID: workspaceID}, dynamicDesiredConfigApply, nil, request)
-			if err != nil {
-				t.Fatalf("ResolveControlRequirements: %v", err)
-			}
-			if revision, ok := api.AuthorizedPlanRevisionFromContext(request.Context()); !ok || revision != 9 {
-				t.Fatalf("authorized plan revision = %d, %v; want 9, true", revision, ok)
-			}
-		})
+	_, err := resolver.ResolveControlRequirements(context.Background(), accesscontrol.Actor{WorkspaceID: workspaceID}, dynamicDesiredConfigApply, nil, request)
+	// Valid pending Capability App plans must resolve authorization cleanly.
+	if err != nil {
+		t.Fatalf("ResolveControlRequirements: %v", err)
+	}
+	// Downstream apply handler relies on this exact revision to avoid TOCTOU races.
+	if revision, ok := api.AuthorizedPlanRevisionFromContext(request.Context()); !ok || revision != 9 {
+		t.Fatalf("authorized plan revision = %d, %v; want 9, true", revision, ok)
 	}
 }
 
@@ -375,51 +335,60 @@ func TestDynamicWorkspaceApplyScopesCredentialMaterialsToBucket(t *testing.T) {
 	}
 }
 
-// TestDynamicDesiredConfigApplyChoosesCreateOrManage checks that stored plan state selects the correct typed mutation permission.
+// TestDynamicDesiredConfigApplyChoosesCreateOrManage checks that stored plan state selects workspace create or family manage permission.
 func TestDynamicDesiredConfigApplyChoosesCreateOrManage(t *testing.T) {
-	workspaceID := uuid.New()
-	appID := uuid.New()
-	serviceID := uuid.New()
-	bucketID := uuid.New()
+	accountID, workspaceID := uuid.New(), uuid.New()
+	appID, familyID := uuid.New(), uuid.New()
 	planID := uuid.New()
 	tests := []struct {
-		name       string
-		generation int
-		state      *store.ConfigState
-		permission accesscontrol.Permission
-		resource   accesscontrol.ResourceType
-		stateLoads int
+		name           string
+		generation     int
+		version        string
+		state          *store.ConfigState
+		existingFamily bool
+		permission     accesscontrol.Permission
+		resource       accesscontrol.ResourceType
+		resourceID     uuid.UUID
+		stateLoads     int
 	}{
-		{name: "create", permission: accesscontrol.PermissionAppSDKCreate, resource: accesscontrol.ResourceWorkspace},
-		{name: "manage", generation: 2, state: &store.ConfigState{LatestResourceID: &appID}, permission: accesscontrol.PermissionAppSDKManage, resource: accesscontrol.ResourceApp, stateLoads: 1},
+		{name: "create", version: "1.0.0", permission: accesscontrol.PermissionAppUnifiedAppCreate, resource: accesscontrol.ResourceWorkspace, resourceID: workspaceID},
+		{name: "manage_v2_existing_family", generation: 0, version: "1.0.1", existingFamily: true, permission: accesscontrol.PermissionAppUnifiedAppManage, resource: accesscontrol.ResourceApp, resourceID: familyID, stateLoads: 0},
+		{name: "manage_existing_state", generation: 2, version: "1.0.0", state: &store.ConfigState{LatestResourceID: &appID}, permission: accesscontrol.PermissionAppUnifiedAppManage, resource: accesscontrol.ResourceApp, resourceID: familyID, stateLoads: 1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			configStore := &controlConfigRepositoryStub{
 				plan: &store.ConfigPlan{
-					ID: planID, ConfigKey: "sdk:test", ConfigType: store.ConfigTypeSDK, BaseGeneration: test.generation,
-					ResolvedPayload: []byte(`{"bucket_id":"` + bucketID.String() + `","selections":[{"service_id":"` + serviceID.String() + `"}]}`), DesiredState: []byte(`{"bucket":"production"}`),
+					ID: planID, ConfigKey: "unified_app:billing-ops:" + test.version, ConfigType: store.ConfigTypeUnifiedApp, BaseGeneration: test.generation,
+					DesiredState: []byte(`{"kind":"unified_app","name":"billing-ops","version":"` + test.version + `"}`),
 				},
 				state: test.state,
 			}
 			stores := &controlRequirementStoreStub{}
+			// Seed an existing family when verifying v2+ generation-0 family management applies.
+			if test.existingFamily {
+				stores.families = map[uuid.UUID]store.AppFamily{
+					familyID: {AppFamilyID: familyID, AccountID: accountID, Kind: store.AppKindUnifiedApp, CanonicalName: "billing-ops"},
+				}
+			}
+			// Seed the existing version and family when verifying manage upgrades on existing state.
 			if test.state != nil {
 				stores.apps = map[uuid.UUID]store.App{
-					appID: {AppID: appID, AppFamilyID: appID},
+					appID: {AppID: appID, AppFamilyID: familyID},
 				}
 			}
 			resolver := newControlRequirementResolver(stores, configStore)
-			request := httptest.NewRequest(http.MethodPost, "/sdk-config/apply", strings.NewReader(`{"plan_id":"`+planID.String()+`"}`))
-			requirements, err := resolver.ResolveControlRequirements(context.Background(), accesscontrol.Actor{WorkspaceID: workspaceID}, dynamicDesiredConfigApply, nil, request)
-			if err != nil || len(requirements) != 3 {
+			request := httptest.NewRequest(http.MethodPost, "/unified-app-config/apply", strings.NewReader(`{"plan_id":"`+planID.String()+`"}`))
+			requirements, err := resolver.ResolveControlRequirements(context.Background(), accesscontrol.Actor{AccountID: accountID, WorkspaceID: workspaceID}, dynamicDesiredConfigApply, nil, request)
+			// Capability App apply requires only its exact create or family manage grant.
+			if err != nil || len(requirements) != 1 {
 				t.Fatalf("requirements/error = %#v/%v", requirements, err)
 			}
-			if requirements[0].Permission != test.permission || requirements[0].Resource.Type != test.resource {
-				t.Fatalf("requirement = %#v", requirements[0])
+			// Grant permission and target resource must match the generation and family existence branch.
+			if requirements[0].Permission != test.permission || requirements[0].Resource.Type != test.resource || requirements[0].Resource.ID != test.resourceID {
+				t.Fatalf("requirement = %#v, want %s on %s:%s", requirements[0], test.permission, test.resource, test.resourceID)
 			}
-			if requirements[2].Permission != accesscontrol.PermissionBucketUse || requirements[2].Resource.ID != bucketID {
-				t.Fatalf("stored bucket requirement = %#v", requirements[2])
-			}
+			// Generation 0 skips state reads while updates load the existing state exactly once.
 			if configStore.planLoads != 1 || configStore.stateLoads != test.stateLoads {
 				t.Fatalf("plan/state loads = %d/%d, want 1/%d", configStore.planLoads, configStore.stateLoads, test.stateLoads)
 			}
@@ -427,191 +396,115 @@ func TestDynamicDesiredConfigApplyChoosesCreateOrManage(t *testing.T) {
 	}
 }
 
-// TestStoredAppsRequireExecutionScope keeps empty apps invalid even when agent-only apps are supported.
-func TestStoredAppsRequireExecutionScope(t *testing.T) {
-	bucketID := uuid.New()
-	plan := &store.ConfigPlan{
-		ResolvedPayload: []byte(`{"bucket_id":"` + bucketID.String() + `","selections":[]}`),
-	}
-	for _, configType := range []store.ConfigType{store.ConfigTypeSDK, store.ConfigTypeUnifiedApp, store.ConfigTypeMCP} {
-		plan.ConfigType = configType
-		// A digest cannot replace a reviewed service, agent, or other dependency.
-		if _, err := storedDesiredConfigSelectionRequirements(plan, uuid.New(), accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse); !errors.Is(err, accesscontrol.ErrPolicyDenied) {
-			t.Fatalf("empty %s scope must be denied, got %v", configType, err)
-		}
-	}
-}
-
-// TestDynamicDesiredConfigPlanResolvesSelectionsInBatches prevents per-service lookup regressions.
-func TestDynamicDesiredConfigPlanResolvesSelectionsInBatches(t *testing.T) {
-	workspaceID := uuid.New()
-	serviceID := uuid.New()
-	bucketID := uuid.New()
+// TestDynamicDesiredConfigPlanChoosesCreateOrManage verifies Capability App plans require
+// workspace create for new families, family manage for existing families, enforce envelope/config_key parity,
+// and reject invalid kinds or unknown fields.
+func TestDynamicDesiredConfigPlanChoosesCreateOrManage(t *testing.T) {
+	accountID, workspaceID, existingFamilyID := uuid.New(), uuid.New(), uuid.New()
 	stores := &controlRequirementStoreStub{
-		services: []store.WorkspaceService{{ServiceID: serviceID, ServiceName: "payments"}},
-		buckets:  []store.Bucket{{ID: bucketID, Name: "production"}},
-	}
-	resolver := newControlRequirementResolver(stores, &controlConfigRepositoryStub{})
-	body := `{"config_key":"sdk:payments:1.0.0","config":{"bucket":"production","services":{"payments":{"version":"1"}}}}`
-	request := httptest.NewRequest(http.MethodPost, "/sdk-config/plan", strings.NewReader(body))
-
-	requirements, err := resolver.ResolveControlRequirements(context.Background(), accesscontrol.Actor{WorkspaceID: workspaceID}, dynamicDesiredConfigPlan, nil, request)
-	// All app, service, and bucket authority must survive successful resolution.
-	if err != nil || len(requirements) != 3 {
-		t.Fatalf("requirements/error = %#v/%v", requirements, err)
-	}
-	configStore := resolver.(*storeBackedControlRequirementResolver).configStore.(*controlConfigRepositoryStub)
-	// Resolution and legacy candidate authorization remain fixed-size batches.
-	if stores.slugLoads != 1 || stores.serviceLoads != 1 || stores.batchBuckets != 1 || configStore.stateLoads != 1 || configStore.stateKey != "sdk:payments:1.0.0" {
-		t.Fatalf("service/bucket/state loads = %d/%d/%d key=%q", stores.slugLoads, stores.batchBuckets, configStore.stateLoads, configStore.stateKey)
-	}
-}
-
-// TestDynamicDesiredConfigPlanRejectsUnboundApps prevents source code from creating provider-free apps.
-func TestDynamicDesiredConfigPlanRejectsUnboundApps(t *testing.T) {
-	workspaceID := uuid.New()
-	bucketID := uuid.New()
-	stores := &controlRequirementStoreStub{buckets: []store.Bucket{{ID: bucketID, Name: "default"}}}
-	resolver := newControlRequirementResolver(stores, &controlConfigRepositoryStub{})
-	digest := "sha256:" + strings.Repeat("a", 64)
-	for _, test := range []struct{ kind, route string }{{"sdk", "/sdk-config/plan"}, {"unified_app", "/unified-app-config/plan"}} {
-		body := `{"config_key":"` + test.kind + `:greeting:1.0.0","config":{"kind":"` + test.kind + `","bucket":"default","language":"typescript","bundle_digest":"` + digest + `"}}`
-		request := httptest.NewRequest(http.MethodPost, test.route, strings.NewReader(body))
-		// Authorization must deny an unbound version before any service or bucket lookup.
-		if _, err := resolver.ResolveControlRequirements(context.Background(), accesscontrol.Actor{WorkspaceID: workspaceID}, dynamicDesiredConfigPlan, nil, request); !errors.Is(err, accesscontrol.ErrPolicyDenied) {
-			t.Fatalf("unbound %s app must be denied, got %v", test.kind, err)
-		}
-	}
-	if stores.slugLoads != 0 || stores.serviceLoads != 0 || stores.batchBuckets != 0 {
-		t.Fatalf("unbound lookups=%d/%d/%d", stores.slugLoads, stores.serviceLoads, stores.batchBuckets)
-	}
-}
-
-// TestWebhookPlanSecretReferencesRequireEveryBucketReadBeforeSideEffects keeps
-// reference diagnostics from bypassing any selected bucket's read grant.
-func TestWebhookPlanSecretReferencesRequireEveryBucketReadBeforeSideEffects(t *testing.T) {
-	workspaceID, serviceID, auditServiceID := uuid.New(), uuid.New(), uuid.New()
-	alphaID, betaID := uuid.New(), uuid.New()
-	stores := &controlRequirementStoreStub{
-		services: []store.WorkspaceService{{ServiceID: serviceID, ServiceName: "github"}, {ServiceID: auditServiceID, ServiceName: "github-audit"}},
-		buckets: []store.Bucket{
-			{ID: alphaID, Name: "alpha"},
-			{ID: betaID, Name: "beta"},
+		families: map[uuid.UUID]store.AppFamily{
+			existingFamilyID: {AppFamilyID: existingFamilyID, AccountID: accountID, Kind: store.AppKindUnifiedApp, CanonicalName: "billing-ops"},
 		},
 	}
 	resolver := newControlRequirementResolver(stores, &controlConfigRepositoryStub{})
-	body := `{"config_key":"webhook:security","config":{"services":{"github":{"secret":"${bucket.alpha.secret.one}"},"github-audit":{"secret":"${bucket.beta.secret.two}"}}}}`
-	actor := actorWithGrants(t, workspaceID,
-		accesscontrol.Grant{Permission: accesscontrol.PermissionAppCreate, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: auditServiceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: alphaID}},
-	)
-	planWrites, registrationWrites, registryMutations := 0, 0, 0
-	// This downstream stub detects every attempted side effect after authorization.
-	handler := controlAuthorizationMiddleware(accesscontrol.SnapshotAuthorizer{}, resolver)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		planWrites++
-		registrationWrites++
-		registryMutations++
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	request := httptest.NewRequest(http.MethodPost, "/webhook-config/plan", strings.NewReader(body))
-	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actor))
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	// Missing access to any bucket must block the entire operation.
-	if [4]int{response.Code, planWrites, registrationWrites, registryMutations} != [4]int{http.StatusForbidden, 0, 0, 0} {
-		t.Fatalf("denied status/side effects = %d/%d/%d/%d", response.Code, planWrites, registrationWrites, registryMutations)
-	}
-	// Service key resolution and bucket selection must remain batched.
-	if stores.slugLoads != 1 || stores.batchBuckets != 1 {
-		t.Fatalf("service/bucket batches = %d/%d, want 1/1", stores.slugLoads, stores.batchBuckets)
-	}
-	allowed := actorWithGrants(t, workspaceID,
-		accesscontrol.Grant{Permission: accesscontrol.PermissionAppCreate, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: auditServiceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: alphaID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: betaID}},
-	)
-	request = httptest.NewRequest(http.MethodPost, "/webhook-config/plan", strings.NewReader(body))
-	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), allowed))
-	response = httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	// Supplying the missing grant admits exactly one downstream operation.
-	if [4]int{response.Code, planWrites, registrationWrites, registryMutations} != [4]int{http.StatusNoContent, 1, 1, 1} {
-		t.Fatalf("allowed status/side effects = %d/%d/%d/%d", response.Code, planWrites, registrationWrites, registryMutations)
-	}
-}
+	actor := accesscontrol.Actor{AccountID: accountID, WorkspaceID: workspaceID}
 
-func TestWebhookPlanRejectsInvalidSecretBeforeSideEffectsWithoutEcho(t *testing.T) {
-	workspaceID, serviceID := uuid.New(), uuid.New()
-	stores := &controlRequirementStoreStub{services: []store.WorkspaceService{{ServiceID: serviceID, ServiceName: "github"}}}
-	resolver := newControlRequirementResolver(stores, &controlConfigRepositoryStub{})
-	credential := "test-provider-credential-material"
-	body := `{"config_key":"webhook:security","config":{"services":{"github":{"secret":"` + credential + `"}}}}`
-	downstream := 0
-	handler := controlAuthorizationMiddleware(accesscontrol.SnapshotAuthorizer{}, resolver)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { downstream++ }))
-	request := httptest.NewRequest(http.MethodPost, "/webhook-config/plan", strings.NewReader(body))
-	request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), actorWithGrants(t, workspaceID,
-		accesscontrol.Grant{Permission: accesscontrol.PermissionAppCreate, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}},
-	)))
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusForbidden || downstream != 0 || strings.Contains(response.Body.String(), credential) {
-		t.Fatalf("invalid ref status/downstream/body = %d/%d/%q", response.Code, downstream, response.Body.String())
+	// New Capability App family requires workspace-scoped app.unified_app.create.
+	newReq := httptest.NewRequest(http.MethodPost, "/unified-app-config/plan", strings.NewReader(`{"config":{"kind":"unified_app","name":"new-ops","version":"1.0.0"}}`))
+	newReqs, err := resolver.ResolveControlRequirements(context.Background(), actor, dynamicDesiredConfigPlan, nil, newReq)
+	if err != nil || len(newReqs) != 1 || newReqs[0] != workspaceAccessRequirement(workspaceID, accesscontrol.PermissionAppUnifiedAppCreate) {
+		t.Fatalf("new family requirements/err = %#v/%v", newReqs, err)
 	}
-	if stores.batchBuckets != 0 {
-		t.Fatalf("invalid secret reached bucket query: %d", stores.batchBuckets)
-	}
-}
 
-func TestWebhookApplyUsesPersistedImmutableBucketRequirement(t *testing.T) {
-	workspaceID, planID, serviceID := uuid.New(), uuid.New(), uuid.New()
-	originalBucketID := uuid.New()
-	required, _ := accesscontrol.MarshalRequiredPermissions([]accesscontrol.Requirement{
-		{Permission: accesscontrol.PermissionAppCreate, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}},
-		{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: originalBucketID}},
-	})
-	configStore := &controlConfigRepositoryStub{plan: &store.ConfigPlan{
-		ID: planID, ConfigType: store.ConfigTypeWebhook, Revision: 4,
-		DesiredState:        []byte(`{"services":{"github":{"secret":"${bucket.production.secret.signing}"}}}`),
-		RequiredPermissions: required,
-	}}
-	stores := &controlRequirementStoreStub{buckets: []store.Bucket{{ID: uuid.New(), Name: "production"}}}
-	resolver := newControlRequirementResolver(stores, configStore)
-	request := httptest.NewRequest(http.MethodPost, "/webhook-config/apply", strings.NewReader(`{"plan_id":"`+planID.String()+`"}`))
-	requirements, err := resolver.ResolveControlRequirements(context.Background(), accesscontrol.Actor{WorkspaceID: workspaceID}, dynamicDesiredConfigApply, nil, request)
-	if err != nil {
-		t.Fatalf("ResolveControlRequirements: %v", err)
+	// Existing Capability App family with matching optional config_key requires family-scoped app.unified_app.manage.
+	existingReq := httptest.NewRequest(http.MethodPost, "/unified-app-config/plan", strings.NewReader(`{"config_key":"unified_app:billing-ops:1.0.1","config":{"kind":"unified_app","name":"billing-ops","version":"1.0.1"}}`))
+	existingReqs, err := resolver.ResolveControlRequirements(context.Background(), actor, dynamicDesiredConfigPlan, nil, existingReq)
+	wantExisting := accesscontrol.Requirement{Permission: accesscontrol.PermissionAppUnifiedAppManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: existingFamilyID}}
+	if err != nil || len(existingReqs) != 1 || existingReqs[0] != wantExisting {
+		t.Fatalf("existing family requirements/err = %#v/%v, want %#v", existingReqs, err, wantExisting)
 	}
-	found := false
-	for _, requirement := range requirements {
-		if requirement.Permission == accesscontrol.PermissionBucketUse && requirement.Resource.ID == originalBucketID {
-			found = true
+
+	// Retired kinds, empty names/versions, mismatched config_key, unknown fields, and unwrapped docs must fail closed.
+	for _, badBody := range []string{
+		`{"config":{"kind":"sdk","name":"legacy-sdk","version":"1.0.0"}}`,
+		`{"config":{"kind":"unified_app","name":"","version":"1.0.0"}}`,
+		`{"config":{"kind":"unified_app","name":"billing-ops","version":""}}`,
+		`{"config_key":"unified_app:other-ops:1.0.1","config":{"kind":"unified_app","name":"billing-ops","version":"1.0.1"}}`,
+		`{"config":{"kind":"unified_app","name":"billing-ops","version":"1.0.1"},"unknown_envelope":true}`,
+		`{"config":{"kind":"unified_app","name":"billing-ops","version":"1.0.1","bucket":"default"}}`,
+		`{"config":{"kind":"unified_app","name":"billing-ops","version":"1.0.1","bundle_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}`,
+		`{"kind":"unified_app","name":"billing-ops","version":"1.0.1"}`,
+	} {
+		badReq := httptest.NewRequest(http.MethodPost, "/unified-app-config/plan", strings.NewReader(badBody))
+		// Malformed or mismatched plan envelopes must fail closed before handler dispatch.
+		if _, err := resolver.ResolveControlRequirements(context.Background(), actor, dynamicDesiredConfigPlan, nil, badReq); !errors.Is(err, accesscontrol.ErrPolicyDenied) {
+			t.Fatalf("body %s must fail closed with ErrPolicyDenied, got %v", badBody, err)
 		}
 	}
-	if !found || stores.batchBuckets != 0 {
-		t.Fatalf("requirements/bucket lookups = %#v/%d", requirements, stores.batchBuckets)
-	}
 }
 
-func TestDynamicSDKGenerateRequiresEverySelectionAndBucket(t *testing.T) {
-	firstServiceID := uuid.New()
-	secondServiceID := uuid.New()
-	bucketID := uuid.New()
-	resolver := newControlRequirementResolver(&controlRequirementStoreStub{}, &controlConfigRepositoryStub{})
-	body := `{"selections":[{"service_id":"` + firstServiceID.String() + `"},{"service_id":"` + secondServiceID.String() + `"}],"bucket_id":"` + bucketID.String() + `"}`
-	request := httptest.NewRequest(http.MethodPost, "/sdks/generate", strings.NewReader(body))
-
-	requirements, err := resolver.ResolveControlRequirements(context.Background(), accesscontrol.Actor{}, dynamicSDKGenerate, nil, request)
-	if err != nil || len(requirements) != 3 {
-		t.Fatalf("requirements/error = %#v/%v", requirements, err)
+// TestFamilyManagerMiddlewareAdmitsV2PlanAndApplyWithoutWorkspaceCreate proves a family manager
+// holding only app.unified_app.manage on an existing family (and no app.unified_app.create)
+// passes authorization middleware for both planning and applying version 1.0.1.
+func TestFamilyManagerMiddlewareAdmitsV2PlanAndApplyWithoutWorkspaceCreate(t *testing.T) {
+	accountID, workspaceID, existingFamilyID, planID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	stores := &controlRequirementStoreStub{
+		families: map[uuid.UUID]store.AppFamily{
+			existingFamilyID: {
+				AppFamilyID:   existingFamilyID,
+				AccountID:     accountID,
+				Kind:          store.AppKindUnifiedApp,
+				CanonicalName: "billing-ops",
+				OwnerTeamID:   uuid.New(),
+			},
+		},
 	}
-	if requirements[0].Permission != accesscontrol.PermissionServiceConsume || requirements[2].Permission != accesscontrol.PermissionBucketUse {
-		t.Fatalf("requirements = %#v", requirements)
+	configStore := &controlConfigRepositoryStub{
+		plan: &store.ConfigPlan{
+			ID:             planID,
+			Revision:       3,
+			ConfigKey:      "unified_app:billing-ops:1.0.1",
+			ConfigType:     store.ConfigTypeUnifiedApp,
+			BaseGeneration: 0,
+			DesiredState:   []byte(`{"apiVersion":"fused/v1","kind":"unified_app","name":"billing-ops","version":"1.0.1"}`),
+		},
+	}
+	resolver := newControlRequirementResolver(stores, configStore)
+	managerActor := actorWithGrants(t, workspaceID, accesscontrol.Grant{
+		Permission: accesscontrol.PermissionAppUnifiedAppManage,
+		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: existingFamilyID},
+	})
+	managerActor.AccountID = accountID
+
+	// 1. Middleware must admit POST /unified-app-config/plan for v1.0.1 without workspace create.
+	var capturedPlanBody string
+	planMiddleware := controlAuthorizationMiddleware(accesscontrol.SnapshotAuthorizer{}, resolver)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		capturedPlanBody = string(raw)
+		w.WriteHeader(http.StatusOK)
+	}))
+	planBody := `{"config":{"apiVersion":"fused/v1","kind":"unified_app","name":"billing-ops","version":"1.0.1"}}`
+	planReq := httptest.NewRequest(http.MethodPost, "/unified-app-config/plan", strings.NewReader(planBody))
+	planReq = planReq.WithContext(accesscontrol.ContextWithActor(planReq.Context(), managerActor))
+	planRec := httptest.NewRecorder()
+	planMiddleware.ServeHTTP(planRec, planReq)
+	if planRec.Code != http.StatusOK || capturedPlanBody != planBody {
+		t.Fatalf("v1.0.1 family manager plan middleware: status=%d restored=%q, want 200", planRec.Code, capturedPlanBody)
+	}
+
+	// 2. Middleware must admit POST /unified-app-config/apply for the BaseGeneration=0 v1.0.1 plan and pin revision 3.
+	var capturedRev int
+	var capturedRevOK bool
+	applyMiddleware := controlAuthorizationMiddleware(accesscontrol.SnapshotAuthorizer{}, resolver)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		capturedRev, capturedRevOK = api.AuthorizedPlanRevisionFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	}))
+	applyReq := httptest.NewRequest(http.MethodPost, "/unified-app-config/apply", strings.NewReader(`{"plan_id":"`+planID.String()+`"}`))
+	applyReq = applyReq.WithContext(accesscontrol.ContextWithActor(applyReq.Context(), managerActor))
+	applyRec := httptest.NewRecorder()
+	applyMiddleware.ServeHTTP(applyRec, applyReq)
+	if applyRec.Code != http.StatusOK || !capturedRevOK || capturedRev != 3 {
+		t.Fatalf("v1.0.1 family manager apply middleware: status=%d rev=%d/%v, want 200/3/true", applyRec.Code, capturedRev, capturedRevOK)
 	}
 }
 
@@ -767,5 +660,350 @@ func TestDynamicWorkspaceActionUnknownTypeFailsClosed(t *testing.T) {
 	_, err := workspaceActionRequirements(uuid.New(), []byte(`[{"type":"future_unclassified_action"}]`))
 	if err == nil {
 		t.Fatal("unknown workspace action must fail closed")
+	}
+}
+
+// policyLookupStoreStub implements store.ExecutionTokenStore, store.ExecutionGrantStore,
+// and store.BucketWebhookStore for testing dynamic Grant, config, and trigger bucket authorization.
+type policyLookupStoreStub struct {
+	*controlRequirementStoreStub
+	store.ExecutionGrantStore
+	grants   map[string]store.ExecutionGrant
+	policies map[uuid.UUID]store.TokenPolicy
+	tokens   map[uuid.UUID]store.ExecutionToken
+	webhooks map[uuid.UUID]store.BucketWebhook
+}
+
+// GetExecutionGrant resolves a seeded Execution Grant by UUID or name for dynamic RBAC tests.
+func (s *policyLookupStoreStub) GetExecutionGrant(_ context.Context, ref string) (*store.ExecutionGrant, error) {
+	grant, ok := s.grants[ref]
+	// Return standard not-found sentinel when the Grant ref is absent.
+	if !ok {
+		return nil, store.ErrExecutionGrantNotFound
+	}
+	copied := grant
+	return &copied, nil
+}
+
+// ExecutionTokens returns the stub policy and token repository.
+func (s *policyLookupStoreStub) ExecutionTokens() store.ExecutionTokenRepository {
+	return &policyLookupRepoStub{policies: s.policies, tokens: s.tokens}
+}
+
+// BucketWebhooks returns the stub bucket-webhook repository supporting GetBucketWebhookByID.
+func (s *policyLookupStoreStub) BucketWebhooks() store.BucketWebhookRepository {
+	return &bucketWebhookLookupRepoStub{webhooks: s.webhooks}
+}
+
+type policyLookupRepoStub struct {
+	store.ExecutionTokenRepository
+	policies map[uuid.UUID]store.TokenPolicy
+	tokens   map[uuid.UUID]store.ExecutionToken
+}
+
+type bucketWebhookLookupRepoStub struct {
+	store.BucketWebhookRepository
+	webhooks map[uuid.UUID]store.BucketWebhook
+}
+
+// GetBucketWebhookByID returns the seeded BucketWebhook or ErrBucketWebhookNotFound.
+func (r *bucketWebhookLookupRepoStub) GetBucketWebhookByID(_ context.Context, id uuid.UUID) (*store.BucketWebhook, error) {
+	hook, ok := r.webhooks[id]
+	// Return standard not-found sentinel when the webhook ID is absent.
+	if !ok {
+		return nil, store.ErrBucketWebhookNotFound
+	}
+	return &hook, nil
+}
+
+// GetPolicy returns the seeded TokenPolicy or ErrTokenPolicyNotFound.
+func (r *policyLookupRepoStub) GetPolicy(_ context.Context, id uuid.UUID) (*store.TokenPolicy, error) {
+	p, ok := r.policies[id]
+	// Return standard not-found sentinel when policy ID is absent.
+	if !ok {
+		return nil, store.ErrTokenPolicyNotFound
+	}
+	return &p, nil
+}
+
+// GetToken returns the seeded ExecutionToken or ErrExecutionTokenNotFound.
+func (r *policyLookupRepoStub) GetToken(_ context.Context, id uuid.UUID) (*store.ExecutionToken, error) {
+	tok, ok := r.tokens[id]
+	// Return standard not-found sentinel when execution token ID is absent.
+	if !ok {
+		return nil, store.ErrExecutionTokenNotFound
+	}
+	return &tok, nil
+}
+
+// TestGrantConfigAndStaticTokenRequirementsSeparateOutboundAndWebhookOnlyBuckets proves
+// POST /v1/grants/{grant_id}/tokens, POST /grant-config/plan, and POST /grant-config/apply
+// require token.manage, bucket.use on outbound buckets, and bucket.webhooks.subscribe only on
+// webhook-only buckets, while merging existing Grant buckets, restoring bodies, and pinning plan revision.
+func TestGrantConfigAndStaticTokenRequirementsSeparateOutboundAndWebhookOnlyBuckets(t *testing.T) {
+	workspaceID := uuid.New()
+	defaultBucketID, slackBucketID, orgGithubBucketID, liveGrantBucketID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	grantID, planID := uuid.New(), uuid.New()
+
+	baseStore := &controlRequirementStoreStub{
+		buckets: []store.Bucket{
+			{ID: defaultBucketID, Name: "project-a"},
+			{ID: slackBucketID, Name: "support-slack"},
+			{ID: orgGithubBucketID, Name: "org-github"},
+			{ID: liveGrantBucketID, Name: "live-grant-bucket"},
+		},
+	}
+	grantStore := &policyLookupStoreStub{
+		controlRequirementStoreStub: baseStore,
+		grants: map[string]store.ExecutionGrant{
+			grantID.String(): {
+				ID:              grantID,
+				Name:            "billing-workload",
+				DefaultBucketID: &liveGrantBucketID,
+				WebhookBuckets:  map[string]uuid.UUID{"github": orgGithubBucketID},
+			},
+			"billing-workload": {
+				ID:              grantID,
+				Name:            "billing-workload",
+				DefaultBucketID: &liveGrantBucketID,
+				WebhookBuckets:  map[string]uuid.UUID{"github": orgGithubBucketID},
+			},
+		},
+	}
+	planConfig := `{"apiVersion":"fused/v1","kind":"grant","name":"billing-workload","default_bucket_id":"` + defaultBucketID.String() + `","service_buckets":{"slack":"` + slackBucketID.String() + `"},"webhook_buckets":{"default_svc":"` + defaultBucketID.String() + `","github":"` + orgGithubBucketID.String() + `"}}`
+	resolvedPayload := `{"existing_grant_id":"` + grantID.String() + `","spec":{"default_bucket_id":"` + defaultBucketID.String() + `","service_buckets":{"slack":"` + slackBucketID.String() + `"},"webhook_buckets":{"default_svc":"` + defaultBucketID.String() + `","github":"` + orgGithubBucketID.String() + `"}}}`
+	plans := &controlConfigRepositoryStub{
+		plan: &store.ConfigPlan{
+			ID:              planID,
+			ConfigType:      store.ConfigTypeGrant,
+			Revision:        7,
+			ResolvedPayload: []byte(resolvedPayload),
+		},
+	}
+	resolver := newControlRequirementResolver(grantStore, plans)
+	actor := accesscontrol.Actor{WorkspaceID: workspaceID}
+
+	// 1. POST /grant-config/plan merges config buckets AND existing Grant buckets while restoring the request body.
+	rawPlanBody := `{"config":` + planConfig + `}`
+	planReq := httptest.NewRequest(http.MethodPost, "/grant-config/plan", strings.NewReader(rawPlanBody))
+	planReq = planReq.WithContext(accesscontrol.ContextWithActor(planReq.Context(), actor))
+
+	planReqs, _, ok := resolveControlRESTPolicy(planReq, resolver)
+	if !ok {
+		t.Fatal("POST /grant-config/plan failed policy resolution")
+	}
+	// Body must remain readable after middleware authorization inspection.
+	restoredBody, err := io.ReadAll(planReq.Body)
+	if err != nil || string(restoredBody) != rawPlanBody {
+		t.Fatalf("restored plan body mismatch: %q vs %q (err=%v)", string(restoredBody), rawPlanBody, err)
+	}
+	wantPlanSet := map[accesscontrol.Requirement]bool{
+		{Permission: accesscontrol.PermissionTokenManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}}:                true,
+		{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: defaultBucketID}}:                 true,
+		{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: slackBucketID}}:                   true,
+		{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: liveGrantBucketID}}:               true,
+		{Permission: accesscontrol.PermissionBucketWebhooksSubscribe, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: orgGithubBucketID}}: true,
+	}
+	if len(planReqs) != len(wantPlanSet) {
+		t.Fatalf("plan requirements count = %d, want %d: %#v", len(planReqs), len(wantPlanSet), planReqs)
+	}
+	for _, r := range planReqs {
+		if !wantPlanSet[r] {
+			t.Fatalf("unexpected plan requirement: %#v", r)
+		}
+	}
+
+	// 2. POST /grant-config/apply authorizes persisted plan + live Grant buckets and pins AuthorizedPlanRevisionFromContext.
+	rawApplyBody := `{"plan_id":"` + planID.String() + `","plan_revision":7,"source_hash":"deadbeef"}`
+	applyReq := httptest.NewRequest(http.MethodPost, "/grant-config/apply", strings.NewReader(rawApplyBody))
+	applyReq = applyReq.WithContext(accesscontrol.ContextWithActor(applyReq.Context(), actor))
+	applyReqs, _, ok := resolveControlRESTPolicy(applyReq, resolver)
+	if !ok || len(applyReqs) != len(wantPlanSet) {
+		t.Fatalf("apply requirements = %#v (ok=%v), want %d", applyReqs, ok, len(wantPlanSet))
+	}
+	pinnedRev, pinned := api.AuthorizedPlanRevisionFromContext(applyReq.Context())
+	// Middleware must pin the exact authorized plan revision onto the context to stop TOCTOU races.
+	if !pinned || pinnedRev != 7 {
+		t.Fatalf("AuthorizedPlanRevisionFromContext = (%d, %v), want (7, true)", pinnedRev, pinned)
+	}
+
+	// 3. POST /grant-config/apply must fail closed when the referenced plan is not a Grant plan.
+	wrongTypeResolver := newControlRequirementResolver(grantStore, &controlConfigRepositoryStub{
+		plan: &store.ConfigPlan{ID: planID, ConfigType: store.ConfigTypeWorkspace, Revision: 1},
+	})
+	wrongTypeReq := httptest.NewRequest(http.MethodPost, "/grant-config/apply", strings.NewReader(rawApplyBody))
+	wrongTypeReq = wrongTypeReq.WithContext(accesscontrol.ContextWithActor(wrongTypeReq.Context(), actor))
+	if _, _, ok := resolveControlRESTPolicy(wrongTypeReq, wrongTypeResolver); ok {
+		t.Fatal("POST /grant-config/apply with non-grant ConfigPlan must fail closed")
+	}
+
+	// 4. POST /v1/grants/{grant_id}/tokens authorizes the target Grant's outbound and webhook-only buckets.
+	tokReq := httptest.NewRequest(http.MethodPost, "/v1/grants/"+grantID.String()+"/tokens", strings.NewReader(`{"name":"tok-from-grant"}`))
+	tokReq = tokReq.WithContext(accesscontrol.ContextWithActor(tokReq.Context(), actor))
+	tokReqs, _, ok := resolveControlRESTPolicy(tokReq, resolver)
+	if !ok || len(tokReqs) != 3 {
+		t.Fatalf("POST /v1/grants/{id}/tokens requirements = %#v (ok=%v), want 3", tokReqs, ok)
+	}
+}
+
+// TestTriggerWriteAndBucketWebhookRequirements verifies POST /v1/triggers authorizes the target
+// execution token's outbound and webhook-only buckets while bucket webhook routes scope exact bucket IDs.
+func TestTriggerWriteAndBucketWebhookRequirements(t *testing.T) {
+	workspaceID := uuid.New()
+	outboundBucketID, webhookOnlyBucketID := uuid.New(), uuid.New()
+	activeTokenID, revokedTokenID := uuid.New(), uuid.New()
+	revokedAt := time.Now().UTC()
+
+	tokenStore := &policyLookupStoreStub{
+		controlRequirementStoreStub: &controlRequirementStoreStub{},
+		tokens: map[uuid.UUID]store.ExecutionToken{
+			activeTokenID: {
+				ID:              activeTokenID,
+				Name:            "trigger-tok",
+				DefaultBucketID: &outboundBucketID,
+				WebhookBuckets:  map[string]uuid.UUID{"acme-billing": webhookOnlyBucketID},
+			},
+			revokedTokenID: {
+				ID:              revokedTokenID,
+				Name:            "revoked-tok",
+				DefaultBucketID: &outboundBucketID,
+				RevokedAt:       &revokedAt,
+			},
+		},
+	}
+	resolver := newControlRequirementResolver(tokenStore, nil)
+	actor := accesscontrol.Actor{WorkspaceID: workspaceID}
+
+	// 1. POST /v1/triggers requires token.manage + bucket.use + bucket.webhooks.subscribe and restores the body.
+	rawBody := `{"name":"refund-on-paid","kind":"schedule","cron_expr":"*/5 * * * *","app_slug":"billing-ops","entry_name":"summarizeOpenInvoices","execution_token_id":"` + activeTokenID.String() + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/triggers", strings.NewReader(rawBody))
+	req = req.WithContext(accesscontrol.ContextWithActor(req.Context(), actor))
+
+	requirements, _, ok := resolveControlRESTPolicy(req, resolver)
+	if !ok {
+		t.Fatal("POST /v1/triggers failed policy resolution")
+	}
+	restoredBody, err := io.ReadAll(req.Body)
+	if err != nil || string(restoredBody) != rawBody {
+		t.Fatalf("restored body mismatch: %q vs %q (err=%v)", string(restoredBody), rawBody, err)
+	}
+	wantSet := map[accesscontrol.Requirement]bool{
+		{Permission: accesscontrol.PermissionTokenManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}}:                  true,
+		{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: outboundBucketID}}:                  true,
+		{Permission: accesscontrol.PermissionBucketWebhooksSubscribe, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: webhookOnlyBucketID}}: true,
+	}
+	if len(requirements) != len(wantSet) {
+		t.Fatalf("requirements count = %d, want %d: %#v", len(requirements), len(wantSet), requirements)
+	}
+	for _, r := range requirements {
+		if !wantSet[r] {
+			t.Fatalf("unexpected trigger requirement: %#v", r)
+		}
+	}
+
+	// 2. Revoked, unknown, or invalid kind/execution_token_id fails closed at middleware authorization.
+	for _, badBody := range []string{
+		`{"name":"bad","kind":"schedule","cron_expr":"* * * * *","app_slug":"a","entry_name":"b","execution_token_id":"` + revokedTokenID.String() + `"}`,
+		`{"name":"bad","kind":"schedule","cron_expr":"* * * * *","app_slug":"a","entry_name":"b","execution_token_id":"` + uuid.NewString() + `"}`,
+		`{"name":"bad","kind":"schedule","cron_expr":"* * * * *","app_slug":"a","entry_name":"b","execution_token_id":"not-a-uuid"}`,
+		`{"name":"bad","kind":"schedule","cron_expr":"* * * * *","app_slug":"a","entry_name":"b","execution_token_id":""}`,
+		`{"name":"bad","kind":"unknown","app_slug":"a","entry_name":"b","execution_token_id":"` + activeTokenID.String() + `"}`,
+		`{"name":"bad","app_slug":"a","entry_name":"b","execution_token_id":"` + activeTokenID.String() + `"}`,
+	} {
+		badReq := httptest.NewRequest(http.MethodPost, "/v1/triggers", strings.NewReader(badBody))
+		badReq = badReq.WithContext(accesscontrol.ContextWithActor(badReq.Context(), actor))
+		// Malformed or unauthorized trigger write payloads must always fail closed.
+		if _, _, ok := resolveControlRESTPolicy(badReq, resolver); ok {
+			t.Fatalf("POST /v1/triggers with body=%s must fail closed", badBody)
+		}
+	}
+
+	// 3. Cross-bucket webhook trigger (Bucket A webhook + Bucket B token) enforces bucket.webhooks.subscribe on Bucket A
+	// in addition to bucket.use on Bucket B, preventing cross-bucket webhook subscription bypasses.
+	bucketA, bucketB := uuid.New(), uuid.New()
+	crossBucketWebhookID, sameBucketWebhookID := uuid.New(), uuid.New()
+	bucketBTokenID := uuid.New()
+	crossStore := &policyLookupStoreStub{
+		controlRequirementStoreStub: &controlRequirementStoreStub{},
+		tokens: map[uuid.UUID]store.ExecutionToken{
+			bucketBTokenID: {
+				ID:              bucketBTokenID,
+				Name:            "bucket-b-token",
+				DefaultBucketID: &bucketB,
+			},
+		},
+		webhooks: map[uuid.UUID]store.BucketWebhook{
+			crossBucketWebhookID: {ID: crossBucketWebhookID, BucketID: bucketA},
+			sameBucketWebhookID:  {ID: sameBucketWebhookID, BucketID: bucketB},
+		},
+	}
+	crossResolver := newControlRequirementResolver(crossStore, nil)
+
+	crossBody := `{"name":"cross-hook","kind":"webhook","bucket_webhook_id":"` + crossBucketWebhookID.String() + `","event_name":"invoice.paid","app_slug":"billing-ops","entry_name":"refundInvoice","execution_token_id":"` + bucketBTokenID.String() + `"}`
+	crossReq := httptest.NewRequest(http.MethodPost, "/v1/triggers", strings.NewReader(crossBody))
+	crossReq = crossReq.WithContext(accesscontrol.ContextWithActor(crossReq.Context(), actor))
+	crossReqs, _, ok := resolveControlRESTPolicy(crossReq, crossResolver)
+	// Policy resolution must succeed and include Bucket A webhook subscription + Bucket B outbound use + workspace token.manage.
+	if !ok {
+		t.Fatal("cross-bucket webhook trigger failed policy resolution")
+	}
+	wantCross := map[accesscontrol.Requirement]bool{
+		{Permission: accesscontrol.PermissionTokenManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}}:      true,
+		{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketB}}:               true,
+		{Permission: accesscontrol.PermissionBucketWebhooksSubscribe, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketA}}: true,
+	}
+	// Exact set match ensures Bucket A webhook subscription is strictly required alongside Bucket B outbound use.
+	if len(crossReqs) != len(wantCross) {
+		t.Fatalf("cross-bucket requirements count = %d, want %d: %#v", len(crossReqs), len(wantCross), crossReqs)
+	}
+	for _, r := range crossReqs {
+		// Every resolved requirement must match the expected cross-bucket policy set.
+		if !wantCross[r] {
+			t.Fatalf("unexpected cross-bucket requirement: %#v", r)
+		}
+	}
+
+	// Same-bucket webhook trigger (Bucket B webhook + Bucket B token) does not duplicate bucket.webhooks.subscribe over bucket.use.
+	sameBody := `{"name":"same-hook","kind":"webhook","bucket_webhook_id":"` + sameBucketWebhookID.String() + `","event_name":"invoice.paid","app_slug":"billing-ops","entry_name":"refundInvoice","execution_token_id":"` + bucketBTokenID.String() + `"}`
+	sameReq := httptest.NewRequest(http.MethodPost, "/v1/triggers", strings.NewReader(sameBody))
+	sameReq = sameReq.WithContext(accesscontrol.ContextWithActor(sameReq.Context(), actor))
+	sameReqs, _, ok := resolveControlRESTPolicy(sameReq, crossResolver)
+	// Same-bucket webhook triggers only require token.manage and bucket.use on Bucket B.
+	if !ok || len(sameReqs) != 2 {
+		t.Fatalf("same-bucket webhook trigger requirements = %#v (ok=%v), want 2", sameReqs, ok)
+	}
+
+	// Missing, malformed, or unknown bucket_webhook_id on kind="webhook" must fail closed.
+	for _, badWH := range []string{
+		`{"name":"missing-hook","kind":"webhook","event_name":"invoice.paid","app_slug":"billing-ops","entry_name":"refundInvoice","execution_token_id":"` + bucketBTokenID.String() + `"}`,
+		`{"name":"nil-hook","kind":"webhook","bucket_webhook_id":"00000000-0000-0000-0000-000000000000","event_name":"invoice.paid","app_slug":"billing-ops","entry_name":"refundInvoice","execution_token_id":"` + bucketBTokenID.String() + `"}`,
+		`{"name":"unknown-hook","kind":"webhook","bucket_webhook_id":"` + uuid.NewString() + `","event_name":"invoice.paid","app_slug":"billing-ops","entry_name":"refundInvoice","execution_token_id":"` + bucketBTokenID.String() + `"}`,
+	} {
+		badWHReq := httptest.NewRequest(http.MethodPost, "/v1/triggers", strings.NewReader(badWH))
+		badWHReq = badWHReq.WithContext(accesscontrol.ContextWithActor(badWHReq.Context(), actor))
+		// Every webhook trigger lacking a valid persisted bucket_webhook_id must fail closed.
+		if _, _, ok := resolveControlRESTPolicy(badWHReq, crossResolver); ok {
+			t.Fatalf("POST /v1/triggers webhook with body=%s must fail closed", badWH)
+		}
+	}
+
+	// 4. Bucket-owned webhook routes resolve exact bucket-scoped bucket.read and bucket.manage requirements.
+	bucketID := uuid.New()
+	webhookID := uuid.New()
+	for _, tc := range []struct {
+		method string
+		path   string
+		perm   accesscontrol.Permission
+	}{
+		{http.MethodGet, "/v1/buckets/" + bucketID.String() + "/webhooks", accesscontrol.PermissionBucketRead},
+		{http.MethodPost, "/v1/buckets/" + bucketID.String() + "/webhooks", accesscontrol.PermissionBucketManage},
+		{http.MethodDelete, "/v1/buckets/" + bucketID.String() + "/webhooks/" + webhookID.String(), accesscontrol.PermissionBucketManage},
+	} {
+		whReq := httptest.NewRequest(tc.method, tc.path, nil)
+		whReq = whReq.WithContext(accesscontrol.ContextWithActor(whReq.Context(), actor))
+		whReqs, _, ok := resolveControlRESTPolicy(whReq, resolver)
+		if !ok || len(whReqs) != 1 || whReqs[0].Permission != tc.perm || whReqs[0].Resource.Type != accesscontrol.ResourceBucket || whReqs[0].Resource.ID != bucketID {
+			t.Fatalf("%s %s requirements = %#v (ok=%v), want %s on bucket %s", tc.method, tc.path, whReqs, ok, tc.perm, bucketID)
+		}
 	}
 }

@@ -117,7 +117,6 @@ func TestRegisterProxyRoutes_RESTPathsForwardToRegistry(t *testing.T) {
 	}{
 		{"integrations tree", http.MethodGet, "/integrations/svc-123", "/integrations/svc-123"},
 		{"account tree", http.MethodGet, "/account", "/account"},
-		{"sdks tree", http.MethodGet, "/sdks/abc", "/sdks/abc"},
 		{"leads single endpoint", http.MethodPost, "/leads", "/leads"},
 		{"credits tree", http.MethodGet, "/credits/pricing", "/credits/pricing"},
 	}
@@ -168,17 +167,16 @@ func TestRegisterProxyRoutes_WorkspaceNotMounted(t *testing.T) {
 	}
 }
 
-func TestExactSDKDownloadRouteWinsBeforeRegistryPrefixMount(t *testing.T) {
+// TestRetiredSDKProxyPrefixReturnsNotFound confirms /sdks is no longer mounted on the Registry proxy.
+func TestRetiredSDKProxyPrefixReturnsNotFound(t *testing.T) {
 	router := chi.NewRouter()
-	router.Get("/sdks/{app_id}/download", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
 	registerProxyRoutesWithRuntimeContracts(router, api.NewRegistryProxy("http://127.0.0.1:0", "registry-license"), &stubStore{accountID: uuid.New()}, nil)
 
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/sdks/"+uuid.NewString()+"/download", nil)
 	router.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusNoContent {
-		t.Fatalf("SDK download resolved to status %d, want local route status 204", recorder.Code)
+	// Retired SDK proxy routes must 404 rather than forwarding to Registry.
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("retired /sdks route status = %d, want 404", recorder.Code)
 	}
 }
