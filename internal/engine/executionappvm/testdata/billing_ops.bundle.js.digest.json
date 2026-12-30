@@ -1,0 +1,22 @@
+{
+  "bundleDigest": "sha256:f4b60f66b74f5f8e942e5aecc94b69103745a20691d5bb7722662d968ceddb2a",
+  "analysis": {
+    "name": "billing-ops",
+    "version": "1.0.0",
+    "entries": {
+      "refundInvoice": {
+        "name": "refundInvoice",
+        "operations": [
+          "acme-billing:createRefund",
+          "acme-billing:getInvoice"
+        ]
+      },
+      "summarizeOpenInvoices": {
+        "name": "summarizeOpenInvoices",
+        "operations": [
+          "acme-billing:listInvoices"
+        ]
+      }
+    }
+  }
+}

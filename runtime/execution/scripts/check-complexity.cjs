@@ -3,7 +3,20 @@ const path = require("node:path");
 const ts = require("typescript");
 
 const MAX_COMPLEXITY = 10;
-const FILES = ["src/bridge-bindings.ts", "test/bridge-groups.test.ts", "src/verify-operations.ts", "src/typecheck.ts", "src/source-config.ts", "test/source-config.test.ts", "test/typecheck.test.ts", "src/aliases.ts", "test/bindings.test.ts", "src/index.ts", "src/bundle.ts", "src/bindings.ts", "src/cli.ts", "src/client_generator.ts", "src/client_schema.ts", "test/fixture.ts", "test/execution.test.ts", "examples/live-greeting.ts"];
+const FILES = [
+  "src/index.ts",
+  "src/cli.ts",
+  "src/capability-public.ts",
+  "src/capability-app.ts",
+  "src/ast-capability.ts",
+  "src/capability-bundle.ts",
+  "src/service-helpers.ts",
+  "src/auth_headers.ts",
+  "src/services.ts",
+  "src/services-public.ts",
+  "test/capability-app.test.ts",
+  "test/services.test.ts",
+];
 const FUNCTION_KINDS = new Set([
   ts.SyntaxKind.FunctionDeclaration, ts.SyntaxKind.FunctionExpression,
   ts.SyntaxKind.ArrowFunction, ts.SyntaxKind.MethodDeclaration,

@@ -32,6 +32,8 @@ const (
 	// Discard pooled instances whose linear memory expanded past 16 MiB so spikes do not linger in RAM.
 	maxPooledMemoryBytes = 16 << 20
 	inspectTimeout       = 5 * time.Second
+	// inspectEpochMs pins WASI clocks to a fixed deterministic epoch whenever no execution determinism is active.
+	inspectEpochMs int64 = 0
 )
 
 // Engine owns a compiled wazero QuickJS runtime and a bounded pool of clean instances.
@@ -49,17 +51,19 @@ type Program struct {
 }
 
 type wasmInstance struct {
-	module     api.Module
-	walltimeMs atomic.Int64
-	allocFn    api.Function
-	freeFn     api.Function
-	resPtrFn   api.Function
-	resLenFn   api.Function
-	resetFn    api.Function
-	compileFn  api.Function
-	inspectFn  api.Function
-	startFn    api.Function
-	settleFn   api.Function
+	module       api.Module
+	walltimeMs   atomic.Int64
+	allocFn      api.Function
+	freeFn       api.Function
+	resPtrFn     api.Function
+	resLenFn     api.Function
+	resetFn      api.Function
+	compileFn    api.Function
+	inspectFn    api.Function
+	inspectCapFn api.Function
+	startFn      api.Function
+	startEntryFn api.Function
+	settleFn     api.Function
 }
 
 type phaseTrackerKey struct{}
@@ -213,7 +217,8 @@ func (e *Engine) release(inst *wasmInstance, reusable bool) {
 		_ = inst.module.Close(context.Background())
 		return
 	}
-	// Reset guest runtime state before reusing the linear memory for another request.
+	// Reset guest runtime state and clear pinned walltime before reusing the linear memory for another request.
+	inst.walltimeMs.Store(inspectEpochMs)
 	if _, err := inst.resetFn.Call(context.Background()); err != nil {
 		_ = inst.module.Close(context.Background())
 		return
@@ -229,7 +234,8 @@ func (e *Engine) release(inst *wasmInstance, reusable bool) {
 // newInstance creates one capability-empty WASM reactor instance with pinned deterministic clock hooks.
 func (e *Engine) newInstance(ctx context.Context) (*wasmInstance, error) {
 	inst := &wasmInstance{}
-	inst.walltimeMs.Store(time.Now().UTC().UnixMilli())
+	// Start every instance at a fixed epoch so compile and inspect calls never observe live host wall time.
+	inst.walltimeMs.Store(inspectEpochMs)
 	modCfg := wazero.NewModuleConfig().
 		WithName("").
 		WithStartFunctions("_initialize").
@@ -254,11 +260,14 @@ func (e *Engine) newInstance(ctx context.Context) (*wasmInstance, error) {
 	inst.resetFn = mod.ExportedFunction("fused_reset")
 	inst.compileFn = mod.ExportedFunction("fused_compile")
 	inst.inspectFn = mod.ExportedFunction("fused_inspect")
+	inst.inspectCapFn = mod.ExportedFunction("fused_inspect_capability")
 	inst.startFn = mod.ExportedFunction("fused_start")
+	inst.startEntryFn = mod.ExportedFunction("fused_start_entry")
 	inst.settleFn = mod.ExportedFunction("fused_settle")
 	// Reject an incomplete WASM build before attempting to call into it.
 	if inst.allocFn == nil || inst.freeFn == nil || inst.resPtrFn == nil || inst.resLenFn == nil ||
-		inst.resetFn == nil || inst.compileFn == nil || inst.inspectFn == nil || inst.startFn == nil || inst.settleFn == nil {
+		inst.resetFn == nil || inst.compileFn == nil || inst.inspectFn == nil || inst.inspectCapFn == nil ||
+		inst.startFn == nil || inst.startEntryFn == nil || inst.settleFn == nil {
 		_ = mod.Close(ctx)
 		return nil, errors.New("quickjs wasm exports are incomplete")
 	}
@@ -361,6 +370,8 @@ func (e *Engine) Inspect(ctx context.Context, program *Program) (json.RawMessage
 	}
 	reusable := false
 	defer func() { e.release(inst, reusable) }()
+	// Pin WASI walltime to the fixed epoch so declaration inspection stays completely deterministic.
+	inst.walltimeMs.Store(inspectEpochMs)
 
 	ptr, length, freeBuf, err := inst.writeGuestBytes(inspectCtx, program.bytecode)
 	if err != nil {

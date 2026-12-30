@@ -17,8 +17,8 @@
   "types": "dist/src/index.d.ts",
   "exports": {
     ".": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" },
-    "./bundle": { "types": "./dist/src/bundle.d.ts", "default": "./dist/src/bundle.js" },
-    "./client-generator": { "types": "./dist/src/client_generator.d.ts", "default": "./dist/src/client_generator.js" }
+    "./services": { "types": "./dist/src/services-public.d.ts", "default": "./dist/src/services-public.js" },
+    "./capability-bundle": { "types": "./dist/src/capability-bundle.d.ts", "default": "./dist/src/capability-bundle.js" }
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
