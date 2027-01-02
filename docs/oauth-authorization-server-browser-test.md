@@ -3,32 +3,25 @@
 This test verifies the complete third-party OAuth2 authorization-code + PKCE
 flow through Fused's own authorization server: client registration, the
 server-rendered consent screen, code/token exchange, refresh rotation, the
-end-user "Connected Apps" self-service page, and the security-relevant denial
+end-user **Authorized Apps** self-service page, and the security-relevant denial
 and revocation paths. Use a disposable workspace or clean up created OAuth
 clients afterward.
 
 Fused uses `github.com/Usefused/fused-open-core/oauthserver` at
 `v0.0.0-20260925151058-b91e769354ae`, the same version used by Threadify.
-The Fused adapter supplies browser identity, live permission checks, credential
-prefixes, and PostgreSQL storage. It also preserves explicit-scope consent,
-temporary client registration, the active-client quota, and token responses
-based on the persisted expiry. Existing clients and grants use the same tables
-and credential formats; switching the implementation needs no data migration.
+The Fused adapter (`oauthprovider/service.go` and `core_store.go`) supplies
+browser identity, live permission checks, credential prefixes, and PostgreSQL
+storage. Temporary client registration lives in `dynamic_registration.go`. HTTP
+handlers, consent UI, PostgreSQL transactions, and live permission checks remain
+Fused responsibilities. OAuth connections to third-party services are a separate
+feature implemented in `connectauth`. The shared core is a Go dependency
+embedded in Fused, not a remote authorization service.
 
-The former in-tree protocol implementation has been removed. `oauthprovider/service.go`
-is now the host adapter, and `core_store.go` bridges the shared storage contract.
-Fused-only temporary registration lives in `dynamic_registration.go` because the
-pinned core does not expose that policy. HTTP handlers, consent UI, PostgreSQL
-transactions, and live permission checks remain Fused responsibilities. OAuth
-connections to third-party services are a separate feature and still require
-the `connectauth` implementation. The shared core is a Go dependency embedded in
-Fused, not a remote authorization service.
-
-The local browser smoke test on 2026-10-04 verified denial and successful callback
+The local browser smoke test verified denial and successful callback
 state, code exchange, incorrect PKCE rejection, code replay rejection, authenticated
-access, refresh rotation, refresh replay rejection, and Connected Apps disconnection.
+access, refresh rotation, refresh replay rejection, and **Authorized Apps** disconnection.
 After disconnection, access returned `401` and refresh returned `400 invalid_grant`.
-This used the actual Fused and PostgreSQL with a disposable API-key login and a
+This used the actual Fused Engine and PostgreSQL with a disposable API-key login and a
 test Registry fixture; external SSO and production deployment were not exercised.
 The diagnostic callback page belonged only to the test client, not the product UI.
 
@@ -115,14 +108,11 @@ or `client_secret` in the form body; never put it in the authorize URL. Missing
 or incorrect secrets must fail. After the client expires, authorization and
 token requests must fail and the application must reconnect with a fresh pair.
 
-Confirm **Access** no longer contains **Registration Key** and the former key
-creation/status/revocation GraphQL operations are unavailable. Existing stored
-registration-key rows are unused; upgrading does not delete historical data.
-Admin registration below remains available for long-lived integrations.
+Admin registration below handles long-lived integrations.
 
 ## Register an OAuth client (admin)
 
-1. Sign in as the admin user and open **Settings → Advanced → OAuth Clients**
+1. Sign in as the admin user and open **Settings → OAuth Clients**
    (`/integrations/settings/oauth-clients`).
 2. Under **Register a client**, fill in a client name, choose **Confidential
    (server-side app, gets a secret)**, enter your redirect URI under
@@ -134,7 +124,7 @@ Admin registration below remains available for long-lived integrations.
 4. Confirm the new row appears under **Registered clients** showing
    `Confidential · <client_id> · Active` and `Scopes: service.read`.
 5. Repeat registration choosing **Public (native/SPA, PKCE only)** and confirm
-   the notice instead reads "This is a public client. It authenticates with
+   the notice reads "This is a public client. It authenticates with
    PKCE only and has no secret." with no secret displayed anywhere.
 6. Sign in as a user without `access.manage` and confirm the **Register a
    client** form is not rendered, while the registered-clients list (read via
@@ -191,11 +181,11 @@ above (all one-time-use — capture fresh values if you re-run a step).
    step 4 *also* now fails if you try to rotate it — reuse of a consumed
    refresh token revokes the entire rotation family, not just the reused
    token.
-6. Confirm the access token from step 1 no longer authenticates any
+6. Confirm the access token from step 1 stops authenticating any
    authenticated Fused endpoint once its family has been revoked (e.g. call
    `/oauth/connected-apps` with it as a Bearer token and expect `401`).
 
-## Connected Apps (end-user self-service)
+## Authorized Apps (end-user self-service)
 
 Still as the end-user session from above:
 
@@ -206,23 +196,23 @@ Still as the end-user session from above:
 3. Select **Disconnect**, confirm the browser prompt reads `Disconnect
    "<client name>"? It will immediately lose access to your account.`, and
    confirm the app disappears from the list after confirming.
-4. Confirm any access/refresh token previously issued to that client for this
+4. Confirm any access/refresh token issued to that client for this
    user now fails at `/oauth/token` (refresh) and against an authenticated
    endpoint (access token), and that re-running the authorize flow now shows
    the consent screen again (consent was actually removed, not just hidden).
 
 ## Revocation and error paths
 
-1. As the admin, revoke the client from **Settings → Advanced → OAuth Clients** (confirm
+1. As the admin, revoke the client from **Settings → OAuth Clients** (confirm
    prompt: `Revoke "<client name>"? Every token it has issued will stop
    working immediately.`). Confirm every still-live token issued under that
    client immediately stops authenticating, and that `/oauth/authorize` for
-   that `client_id` now renders the generic error page instead of a redirect.
+   that `client_id` now renders the generic error page without redirecting.
 2. Request `/oauth/authorize` with an unknown or mistyped `client_id`, and
    separately with a valid `client_id` but a `redirect_uri` that was never
    registered. Confirm both render Fused's own error page ("Connection
-   request could not be completed") rather than redirecting anywhere — an
-   unverified redirect target must never be used, per RFC 6749 §4.1.2.1.
+   request could not be completed") and never redirect to an unverified
+   redirect target, per RFC 6749 §4.1.2.1.
 3. Request `/oauth/authorize` with a `scope` value the client's registration
    does not include in its allowed scopes. Confirm the request is denied
    before reaching the consent screen.
@@ -234,7 +224,7 @@ Still as the end-user session from above:
 5. Call `POST /oauth/revoke` with a valid access or refresh token, then call
    it again with the exact same value. Confirm both calls return `200` with
    no body distinguishing "revoked" from "already gone / never existed" (RFC
-   7009), and that the token no longer authenticates after the first call.
+   7009), and that the token fails authentication after the first call.
 6. Fetch `/.well-known/oauth-authorization-server` with no credentials at all
    and confirm it returns discovery metadata (not a 401).
 
@@ -243,7 +233,7 @@ Still as the end-user session from above:
 - A client secret is shown exactly once at registration and never
   retrievable again through the UI or API.
 - The consent screen renders workspace branding, lists only the requested
-  scope's human-readable label(s), and previously-granted-at-or-above scope
+  scope's human-readable label(s), and an already-granted-at-or-above scope
   is never re-prompted.
 - A denied consent, an unregistered client/redirect_uri, a client-disallowed
   scope, and a user-permission-exceeding scope are all rejected before any
@@ -253,7 +243,7 @@ Still as the end-user session from above:
   verifier without being consumed by the failed attempt.
 - A reused (replayed) refresh token denies the request AND revokes every
   token in its rotation family, including ones already rotated to.
-- Revoking a client or disconnecting a connected app immediately invalidates
+- Revoking a client or disconnecting an authorized app immediately invalidates
   every live token it issued, not merely future requests.
 - `/oauth/revoke` and `/oauth/connected-apps` disconnect are both idempotent
   and never reveal whether a token/consent existed beyond the first call.

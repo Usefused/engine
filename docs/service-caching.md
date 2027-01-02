@@ -1,74 +1,48 @@
 # Service Policies, Caching & PII Post-Cache Isolation
 
-Fused v1 lets platform and domain teams package upstream API contracts alongside Go-compiled transport policies (`auth`, `headers`, `cache`, `retry`, `timeout`), `ownerTeam` approval locks, and workspace-local `after: [usePii(...)]` hooks in reusable TypeScript modules under `fused/services/*.ts`.
+Fused lets platform and domain teams package upstream API contracts alongside Go-compiled transport policies (`auth`, `headers`, `cache`, `retry`, `timeout`, rate limits, pagination), `ownerTeam` approval locks, and workspace-local `after() { usePii(...); }` hooks in declarative TypeScript modules under `fused/services/*.ts`.
 
 ## Authoring Service Modules (`fused/services/*.ts`)
 
-Scaffold a service module with `fused-cli service init <service-name>` and import helpers from `@fused/unified-app/services`:
+Scaffold a service module with `fused-cli service init <service-name>` and import helpers from `@fused/services`:
 
 ```ts
 // fused/services/acme-billing.ts
-import {
-  cache,
-  defineServiceSource,
-  retry,
-  service,
-  timeout,
-  useService,
-} from "@fused/unified-app/services";
+import { auth, service, usePii } from "@fused/services";
 
-export const acmeBillingSource = defineServiceSource("acme-billing", {
-  ownerTeam: "team-billing",
+export default service("acme-billing", {
   from: { openapi: "../specs/acme-billing.yaml" },
-  auth: { oauth2: { name: "acme_oauth", flows: { /* ... */ } } },
+  version: "1.0.0",
+  ownerTeam: "team-billing",
+  auth: auth.oauth2({ name: "acme_oauth", flows: { /* ... */ } }),
   headers: { "X-Api-Version": "2026-01" },
-  after: [
+  // Serve fresh for 5m and allow stale-while-revalidate for 10m.
+  cache: { ttl: "5m", stale: "10m" },
+  executionPolicy: {
+    timeout: "15s",
+  },
+  after() {
     // Workspace-local PII rules — evaluated AFTER cache retrieval, never published to Registry.
     usePii({
       fields: {
         "$.customer.phoneNumber": true,
         "$.customerEmail": true,
       },
-    }),
-  ],
+    });
+  },
 });
-
-export function useAcmeBilling() {
-  const billing = useService("acme-billing@1.0.0", {
-    auth: { type: "oauth2", name: "acme_oauth" },
-    headers: { "X-Billing-Profile": "managed" },
-  });
-
-  // Serve fresh for 5m, allow stale-while-revalidate for 10m, invalidate on refunds.
-  billing.getInvoice.use(
-    cache("5m", {
-      stale: "10m",
-      key: ["invoiceId"],
-      clearedBy: [billing.createRefund],
-      scope: "tenant",
-    }),
-    retry(3),
-  );
-  billing.listInvoices.use(retry(2), timeout("15s"));
-  return billing;
-}
-
-export default service("acme-billing-managed", { version: "1.0.1", ownerTeam: "team-billing" }, () =>
-  useAcmeBilling(),
-);
 ```
 
-- **`defineServiceSource(slug, spec)`** declares the contract origin (OpenAPI, GraphQL, MCP, A2A, Google Discovery, Swagger 2, Postman, AsyncAPI, including multi-surface attachments), optional `ownerTeam`, default `auth`/`headers`, optional default `cache`, and workspace-local `after` PII hooks.
-- **`service(name, { version, ownerTeam? }, factory)`** publishes an immutable versioned policy release (`acme-billing-managed@1.0.1`) layered on top of the parent service version.
+Validate, plan, and apply service modules with `fused-cli service validate|plan|apply`.
 
 ## Publishing & Reading `fused_published_services`
 
-`fused-cli plan` and `fused-cli apply` validate service modules through `POST /services/plan` and persist immutable releases via `POST /services/publish` into PostgreSQL's `fused_published_services` table:
+`fused-cli service plan` and `fused-cli service apply` validate service modules through `POST /services/plan` and persist immutable releases via `POST /services/publish` into PostgreSQL's `fused_published_services` table:
 
 - Immutable primary key: `(service_ref, version)` with canonical `source_hash` and `plan_digest` verification (re-publishing identical content is an idempotent no-op; drifted content or mismatched `ownerTeam` returns `409 Conflict`).
 - Stores compiled `default_headers`, `dynamic_headers`, `auth_policy`, `retry_config`, `timeout_ms`, `cache_policy`, `operation_policies`, and `hook_bundle` linked to `(parent_service_id, parent_service_version_id)`.
-- **Control-plane reads use Engine GraphQL (`/engine/graphql`):** query `publishedServices(service_ref)` or `publishedService(service_ref, version)` (supporting exact SemVer or compatible range constraints such as `^1.0.0`).
-- **Workspace-local `after` PII hooks** are stored separately in `fused_workspace_execution_policies.after_hooks` and are never exported into public Registry snapshots.
+- **Control-plane reads use Engine GraphQL (`/engine/graphql`):** query `publishedServices(service_ref)` or `publishedService(service_ref, version)` (supporting exact SemVer or matching range constraints such as `^1.0.0`).
+- **Workspace-local `after()` PII hooks** are stored separately in `fused_workspace_execution_policies.after_hooks` and are never exported into public Registry snapshots.
 
 ## `cache(ttl, { stale, key, clearedBy, scope })` Semantics
 
@@ -101,17 +75,17 @@ Engine runs a two-tier cache coordinator (`internal/engine/sandbox/operation_cac
 3. **Authoritative cross-replica generations (`fused_operation_cache_generations`):**
    - When a write listed in `clearedBy` executes, Engine atomically increments `generation` in `fused_operation_cache_generations` for `(connection_scope_key, operation_key)`, evicts local entries, and publishes an `OperationCacheInvalidationEvent` on NATS core subject `engine.operation_cache.invalidate`.
    - Peer replicas immediately raise their in-memory `genFloors` and evict matching LRU entries.
-   - Any concurrent in-flight read that began under an older `generation` cannot repopulate the cache with stale data after a newer generation commits. If a PostgreSQL invalidation write fails, Engine blocks local reads for that scope fail-closed rather than serving potentially stale data.
+   - Any concurrent in-flight read that began under a prior `generation` cannot repopulate the cache with stale data after a newer generation commits. If a PostgreSQL invalidation write fails, Engine blocks local reads for that scope fail-closed to prevent serving stale data.
 
 ## PII Post-Cache Isolation
 
-Service response caching and PII tokenization (`after: [usePii(...)]`) compose strictly in **post-cache order** inside `TokenPhysicalExecutor`:
+Service response caching and PII tokenization (`after() { usePii(...); }`) compose strictly in **post-cache order** inside `TokenPhysicalExecutor`:
 
 ```text
 Caller Input
   → 1. Detokenize caller {{pii:tok_...}} tokens into cloned dispatchInput (scoped to caller's PIIVault)
   → 2. OperationCache lookup / upstream provider dispatch (caches raw upstream JSON encrypted at rest)
-  → 3. Evaluate workspace-local after: [usePii(...)] hooks for caller's Transport & (tokenID, sessionID)
+  → 3. Evaluate workspace-local after() { usePii(...); } hooks for caller's Transport & (tokenID, sessionID)
   → Tokenized Output (for /mcp, or everywhere when mcpOnly: false)
 ```
 

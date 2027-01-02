@@ -41,6 +41,6 @@ Pin a specific Engine version by changing `ARG FUSED_ENGINE_VERSION` in [Dockerf
 
 ## Notes
 
-- **Scale-to-zero:** Runs as a stateless Fluid Compute Container Function. Use [Railway](../railway/README.md), [Coolify](../coolify/README.md), or [Hostlier](../hostlier/README.md) for always-on schedules or Unified App workers.
-- **HTTP only:** Admin UI, CLI, REST, webhooks, and MCP work over HTTPS; raw gRPC (`50051`) is not exposed.
+- **Scale-to-zero:** Runs as a stateless Fluid Compute Container Function. Use [Railway](../railway/README.md), [Coolify](../coolify/README.md), or [Hostlier](../hostlier/README.md) for always-on scheduled triggers and background changelog polling.
+- **HTTP/HTTPS runtime:** Admin UI, CLI, `/v1/execute`, `/v1/tokens/*`, webhooks, and `/mcp` work over HTTPS.
 - **Encryption key:** Keep the same `FUSED_ENCRYPTION_KEY` across redeployments to decrypt stored credentials.

@@ -39,6 +39,6 @@ Pin a specific Engine version by changing `ARG FUSED_ENGINE_VERSION` in [Dockerf
 
 ## Notes
 
-- **HTTP only:** Admin UI, CLI, REST, webhooks, and MCP work over HTTPS; raw gRPC (`50051`) is not exposed.
+- **HTTP/HTTPS runtime:** Admin UI, CLI, `/v1/execute`, `/v1/tokens/*`, webhooks, and `/mcp` work over HTTPS.
 - **Container sleep:** Sleeps after `15m` idle (`sleepAfter` in [src/index.ts](src/index.ts)); scheduled runs pause while asleep.
 - **Encryption key:** Keep the same `FUSED_ENCRYPTION_KEY` across redeployments to decrypt stored credentials.

@@ -1,6 +1,6 @@
 # Bucket-Owned Webhooks & Webhook Triggers
 
-In Fused v1, **inbound named webhooks belong inside Buckets** (`fused_bucket_webhooks`), alongside the signing secrets, API credentials, and connected end-user OAuth accounts that verify and manage them. Reactive App handlers are decoupled from App source code as **Triggers** (`fused_triggers`), and backend services can also stream verified webhook events directly over Server-Sent Events (`GET /v1/events/stream`).
+**Inbound named webhooks belong inside Buckets** (`fused_bucket_webhooks`), alongside the signing secrets, API credentials, and connected end-user OAuth accounts that verify and manage them. Reactive App handlers are decoupled from App source code as **Triggers** (`fused_triggers`), and backend services can also stream verified webhook events directly over Server-Sent Events (`GET /v1/events/stream`).
 
 ## Why Webhooks Live Inside Buckets
 
@@ -84,7 +84,7 @@ export default app("billing-ops", { version: "1.0.0" }, () => {
 
 ### Option B — Stream Verified Events to Runtime SDKs (`GET /v1/events/stream`)
 
-Grant a backend workload `"transports": ["webhooks"]` and `"events": ["acme-billing:invoice.paid"]` (or `"github/repo-a:push"` when disambiguating multiple named webhooks) on its **Execution Grant**, then consume events directly over Server-Sent Events using `@fused/runtime` (`fused.streamEvents(...)`), `fused-runtime` (`fused.stream_events(...)`), or `github.com/Usefused/fused-go` (`client.StreamEvents(...)`), with optional `Last-Event-ID` resumption.
+Grant a backend workload `"transports": ["webhooks"]` and `"events": ["acme-billing:invoice.paid"]` (or `"github/repo-a:push"` when disambiguating multiple named webhooks) on its **Execution Grant**, then consume events directly over Server-Sent Events using `@fused/runtime` (`fused.streamEvents(...)` with `ackEvent`/`nackEvent`), `fused-runtime` (`fused.stream_events(...)`), or `github.com/Usefused/fused-go` (`client.StreamEvents(...)`), with optional `Last-Event-ID` resumption and durable acknowledgement via `POST /v1/events/ack` and `POST /v1/events/nack`.
 
 ## Delivery & Revocation Guarantees
 

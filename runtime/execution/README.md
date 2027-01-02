@@ -1,18 +1,18 @@
 # App & Service Authoring DSL (`@fused/unified-app`)
 
-This package contains Fused v1's TypeScript authoring DSL and bundle-only esbuild compiler for both **Fused Apps** (`@fused/unified-app`) and **reusable Service modules** (`@fused/unified-app/services`).
+This package contains Fused's TypeScript authoring DSL and bundle-only esbuild compiler for both **Fused Apps** (`@fused/unified-app`) and **reusable Service modules** (`@fused/services`).
 
 ## Package Exports
 
 | Export Path | Purpose | Key Symbols |
 | --- | --- | --- |
-| `@fused/unified-app` | Environment-agnostic App authoring & QuickJS WASM runtime DSL | `app(name, { version, ownerTeam? }, factory)`, `useFunction(...)`, `usePii(value, { mcpOnly? })`, `FusedCatalog` |
+| `@fused/unified-app` | Environment-agnostic App authoring & WebAssembly runtime DSL | `app(name, { version, ownerTeam? }, factory)`, `useFunction(...)`, `usePii(value, { mcpOnly? })`, `FusedCatalog` |
 | `@fused/unified-app/services` | Reusable Service source & Go-compiled policy DSL (`fused/services/*.ts`) | `defineServiceSource(...)`, `service(...)`, `useService(...)`, `cache(ttl, { stale, key, clearedBy, scope })`, `retry(attempts)`, `timeout(duration)` |
 | `@fused/unified-app/capability-bundle` | Engine compiler & AST manifest bundler helpers | Bundle-only compiler hooks invoked by `dist/src/cli.js` |
 
 ## Fused Apps (`@fused/unified-app`)
 
-Fused Apps author environment-agnostic composed workflows in `fused/apps/*.ts`. Authors call downstream flat-catalog operations through the injected `fused.call(...)` host bridge, optionally assign `ownerTeam` to require owning-team approval on Execution Grants referencing the app, and explicitly mark sensitive outputs with `usePii(value, { mcpOnly? })` (default `mcpOnly: true`):
+Fused Apps author environment-agnostic composed workflows in `fused/apps/*.ts`. Authors call downstream flat-catalog operations (`<service>:<op>`, `<service>/mcp:<tool>`, `<service>/a2a:<action>`, or `<app>:<fn>`) through the injected `fused.call(...)` runtime client, optionally assign `ownerTeam` to require owning-team approval on Execution Grants referencing the app, and explicitly mark sensitive outputs with `usePii(value, { mcpOnly? })` (default `mcpOnly: true`):
 
 ```ts
 // fused/apps/billing-ops.ts
@@ -54,7 +54,7 @@ export default app("billing-ops", { version: "1.0.0", ownerTeam: "team-billing" 
 ```
 
 - `ownerTeam` pins the App to a workspace team slug so Execution Grants referencing it require that team's approval.
-- `usePii(value, { mcpOnly?: boolean })` preserves exact Zod `output` schema compatibility while signaling Engine to tokenize the marked value into an opaque `{{pii:tok_...}}` token at egress (defaulting to `/mcp` only; set `{ mcpOnly: false }` to also tokenize `/v1/execute` responses). Upstream service `after: [usePii(...)]` values are additionally value-taint-tracked automatically across returned objects.
+- `usePii(value, { mcpOnly?: boolean })` preserves exact Zod `output` schema typing while signaling Engine to tokenize the marked value into an opaque `{{pii:tok_...}}` token at egress (defaulting to `/mcp` only; set `{ mcpOnly: false }` to also tokenize `/v1/execute` responses). Upstream service `after() { usePii(...); }` values are additionally value-taint-tracked automatically across returned objects.
 
 ## Service Authoring (`@fused/unified-app/services`)
 

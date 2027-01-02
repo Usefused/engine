@@ -22,7 +22,7 @@ Engine records bounded operational metadata and lineage on execution receipts, O
 
 - **Authority & routing lineage:** `grant_id`, `grant_rev`, `token_id`, `parent_token_id` (nullable for root/depth-0 tokens), `bucket_id`, and `auth_connection_id`.
 - **Execution metrics:** Route class, flat-catalog operation key, service/endpoint IDs, HTTP outcome/status labels, retry counts, pagination page counts, operation cache hit/stale/miss status, and webhook verification outcomes.
-- **Zero-secret & zero-PII invariant:** Bearer JWTs, static Execution Tokens, token hashes, OIDC assertions, `actor_token` JWTs, Grant allowlists, Bucket secrets, and raw request/response payloads are **never** written to logs, OTEL span attributes, metrics, or ordinary execution receipts.
+- **Zero-secret & zero-PII invariant:** Opaque execution tokens (`fused-tok-...`, `fused-sub-...`), token hashes, OIDC assertions, `actor_token` JWTs, Grant allowlists, Bucket secrets, and raw request/response payloads are **never** written to logs, OTEL span attributes, metrics, or ordinary execution receipts.
 
 ## Registry Aggregate Reporting
 
@@ -32,9 +32,9 @@ Independent of OTLP export, Engine derives commercial usage from first-seen dura
 
 MCP session records retain bounded self-reported `initialize.clientInfo.name` / `version` and initial observed client IP for authorized Activity views (`audit.read`); they are excluded from OTEL traces, logs, and metrics.
 
-Behind a reverse proxy, configure `FUSED_MCP_TRUSTED_PROXY_CIDRS` as a comma-separated list of trusted proxy CIDRs (for example `192.0.2.10/32,2001:db8:1::/64`). Engine walks `X-Forwarded-For` from the right and stops at the first untrusted hop, falling back to the direct peer on invalid headers or configuration.
+Behind a reverse proxy, configure `FUSED_MCP_TRUSTED_PROXY_CIDRS` as a comma-separated list of trusted proxy CIDRs (for example `192.0.2.10/32,2001:db8:1::/64`). Engine walks `X-Forwarded-For` from the right, stops at the first untrusted hop, and uses the direct peer address on invalid headers or configuration.
 
-## App Receipts & Private Diagnostics
+## Execution Logs, Activity & Payload Inspection
 
-- Ordinary Activity readers (`app.unified_app.read` + `audit.read`) inspect execution IDs, App version, total duration, execution phases, and bounded authored error messages (`error.message`) without viewing raw upstream bodies.
-- Raw provider errors, stack traces, and private payloads remain gated behind explicit private diagnostics endpoints and permissions, encrypted at rest with per-record DEKs, and are never exported into OTLP signals.
+- Ordinary Activity and execution log readers (`audit.read`) inspect execution IDs, operation/App version, Grant/Bucket/Token attribution, Engine vs. Provider latency breakdown, status, and bounded error messages (`fused-cli logs <execution-id>` or the **Activity** / **Grant Analytics** Execution Receipt drawer) without viewing raw payloads.
+- Raw captured request inputs and response outputs (`fused-cli logs <execution-id> --full` or **Reveal payload**) require explicit workspace `execution.payload.read` in addition to `audit.read`, are encrypted at rest with per-record DEKs, and never enter OTLP signals.

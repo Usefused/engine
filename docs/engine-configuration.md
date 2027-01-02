@@ -4,7 +4,7 @@
 
 Start Fused Engine with `fused-engine start --config /path/to/engine.yaml`. A missing or empty config file retains environment-only startup behavior.
 
-At startup, Engine validates YAML and bridges declared operator settings into the process environment before initializing telemetry, PostgreSQL, NATS, or runtime subsystems. Precedence is:
+At startup, Engine validates YAML and maps declared operator settings into the process environment before initializing telemetry, PostgreSQL, NATS, or runtime subsystems. Precedence is:
 
 1. Explicit CLI flags (where supported)
 2. Existing non-empty environment variables (including loaded `.env` values)
@@ -19,8 +19,6 @@ database:
   max_conn_idle_time: 30m
 server:
   http_port: 8081
-  grpc_host: 127.0.0.1
-  grpc_port: 50051
   webhook_port: ""
 nats:
   url: nats://broker:4222
@@ -42,11 +40,8 @@ engine:
 | `database.url` | `FUSED_DATABASE_URL` | `DATABASE_URL` alias also takes precedence over YAML |
 | `database.max_conns` | `FUSED_DATABASE_MAX_CONNS` | `10` (positive integer) |
 | `database.max_conn_idle_time` | `FUSED_DATABASE_MAX_CONN_IDLE_TIME` | `30m` (positive Go duration) |
-| `engine.public_url` | `FUSED_ENGINE_PUBLIC_URL` | Canonical HTTPS origin for OIDC `expected_audience`, JWT `iss`, OAuth callbacks, and webhooks |
-| `engine.public_grpc_url` | `FUSED_ENGINE_PUBLIC_GRPC_URL` | External Bridge gRPC endpoint |
-| `server.http_port` | `FUSED_ENGINE_HTTP_PORT` | `8081`; `--port` (PaaS `PORT` acts as fallback over YAML) |
-| `server.grpc_host` | `FUSED_ENGINE_GRPC_HOST` | `127.0.0.1`; `--grpc-host` |
-| `server.grpc_port` | `FUSED_ENGINE_GRPC_PORT` | `50051`; `--grpc-port` |
+| `engine.public_url` | `FUSED_ENGINE_PUBLIC_URL` | Canonical HTTPS origin for OIDC `expected_audience`, OAuth callbacks, and webhooks |
+| `server.http_port` | `FUSED_ENGINE_HTTP_PORT` | `8081`; `--port` (PaaS `PORT` takes precedence over YAML when `FUSED_ENGINE_HTTP_PORT` is unset) |
 | `server.webhook_port` | `FUSED_ENGINE_WEBHOOK_PORT` | Empty shares HTTP listener; `--webhook-port` |
 
 Minimum pool connections stay `0` so idle Engine replicas release PostgreSQL connections cleanly.
@@ -65,7 +60,7 @@ Minimum pool connections stay `0` so idle Engine replicas release PostgreSQL con
 | `nats.tls.key_file` | `NATS_TLS_KEY_FILE` |
 | `nats.tls.server_name` | `NATS_TLS_SERVER_NAME` |
 
-Omit `nats.url` to use Engine's embedded JetStream broker (`store_dir` applies to embedded mode). Multi-replica deployments require an external NATS JetStream cluster so Grant revocations, signing-key updates, operation cache generation bumps, and bucket webhook events fan out across all replicas. Token (`NATS_TOKEN`) and username/password (`NATS_USERNAME`, `NATS_PASSWORD`) environment credentials take precedence as a group over YAML credential files.
+Omit `nats.url` to use Engine's embedded JetStream broker (`store_dir` applies to embedded mode). Multi-replica deployments require an external NATS JetStream cluster so cluster-wide Grant/token `rateLimitRpm` and `concurrencyLimit` quotas (`FUSED_TOKEN_QUOTAS`), Grant/token revocations, operation cache generation bumps, and bucket webhook events coordinate across all replicas. Token (`NATS_TOKEN`) and username/password (`NATS_USERNAME`, `NATS_PASSWORD`) environment credentials take precedence as a group over YAML credential files.
 
 ## Observability
 
@@ -82,7 +77,7 @@ See [Telemetry](telemetry.md) for signal precedence, `OTEL_LOGS_EXPORTER=none`, 
 
 ## Execution Receipt Retention
 
-Configure execution receipt and diagnostic payload retention with `engine.execution_result_retention_days` (default `7`; `0` disables expiry) and activity log retention with `engine.execution_retention_days` (default `30`).
+Configure execution receipt and captured payload retention with `engine.execution_result_retention_days` (default `7`; `0` disables expiry) and activity log retention with `engine.execution_retention_days` (default `30`).
 
 ## Environment Variable Expansion in YAML
 
@@ -100,10 +95,5 @@ Substitution runs in a single pass before validation (missing variables fail sta
 
 The embedded UI includes an optional in-process pure-Go Harnest workspace assistant enabled by default (`engine.ai.enabled: true` or `FUSED_AGENT_ENABLED=true`; set `false` to disable). Optional configuration:
 
-- Optional custom OpenAI-compatible gateway: `engine.ai.gateway.base_url` (`FUSED_AGENT_GATEWAY_URL`, HTTPS required except loopback), `model` (`FUSED_AGENT_MODEL`), and `api_key_env` (`FUSED_AGENT_API_KEY_ENV`, naming an environment variable rather than storing a literal key).
-- Legacy `engine.ai.cache_dir` / `FUSED_AGENT_CACHE_DIR` and `engine.ai.runtime_archive` / `FUSED_AGENT_RUNTIME_ARCHIVE` settings remain accepted for configuration compatibility but are no longer used now that the agent runs in-process without external runtime downloads.
+- Optional custom OpenAI-compatible gateway: `engine.ai.gateway.base_url` (`FUSED_AGENT_GATEWAY_URL`, HTTPS required except loopback), `model` (`FUSED_AGENT_MODEL`), and `api_key_env` (`FUSED_AGENT_API_KEY_ENV`, naming an environment variable holding the key).
 - Authenticated UI users can check readiness at `/agent/status`. Sensitive inputs and containers use `data-fused-visible="false"` (excluding values from assistant context) and `data-fused-editable="false"` (blocking immediate server-mutating toggles).
-
-## Imported Upstream MCP Preview Gate
-
-Importing external upstream MCP servers as workspace service surfaces is disabled by default. Set `FUSED_ENABLE_IMPORTED_MCP=true` in the Engine environment (and standalone UI server if run separately) and restart to opt in. This is an operator rollout gate, not an authorization grant; ordinary Fused `/mcp` execution over native services and Fused Apps is always available.

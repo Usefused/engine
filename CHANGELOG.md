@@ -2,10 +2,9 @@
 
 ## Unreleased
 
-- Remove SOAP execution. Operations with method `SOAP` now fail with `501` and `ErrSOAPUnsupported` instead of calling the provider; the `gosoap` and `goxml2json` dependencies are dropped.
-- Consolidate Goja into `executionappvm`: one bounded runtime constructor now serves Unified App execution, bundle inspection, and MCP metadata (`search_docs`, tool listing). MCP metadata output is unchanged.
-- `install.sh` now installs `fused-execution-worker` beside `fused-engine` when the release archive includes it (Linux), so Unified Apps work on script installs.
-- Remove the manual MCP catalogue browser preview (`ui/mcp-catalog-preview.tsx` and `TestMCPCatalogBrowserPreview`).
-- Remove the unused `nats-server` apt package from Docker images; Engine continues to use its embedded NATS server or `NATS_URL`.
-- Remove unreachable code (legacy unified-operation schemas, superseded SDK/workspace apply helpers, legacy model encryption with a hard-coded fallback key), unused UI components, and two stray macOS binaries under `internal/engine/sandbox/`.
-- Serve stateless MCP tool discovery and documentation search directly from the authorized catalogue without spawning execution sandboxes or consuming sandbox-start limits. Preserve shared search semantics, request rate limits, and explicit execution-state isolation.
+- Consolidate execution runtime around single workspace `POST /v1/execute`, `GET /v1/catalog`, `GET/POST /v1/executions/{id}`, `POST /v1/connect/sessions`, `GET /v1/connect/status`, `GET /v1/events/stream`, `POST /v1/events/ack|nack`, and `POST /mcp`.
+- Issue revocable opaque execution tokens (`fused-tok-...` via OIDC token exchange or developer/break-glass mint, and depth-1 `fused-sub-...` substitutes) backed by cluster-wide NATS JetStream quota accounting (`FUSED_TOKEN_QUOTAS`).
+- Support surface-qualified multi-surface targets (`<service>:<operation>`, `<service>/mcp:<tool>`, `<service>/a2a:<action>`, `<app>:<function>`) with bucket-scoped MCP catalog sync and inline OAuth `action_required` receipts.
+- Add `execution.payload.read`-gated execution logs (`fused-cli logs <execution-id> [--full]`), Workspace Activity (`/integrations/activity`), and Grant Analytics.
+- Embed the WebAssembly Fused App sandbox directly inside the single Engine binary across Linux, macOS, and Windows.
+- Serve stateless MCP tool discovery and documentation search directly from the authorized catalog without spawning execution sandboxes.

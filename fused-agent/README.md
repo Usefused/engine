@@ -15,9 +15,9 @@ default, or an operator-configured OpenAI-compatible gateway.
 
 1. The browser uses its normal Fused session and CSRF protection to call `/agent`.
 2. Engine verifies the workspace actor and forwards only allowlisted conversation
-   routes to the embedded Harnest HTTP handler over an in-memory round-tripper. A
-   short-lived, agent-only HS256 JWT replaces the browser credential; it cannot
-   authorize general Engine API calls.
+   routes to the embedded Harnest HTTP handler over an in-memory round-tripper,
+   authenticating the internal agent session with a short-lived, agent-only
+   HS256 token that cannot authorize general Engine API calls or runtime execution.
 3. Harnest runs the Go Fused agent with embedded `instructions.md` and `skills/`.
    It owns conversation history and checkpoints in memory, and loads full skill
    instructions on demand through `load_skill`.

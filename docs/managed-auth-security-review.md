@@ -1,9 +1,7 @@
 # Managed auth security review — 2026-09-20
 
-> **Historical note:** This document is an archived pre-v1 security review artifact preserved for audit traceability. For current Fused v1 runtime authority, OIDC token minting, and webhook architecture, see [Execution Grants & OIDC](execution-grants-and-oidc.md) and [Webhook Remote Receivers](webhook-remote-receivers.md).
-
 Scope: managed OAuth enrollment, broker exchange and refresh, published app
-credentials, authenticated webhook ingress, remote webhook relay, and SDK/MCP
+credentials, authenticated webhook ingress, remote webhook relay, and runtime/MCP
 event authorization. This is a focused code review and dependency check, not a
 full product penetration test.
 
@@ -39,8 +37,7 @@ and [missing-authority panic](https://pkg.go.dev/vuln/GO-2026-6443).
 - Registry API, graph, OpenAPI, shared model/config/signaturepolicy tests passed.
   Race-enabled PostgreSQL tests also passed for one-time ticket redemption,
   installation isolation, and withdrawal of account/license authority.
-- CLI command, API and config parser tests passed. Its SDK skill was shortened
-  to satisfy the existing 320-line limit without removing managed-service guidance.
+- CLI command, API and config parser tests passed. Its domain skills stay concise while preserving managed-service guidance.
 
 ## Limits
 

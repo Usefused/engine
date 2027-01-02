@@ -10,23 +10,24 @@ Bring internal, partner, and third-party APIs into Fused once. Author pure TypeS
 
 ## How it works
 
-Fused v1 separates **capability authoring** from **environment credentials** and **runtime authority** into four primitives behind one Engine runtime:
+Fused separates **capability authoring** from **environment credentials** and **runtime authority** into four primitives behind one Engine runtime:
 
 | Primitive | Responsibility | Holds secrets? |
 | --- | --- | --- |
-| **Service** (`fused/services/*.ts`) | Upstream API contract (OpenAPI, GraphQL, MCP, A2A, Google Discovery, Postman, AsyncAPI), Go-compiled transport policies (`auth`, `headers`, `cache`, `retry`, `timeout`), optional `ownerTeam` approval locking, and workspace-local `after: [usePii(...)]` hooks. | No |
-| **App** (`fused/apps/*.ts`) | Pure composed or guarded TypeScript workflows (`app()`, `useFunction()`, `usePii()`) running in Engine's embedded QuickJS WebAssembly sandbox with AST-inferred internal operation grants. | No |
-| **Bucket** | Environment, project, or tenant boundary holding encrypted secrets & static values, end-user OAuth/OIDC connections, and named inbound webhooks (`fused_bucket_webhooks`). | Yes (AES-256-GCM at rest) |
-| **Execution Grant** (`fused/grants/*.ts`) | Team-approvable authority scoping exact flat-catalog operations (`service:operation`, `app:function`), webhook events, transports (`runtime`, `mcp`, `webhooks`), bound Bucket(s), TTL bounds, and OIDC trust bindings. | No (mints short-lived Ed25519 JWTs) |
+| **Service** (`fused/services/*.ts`) | Upstream API contract (OpenAPI, GraphQL, MCP, A2A, Google Discovery, Postman, AsyncAPI), Go-compiled transport policies (`auth`, `headers`, `cache`, `retry`, `timeout`, rate limits, pagination), optional `ownerTeam` approval locking, and workspace-local `after() { usePii(...); }` hooks. | No |
+| **App** (`fused/apps/*.ts`) | Pure composed or guarded TypeScript workflows (`app()`, `useFunction()`, `fused.call()`, `usePii()`) running in Engine's embedded WebAssembly sandbox with AST-inferred internal operation grants. | No |
+| **Bucket** | Environment, project, or tenant boundary holding encrypted secrets & static values, end-user OAuth/OIDC connections, per-bucket synced MCP catalogs, and named inbound webhooks (`fused_bucket_webhooks`). | Yes (AES-256-GCM at rest) |
+| **Execution Grant** (`fused/grants/*.ts`) | Team-approvable authority scoping exact flat-catalog operations (`<service>:<op>`, `<service>/mcp:<tool>`, `<service>/a2a:<action>`, `<app>:<fn>`), webhook events, transports (`runtime`, `mcp`, `webhooks`), bound Bucket(s), cluster-wide NATS JetStream quotas (`rateLimitRpm`, `concurrencyLimit`), TTL bounds, and OIDC trust bindings. | No (mints revocable opaque tokens `fused-tok-...`) |
 
 ### Single Engine runtime & control plane
 
-- **HTTP Execution (`POST /v1/execute`)**: Runs any authorized flat-catalog operation (`acme-billing:getInvoice` natively in Go, or `billing-ops:refundInvoice` inside QuickJS WASM), with durable idempotency and async receipts (`GET /v1/executions/{id}`, `POST /v1/executions/{id}/rerun`).
+- **HTTP Execution (`POST /v1/execute`)**: Runs any authorized flat-catalog operation (`acme-billing:getInvoice`, `github/mcp:get_me`, `dispute-agent/a2a:sendMessage`, or `billing-ops:refundInvoice`), returning a clean `ExecutionReceipt` (`status`, `execution_id`, `output`, `action_required`, `read_handle`) with durable idempotency, inline OAuth `action_required` connect URLs, and async receipts (`GET /v1/executions/{id}`, `POST /v1/executions/{id}/rerun`).
 - **Single MCP Endpoint (`POST /mcp`, `DELETE /mcp`)**: Streamable HTTP endpoint serving a token-filtered `search_docs` and `execute` catalog directly in Go, with instant session teardown on revocation or expiry.
-- **Zero-Secret OIDC Token Exchange (`POST /v1/tokens/exchange`)**: Exchanges native workload OIDC assertions (Kubernetes projected ServiceAccounts, GitHub Actions, GCP metadata, AWS web identity, Okta, Entra ID) plus optional end-user `actor_token` JWTs for short-lived Ed25519 `fused-exec+jwt` runtime tokens (`GET /.well-known/jwks.json`). Supports RFC 8693 form encoding and Fused JSON mode, plus depth-1 sub-agent narrowing (`POST /v1/tokens/substitute`).
-- **Catalog Discovery & Event Streams (`GET /v1/catalog`, `GET /v1/events/stream`)**: Token-filtered schemas for local type generation and verified inbound webhook Server-Sent Events.
-- **Engine GraphQL Control Plane (`/engine/graphql`)**: All control-plane reads — Execution Grants (`executionGrants`, `executionGrant`, `executionGrantApprovals`, `executionGrantTokens`), OIDC providers (`oidcProviders`, `oidcProvider`), signing keys (`signingKeys`), service ownership (`workspaceServiceOwner`), published services (`publishedServices`, `publishedService`), Buckets, connections, RBAC, Apps, and audit activity — are served over `/engine/graphql`.
-- **Admin UI (`/integrations/grants`)**: Embedded web console for reviewing Execution Grants, OIDC trust providers, team approvals, reproducible TypeScript/CLI exports, opt-in break-glass static tokens, Buckets, Webhooks, and Activity.
+- **Zero-Secret OIDC Token Exchange (`POST /v1/tokens/exchange`)**: Exchanges native workload OIDC assertions (Kubernetes projected ServiceAccounts, GitHub Actions, GCP metadata, AWS web identity, Okta, Entra ID) plus optional end-user `actor_token` JWTs for short-lived revocable opaque runtime tokens (`fused-tok-...`). Supports RFC 8693 form encoding and Fused JSON mode, parent-only depth-1 narrowed substitute tokens (`POST /v1/tokens/substitute` -> `fused-sub-...`), and instant self-revocation (`POST /v1/tokens/revoke`).
+- **End-User OAuth Connect (`POST /v1/connect/sessions`, `GET /v1/connect/status`)**: Explicit connect session creation and status inspection within the presenting Execution Token's scope, complementing inline `action_required` receipts on `POST /v1/execute`.
+- **Catalog Discovery & Durable Event Streams (`GET /v1/catalog`, `GET /v1/events/stream`, `POST /v1/events/ack`, `POST /v1/events/nack`)**: Token-filtered schemas for local type generation and verified inbound webhook Server-Sent Events with JetStream acknowledgement.
+- **Engine GraphQL Control Plane (`/engine/graphql`)**: Control-plane reads — Execution Grants, OIDC providers, service ownership, Buckets, connections, RBAC, Apps, execution logs (`fused-cli logs <execution-id> [--full]`), and Activity / Grant Analytics — are served over `/engine/graphql`.
+- **Admin UI (`/integrations/grants`, `/integrations/activity`)**: Embedded web console for reviewing Execution Grants, OIDC trust providers, team approvals, TypeScript `.ts` exports, opt-in break-glass static tokens, Buckets, Webhooks, Workspace Activity (`Requests`, `Failed`, `Action required`, `Average latency`/`P95`, leaders, `Usage breakdown`, clickable `Recent executions` receipts), and Grant Analytics.
 
 ## Install and start
 
@@ -34,7 +35,7 @@ For a local install on macOS or Linux, have these ready:
 
 - **PostgreSQL 16+** for workspace data, encrypted credentials, durable execution receipts, and operation caching.
 - **A [Fused license key](https://usefused.com/signup)** to start Engine.
-- **Node.js 24.x (`>= 24.22.3`)** for compiling TypeScript Apps during `plan`/`apply`. Docker images include it; runtime execution itself runs natively in Go and QuickJS WebAssembly.
+- **Node.js 24.x (`>= 24.22.3`)** for compiling TypeScript Apps during `plan`/`apply`. Docker images include it; runtime execution itself runs natively in Go and WebAssembly.
 
 ### 1. Install Engine and the CLI
 
@@ -46,7 +47,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ### 2. Start Engine
 
-Generate a 32-byte encryption key once with `openssl rand -base64 32`. Keep the same key across restarts so Engine can decrypt stored credentials, signing keys, and cached responses.
+Generate a 32-byte encryption key once with `openssl rand -base64 32`. Keep the same key across restarts so Engine can decrypt stored credentials, execution payloads, and cached responses.
 
 ```bash
 export FUSED_DATABASE_URL='postgres://fused:password@localhost:5432/fused?sslmode=disable'
@@ -55,7 +56,7 @@ export FUSED_ENCRYPTION_KEY='<your-generated-encryption-key>'
 fused-engine start
 ```
 
-Open the **[Admin UI](http://localhost:8081)** (including **`/integrations/grants`**). Engine applies its schema migrations and starts embedded NATS automatically. The Bridge gRPC listener defaults to port `50051`.
+Open the **[Admin UI](http://localhost:8081)** (including **`/integrations/grants`** and **`/integrations/activity`**). Engine applies its schema migrations and starts embedded NATS JetStream automatically.
 
 ### 3. Connect from a second terminal
 
@@ -70,7 +71,7 @@ fused-cli whoami
 
 **Configuration file.** Copy [engine.yaml](engine.yaml), replace its placeholders, and remove the local `cloud_registry_endpoint` override to use the default Fused Cloud Registry (set `registry_endpoint` only when connecting an Enterprise Engine to a self-hosted Local Registry). Start Engine with `fused-engine start --config /path/to/engine.yaml`. Existing environment variables take precedence over YAML defaults. See the [configuration reference](docs/engine-configuration.md).
 
-**Docker and hosted setup.** Follow the [Docker guide](docs/docker.md). Fused Apps execute inside Engine's embedded QuickJS WebAssembly sandbox and work under Docker's default seccomp profile with no custom host security profiles or separate worker binary. Verify readiness with `curl --fail http://localhost:8081/health`.
+**Docker and hosted setup.** Follow the [Docker guide](docs/docker.md). Fused Apps execute inside Engine's embedded WebAssembly sandbox and work under Docker's default seccomp profile with no custom host security profiles or separate worker binary. Verify readiness with `curl --fail http://localhost:8081/health`.
 
 </details>
 
@@ -90,86 +91,85 @@ Deploy the published `ghcr.io/usefused/engine` container directly to your prefer
 - **Railway**: Managed PostgreSQL 16 + Engine template, `railway.json`, and `.railway/railway.ts` IaC in [deploy/railway](deploy/railway/README.md).
 - **Coolify**: Ready-to-deploy Compose stack with bundled PostgreSQL 16 in [deploy/coolify](deploy/coolify/README.md).
 - **Pxxl (`pxxl.app`)**: Web Service Dockerfile and `pxxl.toml` template in [deploy/pxxl](deploy/pxxl/README.md).
-- **Hostlier**: Hostlier v2 `.hostlier` manifests with managed PostgreSQL or bundled PostgreSQL 16 sidecar and native gRPC support in [deploy/hostlier](deploy/hostlier/README.md).
+- **Hostlier**: Hostlier v2 `.hostlier` manifests with managed PostgreSQL or bundled PostgreSQL 16 sidecar in [deploy/hostlier](deploy/hostlier/README.md).
 
 ## Quickstart
 
 ### 1. Onboard a Service and store credentials in a Bucket
 
-Import an OpenAPI, GraphQL, MCP, A2A, or Google Discovery contract (or scaffold a TypeScript service module with `fused-cli service init`):
+Scaffold a declarative TypeScript service module under `fused/services/*.ts` (supporting OpenAPI, GraphQL, Postman, Google Discovery, MCP, and A2A surfaces), apply it, and store provider credentials in a bucket:
 
 ```bash
-fused-cli import plan --url https://api.example.com/openapi.yaml --name "Acme Billing" --slug acme-billing
-fused-cli import apply
-fused-cli service add acme-billing
+fused-cli service init acme-billing --openapi https://api.example.com/openapi.yaml
+fused-cli service plan acme-billing
+fused-cli service apply acme-billing
 fused-cli connect acme-billing --bucket default
 ```
 
 ### 2. Author a Fused App (optional)
 
-Create an App only when you want composed or guarded multi-step workflows across services (pass optional `--owner-team <team-slug>` to assign team ownership and require approval on Grants):
+Create a Fused App when you want composed or guarded multi-step workflows across services (pass optional `--owner-team <team-slug>` to assign team ownership and require approval on Grants; use `fused-cli find --app billing-ops` to search and insert typed operations interactively):
 
 ```bash
 fused-cli app init billing-ops
-fused-cli app plan -f fused/apps/billing-ops.ts
-fused-cli app apply -f fused/apps/billing-ops.ts
+fused-cli app plan billing-ops
+fused-cli app apply billing-ops
 ```
 
-### 3. Create an Execution Grant and bind workload OIDC trust
+### 3. Declare an Execution Grant and bind workload OIDC trust
 
 ```bash
 # Register an OIDC provider once per workspace (for example GitHub Actions, Kubernetes, or GCP).
 fused-cli grant provider add github-actions --preset github-actions
 
-# Create an Execution Grant spanning native service operations and App functions.
-fused-cli grant create checkout-backend \
+# Scaffold a declarative Execution Grant at fused/grants/checkout-backend.ts.
+fused-cli grant init checkout-backend \
   --bucket default \
-  --allow acme-billing:getInvoice,billing-ops:refundInvoice \
-  --transport runtime,mcp \
-  --allow-developer-mint
+  --allow acme-billing:getInvoice,billing-ops:refundInvoice
 
-# Bind the Grant to a specific workload identity.
-fused-cli grant bind-oidc checkout-backend \
-  --name deploy-workflow \
-  --provider github-actions \
-  --claim repository_owner_id=12345678 \
-  --claim repository=acme-corp/checkout-api \
-  --claim environment=production
+# Optionally browse and add multi-surface operations interactively (Space to multi-select):
+fused-cli find --grant checkout-backend
+
+# Add trust.github(...) / trust.k8s(...) rules in fused/grants/checkout-backend.ts, then plan & apply:
+fused-cli grant plan checkout-backend
+fused-cli grant apply checkout-backend
 ```
-
-Or scaffold grants declaratively with `fused-cli grant init <name>` (creating `fused/grants/<name>.ts`) using `grant(...)` and `trust.*` from `@fused/runtime` and deploy with `fused-cli grant plan` and `fused-cli grant apply`.
 
 ### 4. Sync local static types and call Engine
 
 ```bash
-fused-cli sync --grant checkout-backend --language typescript
+fused-cli grant sync checkout-backend --language typescript
 ```
 
 ```ts
 import { createFused, oidc } from '@fused/runtime';
+import './fused/generated';
 
 const fused = createFused({
   engineUrl: process.env.FUSED_ENGINE_URL!,
   auth: oidc({ grant: 'checkout-backend' }),
 });
 
-const invoice = await fused.call('acme-billing:getInvoice', { invoiceId: 'inv_123' });
-const refund = await fused.call('billing-ops:refundInvoice', {
-  invoiceId: invoice.id,
-  reason: 'duplicate_charge',
-});
+const invoiceRes = await fused.call('acme-billing:getInvoice', { invoiceId: 'inv_123' });
+if (invoiceRes.status === 'completed') {
+  const refundRes = await fused.call('billing-ops:refundInvoice', {
+    invoiceId: invoiceRes.output.id,
+    reason: 'duplicate_charge',
+  });
+  console.log(refundRes.status, refundRes.executionId);
+}
 ```
 
 ## Runtime SDKs
 
-Fused v1 eliminates per-app hosted SDK package builds in favor of **one zero-dependency static Runtime SDK per language** plus deterministic local type generation via `fused-cli sync`:
+Fused ships **one zero-dependency static Runtime SDK per language** plus deterministic local type generation via `fused-cli grant sync` and `fused-cli app sync`:
 
 | Language | Package / Module | Local type sync command | Guide |
 | --- | --- | --- | --- |
-| **TypeScript / Node 24+ / Edge / Browser** | `@fused/runtime` | `fused-cli sync --grant <name> --language typescript` | [runtime/sdk/README.md](runtime/sdk/README.md) |
-| **Python 3.10+** (sync & async) | `fused-runtime` | `fused-cli sync --grant <name> --language python` | [runtime/sdk-python/README.md](runtime/sdk-python/README.md) |
-| **Go 1.24+** | `github.com/Usefused/fused-go` | `fused-cli sync --grant <name> --language go` | [runtime/sdk-go/README.md](runtime/sdk-go/README.md) |
-| **App & Service DSL** | `@fused/unified-app` (`./services`) | Compiled during `fused-cli app plan` / `fused-cli plan` | [runtime/execution/README.md](runtime/execution/README.md) |
+| **TypeScript / Node 24+ / Edge / Browser** | `@fused/runtime` | `fused-cli grant sync <name> --language typescript` | [runtime/sdk/README.md](runtime/sdk/README.md) |
+| **Python 3.10+** (sync & async) | `fused-runtime` | `fused-cli grant sync <name> --language python` | [runtime/sdk-python/README.md](runtime/sdk-python/README.md) |
+| **Go 1.24+** | `github.com/Usefused/fused-go` | `fused-cli grant sync <name> --language go` | [runtime/sdk-go/README.md](runtime/sdk-go/README.md) |
+| **App & Service DSL** | `@fused/unified-app` (`@fused/services`) | `fused-cli app sync [app]` / `fused-cli service plan` | [runtime/execution/README.md](runtime/execution/README.md) |
 
 ## Documentation
 
@@ -185,5 +185,4 @@ Fused v1 eliminates per-app hosted SDK package builds in favor of **one zero-dep
 - [Remote Webhook Receivers (Broker Relay)](docs/webhook-remote-receivers.md)
 - [Webhooks UI & Private Diagnostics](docs/webhooks-ui.md)
 - [Workspace & Resource Permissions](docs/app-type-permissions.md)
-- [Fused Bridge](docs/bridge.md)
 - [Engine Configuration](docs/engine-configuration.md) · [Docker](docs/docker.md) · [One-Click Deploy](docs/one-click-deploy.md) · [License Key](docs/license-key.md) · [Telemetry](docs/telemetry.md)

@@ -10,7 +10,7 @@ go get github.com/Usefused/fused-go
 
 ## Zero-Secret OIDC Authentication (Recommended)
 
-Configure `fused.Config{EngineURL, Auth: fused.OIDC(...)}` so Go services hold **zero static Fused secrets**. The client acquires short-lived workload OIDC assertions, exchanges them via `POST /v1/tokens/exchange` for compact Ed25519 `fused-exec+jwt` runtime tokens, refreshes proactively in the background (`refreshLead = min(60s, floor(ttl * 0.20))`, `hardFloor = min(10s, floor(ttl * 0.05))`), coalesces concurrent goroutines via singleflight, and performs at most one bounded `401` recovery retry.
+Configure `fused.Config{EngineURL, Auth: fused.OIDC(...)}` so Go services hold **zero static Fused secrets**. The client acquires short-lived workload OIDC assertions, exchanges them via `POST /v1/tokens/exchange` for short-lived revocable opaque runtime tokens (`fused-tok-...`), refreshes proactively in the background (`refreshLead = min(60s, floor(ttl * 0.20))`, `hardFloor = min(10s, floor(ttl * 0.05))`), coalesces concurrent goroutines via singleflight, and performs at most one bounded `401` recovery retry.
 
 ```go
 package main
@@ -81,7 +81,7 @@ Set `OIDCConfig.Assertion` explicitly (or pass `fused.CLIDevAuth(...)` directly 
 
 | Adapter | Source & Security Guardrails |
 | --- | --- |
-| `fused.K8sServiceAccount(paths...)` | Re-reads projected ServiceAccount JWT file fresh on each refresh (defaults to `/var/run/secrets/tokens/fused-oidc`, fallback `/var/run/secrets/kubernetes.io/serviceaccount/token`). |
+| `fused.K8sServiceAccount(paths...)` | Re-reads projected ServiceAccount JWT file fresh on each refresh (checks `/var/run/secrets/tokens/fused-oidc` first, then `/var/run/secrets/kubernetes.io/serviceaccount/token`). |
 | `fused.GitHubActions(opts...)` | Calls `ACTIONS_ID_TOKEN_REQUEST_URL` with `ACTIONS_ID_TOKEN_REQUEST_TOKEN` and `?audience=<engineURL>`. Supports `WithGitHubAudience` and `WithGitHubHTTPClient`; enforces HTTPS, no redirects, 32 KiB cap, and 10s timeout. |
 | `fused.GCPMetadata(opts...)` | Queries hardcoded `http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/identity` with `Metadata-Flavor: Google`, bypassing proxies and blocking redirects. Supports `WithGCPAudience` and `WithGCPHTTPClient`. |
 | `fused.AWSWebIdentity(tokenFiles...)` | Re-reads `AWS_WEB_IDENTITY_TOKEN_FILE` (or explicit path) fresh on each refresh for EKS Pod Identity / IRSA with zero AWS SDK dependencies. |
@@ -207,16 +207,16 @@ for {
 }
 ```
 
-## Static Type Generation (`fused-cli sync`)
+## Static Type Generation (`fused-cli grant sync`)
 
 Generate typed Go request/response structs and operation helpers scoped to an Execution Grant:
 
 ```sh
 # Emits fused/generated/fused_catalog_gen.go (default package: fusedcatalog)
-fused-cli sync --grant checkout-backend --language go --go-package fusedcatalog
+fused-cli grant sync checkout-backend --language go --go-package fusedcatalog
 
 # Verify no catalog drift in CI without writing files
-fused-cli sync --grant checkout-backend --language go --check
+fused-cli grant sync checkout-backend --language go --check
 ```
 
 ## Security & Runtime Invariants

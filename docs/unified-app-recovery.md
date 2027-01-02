@@ -1,6 +1,6 @@
 # Durable Receipts, Idempotency & Execution Reruns
 
-Fused v1 records durable execution state in PostgreSQL (`fused_execution_requests`) for both native service operations (`service:operation`) and App functions (`app:function`) invoked over `POST /v1/execute`.
+Fused records durable execution state in PostgreSQL (`fused_execution_requests`) for both native service operations (`service:operation`, `service/mcp:tool`, `service/a2a:action`) and App functions (`app:function`) invoked over `POST /v1/execute`.
 
 ## Idempotency Scoping Across Short-Lived Token Rotations
 
@@ -12,7 +12,7 @@ Engine scopes deduplication strictly by:
 (principal_id, scope_fingerprint, operation, idempotency_key_hash)
 ```
 
-- **Durable `principal_id`:** Every short-lived Ed25519 JWT minted from an **Execution Grant** carries `prn = grant.principal_id`. Safe retries and async receipt polls work seamlessly even when a workload rotates its 10-minute runtime JWT mid-workflow.
+- **Durable `principal_id`:** Every short-lived revocable opaque token (`fused-tok-...`) minted from an **Execution Grant** binds to the Grant's durable `principal_id`. Safe retries and async receipt polls work seamlessly even when a workload rotates its short-lived runtime token mid-workflow.
 - **`scope_fingerprint`:** Binds the resolved outbound bucket, fixed end-user connection bindings, and verified `actor_token` fingerprint (for API-key services) so two different users or buckets sharing a Grant can never collide on the same `Idempotency-Key`.
 - **Conflict protection:** Reusing an `Idempotency-Key` with changed `operation`, `input`, `selector`, or `pagination` returns `409 idempotency_conflict`.
 - **Per-function enforcement:** App functions declare `idempotency: "on" | "off" | "required"` on `useFunction(...)`. When `"required"`, calls omitting `Idempotency-Key` fail closed before execution begins.

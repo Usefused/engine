@@ -8,7 +8,7 @@ URL discovery requires `service.read` for the target service (enforced on `/engi
 
 - Creating or updating a named webhook inside a Bucket (`POST /v1/buckets/{bucket_id}/webhooks`) requires bucket management (`bucket.manage`) and service access. Each row is uniquely keyed by `(bucket_id, service_id, name)` with an explicit `owning_config_key` so teams sharing a bucket never prune each other's registrations.
 - **Signing-secret references:** Webhooks store symbolic `${bucket.<bucket>.secret.<key>}` pointers — never literal secret values. Clicking **Manage secret** navigates directly to the referenced Bucket secret when the caller holds both `bucket.read` and `credentials.metadata.read`; rotating the value requires `credentials.manage`.
-- **Advertised callback URL:** Engine uses an explicitly registered `callback_url` unchanged, or falls back to `engine.public_url` / `FUSED_ENGINE_PUBLIC_URL`. Untrusted request `Host` or forwarding headers never invent a provider destination.
+- **Advertised callback URL:** Engine uses an explicitly registered `callback_url` unchanged, and uses `engine.public_url` / `FUSED_ENGINE_PUBLIC_URL` when omitted. Untrusted request `Host` or forwarding headers never invent a provider destination.
 
 ## Registration Analytics & Received Events
 

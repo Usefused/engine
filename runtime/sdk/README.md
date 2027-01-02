@@ -17,7 +17,7 @@ The tarball contains compiled ESM JavaScript and TypeScript declarations with ze
 
 ## Zero-Secret OIDC Authentication (Recommended)
 
-Use `auth: oidc({ grant })` so workloads hold **zero static Fused secrets**. The SDK obtains short-lived workload OIDC assertions, exchanges them via `POST /v1/tokens/exchange` for compact Ed25519 `fused-exec+jwt` runtime tokens, stores tokens strictly inside private closures, proactively refreshes in the background (`refreshLead = min(60s, floor(ttl * 0.20))`, `hardFloor = min(10s, floor(ttl * 0.05))`), coalesces concurrent cold-start refreshes with singleflight, and performs at most one bounded `401` re-exchange retry.
+Use `auth: oidc({ grant })` so workloads hold **zero static Fused secrets**. The SDK obtains short-lived workload OIDC assertions, exchanges them via `POST /v1/tokens/exchange` for short-lived revocable opaque runtime tokens (`fused-tok-...`), stores tokens strictly inside private closures, proactively refreshes in the background (`refreshLead = min(60s, floor(ttl * 0.20))`, `hardFloor = min(10s, floor(ttl * 0.05))`), coalesces concurrent cold-start refreshes with singleflight, and performs at most one bounded `401` re-exchange retry.
 
 ```ts
 import { createFused, oidc } from '@fused/runtime';
@@ -68,7 +68,7 @@ Pass an explicit `assertion` adapter into `oidc({ grant, assertion, ... })` (or 
 
 | Adapter | Source & Security Guardrails |
 | --- | --- |
-| `k8sServiceAccount({ path? })` | Reads a projected Kubernetes ServiceAccount JWT file fresh on every refresh (defaults to `/var/run/secrets/tokens/fused-oidc`, falling back to `/var/run/secrets/kubernetes.io/serviceaccount/token`). Validates bounded printable ASCII (`<= 8192` bytes). |
+| `k8sServiceAccount({ path? })` | Reads a projected Kubernetes ServiceAccount JWT file fresh on every refresh (checks `/var/run/secrets/tokens/fused-oidc` first, then `/var/run/secrets/kubernetes.io/serviceaccount/token`). Validates bounded printable ASCII (`<= 8192` bytes). |
 | `githubActions({ audience?, requestUrl?, requestToken?, fetch? })` | Requests a short-lived JWT from `ACTIONS_ID_TOKEN_REQUEST_URL` using `ACTIONS_ID_TOKEN_REQUEST_TOKEN` with `?audience=<engineUrl>`. Enforces HTTPS, no redirects, 32 KiB response cap, and 10s timeout. |
 | `gcpMetadata({ audience?, fetch? })` | Fetches an identity JWT from the hardcoded link-local endpoint `http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/identity?audience=<audience>&format=full` with `Metadata-Flavor: Google`, no redirects, and bounded reads. |
 | `awsWebIdentity({ tokenFile? })` | Re-reads `AWS_WEB_IDENTITY_TOKEN_FILE` (or explicit `tokenFile`) fresh on every refresh for EKS Pod Identity / IRSA with zero AWS SDK dependencies. |
@@ -248,23 +248,23 @@ export default grant('checkout-backend', {
 
 All `trust.*` builders enforce Engine's fail-closed anti-confused-deputy rules locally at authoring time (immutable `ownerId`/`repoId` for GitHub, both `namespace` and `serviceAccount` without wildcards for Kubernetes, `sub` or verified `email` for GCP, non-regex operators `eq | in | contains | prefix | exists`).
 
-## Static Type Sync (`fused-cli sync`)
+## Static Type Sync (`fused-cli grant sync`)
 
 Generate compile-time flat-catalog autocomplete and strict input/output types directly from your Execution Grant (zero static tokens required):
 
 ```sh
 # Emits fused/generated/index.d.ts augmenting `declare module "@fused/runtime"`
-fused-cli sync --grant checkout-backend --language typescript
+fused-cli grant sync checkout-backend --language typescript
 
 # Verify no catalog drift in CI without writing files
-fused-cli sync --grant checkout-backend --language typescript --check
+fused-cli grant sync checkout-backend --language typescript --check
 ```
 
 ## Security & Runtime Invariants
 
 - **TLS required:** `engineUrl` must use `https:`. Plaintext `http:` is rejected except for explicit loopback IP literals (`127.x.x.x` and `::1`). Embedded credentials, query strings, fragments, and non-root paths are rejected.
 - **No redirects:** All requests enforce `redirect: 'manual'` / `redirect: 'error'` and fail closed on 3xx responses so bearer tokens and OIDC assertions can never be forwarded across origins.
-- **Closure-only secrets & sanitized errors:** Cached minted JWTs and static tokens live strictly in private closures and never appear in client properties, `JSON.stringify`, or `FusedRuntimeError` (which exposes only bounded `code`, `status`, `retryable`, and safe `executionId`).
+- **Closure-only secrets & sanitized errors:** Cached minted opaque tokens (`fused-tok-...` / `fused-sub-...`) and static tokens live strictly in private closures and never appear in client properties, `JSON.stringify`, or `FusedRuntimeError` (which exposes only bounded `code`, `status`, `retryable`, and safe `executionId`).
 - **No silent replay:** `Idempotency-Key` is auto-generated per execution via `crypto.randomUUID()` unless supplied explicitly or opted out with `idempotency: false`. Ambiguous network failures never auto-retry.
 
 ## Development & Packaging

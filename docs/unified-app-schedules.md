@@ -1,6 +1,6 @@
 # Scheduled Triggers
 
-Because Fused v1 **Apps** (`fused/apps/*.ts`) are environment-agnostic, recurring schedules are registered outside App source code as **decoupled scheduled triggers** (`fused_triggers`) binding a cron expression and encrypted static input to a target App function (`app_slug`, `entry_name`) and an explicit Execution Grant / Token scope.
+Because **Fused Apps** (`fused/apps/*.ts`) are environment-agnostic, recurring schedules are registered outside App source code as **decoupled scheduled triggers** (`fused_triggers`) binding a cron expression and encrypted static input to a target App function (`app_slug`, `entry_name`) and an explicit Execution Grant / Token scope.
 
 One deployed App cleanly serves `staging`, `prod`, or multiple tenant environments simply by attaching distinct triggers bound to each environment's Execution Grant / Bucket.
 

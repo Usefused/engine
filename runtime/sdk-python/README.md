@@ -12,7 +12,7 @@ pip install ./engine-release/runtime/sdk-python
 
 ## Zero-Secret OIDC Authentication (Recommended)
 
-Use `auth=oidc(grant=...)` so workloads hold **zero static Fused secrets**. The SDK exchanges native workload OIDC assertions via `POST /v1/tokens/exchange` for compact Ed25519 `fused-exec+jwt` runtime tokens, refreshes proactively in the background (`refreshLead = min(60s, floor(ttl * 0.20))`, `hardFloor = min(10s, floor(ttl * 0.05))`), coalesces concurrent cold-start refreshes (`threading.Lock` for sync, `asyncio.Lock` for async), and performs at most one bounded `401` recovery retry.
+Use `auth=oidc(grant=...)` so workloads hold **zero static Fused secrets**. The SDK exchanges native workload OIDC assertions via `POST /v1/tokens/exchange` for short-lived revocable opaque runtime tokens (`fused-tok-...`), refreshes proactively in the background (`refreshLead = min(60s, floor(ttl * 0.20))`, `hardFloor = min(10s, floor(ttl * 0.05))`), coalesces concurrent cold-start refreshes (`threading.Lock` for sync, `asyncio.Lock` for async), and performs at most one bounded `401` recovery retry.
 
 ### Synchronous client (`create_fused`)
 
@@ -72,7 +72,7 @@ When `assertion` is omitted from `oidc(grant=...)`, the SDK auto-detects in orde
 
 | Adapter | Source & Security Guardrails |
 | --- | --- |
-| `k8s_service_account(path=None)` | Re-reads projected ServiceAccount JWT file fresh on each refresh (defaults to `/var/run/secrets/tokens/fused-oidc`, fallback `/var/run/secrets/kubernetes.io/serviceaccount/token`). |
+| `k8s_service_account(path=None)` | Re-reads projected ServiceAccount JWT file fresh on each refresh (checks `/var/run/secrets/tokens/fused-oidc` first, then `/var/run/secrets/kubernetes.io/serviceaccount/token`). |
 | `github_actions(audience=None, request_url=None, request_token=None)` | Requests a short-lived JWT from `ACTIONS_ID_TOKEN_REQUEST_URL` using `ACTIONS_ID_TOKEN_REQUEST_TOKEN` with `?audience=<engine_url>`. Enforces HTTPS, no redirects, 32 KiB response cap, and 10s timeout. |
 | `gcp_metadata(audience=None)` | Fetches an identity JWT from hardcoded `http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/identity` with `Metadata-Flavor: Google`, bypassing ambient proxies and blocking redirects. |
 | `aws_web_identity(token_file=None)` | Re-reads `AWS_WEB_IDENTITY_TOKEN_FILE` (or explicit `token_file`) fresh on each refresh for EKS Pod Identity / IRSA with zero AWS SDK dependencies. |
@@ -173,16 +173,16 @@ async for ev in async_fused.stream_events(events=["github:push"], last_event_id=
     print(ev.id, ev.event, ev.data)
 ```
 
-## Static Type Stubs (`fused-cli sync`)
+## Static Type Stubs (`fused-cli grant sync`)
 
 Generate deterministic `.pyi` overload stubs scoped strictly to an Execution Grant:
 
 ```sh
 # Emits fused/generated/fused_catalog.pyi
-fused-cli sync --grant checkout-backend --language python
+fused-cli grant sync checkout-backend --language python
 
 # Verify no catalog drift in CI without writing files
-fused-cli sync --grant checkout-backend --language python --check
+fused-cli grant sync checkout-backend --language python --check
 ```
 
 ## Security & Runtime Invariants

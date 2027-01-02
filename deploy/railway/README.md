@@ -9,7 +9,7 @@ This directory packages **Fused Engine** (`ghcr.io/usefused/engine`) together wi
 
 ## Option 1: Publish a One-Click Railway Template Button
 
-Railway replaced legacy `plugins=postgresql` clone links with published templates at `https://railway.com/new/template/<TEMPLATE_ID>`. To create a one-click **Deploy on Railway** button for your workspace or public docs:
+Publish a Railway template at `https://railway.com/new/template/<TEMPLATE_ID>` to create a one-click **Deploy on Railway** button for your workspace or public docs:
 
 1. Open Railway's **Template Composer** (`https://railway.com/new/template`) and add two services using [template.json](template.json) as your blueprint:
    - **Postgres**: Managed PostgreSQL 16 database (`+ Database → PostgreSQL`).
@@ -58,6 +58,5 @@ railway config apply
 ## Platform Notes
 
 - **Automatic PostgreSQL ordering**: Referencing `${{Postgres.DATABASE_URL}}` ensures Railway provisions and starts PostgreSQL before booting Fused Engine.
-- **Always-on runtime**: Unlike scale-to-zero serverless platforms, Railway keeps your Engine container running continuously with persistent `/app/data` storage, supporting scheduled Unified App runs and background changelog polling.
-- **Optional gRPC (`50051`)**: Add a Railway **TCP Proxy** targeting port `50051` and set `FUSED_ENGINE_PUBLIC_GRPC_URL` if generated SDKs connect over gRPC.
+- **Always-on runtime**: Railway keeps your Engine container running continuously with persistent `/app/data` storage, supporting scheduled Fused App triggers and background changelog polling.
 - **Persistent encryption key**: Back up `FUSED_ENCRYPTION_KEY` alongside your PostgreSQL backups so restored databases remain decryptable.

@@ -21,7 +21,7 @@ fused-cli service registry deprecate <service> --delete-at 2027-01-01T00:00:00Z 
 fused-cli service registry cancel-deletion <service> --json
 ```
 
-Repeat `deprecate` with a new future timestamp to change the deadline before it becomes effective. References may be an owned slug, `@provider/slug`, or UUID; after deletion use the UUID. The timestamp requires a timezone. The CLI's `fused-workspace` agent skill documents ownership, irreversible deletion, audit retention, and reconciliation. `service remove` remains workspace-only, and the older `service deprecate --at` remains advisory.
+Repeat `deprecate` with a new future timestamp to change the deadline before it becomes effective. References may be an owned slug, `@provider/slug`, or UUID; after deletion use the UUID. The timestamp requires a timezone. The CLI's `fused-workspace` agent skill documents ownership, irreversible deletion, audit retention, and reconciliation. `service remove` remains workspace-only, and `service deprecate --at` remains advisory.
 
 ## API
 
@@ -40,4 +40,4 @@ The Registry deadline worker runs every 15 seconds. Engines normally poll the ex
 
 An Engine rejects calls after a received deadline even while disconnected. It evicts cached schemas, but waits for Registry confirmation before permanently purging its stored snapshot: a cancellation or reschedule may have occurred while it was offline. On reconnect, it applies the newest lifecycle event, avoiding premature deletion from an obsolete schedule. Confirmed removal also clears workspace membership and admitted contract payloads, retaining names for Activity and analytics. Existing app configurations and historical execution receipts remain intact.
 
-Both the Registry and Engine serialize contract admission against deletion so an in-flight import or refresh cannot recreate a confirmed deleted definition. These changes require updated Registry and Engine deployments; older Engines do not enforce the new lifecycle receipts.
+Both the Registry and Engine serialize contract admission against deletion so an in-flight import or refresh cannot recreate a confirmed deleted definition.

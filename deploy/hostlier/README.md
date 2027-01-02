@@ -55,35 +55,9 @@ hostlier app deploy --file sidecar.hostlier \
   --server production
 ```
 
-## Optional: Native gRPC (`50051`) Endpoint
-
-Hostlier supports native HTTP/2 gRPC ingress directly alongside HTTP. Add a `grpc` endpoint and set `FUSED_ENGINE_PUBLIC_URL` / `FUSED_ENGINE_PUBLIC_GRPC_URL` in `.hostlier`:
-
-```yaml
-endpoints:
-  http:
-    exposure: public
-    port: 8081
-    route: https://engine.apps.example.com
-    protocol: http
-    streaming: true
-    websocket: true
-    httpVersions: [h1, h2]
-  grpc:
-    exposure: public
-    port: 50051
-    route: https://grpc.apps.example.com
-    protocol: grpc
-    idleTimeoutSeconds: 600
-env:
-  FUSED_ENGINE_ENVIRONMENT: production
-  FUSED_ENGINE_PUBLIC_URL: https://engine.apps.example.com
-  FUSED_ENGINE_PUBLIC_GRPC_URL: https://grpc.apps.example.com
-```
-
 ## Optional: Production Hardening & Minion Integration
 
-- **Fused App sandbox**: Fused Apps run in Engine's embedded QuickJS WebAssembly sandbox under standard `RuntimeDefault` seccomp—no custom `seccompConfig`, AppArmor profile, or external worker container is needed.
+- **Fused App sandbox**: Fused Apps run in Engine's embedded WebAssembly sandbox under standard `RuntimeDefault` seccomp—no custom `seccompConfig`, AppArmor profile, or external worker container is needed.
 - **Connect Hostlier Minion apps**: Once Engine is live, bind your Hostlier controller to it with `hostlier fused connect fused --engine-url https://engine.apps.example.com --server production`.
 - **Pin a release tag**: Replace `ghcr.io/usefused/engine:latest` with a specific release tag (for example `ghcr.io/usefused/engine:v1.0.0`) or immutable digest before deploying to production.
 - **Hardened k3s deployments**: Add a `security` block (`runAsUser: 100`, `runAsGroup: 101`, `readOnlyRootFilesystem: true`, `noNewPrivileges: true`, `noSwap: true`, `dropCapabilities: [ALL]`, `pidsLimit`, and a bounded `/tmp` `tmpfs` mount). Hostlier automatically applies `fsGroup: 101` (`OnRootMismatch`) for uniform non-root persistent volume Pods on k3s.

@@ -8,7 +8,7 @@ The license key identifies the licensed account/workspace served by this Engine 
 
 ## What Happens Without a Key
 
-Engine exits during startup before serving HTTP, `/mcp`, webhook, or Bridge gRPC traffic. There is no unsupported offline mode that bypasses Registry verification.
+Engine exits during startup before serving HTTP, `/mcp`, or webhook traffic. There is no unsupported offline mode that bypasses Registry verification.
 
 ## What the License Key Is Used For
 
@@ -29,8 +29,7 @@ When heartbeats are required, Registry supplies the heartbeat interval and `hear
 
 If the grace period expires without a successful heartbeat, Engine detects lease expiry within five seconds and blocks runtime entry points until a heartbeat succeeds:
 
-- HTTP runtime routes (`POST /v1/execute`, `POST /mcp`, `POST /v1/tokens/exchange`, `POST /v1/tokens/substitute`, `GET /v1/events/stream`, and inbound webhook ingress) return HTTP `503` with `license verification expired`.
-- Bridge gRPC calls return `Unavailable` with `license verification expired`.
+- HTTP runtime routes (`POST /v1/execute`, `POST /mcp`, `POST /v1/connect/*`, `POST /v1/tokens/exchange`, `POST /v1/tokens/substitute`, `GET /v1/events/stream`, and inbound webhook ingress) return HTTP `503` with `license verification expired`.
 - `/health`, authentication, and administrative control-plane routes remain available for diagnosis and recovery.
 
 Registry account suspension acts as a separate immediate gate blocking every non-recovery route.

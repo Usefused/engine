@@ -50,5 +50,5 @@ pxxl deploy
 ## Platform Notes
 
 - **Port binding**: Fused Engine listens on `0.0.0.0:$PORT` automatically whenever Pxxl injects `PORT` and `FUSED_ENGINE_HTTP_PORT` is unset.
-- **HTTP only**: Admin UI, CLI (`fused-cli`), REST API, webhooks, and hosted MCP work over HTTPS. Raw gRPC on port `50051` is not exposed by Pxxl Web Services.
+- **HTTP/HTTPS runtime**: Admin UI, CLI (`fused-cli`), `/v1/execute`, `/v1/tokens/*`, webhooks, and hosted `/mcp` work over HTTPS.
 - **Persistent encryption key**: Keep the exact same `FUSED_ENCRYPTION_KEY` across redeployments so Fused can decrypt stored credentials.

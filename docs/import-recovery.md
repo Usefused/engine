@@ -40,8 +40,8 @@ existing pins are not updated or deleted.
 A validation rejection from Fused can be isolated from valid peers in the
 same response. A Registry-side typed rejection fails the entire batch, so all
 missing versions in that batch remain deferred until its blocking version is
-repaired. Startup does not make one fallback request per service. An older
-Registry returning only an unclassified message still fails closed.
+repaired. Startup batches reconciliation without per-service retry loops, and
+an unclassified Registry error always fails closed.
 
 Repair the reviewed contract through the normal owner-authorized import path,
 then activate the corrected version. Do not remove security requirements,

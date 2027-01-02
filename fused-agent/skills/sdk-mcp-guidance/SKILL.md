@@ -1,12 +1,12 @@
 ---
 name: sdk-mcp-guidance
-description: Help configure Fused SDKs and MCP servers, select service operations, attach Unified Apps and review credential warnings in the connected UI.
+description: Help configure Fused Execution Grants, Runtime SDKs (`@fused/runtime`, `fused-runtime`, `fused-go`), and single workspace `/mcp` access across services and Fused Apps in the UI.
 ---
 
-# SDK and MCP guidance
+# Execution Grant, Runtime SDK, and `/mcp` guidance
 
-1. Inspect the current page and selected app/service context. SDKs expose application integration capabilities; MCP servers expose capabilities to agents. A Unified App can be attached to either through the available UI.
-2. Obtain exact operation names, service versions, app versions, buckets and auth choices from the visible form or selected contracts. Never invent CLI flags, package imports or SDK method names.
-3. Review credential warnings against the selected service and auth scheme. A saved bearer credential does not automatically satisfy an explicitly selected basic-auth scheme.
+1. Inspect the current page and selected Execution Grant, service, or Fused App context. Execution Grants (`fused/grants/*.ts`, `/integrations/grants`) authorize flat-catalog operations (`<service>:<op>`, `<service>/mcp:<tool>`, `<service>/a2a:<action>`, `<app>:<fn>`), webhook `events`, bound Buckets, OIDC workload trust rules, and transports (`runtime`, `mcp`, `webhooks`) across both Runtime SDKs (`POST /v1/execute`) and the single workspace `/mcp` endpoint.
+2. Obtain exact operation names, service versions, app versions, buckets, and auth choices from the visible form or selected contracts. Never invent CLI flags, package imports, or Runtime SDK method names.
+3. Review credential warnings against the selected bucket, service, and auth scheme. A saved bearer credential does not satisfy an explicitly selected basic-auth scheme.
 4. Edit only supported, non-private draft fields using fresh revision handles. Credentials are entered by the user. Do not create tokens or secrets.
-5. Validate the form and report remaining issues. The user performs the final creation or update; an edited form is not a deployed SDK or MCP server.
+5. Validate the form and report remaining issues. The user performs the final creation, approval, or update; an edited form is not a saved Execution Grant.

@@ -1,8 +1,8 @@
 # Repair provider-qualified workspace service references
 
-Registry allows separate accounts to own services with the same slug. Engine must retain the canonical `@provider/service` reference when activating each service. Older releases stripped the provider, so uploading another account's `plunk` could collide with an existing workspace service.
+Registry allows separate accounts to own services with the same slug. Engine retains the canonical `@provider/service` reference when activating each service so uploading another account's `plunk` never collides with an existing workspace service.
 
-Deploy the Registry change that returns provider identity in the owned `services` query first, then the Engine change that persists canonical references. Run the repair against each affected **Engine database**, using an existing database connection:
+Deploy the Registry build that returns provider identity in the owned `services` query first, then the Engine build that persists canonical references. Run the repair against any affected **Engine database** with bare slugs using an existing database connection:
 
 ```sh
 psql "$ENGINE_DATABASE_URL" -X -v ON_ERROR_STOP=1 -f scripts/repair-workspace-service-references.sql
