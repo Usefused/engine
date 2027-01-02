@@ -20,7 +20,7 @@ import (
 type webhookOAuthHookTestStore struct {
 	*connectAdminMockStore
 
-	managedWebhooks []store.WorkspaceWebhook
+	managedWebhooks []store.BucketWebhook
 	reopenCount     int64
 	reopenErr       error
 	listErr         error
@@ -68,13 +68,13 @@ func (s *webhookOAuthHookTestStore) ReopenConnectionWebhookSubscriptions(_ conte
 }
 
 // ListManagedConnectionWebhooks records (bucket, service) discovery calls after OAuth callback commit.
-func (s *webhookOAuthHookTestStore) ListManagedConnectionWebhooks(_ context.Context, bucketID, serviceID uuid.UUID) ([]store.WorkspaceWebhook, error) {
+func (s *webhookOAuthHookTestStore) ListManagedConnectionWebhooks(_ context.Context, bucketID, serviceID uuid.UUID) ([]store.BucketWebhook, error) {
 	s.listedBuckets = append(s.listedBuckets, bucketID)
 	s.listedServices = append(s.listedServices, serviceID)
 	if s.listErr != nil {
 		return nil, s.listErr
 	}
-	return append([]store.WorkspaceWebhook(nil), s.managedWebhooks...), nil
+	return append([]store.BucketWebhook(nil), s.managedWebhooks...), nil
 }
 
 // UpsertPendingWebhookSubscription captures newly enqueued connection-scoped subscriptions.
@@ -182,12 +182,12 @@ func TestWebhookLifecycleOAuthConnectHookReopensEnqueuesAndWakes(t *testing.T) {
 	wrappedStore := &webhookOAuthHookTestStore{
 		connectAdminMockStore: fixture.store,
 		reopenCount:           1,
-		managedWebhooks: []store.WorkspaceWebhook{
+		managedWebhooks: []store.BucketWebhook{
 			{
 				ID:               webhookID,
+				BucketID:         fixture.bucketID,
 				ServiceID:        fixture.serviceID,
 				ServiceVersionID: fixture.verifier.serviceMetadata.ServiceVersionID,
-				ManagedBucketID:  &fixture.bucketID,
 			},
 		},
 	}

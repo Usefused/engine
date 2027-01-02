@@ -975,6 +975,11 @@ const workspaceServiceVersionByIDSQL = `
 	  AND service_version_id = $2
 	  AND status <> 'deprecated'`
 
+// workspaceServiceVersionsMissingContractSnapshotsSQL selects versions with no snapshot or a pinless one.
+// A pinless snapshot that is active and carries zero endpoints and zero webhooks (standalone MCP/A2A
+// surfaces) is already complete: Registry deliberately skips SDK generation pins for it, so
+// re-selecting it would only repeat a no-op refresh on every run. Failed or non-active snapshots and
+// any snapshot with operations stay eligible so real gaps are still repaired.
 const workspaceServiceVersionsMissingContractSnapshotsSQL = `
 	SELECT versions.id, versions.service_id, versions.version,
 	       versions.service_version_id, versions.status,
@@ -985,7 +990,11 @@ const workspaceServiceVersionsMissingContractSnapshotsSQL = `
 	  ON snapshots.service_version_id = versions.service_version_id
 	WHERE versions.status <> 'deprecated'
 	  AND (snapshots.id IS NULL
-	       OR snapshots.generation_contract_hash !~ '^sha256:[0-9a-f]{64}$')
+	       OR (snapshots.generation_contract_hash !~ '^sha256:[0-9a-f]{64}$'
+	           AND NOT (snapshots.generation_contract_hash = ''
+	                    AND snapshots.contract_status = 'active'
+	                    AND NOT EXISTS (SELECT 1 FROM fused_service_contract_endpoints endpoints WHERE endpoints.snapshot_id = snapshots.id)
+	                    AND NOT EXISTS (SELECT 1 FROM fused_service_contract_webhooks webhooks WHERE webhooks.snapshot_id = snapshots.id))))
 	ORDER BY versions.enabled_at ASC, versions.id ASC
 	LIMIT $1`
 

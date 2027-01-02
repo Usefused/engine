@@ -92,17 +92,13 @@ type workspaceTestStore struct {
 	listMCPScopesCalls         int
 	// mcpAnalyticsDashboard/mcpAnalyticsErr drive GetMCPAnalyticsDashboard for
 	// mcp_graphql_test.go; nil dashboard with nil err returns an empty one.
-	mcpAnalyticsDashboard *models.MCPAnalyticsDashboard
-	mcpAnalyticsErr       error
-	batchedScopeLookups   [][]uuid.UUID
-	scopeLookups          []uuid.UUID
-	scopeBatchErr         error
-	getScopeErr           error
-	deletedScopes         []uuid.UUID
-	// listWorkspaceWebhooksResult/Err let GraphQL tests drive webhook
-	// visibility reads without a real DB.
-	listWorkspaceWebhooksResult []store.WorkspaceWebhook
-	listWorkspaceWebhooksErr    error
+	mcpAnalyticsDashboard       *models.MCPAnalyticsDashboard
+	mcpAnalyticsErr             error
+	batchedScopeLookups         [][]uuid.UUID
+	scopeLookups                []uuid.UUID
+	scopeBatchErr               error
+	getScopeErr                 error
+	deletedScopes               []uuid.UUID
 	webhookEvents               []models.WebhookEvent
 	webhookAnalytics            models.WebhookAnalytics
 	webhookAnalyticsErr         error
@@ -148,12 +144,8 @@ type workspaceTestStore struct {
 	deletedAuthConnections       []uuid.UUID
 	deletedSecretKeys            []string
 	createdConnectSessions       []store.ConnectSession
-	appTokens                    []store.AppTokenMetadata
-	// kind: webhook's ownership-conflict lookup controls.
-	webhookOwnersByLabel   map[uuid.UUID]string
-	webhookOwnersErr       error
-	exactExecutionPolicies map[store.WorkspaceExecutionPolicyRef]*store.WorkspaceExecutionPolicyOverride
-	packageBuildRequest    *models.SDKGenerationRequest
+	exactExecutionPolicies       map[store.WorkspaceExecutionPolicyRef]*store.WorkspaceExecutionPolicyOverride
+	packageBuildRequest          *models.SDKGenerationRequest
 }
 
 // ListServiceContractEndpointsForSelections models the one-query Engine snapshot resolver used by app plan tests.
@@ -192,11 +184,6 @@ func (s *workspaceTestStore) CreateOrGetAppFamily(_ context.Context, family stor
 	}
 	key := family.AccountID.String() + "\x00" + family.Kind.String() + "\x00" + family.CanonicalName
 	if existing, ok := s.appFamilies[key]; ok {
-		// Match PostgreSQL's one-way binding of a versionless reservation shell to its first concrete delivery mode.
-		if existing.DeliveryMode == "" && family.DeliveryMode != "" {
-			existing.DeliveryMode = family.DeliveryMode
-			s.appFamilies[key] = existing
-		}
 		return &existing, false, nil
 	}
 	s.appFamilies[key] = family
@@ -267,25 +254,13 @@ func (s *workspaceTestStore) GetAppFamilyQuotaUsage(_ context.Context, accountID
 	return usage, nil
 }
 
-// appMatchesQuotaClass mirrors the persisted generation-status split between REST-only APIs and generated SDKs.
-func appMatchesQuotaClass(app store.App, quotaClass string) bool {
-	// A terminal skip means no Registry package exists, which is the direct API class.
-	if quotaClass == "api" {
-		return app.SDKGenerationStatus == models.SDKGenerationStatusSkipped
-	}
-	// Generated and legacy SDK versions are every SDK-family row that is not an explicit package skip.
-	if quotaClass == store.AppKindSDK.String() {
-		return app.SDKGenerationStatus != models.SDKGenerationStatusSkipped
-	}
+// appMatchesQuotaClass verifies a runnable Capability App version belongs to the requested quota class.
+func appMatchesQuotaClass(_ store.App, _ string) bool {
 	return true
 }
 
-// familyMatchesQuotaClass maps the API quota class onto SDK-kind families without creating a new lifecycle kind.
+// familyMatchesQuotaClass matches app family kind against the requested quota class.
 func familyMatchesQuotaClass(family store.AppFamily, quotaClass string) bool {
-	// Direct APIs intentionally retain SDK family identity under the shared app lifecycle.
-	if quotaClass == "api" {
-		return family.Kind == store.AppKindSDK
-	}
 	return family.Kind.String() == quotaClass
 }
 
@@ -588,7 +563,7 @@ func anonymousExecutionAuthContracts(selections []sandbox.ServiceVersionExecutio
 	for _, selection := range selections {
 		operations := make([]sandbox.OperationSecuritySummary, 0, len(selection.OperationNames))
 		for _, name := range selection.OperationNames {
-			operations = append(operations, anonymousOperation(name))
+			operations = append(operations, sandbox.OperationSecuritySummary{Name: name})
 		}
 		contracts = append(contracts, sandbox.ServiceVersionExecutionAuthContract{
 			ServiceID: selection.ServiceID, Version: selection.Version,
@@ -760,7 +735,7 @@ func (m *mockVerifier) FetchServiceVisibility(_ context.Context, serviceIDs []uu
 func buildWorkspaceRouter(s *workspaceTestStore, verifier ServiceVerifier) http.Handler {
 	r := newControlTestRouter(s.accountID)
 	dummyMasterKey := []byte("12345678901234567890123456789012")
-	r.Mount("/workspace", WorkspaceHandler(s, verifier, dummyMasterKey, s, nil))
+	r.Mount("/workspace", WorkspaceHandler(s, verifier, dummyMasterKey, nil))
 	return r
 }
 
@@ -989,18 +964,6 @@ func (s *workspaceTestStore) RemoveWorkspaceService(ctx context.Context, service
 func (s *workspaceTestStore) RemoveWorkspaceServices(_ context.Context, serviceIDs []uuid.UUID) error {
 	s.removedWorkspaceServices = append(s.removedWorkspaceServices, serviceIDs...)
 	return s.deactivateErr
-}
-
-func (s *workspaceTestStore) GetWorkspaceWebhookBySlug(ctx context.Context, slug string) (*store.WorkspaceWebhook, error) {
-	return nil, store.ErrWorkspaceWebhookNotFound
-}
-
-func (s *workspaceTestStore) GetWorkspaceWebhookByServiceAndLabel(ctx context.Context, serviceSlug, label string) (*store.WorkspaceWebhook, error) {
-	return nil, store.ErrWorkspaceWebhookNotFound
-}
-
-func (s *workspaceTestStore) ListWorkspaceWebhooks(ctx context.Context, serviceID uuid.UUID) ([]store.WorkspaceWebhook, error) {
-	return s.listWorkspaceWebhooksResult, s.listWorkspaceWebhooksErr
 }
 
 func (s *workspaceTestStore) ListWebhookEventsByService(ctx context.Context, accountID, serviceID uuid.UUID, eventName string, limit, offset int, startDate, endDate *time.Time) ([]models.WebhookEvent, int64, error) {
@@ -2601,10 +2564,6 @@ func (s *workspaceTestStore) ListAppRuntimes(ctx context.Context, appIDs []uuid.
 	return out, nil
 }
 
-func (s *workspaceTestStore) ListAppTokens(ctx context.Context, appFamilyID uuid.UUID) ([]store.AppTokenMetadata, error) {
-	return s.appTokens, nil
-}
-
 func (s *workspaceTestStore) ListSecretMeta(ctx context.Context, bucketID uuid.UUID) ([]store.WorkspaceSecretMeta, error) {
 	s.secretMetaCalls++
 	if s.secretMetas != nil {
@@ -2624,7 +2583,7 @@ func (s *workspaceTestStore) GetAppBucketCredentialPresence(_ context.Context, b
 		item := store.AppCredentialPresence{
 			ServiceID: requirement.ServiceID, AuthType: requirement.AuthType, AuthName: requirement.AuthName,
 		}
-		item.Connected = s.connectedCredentialKeys[appConnectReadinessKey(requirement.ServiceID, requirement.AuthType, requirement.AuthName)]
+		item.Connected = s.connectedCredentialKeys[requirement.ServiceID.String()+":"+requirement.AuthType+":"+requirement.AuthName]
 		for _, requiredKey := range requirement.SecretKeys {
 			for _, secret := range s.secretMetas[bucketID] {
 				if secret.ServiceID == requirement.ServiceID && secret.KeyName == requiredKey {

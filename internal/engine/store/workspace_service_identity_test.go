@@ -35,11 +35,6 @@ func TestWorkspaceServiceIdentityRefresh(t *testing.T) {
 	if err != nil || len(resolved) != 1 || resolved["@martins-joseph/openai"] != serviceID {
 		t.Fatalf("resolved=%v err=%v", resolved, err)
 	}
-	resolved, err = repository.ResolveGenerationServiceIDsByKeys(ctx, []string{"@martins-joseph/openai", "@wrong/openai"})
-	// SDK and Unified App generation must resolve the same repaired identity as workspace listing.
-	if err != nil || len(resolved) != 1 || resolved["@martins-joseph/openai"] != serviceID {
-		t.Fatalf("generation resolved=%v err=%v", resolved, err)
-	}
 	after, err := repository.GetWorkspaceServiceVersion(ctx, serviceID, versionID)
 	// Metadata repair must not modify activation status, timestamps, version IDs, or the enabling user.
 	if err != nil || !reflect.DeepEqual(before, after) {

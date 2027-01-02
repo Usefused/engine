@@ -40,7 +40,7 @@ func TestPublishConsumerFixturePreservesBridgeCapability(t *testing.T) {
 	manifest := &bridgev1.Manifest{ProfileId: document.ProfileID, Revision: document.Revision, Hash: bridgehost.Digest(raw), ManifestJson: raw}
 	require.NoError(t, bridges.PutManifest(ctx, pairing, manifest))
 	pin := bridgehost.Pin{PairingID: pairing.ID, ProfileID: document.ProfileID, ManifestHash: manifest.Hash, ConnectionID: "demo", OperationID: "read", ContractHash: document.Operations[0].ContractHash}
-	appID, _, err := publishConsumerFixture(ctx, pool, repository, actor, pin)
+	appID, err := publishConsumerFixture(ctx, pool, repository, actor, pin)
 	require.NoError(t, err)
 	// Runtime must accept the fixture publication without weakening capability/binding consistency checks.
 	bindings, err := repository.(store.BridgeBindingStore).ReadBridgeBindings(ctx, actor.AccountID, appID)

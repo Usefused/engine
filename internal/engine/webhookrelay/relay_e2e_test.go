@@ -29,15 +29,15 @@ import (
 )
 
 type fixture struct {
-	brokerDB, consumerDB                                                        *pgxpool.Pool
-	brokerJS, consumerJS                                                        nats.JetStreamContext
-	broker                                                                      *webhookrelay.Broker
-	client                                                                      *webhookrelay.Client
-	receiver                                                                    *webhookrelay.Receiver
-	service, version, registration, localRegistration, connection, installation uuid.UUID
-	account                                                                     uuid.UUID
-	key                                                                         []byte
-	serverURL                                                                   string
+	brokerDB, consumerDB                                                                *pgxpool.Pool
+	brokerJS, consumerJS                                                                nats.JetStreamContext
+	broker                                                                              *webhookrelay.Broker
+	client                                                                              *webhookrelay.Client
+	receiver                                                                            *webhookrelay.Receiver
+	service, version, bucket, registration, localRegistration, connection, installation uuid.UUID
+	account                                                                             uuid.UUID
+	key                                                                                 []byte
+	serverURL                                                                           string
 }
 type staticToken string
 
@@ -116,7 +116,7 @@ func TestRemoteWebhookDisconnectWithdrawsSubscription(t *testing.T) {
 func TestRemoteWebhookPolicyChangeRevokesProof(t *testing.T) {
 	f := newFixture(t)
 	require.NoError(t, f.receiver.Step(t.Context()))
-	_, err := f.brokerDB.Exec(t.Context(), `UPDATE fused_workspace_webhooks SET relay_config=jsonb_set(relay_config,'{publish,event_resource_path}','"other_team"') WHERE id=$1`, f.registration)
+	_, err := f.brokerDB.Exec(t.Context(), `UPDATE fused_bucket_webhooks SET relay_config=jsonb_set(relay_config,'{publish,event_resource_path}','"other_team"') WHERE id=$1`, f.registration)
 	require.NoError(t, err)
 	f.publish(t, "team-verified", "event-after-policy-change")
 	require.Error(t, f.receiver.Step(t.Context()))
@@ -189,15 +189,16 @@ func exchangeFixtureToken(t *testing.T, f *fixture) {
 	require.NotContains(t, token, "client_secret")
 }
 
-// seedRegistrations stores canonical registration rows and a consumer-owned encrypted provider token.
+// seedRegistrations stores canonical bucket webhook registration rows and a consumer-owned encrypted provider token.
 func seedRegistrations(t *testing.T, f *fixture) {
 	t.Helper()
 	bucket := uuid.New()
+	f.bucket = bucket
 	_, err := f.brokerDB.Exec(t.Context(), `INSERT INTO fused_buckets(id,name) VALUES($1,'broker')`, bucket)
 	require.NoError(t, err)
 	verification, _ := json.Marshal(testcontract.AuthenticatedSignature())
 	policy := `{"publish":{"auth_name":"oauth","token_resource_path":"team.id","token_app_path":"app_id","event_resource_path":"team_id","event_app_path":"api_app_id","event_id_path":"event_id"}}`
-	_, err = f.brokerDB.Exec(t.Context(), `INSERT INTO fused_workspace_webhooks(id,service_id,service_version_id,label,slug,signature_policy,secret_ref,secret_bucket_id,owning_config_key,relay_config) VALUES($1,$2,$3,'broker','broker-test',$6,'${bucket.broker.secret.signing}',$4,'webhook:broker',$5)`, f.registration, f.service, f.version, bucket, policy, verification)
+	_, err = f.brokerDB.Exec(t.Context(), `INSERT INTO fused_bucket_webhooks(id,bucket_id,service_id,service_version_id,name,slug,signature_policy,secret_ref,owning_config_key,relay_config) VALUES($1,$2,$3,$4,'broker','broker-test',$6,'${bucket.broker.secret.signing}','webhook:broker',$5)`, f.registration, bucket, f.service, f.version, policy, verification)
 	require.NoError(t, err)
 	_, err = f.brokerDB.Exec(t.Context(), `INSERT INTO fused_oauth_publications(service_id,auth_name,bucket_id,service_version_id,flow_name,registration_hash) VALUES($1,'oauth',$2,$3,'authorizationCode','fixture-pinned')`, f.service, bucket, f.version)
 	require.NoError(t, err)
@@ -212,7 +213,7 @@ func seedRegistrations(t *testing.T, f *fixture) {
 	f.connection = conn.ID
 	raw, err := json.Marshal(webhookrelay.Config{Source: &webhookrelay.Source{Bucket: "consumer", ConnectionID: f.connection, RegistrationID: f.registration}})
 	require.NoError(t, err)
-	_, err = f.consumerDB.Exec(t.Context(), `INSERT INTO fused_workspace_webhooks(id,service_id,service_version_id,label,slug,auth_type,owning_config_key,relay_config) VALUES($1,$2,$3,'consumer','consumer-test','fused_remote','webhook:consumer',$4)`, f.localRegistration, f.service, f.version, raw)
+	_, err = f.consumerDB.Exec(t.Context(), `INSERT INTO fused_bucket_webhooks(id,bucket_id,service_id,service_version_id,name,slug,auth_type,owning_config_key,relay_config) VALUES($1,$2,$3,$4,'consumer','consumer-test','fused_remote','webhook:consumer',$5)`, f.localRegistration, bucket, f.service, f.version, raw)
 	require.NoError(t, err)
 }
 
@@ -239,7 +240,7 @@ func (f *fixture) publish(t *testing.T, resource, eventID string) {
 	t.Helper()
 	var account uuid.UUID
 	require.NoError(t, f.brokerDB.QueryRow(t.Context(), `SELECT account_id FROM fused_workspaces`).Scan(&account))
-	msg := nats.NewMsg(fmt.Sprintf("webhooks.%s.%s.broker.app_mention", account, f.service))
+	msg := nats.NewMsg(fmt.Sprintf("webhooks.%s.%s.%s.broker.app_mention", account, f.bucket, f.service))
 	msg.Header.Set("X-Fused-Webhook-ID", f.registration.String())
 	msg.Data = []byte(fmt.Sprintf(`{"body":{"team_id":%q,"api_app_id":"app-verified","event_id":%q,"event":{"type":"app_mention"}},"headers":{},"query":{},"path":{}}`, resource, eventID))
 	_, err := f.brokerJS.PublishMsg(msg)

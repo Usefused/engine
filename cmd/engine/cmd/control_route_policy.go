@@ -27,20 +27,22 @@ const (
 type dynamicRequirementKind string
 
 const (
-	dynamicServiceCreate      dynamicRequirementKind = "service_create"
-	dynamicBucketByName       dynamicRequirementKind = "bucket_by_name"
-	dynamicSecretWrite        dynamicRequirementKind = "secret_write"
-	dynamicWorkspaceApply     dynamicRequirementKind = "workspace_apply"
-	dynamicConfigPlanAction   dynamicRequirementKind = "config_plan_action"
-	dynamicWorkspacePlan      dynamicRequirementKind = "workspace_plan"
-	dynamicDesiredConfigPlan  dynamicRequirementKind = "desired_config_plan"
-	dynamicDesiredConfigApply dynamicRequirementKind = "desired_config_apply"
-	dynamicSDKGenerate        dynamicRequirementKind = "sdk_generate"
-	dynamicAppAccess          dynamicRequirementKind = "app_access"
-	dynamicAppTokenAccess     dynamicRequirementKind = "app_token_access"
-	workspaceAppTokensPath                           = "/workspace/app-tokens"
-	importApplyControlPath                           = "/integrations/import/apply"
-	importStatusControlPrefix                        = "/integrations/import/operations/"
+	dynamicServiceCreate         dynamicRequirementKind = "service_create"
+	dynamicBucketByName          dynamicRequirementKind = "bucket_by_name"
+	dynamicSecretWrite           dynamicRequirementKind = "secret_write"
+	dynamicWorkspaceApply        dynamicRequirementKind = "workspace_apply"
+	dynamicConfigPlanAction      dynamicRequirementKind = "config_plan_action"
+	dynamicWorkspacePlan         dynamicRequirementKind = "workspace_plan"
+	dynamicDesiredConfigPlan     dynamicRequirementKind = "desired_config_plan"
+	dynamicDesiredConfigApply    dynamicRequirementKind = "desired_config_apply"
+	dynamicAppAccess             dynamicRequirementKind = "app_access"
+	dynamicExecutionGrantWrite   dynamicRequirementKind = "execution_grant_write"
+	dynamicGrantOIDCBindingWrite dynamicRequirementKind = "grant_oidc_binding_write"
+	dynamicGrantConfigPlan       dynamicRequirementKind = "grant_config_plan"
+	dynamicGrantConfigApply      dynamicRequirementKind = "grant_config_apply"
+	dynamicTriggerWrite          dynamicRequirementKind = "trigger_write"
+	importApplyControlPath                              = "/integrations/import/apply"
+	importStatusControlPrefix                           = "/integrations/import/operations/"
 )
 
 type controlRequirementResolver interface {
@@ -70,45 +72,23 @@ var dynamicControlRequirements = map[string]dynamicRequirementKind{
 	http.MethodPost + " /workspace/config/apply":            dynamicWorkspaceApply,
 	http.MethodPost + " /workspace/config/plan":             dynamicWorkspacePlan,
 	http.MethodPatch + " /config/plans/{plan_id}/actions":   dynamicConfigPlanAction,
-	http.MethodPost + " /sdk-config/plan":                   dynamicDesiredConfigPlan,
-	http.MethodPost + " /sdk-config/apply":                  dynamicDesiredConfigApply,
-	// Unified Apps share app lifecycle while retaining their own creation authority.
-	http.MethodPost + " /unified-app-config/plan":            dynamicDesiredConfigPlan,
-	http.MethodPost + " /unified-app-config/apply":           dynamicDesiredConfigApply,
-	http.MethodGet + " /sdk-config/generation/{app_id}":      dynamicAppAccess,
-	http.MethodPost + " /mcp-config/plan":                    dynamicDesiredConfigPlan,
-	http.MethodPost + " /mcp-config/apply":                   dynamicDesiredConfigApply,
-	http.MethodPost + " /webhook-config/plan":                dynamicDesiredConfigPlan,
-	http.MethodPost + " /webhook-config/apply":               dynamicDesiredConfigApply,
-	http.MethodPost + " /sdks/generate":                      dynamicSDKGenerate,
-	http.MethodPost + " /integrations/{service_id}/generate": dynamicSDKGenerate,
-	http.MethodPost + " /apps/{app_id}/deprecate":            dynamicAppAccess,
-	// A bundle changes hosted behavior and therefore requires the exact family's manage permission.
-	http.MethodPost + " /apps/{app_id}/bundle": dynamicAppAccess,
-	// Diagnostics resolve the immutable version to its family and require a separate private-data grant.
-	http.MethodGet + " /apps/{app_id}/executions/{execution_id}/diagnostics": dynamicAppAccess,
-	// Recovery reads and triggers resolve ordinary read/manage grants on the exact family.
-	http.MethodGet + " /apps/{app_id}/executions/{execution_id}/attempts": dynamicAppAccess,
-	http.MethodPost + " /apps/{app_id}/executions/{execution_id}/rerun":   dynamicAppAccess,
-	// Failure messages use receipt-reader grants resolved against the persisted app family.
-	http.MethodGet + " /apps/{app_id}/executions/{execution_id}/failure": dynamicAppAccess,
-	// Traffic discovery and promotion use the same family boundary and durable control audit.
-	// Schedule management resolves the persisted app family before granting access.
-	http.MethodGet + " /apps/{app_id}/schedules":                  dynamicAppAccess,
-	http.MethodPut + " /apps/{app_id}/schedules":                  dynamicAppAccess,
-	http.MethodDelete + " /apps/{app_id}/schedules/{schedule_id}": dynamicAppAccess,
-	http.MethodGet + " /apps/{app_id}/traffic":                    dynamicAppAccess,
-	http.MethodPost + " /apps/{app_id}/promote":                   dynamicAppAccess,
-	http.MethodPost + " /apps/{app_id}/undeprecate":               dynamicAppAccess,
-	http.MethodDelete + " /apps/{app_id}/":                        dynamicAppAccess,
-	http.MethodGet + " /apps/{app_id}/openapi":                    dynamicAppAccess,
-	// Readiness shares app read scope; the handler separately checks each bucket metadata permission.
-	http.MethodGet + " /apps/{app_id}/try-readiness": dynamicAppAccess,
-	// Source export additionally enforces app.manage in its handler.
-	http.MethodGet + " /apps/{app_id}/config":    dynamicAppAccess,
-	http.MethodGet + " /sdks/{app_id}/download":  dynamicAppAccess,
-	http.MethodPost + " /workspace/app-tokens":   dynamicAppTokenAccess,
-	http.MethodDelete + " /workspace/app-tokens": dynamicAppTokenAccess,
+	// Capability App plan/apply enforces family create/manage dynamically.
+	http.MethodPost + " /unified-app-config/plan":   dynamicDesiredConfigPlan,
+	http.MethodPost + " /unified-app-config/apply":  dynamicDesiredConfigApply,
+	http.MethodPost + " /apps/{app_id}/deprecate":   dynamicAppAccess,
+	http.MethodGet + " /apps/{app_id}/traffic":      dynamicAppAccess,
+	http.MethodPost + " /apps/{app_id}/promote":     dynamicAppAccess,
+	http.MethodPost + " /apps/{app_id}/undeprecate": dynamicAppAccess,
+	http.MethodDelete + " /apps/{app_id}/":          dynamicAppAccess,
+	// Execution Grant writes, Grant-backed static token issuance, OIDC bindings, and declarative grant-config plan/apply dynamically authorize bound buckets.
+	http.MethodPost + " /v1/grants":                          dynamicExecutionGrantWrite,
+	http.MethodPut + " /v1/grants/{grant_id}":                dynamicExecutionGrantWrite,
+	http.MethodPost + " /v1/grants/{grant_id}/tokens":        dynamicGrantOIDCBindingWrite,
+	http.MethodPost + " /v1/grants/{grant_id}/oidc-bindings": dynamicGrantOIDCBindingWrite,
+	http.MethodPost + " /grant-config/plan":                  dynamicGrantConfigPlan,
+	http.MethodPost + " /grant-config/apply":                 dynamicGrantConfigApply,
+	// Decoupled trigger creation dynamically authorizes buckets bound to the target Execution Token.
+	http.MethodPost + " /v1/triggers": dynamicTriggerWrite,
 }
 
 // These endpoints need a valid current identity but deliberately have no RBAC
@@ -133,6 +113,15 @@ var authenticatedOnlyControlRoutes = map[string]struct{}{
 	// governs this, matching /auth/whoami's authenticated-only shape.
 	http.MethodGet + " /oauth/connected-apps":                {},
 	http.MethodDelete + " /oauth/connected-apps/{client_id}": {},
+	// Execution Grant approval, developer mint, and runtime-matching catalog routes enforce strict RBAC and active team membership inside handlers.
+	http.MethodPost + " /v1/grants/{grant_id}/approvals/approve":              {},
+	http.MethodPost + " /v1/grants/{grant_id}/approvals/reject":               {},
+	http.MethodPost + " /v1/grants/{grant_id}/approvals/revoke":               {},
+	http.MethodPost + " /v1/grants/{grant_id}/approvals/{service_id}/approve": {},
+	http.MethodPost + " /v1/grants/{grant_id}/approvals/{service_id}/reject":  {},
+	http.MethodPost + " /v1/grants/{grant_id}/approvals/{service_id}/revoke":  {},
+	http.MethodPost + " /v1/grants/{grant_id}/mint":                           {},
+	http.MethodGet + " /v1/grants/{grant_id}/catalog":                         {},
 }
 
 func workspaceRequirement(permission accesscontrol.Permission) routeRequirement {
@@ -148,17 +137,44 @@ func pathRequirement(permission accesscontrol.Permission, resourceType accesscon
 // even though their transport is mounted by prefix, so newly added Registry
 // endpoints remain denied until this local policy is deliberately extended.
 var controlRESTPolicies = []controlRoutePolicy{
-	// Registered agent management never accepts runtime deployment or app credentials.
-	{http.MethodGet, "/agents", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentRead)}},
-	{http.MethodPost, "/agents", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentManage)}},
-	{http.MethodGet, "/agents/{agent_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentRead)}},
-	{http.MethodPut, "/agents/{agent_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentManage)}},
-	{http.MethodGet, "/agents/{agent_id}/history", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentRead)}},
-	{http.MethodGet, "/agents/{agent_id}/grants", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentRead)}},
-	{http.MethodPut, "/agents/{agent_id}/grants", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAccessManage)}},
-	{http.MethodPost, "/agents/{agent_id}/tokens", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentManage)}},
-	{http.MethodGet, "/agents/{agent_id}/tokens", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentRead)}},
-	{http.MethodDelete, "/agents/{agent_id}/tokens/{token_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAgentManage)}},
+	// Execution token revocation enforces token.manage; static issuance lives under POST /v1/grants/{grant_id}/tokens and reads live on /engine/graphql.
+	{http.MethodDelete, "/v1/tokens/{token_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	// Engine signing key mutations enforce workspace access.manage permissions (key listing lives on /engine/graphql).
+	{http.MethodPost, "/v1/signing-keys/rotate", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAccessManage)}},
+	{http.MethodDelete, "/v1/signing-keys/{kid}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAccessManage)}},
+	// Trusted external OIDC provider mutations and test probes enforce workspace access.manage permissions (reads live on /engine/graphql).
+	{http.MethodPost, "/v1/oidc-providers", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAccessManage)}},
+	{http.MethodPut, "/v1/oidc-providers/{provider_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAccessManage)}},
+	{http.MethodDelete, "/v1/oidc-providers/{provider_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAccessManage)}},
+	{http.MethodPost, "/v1/oidc-providers/{provider_id}/test", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAccessManage)}},
+	// Execution Grants enforce token.manage + dynamic bucket authz on mutations while admitting team approvers and Grant developers on approval/mint/catalog routes (reads live on /engine/graphql).
+	{http.MethodPost, "/v1/grants", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	{http.MethodPut, "/v1/grants/{grant_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	{http.MethodDelete, "/v1/grants/{grant_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	{http.MethodPost, "/v1/grants/{grant_id}/revoke", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	{http.MethodPost, "/v1/grants/{grant_id}/tokens", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	{http.MethodPost, "/v1/grants/{grant_id}/oidc-bindings", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	{http.MethodDelete, "/v1/grants/{grant_id}/oidc-bindings/{binding_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	{http.MethodPost, "/v1/grants/{grant_id}/approvals/approve", false, nil},
+	{http.MethodPost, "/v1/grants/{grant_id}/approvals/reject", false, nil},
+	{http.MethodPost, "/v1/grants/{grant_id}/approvals/revoke", false, nil},
+	{http.MethodPost, "/v1/grants/{grant_id}/approvals/{service_id}/approve", false, nil},
+	{http.MethodPost, "/v1/grants/{grant_id}/approvals/{service_id}/reject", false, nil},
+	{http.MethodPost, "/v1/grants/{grant_id}/approvals/{service_id}/revoke", false, nil},
+	{http.MethodPost, "/v1/grants/{grant_id}/mint", false, nil},
+	{http.MethodGet, "/v1/grants/{grant_id}/catalog", false, nil},
+	// Declarative Execution Grant plan and apply enforce token.manage plus dynamic bucket RBAC on planned and live Grant buckets.
+	{http.MethodPost, "/grant-config/plan", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	{http.MethodPost, "/grant-config/apply", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	// Bucket-owned named webhook registrations enforce exact bucket-scoped read/manage grants.
+	{http.MethodPost, "/v1/buckets/{bucket_id}/webhooks", false, []routeRequirement{pathRequirement(accesscontrol.PermissionBucketManage, accesscontrol.ResourceBucket, "bucket_id")}},
+	{http.MethodGet, "/v1/buckets/{bucket_id}/webhooks", false, []routeRequirement{pathRequirement(accesscontrol.PermissionBucketRead, accesscontrol.ResourceBucket, "bucket_id")}},
+	{http.MethodDelete, "/v1/buckets/{bucket_id}/webhooks/{webhook_id}", false, []routeRequirement{pathRequirement(accesscontrol.PermissionBucketManage, accesscontrol.ResourceBucket, "bucket_id")}},
+	// Decoupled trigger management enforces token.read/token.manage plus dynamic bucket grants on creation.
+	{http.MethodPost, "/v1/triggers", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
+	{http.MethodGet, "/v1/triggers", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenRead)}},
+	{http.MethodGet, "/v1/triggers/{trigger_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenRead)}},
+	{http.MethodDelete, "/v1/triggers/{trigger_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionTokenManage)}},
 	{http.MethodPost, "/bridges/pairings", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionBridgeManage)}},
 	{http.MethodGet, "/bridges", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionBridgeRead)}},
 	{http.MethodDelete, "/bridges/{pairing_id}", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionBridgeManage)}},
@@ -205,6 +221,13 @@ var controlRESTPolicies = []controlRoutePolicy{
 	}},
 	{http.MethodDelete, "/workspace/services/{service_id}", false, []routeRequirement{
 		pathRequirement(accesscontrol.PermissionServiceManage, accesscontrol.ResourceService, "service_id"),
+	}},
+	// Published service extension mutations require workspace catalogue.manage (reads live on /engine/graphql).
+	{http.MethodPost, "/services/plan", false, []routeRequirement{
+		workspaceRequirement(accesscontrol.PermissionCatalogueManage),
+	}},
+	{http.MethodPost, "/services/publish", false, []routeRequirement{
+		workspaceRequirement(accesscontrol.PermissionCatalogueManage),
 	}},
 	{http.MethodPost, "/workspace/services", false, nil},
 	{http.MethodGet, "/workspace/connect-branding", false, []routeRequirement{
@@ -253,34 +276,15 @@ var controlRESTPolicies = []controlRoutePolicy{
 	{http.MethodPut, "/workspace/secrets", false, nil},
 	{http.MethodPut, "/workspace/secrets/bulk", false, nil},
 	{http.MethodDelete, "/workspace/secrets", false, nil},
-	{http.MethodPost, workspaceAppTokensPath, false, nil},
-	{http.MethodDelete, workspaceAppTokensPath, false, nil},
 
 	{http.MethodPost, "/workspace/config/plan", false, []routeRequirement{
 		workspaceRequirement(accesscontrol.PermissionWorkspaceRead),
 	}},
 	{http.MethodPost, "/workspace/config/apply", false, nil},
 	{http.MethodPatch, "/config/plans/{plan_id}/actions", false, nil},
-	{http.MethodPost, "/sdk-config/plan", false, nil},
-	{http.MethodPost, "/sdk-config/apply", false, nil},
 	{http.MethodPost, "/unified-app-config/plan", false, nil},
 	{http.MethodPost, "/unified-app-config/apply", false, nil},
-	{http.MethodGet, "/sdk-config/generation/{app_id}", false, nil},
 	{http.MethodPost, "/apps/{app_id}/deprecate", false, nil},
-	// The dynamic resolver maps this exact version to its family and concrete SDK/API manage grant.
-	{http.MethodPost, "/apps/{app_id}/bundle", false, nil},
-	// The dynamic resolver and handler both protect private execution diagnostics.
-	{http.MethodGet, "/apps/{app_id}/executions/{execution_id}/diagnostics", false, nil},
-	// Manual recovery mutations use the normal control-plane audit boundary.
-	{http.MethodGet, "/apps/{app_id}/executions/{execution_id}/attempts", false, nil},
-	{http.MethodPost, "/apps/{app_id}/executions/{execution_id}/rerun", false, nil},
-	// Message-only reads remain subject to app visibility and execution-history authorization.
-	{http.MethodGet, "/apps/{app_id}/executions/{execution_id}/failure", false, nil},
-	// Explicitly admit these routes to authorization and mutation auditing.
-	// Saved input shares private config management authority on every verb.
-	{http.MethodGet, "/apps/{app_id}/schedules", false, nil},
-	{http.MethodPut, "/apps/{app_id}/schedules", false, nil},
-	{http.MethodDelete, "/apps/{app_id}/schedules/{schedule_id}", false, nil},
 	{http.MethodGet, "/apps/{app_id}/traffic", false, nil},
 	{http.MethodPost, "/apps/{app_id}/promote", false, nil},
 	{http.MethodPost, "/apps/{app_id}/undeprecate", false, nil},
@@ -289,15 +293,6 @@ var controlRESTPolicies = []controlRoutePolicy{
 	{http.MethodDelete, "/app-families/{app_family_id}", false, []routeRequirement{
 		pathRequirement(accesscontrol.PermissionAppManage, accesscontrol.ResourceApp, "app_family_id"),
 	}},
-	{http.MethodGet, "/apps/{app_id}/openapi", false, nil},
-	{http.MethodGet, "/apps/{app_id}/try-readiness", false, nil},
-	{http.MethodGet, "/apps/{app_id}/config", false, nil},
-	{http.MethodPost, "/mcp-config/plan", false, nil},
-	{http.MethodPost, "/mcp-config/apply", false, nil},
-	// Secret replacement is workspace-managed; service, ownership, and bucket checks are also enforced by planning.
-	{http.MethodPost, "/webhook-config/signing-secret/plan", false, []routeRequirement{workspaceRequirement(accesscontrol.PermissionAppWebhookManage)}},
-	{http.MethodPost, "/webhook-config/plan", false, nil},
-	{http.MethodPost, "/webhook-config/apply", false, nil},
 
 	{http.MethodPost, "/integrations/preview_openapi", false, []routeRequirement{
 		workspaceRequirement(accesscontrol.PermissionCatalogueImport),
@@ -378,10 +373,6 @@ var controlRESTPolicies = []controlRoutePolicy{
 	{http.MethodPost, "/integrations/{service_id}/drift/{drift_id}/dismiss", false, []routeRequirement{
 		pathRequirement(accesscontrol.PermissionServiceManage, accesscontrol.ResourceService, "service_id"),
 	}},
-	{http.MethodPost, "/integrations/{service_id}/generate", false, []routeRequirement{
-		pathRequirement(accesscontrol.PermissionServiceConsume, accesscontrol.ResourceService, "service_id"),
-		workspaceRequirement(accesscontrol.PermissionAppSDKCreate),
-	}},
 	{http.MethodGet, "/account", false, []routeRequirement{
 		workspaceRequirement(accesscontrol.PermissionAccountRead),
 	}},
@@ -411,13 +402,6 @@ var controlRESTPolicies = []controlRoutePolicy{
 	}},
 	{http.MethodPost, "/leads", false, []routeRequirement{
 		workspaceRequirement(accesscontrol.PermissionAccountManage),
-	}},
-	{http.MethodPost, "/sdks/generate", false, []routeRequirement{
-		workspaceRequirement(accesscontrol.PermissionAppSDKCreate),
-	}},
-	{http.MethodGet, "/sdks/{app_id}/download", false, nil},
-	{http.MethodGet, "/sdks/job/{job_id}/stream", false, []routeRequirement{
-		workspaceRequirement(accesscontrol.PermissionAppSDKRead),
 	}},
 }
 
@@ -720,17 +704,14 @@ func isStreamingControlRequest(path string) bool {
 	return strings.HasSuffix(strings.TrimSuffix(path, "/"), "/stream")
 }
 
-// requiresSensitiveReadAudit includes each supported app token type in the sensitive-read audit boundary.
+// requiresSensitiveReadAudit includes token, credential, connection, account, billing, and RBAC read/manage grants.
 func requiresSensitiveReadAudit(requirements []accesscontrol.Requirement) bool {
 	for _, requirement := range requirements {
 		switch requirement.Permission {
 		case accesscontrol.PermissionBucketValuesRead,
 			accesscontrol.PermissionCredentialsMetadataRead,
-			accesscontrol.PermissionAppTokensManage,
-			accesscontrol.PermissionAppSDKTokensManage,
-			accesscontrol.PermissionAppUnifiedAppTokensManage,
-			accesscontrol.PermissionAppMCPTokensManage,
-			accesscontrol.PermissionAppAPITokensManage,
+			accesscontrol.PermissionTokenRead,
+			accesscontrol.PermissionTokenManage,
 			accesscontrol.PermissionConnectionRead,
 			accesscontrol.PermissionAccountRead,
 			accesscontrol.PermissionBillingRead,

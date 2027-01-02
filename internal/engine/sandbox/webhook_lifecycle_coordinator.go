@@ -97,7 +97,7 @@ type WebhookLifecycleResult struct {
 // WebhookLifecycleOperationExecutor executes one pinned provider operation for lifecycle hooks or hydration.
 type WebhookLifecycleOperationExecutor func(
 	ctx context.Context,
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	sub store.WebhookSubscription,
 	operationID string,
 	params map[string]any,
@@ -242,7 +242,7 @@ func WithWebhookLifecycleRandom(reader io.Reader) WebhookLifecycleCoordinatorOpt
 // workers, sharing credential resolution, foreground OAuth refresh, and pinned OpenAPI dispatch.
 func (c *WebhookLifecycleCoordinator) ExecuteHydrateOperation(
 	ctx context.Context,
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	sub store.WebhookSubscription,
 	operationID string,
 	params map[string]any,
@@ -346,7 +346,8 @@ func (c *WebhookLifecycleCoordinator) handleInitialRegistration(
 		if failure, failed := c.checkStepOutcome(ctx, sub, status, execErr, now); failed {
 			return failure, ErrWebhookLifecycleFailed
 		}
-		if _, extractErr := extractStepResponse(body, step.Extract, evalCtx.state, now); extractErr != nil {
+		// Scrub channelToken from prepare responses too so echoed tokens never persist in state JSONB.
+		if _, extractErr := extractStepResponse(body, step.Extract, evalCtx.state, now, channelToken); extractErr != nil {
 			return c.recordStepFailure(ctx, sub, 0, extractErr, "prepare_extract_failed", now)
 		}
 	}
@@ -356,9 +357,10 @@ func (c *WebhookLifecycleCoordinator) handleInitialRegistration(
 	if failure, failed := c.checkStepOutcome(ctx, sub, status, execErr, now); failed {
 		return failure, ErrWebhookLifecycleFailed
 	}
-	extracted, extractErr := extractStepResponse(body, lifecycle.Register.Extract, evalCtx.state, now)
+	extracted, extractErr := extractStepResponse(body, lifecycle.Register.Extract, evalCtx.state, now, channelToken)
+	// Classify missing or ambiguous signing secrets explicitly before recording a retryable failure.
 	if extractErr != nil {
-		return c.recordStepFailure(ctx, sub, 0, extractErr, "register_extract_failed", now)
+		return c.recordStepFailure(ctx, sub, 0, extractErr, classifyWebhookExtractFailureCode(extractErr, "register_extract_failed"), now)
 	}
 
 	secretCiphertext, err := c.encryptRegistrationSecret(lifecycle, channelToken, extracted.signingSecret)
@@ -502,9 +504,10 @@ func (c *WebhookLifecycleCoordinator) handleRecreateRotation(
 	if failure, failed := c.checkStepOutcome(ctx, sub, status, execErr, now); failed {
 		return failure, ErrWebhookLifecycleFailed
 	}
-	extracted, extractErr := extractStepResponse(body, lifecycle.Register.Extract, evalCtx.state, now)
+	extracted, extractErr := extractStepResponse(body, lifecycle.Register.Extract, evalCtx.state, now, newChannelToken)
+	// Classify missing or ambiguous signing secrets explicitly before recording a rotation failure.
 	if extractErr != nil {
-		return c.recordStepFailure(ctx, sub, 0, extractErr, "rotate_extract_failed", now)
+		return c.recordStepFailure(ctx, sub, 0, extractErr, classifyWebhookExtractFailureCode(extractErr, "rotate_extract_failed"), now)
 	}
 
 	secretCiphertext, err := c.encryptRegistrationSecret(lifecycle, newChannelToken, extracted.signingSecret)
@@ -738,7 +741,7 @@ func (c *WebhookLifecycleCoordinator) recordContractUnavailable(
 
 // webhookLifecycleEvalContext holds the non-mutated runtime inputs needed to evaluate one step's bindings.
 type webhookLifecycleEvalContext struct {
-	webhook        store.WorkspaceWebhook
+	webhook        store.BucketWebhook
 	sub            store.WebhookSubscription
 	lifecycle      *webhooklifecycle.Config
 	channelID      string
@@ -1092,7 +1095,7 @@ func splitBodyBindingPath(path string) []string {
 // Engine's pinned OpenAPI contract, credential resolver, and HTTP dispatcher.
 func (c *WebhookLifecycleCoordinator) executeOperation(
 	ctx context.Context,
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	sub store.WebhookSubscription,
 	operationID string,
 	params map[string]any,
@@ -1108,7 +1111,7 @@ func (c *WebhookLifecycleCoordinator) executeOperation(
 // connected OAuth credentials (refreshing expired access tokens automatically), and calls Dispatcher.
 func (c *WebhookLifecycleCoordinator) executePinnedOperation(
 	ctx context.Context,
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	sub store.WebhookSubscription,
 	operationID string,
 	params map[string]any,
@@ -1154,15 +1157,15 @@ func (c *WebhookLifecycleCoordinator) executePinnedOperation(
 // foreground refresh) or workspace bucket static credentials for one pinned lifecycle call.
 func (c *WebhookLifecycleCoordinator) resolveOperationCredentials(
 	ctx context.Context,
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	sub store.WebhookSubscription,
 	metadata *fusedobject.ServiceMetadata,
 	endpoint *fusedobject.Endpoint,
 ) (map[string]any, []store.BucketValue, error) {
 	bucketID := sub.BucketID
-	// Fall back to the webhook's pinned managed_bucket_id when the subscription row leaves bucket_id unset.
-	if bucketID == uuid.Nil && webhook.ManagedBucketID != nil {
-		bucketID = *webhook.ManagedBucketID
+	// Fall back to the bucket webhook's own bucket_id when the subscription row leaves bucket_id unset.
+	if bucketID == uuid.Nil && webhook.BucketID != uuid.Nil {
+		bucketID = webhook.BucketID
 	}
 	credentials := map[string]any{}
 	if bucketID != uuid.Nil {
@@ -1290,7 +1293,7 @@ func (c *WebhookLifecycleCoordinator) loadAuthConnection(ctx context.Context, co
 // (such as dynamic tenant base_url or required headers) to pinned lifecycle operations.
 func (c *WebhookLifecycleCoordinator) resolveWorkspaceConnectionBindings(
 	ctx context.Context,
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	bucketID uuid.UUID,
 	authType, operationID string,
 	resource *store.ConnectionResource,
@@ -1355,38 +1358,67 @@ type extractedResponse struct {
 	expiresAt     *time.Time
 }
 
-// extractStepResponse parses declared ResponseExtract paths from a step's JSON response body
-// and merges any extracted state_paths into state.
+// classifyWebhookExtractFailureCode maps signing-secret extraction errors to dedicated
+// operator-visible failure codes while preserving fallbackCode for non-secret extraction failures.
+func classifyWebhookExtractFailureCode(err error, fallbackCode string) string {
+	// Distinguish missing vs ambiguous provider signing secrets for explicit diagnostics.
+	switch {
+	case errors.Is(err, ErrWebhookSecretMissing):
+		return "webhook_secret_missing"
+	case errors.Is(err, ErrWebhookSecretAmbiguous):
+		return "webhook_secret_ambiguous"
+	default:
+		return fallbackCode
+	}
+}
+
+// extractStepResponse parses declared ResponseExtract paths from a step's JSON response body,
+// strictly extracts and scrubs any declared signing_secret_path and extraSecrets in Go before
+// reading non-secret state_paths, and merges extracted state keys into state.
 func extractStepResponse(
 	body json.RawMessage,
 	extract *webhooklifecycle.ResponseExtract,
 	state map[string]any,
 	now time.Time,
+	extraSecrets ...string,
 ) (extractedResponse, error) {
+	// Steps without declared extraction paths need no response inspection.
 	if extract == nil {
 		return extractedResponse{}, nil
 	}
 	var out extractedResponse
+	scrubbedBody := json.RawMessage(body)
+	// Strictly extract and scrub signing secrets in Go before copying any non-secret state paths.
+	if secretPath := strings.TrimSpace(extract.SigningSecretPath); secretPath != "" {
+		extractedSecrets, scrubbed, err := ExtractAndScrubWebhookSecrets(body, []string{secretPath}, extraSecrets...)
+		// Fail closed when a declared signing secret path is missing or resolves ambiguously.
+		if err != nil {
+			return extractedResponse{}, err
+		}
+		// Require exactly one non-empty extracted secret for the subscription verification slot.
+		if len(extractedSecrets) != 1 {
+			return extractedResponse{}, ErrWebhookSecretMissing
+		}
+		out.signingSecret = extractedSecrets[0]
+		scrubbedBody = json.RawMessage(scrubbed)
+	} else if len(extraSecrets) > 0 {
+		// Scrub known Engine-generated secrets (such as channel_token) so echoed copies never persist in state.
+		scrubbedBody = json.RawMessage(ScrubWebhookSecrets(body, nil, extraSecrets...))
+	}
 	if extract.RemoteIDPath != "" {
-		res := extractJSONPath(body, extract.RemoteIDPath)
+		res := extractJSONPath(scrubbedBody, extract.RemoteIDPath)
 		if res.Exists() && res.Type != gjson.Null {
 			out.remoteID = strings.TrimSpace(res.String())
 		}
 	}
 	if extract.ResourceIDPath != "" {
-		res := extractJSONPath(body, extract.ResourceIDPath)
+		res := extractJSONPath(scrubbedBody, extract.ResourceIDPath)
 		if res.Exists() && res.Type != gjson.Null {
 			out.resourceID = strings.TrimSpace(res.String())
 		}
 	}
-	if extract.SigningSecretPath != "" {
-		res := extractJSONPath(body, extract.SigningSecretPath)
-		if res.Exists() && res.Type != gjson.Null {
-			out.signingSecret = res.String()
-		}
-	}
 	if extract.ExpiresAtPath != "" {
-		res := extractJSONPath(body, extract.ExpiresAtPath)
+		res := extractJSONPath(scrubbedBody, extract.ExpiresAtPath)
 		// Parse expiry only when the provider included the field; callers fall back to DefaultTTLSeconds otherwise.
 		if res.Exists() && res.Type != gjson.Null && strings.TrimSpace(res.String()) != "" {
 			parsed, err := parseExtractedExpiry(res, extract.ExpiresAtFormat, now)
@@ -1397,7 +1429,7 @@ func extractStepResponse(
 		}
 	}
 	for stateKey, responsePath := range extract.StatePaths {
-		res := extractJSONPath(body, responsePath)
+		res := extractJSONPath(scrubbedBody, responsePath)
 		if res.Exists() && res.Type != gjson.Null {
 			state[stateKey] = res.Value()
 		}

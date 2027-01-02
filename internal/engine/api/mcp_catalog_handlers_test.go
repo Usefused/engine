@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/mcpcatalog"
-	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -19,24 +17,76 @@ import (
 
 type catalogAPIStore struct {
 	store.Store
-	active   bool
-	snapshot *store.MCPCatalogSnapshot
-	draft    *store.MCPCatalogDraft
-	scope    store.MCPCatalogScope
-	saves    int
+	active     bool
+	bucket     *store.Bucket
+	secrets    map[string]*store.WorkspaceSecret
+	connection *store.AuthConnection
+	snapshot   *store.MCPCatalogSnapshot
+	draft      *store.MCPCatalogDraft
+	scope      store.MCPCatalogScope
+	saves      int
 }
 
-// IsWorkspaceServiceVersionActive isolates endpoint admission from unrelated Registry behavior.
+// IsWorkspaceServiceVersionActive returns the configured test active-version flag.
 func (s *catalogAPIStore) IsWorkspaceServiceVersionActive(context.Context, uuid.UUID, uuid.UUID) (bool, error) {
 	return s.active, nil
 }
 
-// GetMCPCatalog supplies only the current test snapshot without querying provider state.
-func (s *catalogAPIStore) GetMCPCatalog(context.Context, store.MCPCatalogScope) (*store.MCPCatalogSnapshot, error) {
-	return s.snapshot, nil
+// GetBucket matches the configured test bucket by UUID.
+func (s *catalogAPIStore) GetBucket(_ context.Context, id uuid.UUID) (*store.Bucket, error) {
+	// Return the fixture bucket only when IDs match.
+	if s.bucket != nil && s.bucket.ID == id {
+		return s.bucket, nil
+	}
+	return nil, store.ErrBucketNotFound
 }
 
-// SaveMCPCatalogDraft records scope so the handler's actor binding can be asserted.
+// GetBucketByName matches the configured test bucket by name.
+func (s *catalogAPIStore) GetBucketByName(_ context.Context, name string) (*store.Bucket, error) {
+	// Return the fixture bucket only when names match.
+	if s.bucket != nil && s.bucket.Name == name {
+		return s.bucket, nil
+	}
+	return nil, store.ErrBucketNotFound
+}
+
+// GetSecret looks up an encrypted test secret by serviceID:keyName.
+func (s *catalogAPIStore) GetSecret(_ context.Context, bucketID, serviceID uuid.UUID, keyName string) (*store.WorkspaceSecret, error) {
+	// Reject lookups for non-matching buckets or nil secret maps.
+	if s.bucket == nil || s.bucket.ID != bucketID || s.secrets == nil {
+		return nil, nil
+	}
+	return s.secrets[serviceID.String()+":"+keyName], nil
+}
+
+// GetAuthConnectionByIDForBuckets returns the configured OAuth connection when scoped to the fixture bucket.
+func (s *catalogAPIStore) GetAuthConnectionByIDForBuckets(_ context.Context, id uuid.UUID, bucketIDs []uuid.UUID) (*store.AuthConnection, error) {
+	// Match only the configured connection ID inside the authorized bucket list.
+	if s.connection != nil && s.connection.ID == id && len(bucketIDs) == 1 && bucketIDs[0] == s.connection.BucketID {
+		return s.connection, nil
+	}
+	return nil, nil
+}
+
+// GetMCPCatalog returns the current test snapshot when scopes match.
+func (s *catalogAPIStore) GetMCPCatalog(_ context.Context, scope store.MCPCatalogScope) (*store.MCPCatalogSnapshot, error) {
+	// Enforce bucket scope matching in unit tests.
+	if s.snapshot != nil && (s.snapshot.BucketID == uuid.Nil || s.snapshot.BucketID == scope.BucketID) {
+		return s.snapshot, nil
+	}
+	return nil, nil
+}
+
+// ListBucketMCPCatalogs returns the current test snapshot slice.
+func (s *catalogAPIStore) ListBucketMCPCatalogs(context.Context, uuid.UUID, uuid.UUID) ([]store.MCPCatalogSnapshot, error) {
+	// Return single-element slice when a snapshot is present.
+	if s.snapshot != nil {
+		return []store.MCPCatalogSnapshot{*s.snapshot}, nil
+	}
+	return nil, nil
+}
+
+// SaveMCPCatalogDraft records the bucket-scoped draft for assertions.
 func (s *catalogAPIStore) SaveMCPCatalogDraft(_ context.Context, scope store.MCPCatalogScope, draft store.MCPCatalogDraft) error {
 	s.scope = scope
 	s.draft = &draft
@@ -44,214 +94,162 @@ func (s *catalogAPIStore) SaveMCPCatalogDraft(_ context.Context, scope store.MCP
 	return nil
 }
 
-// GetMCPCatalogDraft returns only the exact server-owned preview, never client-supplied definitions.
-func (s *catalogAPIStore) GetMCPCatalogDraft(_ context.Context, _ store.MCPCatalogScope, id uuid.UUID) (*store.MCPCatalogDraft, error) {
-	// Only a fixture-created exact draft can exercise the delayed-apply boundary.
-	if s.draft != nil && s.draft.ID == id {
+// GetMCPCatalogDraft returns the recorded draft when IDs and bucket scopes match.
+func (s *catalogAPIStore) GetMCPCatalogDraft(_ context.Context, scope store.MCPCatalogScope, id uuid.UUID) (*store.MCPCatalogDraft, error) {
+	// Enforce draft ID and bucket scope matching.
+	if s.draft != nil && s.draft.ID == id && s.scope == scope {
 		return s.draft, nil
 	}
 	return nil, store.ErrMCPCatalogConflict
 }
 
-// ApplyMCPCatalogDraft fails if a handler tries to promote an unadmitted test draft.
-func (s *catalogAPIStore) ApplyMCPCatalogDraft(context.Context, store.MCPCatalogScope, uuid.UUID) (*store.MCPCatalogSnapshot, error) {
-	return nil, errors.New("unexpected apply")
+// ApplyMCPCatalogDraft promotes the recorded draft when IDs and bucket scopes match.
+func (s *catalogAPIStore) ApplyMCPCatalogDraft(_ context.Context, scope store.MCPCatalogScope, id uuid.UUID) (*store.MCPCatalogSnapshot, error) {
+	// Reject mismatched draft IDs or cross-bucket promotion attempts.
+	if s.draft == nil || s.draft.ID != id || s.scope != scope {
+		return nil, store.ErrMCPCatalogConflict
+	}
+	snap := s.draft.MCPCatalogSnapshot
+	s.snapshot = &snap
+	return &snap, nil
 }
 
-// catalogTestActor constructs explicit service grants instead of granting an implicit owner bypass.
-func catalogTestActor(t *testing.T, serviceID uuid.UUID, manage bool) accesscontrol.Actor {
+// buildCatalogTestActor creates a control actor with exact service and bucket grants.
+func buildCatalogTestActor(t *testing.T, wsID uuid.UUID, grants ...accesscontrol.Grant) accesscontrol.Actor {
 	t.Helper()
-	actor := accesscontrol.Actor{SubjectID: uuid.New(), WorkspaceID: uuid.New(), AccountID: uuid.New(), Kind: accesscontrol.SubjectUser}
-	grants := []accesscontrol.Grant{{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}}}
-	// Read-only test actors must be denied before discovery touches the network.
-	if manage {
-		grants = append(grants, accesscontrol.Grant{Permission: accesscontrol.PermissionServiceManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}}, accesscontrol.Grant{Permission: accesscontrol.PermissionCatalogueImport, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: actor.WorkspaceID}})
-	}
-	var err error
-	actor.Authorization, err = accesscontrol.NewAuthorizationSnapshot(1, grants...)
-	// Fixture setup must succeed before the behavior assertions can be trusted.
+	snap, err := accesscontrol.NewAuthorizationSnapshot(1, grants...)
+	// Fail immediately if test authorization snapshot construction fails.
 	if err != nil {
 		t.Fatal(err)
 	}
-	return actor
+	return accesscontrol.Actor{
+		Kind:          accesscontrol.SubjectUser,
+		SubjectID:     uuid.New(),
+		WorkspaceID:   wsID,
+		Authorization: snap,
+	}
 }
 
-// catalogAPIRequest exercises chi path parsing with the same actor context used by authenticated Engine routes.
-func catalogAPIRequest(handler http.HandlerFunc, actor *accesscontrol.Actor, serviceID, versionID uuid.UUID, body string) *httptest.ResponseRecorder {
+// catalogAPIRequest invokes an MCP catalog handler mounted under chi route parameters.
+func catalogAPIRequest(handler http.HandlerFunc, method string, actor *accesscontrol.Actor, serviceID, versionID uuid.UUID, pathAndQuery, body string) *httptest.ResponseRecorder {
+	routeSuffix, _, _ := strings.Cut(pathAndQuery, "?")
 	router := chi.NewRouter()
-	router.Post("/services/{id}/versions/{version_id}/mcp-catalog", handler)
-	request := httptest.NewRequest("POST", "/services/"+serviceID.String()+"/versions/"+versionID.String()+"/mcp-catalog", strings.NewReader(body))
-	// Absence of an actor deliberately tests direct-handler authentication failure.
+	router.MethodFunc(method, "/services/{id}/versions/{version_id}/mcp-catalog"+routeSuffix, handler)
+	req := httptest.NewRequest(method, "/services/"+serviceID.String()+"/versions/"+versionID.String()+"/mcp-catalog"+pathAndQuery, strings.NewReader(body))
+	// Attach actor context when testing authenticated callers.
 	if actor != nil {
-		request = request.WithContext(accesscontrol.ContextWithActor(request.Context(), *actor))
+		req = req.WithContext(accesscontrol.ContextWithActor(req.Context(), *actor))
 	}
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, request)
-	return response
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
 }
 
-// TestMCPCatalogHTTPAdmission proves authorization, active-version, strict-body, and failure boundaries precede persistence.
-func TestMCPCatalogHTTPAdmission(t *testing.T) {
-	// Exercise existing behavior only after the operator explicitly opts into imports.
-	t.Setenv("FUSED_ENABLE_IMPORTED_MCP", "true")
-	serviceID, versionID := uuid.New(), uuid.New()
-	actor := catalogTestActor(t, serviceID, true)
-	readOnly := catalogTestActor(t, serviceID, false)
-	cases := []struct {
-		name   string
-		actor  *accesscontrol.Actor
-		active bool
-		body   string
-		status int
-	}{
-		{"unauthenticated", nil, true, `{"url":"https://example.com/mcp"}`, 401},
-		{"read only", &readOnly, true, `{"url":"https://example.com/mcp"}`, 403},
-		{"inactive", &actor, false, `{"url":"https://example.com/mcp"}`, 404},
-		{"unsafe URL", &actor, true, `{"url":"http://127.0.0.1/mcp"}`, 400},
-		{"unknown property", &actor, true, `{"url":"https://example.com/mcp","token":"secret"}`, 400},
-		{"trailing JSON", &actor, true, `{"url":"https://example.com/mcp"} {}`, 400},
-		{"partial credential", &actor, true, `{"url":"https://example.com/mcp","bucket_name":"default"}`, 422},
-	}
-	for _, test := range cases {
-		t.Run(test.name, func(t *testing.T) {
-			s := &catalogAPIStore{active: test.active}
-			called := false
-			// Any call in these denied cases is a security boundary regression.
-			discover := func(context.Context, string, string) (mcpcatalog.Catalog, error) {
-				called = true
-				return mcpcatalog.Catalog{}, nil
-			}
-			response := catalogAPIRequest(discoverMCPCatalogHandler(s, nil, discover, catalogOwnerVerifier{owner: true}), test.actor, serviceID, versionID, test.body)
-			// Denied requests must return the expected status before any network call or draft write.
-			if response.Code != test.status || called || s.saves != 0 {
-				t.Fatalf("status=%d body=%s called=%v saves=%d", response.Code, response.Body.String(), called, s.saves)
-			}
-		})
-	}
-}
+// TestBucketMCPCatalogDiscoveryWithSecretAndOAuthAndApply verifies bucket RBAC, secret headers, OAuth connection headers, and promotion.
+func TestBucketMCPCatalogDiscoveryWithSecretAndOAuthAndApply(t *testing.T) {
+	masterKey := []byte("0123456789abcdef0123456789abcdef")
+	wsID := uuid.New()
+	bucketID := uuid.New()
+	serviceID := uuid.New()
+	versionID := uuid.New()
+	connID := uuid.New()
 
-// TestMCPCatalogHTTPDiscovery verifies discovery saves a private preview and scrubs upstream error prose.
-func TestMCPCatalogHTTPDiscovery(t *testing.T) {
-	// Exercise existing behavior only after the operator explicitly opts into imports.
-	t.Setenv("FUSED_ENABLE_IMPORTED_MCP", "true")
-	serviceID, versionID := uuid.New(), uuid.New()
-	actor := catalogTestActor(t, serviceID, true)
-	s := &catalogAPIStore{active: true}
-	discover := func(context.Context, string, string) (mcpcatalog.Catalog, error) { return catalogBrowserFixture(), nil }
-	response := catalogAPIRequest(discoverMCPCatalogHandler(s, nil, discover, catalogOwnerVerifier{owner: true}), &actor, serviceID, versionID, `{"url":"https://example.com/mcp"}`)
-	// Discovery must preserve the complete catalog while leaving approval to the user.
-	if response.Code != 200 || s.draft == nil || s.snapshot != nil || s.scope.SubjectID != actor.SubjectID || s.draft.Changes.Added != 4 {
-		t.Fatalf("discovery=%d %s scope=%+v", response.Code, response.Body.String(), s.scope)
+	encDEK, dek, err := store.WrapDEK(masterKey)
+	// Abort setup if DEK wrapping fails.
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Error prose is untrusted even when it comes from the network adapter.
-	failed := func(context.Context, string, string) (mcpcatalog.Catalog, error) {
-		return mcpcatalog.Catalog{}, errors.New("private-token https://private.test")
+	encOAuthAccess, err := store.EncryptWithDEK(dek, "oauth-live-token-xyz")
+	// Abort setup if OAuth token encryption fails.
+	if err != nil {
+		t.Fatal(err)
 	}
-	response = catalogAPIRequest(discoverMCPCatalogHandler(s, nil, failed, catalogOwnerVerifier{owner: true}), &actor, serviceID, versionID, `{"url":"https://example.com/mcp"}`)
-	// Provider failure prose must stay out of responses and must not create a second preview.
-	if response.Code != 500 || strings.Contains(response.Body.String(), "private-token") || s.saves != 1 {
-		t.Fatalf("failure=%s saves=%d", response.Body.String(), s.saves)
-	}
-}
 
-// catalogBrowserFixture provides all four categories for deterministic handler coverage.
-func catalogBrowserFixture() mcpcatalog.Catalog {
-	return mcpcatalog.Catalog{ProtocolVersion: "2026-07-28", Server: mcpcatalog.ServerInfo{Name: "Project knowledge", Version: "1.0.0"}, Supported: map[string]bool{"tools": true, "prompts": true, "resources": true, "resource_templates": true},
-		Tools:             []json.RawMessage{json.RawMessage(`{"name":"search_docs","title":"Search documentation","description":"Search the project knowledge base.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]},"outputSchema":{"type":"object","properties":{"matches":{"type":"array"}}}}`)},
-		Prompts:           []json.RawMessage{json.RawMessage(`{"name":"summarize_project","title":"Summarize a project","description":"Create a concise project summary.","arguments":[{"name":"project","required":true}]}`)},
-		Resources:         []json.RawMessage{json.RawMessage(`{"name":"Project guide","description":"Getting started with the project.","uri":"docs://guide","mimeType":"text/markdown"}`)},
-		ResourceTemplates: []json.RawMessage{json.RawMessage(`{"name":"Issue details","description":"Read the metadata for a project issue.","uriTemplate":"issues://{id}","mimeType":"application/json"}`)}}
-}
-
-// catalogOwnerVerifier makes service ownership independent of the test actor's workspace grants.
-type catalogOwnerVerifier struct {
-	owner   bool
-	missing bool
-	err     error
-}
-
-// FetchServiceVisibility supplies only authoritative ownership metadata without accepting caller credentials.
-func (v catalogOwnerVerifier) FetchServiceVisibility(_ context.Context, ids []uuid.UUID, _ string) (map[uuid.UUID]sandbox.ServiceVisibility, error) {
-	out := map[uuid.UUID]sandbox.ServiceVisibility{}
-	// Missing Registry results deliberately test fail-closed admission.
-	if !v.missing {
-		for _, id := range ids {
-			out[id] = sandbox.ServiceVisibility{ServiceID: id, IsOwner: v.owner}
-		}
+	s := &catalogAPIStore{
+		active: true,
+		bucket: &store.Bucket{ID: bucketID, Name: "team-treasury"},
+		secrets: map[string]*store.WorkspaceSecret{
+			serviceID.String() + ":bearerAuth": buildHybridEncryptedSecret(t, masterKey, bucketID, serviceID, "bearerAuth", "bearer", "sk_live_treasury"),
+		},
+		connection: &store.AuthConnection{
+			ID:                   connID,
+			BucketID:             bucketID,
+			ServiceID:            serviceID,
+			ServiceVersionID:     versionID,
+			EndUserRef:           "alice@acme.com",
+			AuthType:             "oauth",
+			EncryptedDEK:         encDEK,
+			EncryptedAccessToken: encOAuthAccess,
+		},
 	}
-	return out, v.err
-}
 
-// TestMCPCatalogOwnerAdmission proves management grants alone cannot discover or apply catalogs.
-func TestMCPCatalogOwnerAdmission(t *testing.T) {
-	// Exercise existing behavior only after the operator explicitly opts into imports.
-	t.Setenv("FUSED_ENABLE_IMPORTED_MCP", "true")
-	serviceID, versionID := uuid.New(), uuid.New()
-	actor := catalogTestActor(t, serviceID, true)
-	cases := []struct {
-		name     string
-		verifier ServiceVisibilityResolver
-		status   int
-	}{
-		{"non-owner", catalogOwnerVerifier{}, http.StatusForbidden},
-		{"missing service", catalogOwnerVerifier{missing: true}, http.StatusForbidden},
-		{"unavailable", catalogOwnerVerifier{err: errors.New("private registry detail")}, http.StatusServiceUnavailable},
-		{"missing verifier", nil, http.StatusServiceUnavailable},
+	var capturedHeaders map[string]string
+	discover := func(_ context.Context, _ string, headers map[string]string) (mcpcatalog.Catalog, error) {
+		capturedHeaders = headers
+		return mcpcatalog.Catalog{
+			ProtocolVersion: "2025-11-25",
+			Server:          mcpcatalog.ServerInfo{Name: "stripe-mcp", Version: "1.0.0"},
+			Supported:       map[string]bool{"tools": true},
+			Tools:           []json.RawMessage{json.RawMessage(`{"name":"send_money","description":"Send money","inputSchema":{"type":"object"}}`)},
+		}, nil
 	}
-	for _, tc := range cases {
-		// Both mutation endpoints must reject before reading a draft, contacting a provider, or writing a snapshot.
-		t.Run(tc.name, func(t *testing.T) {
-			s := &catalogAPIStore{active: true}
-			called := false
-			// Any provider call here would violate the owner-only mutation boundary.
-			discover := func(context.Context, string, string) (mcpcatalog.Catalog, error) {
-				called = true
-				return mcpcatalog.Catalog{}, nil
-			}
-			handlers := []http.HandlerFunc{discoverMCPCatalogHandler(s, nil, discover, tc.verifier), ApplyMCPCatalogHandler(s, tc.verifier)}
-			for _, handler := range handlers {
-				response := catalogAPIRequest(handler, &actor, serviceID, versionID, `{"url":"https://example.com/mcp"}`)
-				// Fixed error text protects Registry diagnostics as well as the ownership boundary.
-				if response.Code != tc.status || called || s.saves != 0 || strings.Contains(response.Body.String(), "private registry detail") {
-					t.Fatalf("status=%d response=%s called=%v saves=%d", response.Code, response.Body.String(), called, s.saves)
-				}
-			}
-		})
-	}
-}
 
-// TestMCPCatalogAnonymousOnly blocks credential references and preserves saved state after an auth challenge.
-func TestMCPCatalogAnonymousOnly(t *testing.T) {
-	t.Setenv("FUSED_ENABLE_IMPORTED_MCP", "true")
-	serviceID, versionID := uuid.New(), uuid.New()
-	actor := catalogTestActor(t, serviceID, true)
-	saved := &store.MCPCatalogSnapshot{ID: uuid.New(), URL: "https://example.com/mcp"}
-	for _, body := range []string{`{"url":"https://example.com/mcp"}`, `{"url":"https://example.com/mcp","bucket_name":"default","secret_name":"token"}`} {
-		s := &catalogAPIStore{active: true, snapshot: saved}
-		calls := 0
-		// A provider challenge supplies fixed guidance without saving a preview or reading a secret.
-		discover := func(_ context.Context, _ string, token string) (mcpcatalog.Catalog, error) {
-			calls++
-			// The HTTP boundary must pass no credentials even to injected discovery implementations.
-			if token != "" {
-				t.Error("credential forwarded")
-			}
-			return mcpcatalog.Catalog{}, mcpcatalog.ErrAuthenticatedDiscoveryUnsupported
-		}
-		response := catalogAPIRequest(discoverMCPCatalogHandler(s, nil, discover, catalogOwnerVerifier{owner: true}), &actor, serviceID, versionID, body)
-		// Neither an unsupported input nor a challenge may alter the existing catalog.
-		if response.Code != 422 || !strings.Contains(response.Body.String(), "mcp_catalog_auth_unsupported") || !strings.Contains(response.Body.String(), "Authenticated discovery isn't supported yet.") || s.saves != 0 || s.snapshot != saved {
-			t.Fatalf("status=%d body=%s saves=%d", response.Code, response.Body.String(), s.saves)
-		}
-		// Explicit credential references are rejected before contacting any provider.
-		if strings.Contains(body, "bucket_name") && calls != 0 {
-			t.Fatal("credential request reached provider")
-		}
+	// 1. Actor lacking bucket.manage cannot mutate the bucket's MCP catalog.
+	readOnlyActor := buildCatalogTestActor(t, wsID,
+		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
+	)
+	denied := catalogAPIRequest(
+		discoverMCPCatalogHandler(s, masterKey, discover, nil),
+		http.MethodPost, &readOnlyActor, serviceID, versionID, "/discover",
+		`{"url":"https://mcp.stripe.com","bucket":"team-treasury","secret_name":"bearerAuth","service_id":"`+serviceID.String()+`"}`,
+	)
+	if denied.Code != http.StatusForbidden || s.saves != 0 {
+		t.Fatalf("expected 403 without bucket.manage, got %d (%s)", denied.Code, denied.Body.String())
 	}
-	s := &catalogAPIStore{active: true, draft: &store.MCPCatalogDraft{MCPCatalogSnapshot: store.MCPCatalogSnapshot{ID: uuid.New(), BucketID: uuid.New()}}}
-	response := catalogAPIRequest(ApplyMCPCatalogHandler(s, catalogOwnerVerifier{owner: true}), &actor, serviceID, versionID, `{"draft_id":"`+s.draft.ID.String()+`"}`)
-	// An older authenticated draft must not bypass the new import restriction via delayed apply.
-	if response.Code != 422 || !strings.Contains(response.Body.String(), "mcp_catalog_auth_unsupported") {
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+
+	// 2. Authorized bucket manager discovers with service credential (sk_live_treasury) without requiring Registry service ownership.
+	managerActor := buildCatalogTestActor(t, wsID,
+		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionConnectionRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
+	)
+	secretRes := catalogAPIRequest(
+		discoverMCPCatalogHandler(s, masterKey, discover, nil),
+		http.MethodPost, &managerActor, serviceID, versionID, "/discover",
+		`{"url":"https://mcp.stripe.com","bucket":"team-treasury","secret_name":"bearerAuth","service_id":"`+serviceID.String()+`"}`,
+	)
+	if secretRes.Code != http.StatusOK || capturedHeaders["Authorization"] != "Bearer sk_live_treasury" || s.scope.BucketID != bucketID {
+		t.Fatalf("secret discovery failed: status=%d headers=%v body=%s", secretRes.Code, capturedHeaders, secretRes.Body.String())
+	}
+
+	// 3. Connected OAuth user in the bucket resolves Authorization: Bearer oauth-live-token-xyz and promotes cleanly.
+	oauthRes := catalogAPIRequest(
+		discoverMCPCatalogHandler(s, masterKey, discover, nil),
+		http.MethodPost, &managerActor, serviceID, versionID, "/discover",
+		`{"url":"https://mcp.stripe.com","bucket":"team-treasury","connection_id":"`+connID.String()+`"}`,
+	)
+	if oauthRes.Code != http.StatusOK || capturedHeaders["Authorization"] != "Bearer oauth-live-token-xyz" || s.draft == nil || s.draft.EndUserRef != "alice@acme.com" {
+		t.Fatalf("oauth discovery failed: status=%d headers=%v body=%s", oauthRes.Code, capturedHeaders, oauthRes.Body.String())
+	}
+
+	applyRes := catalogAPIRequest(
+		ApplyMCPCatalogHandler(s),
+		http.MethodPost, &managerActor, serviceID, versionID, "/apply",
+		`{"bucket":"team-treasury","draft_id":"`+s.draft.ID.String()+`"}`,
+	)
+	if applyRes.Code != http.StatusOK || s.snapshot == nil {
+		t.Fatalf("apply failed: status=%d body=%s", applyRes.Code, applyRes.Body.String())
+	}
+
+	// 4. GET with ?bucket=team-treasury returns the bucket-scoped snapshot with source="bucket".
+	getRes := catalogAPIRequest(
+		GetMCPCatalogHandlerWithRegistry(s, nil),
+		http.MethodGet, &managerActor, serviceID, versionID, "?bucket=team-treasury", "",
+	)
+	if getRes.Code != http.StatusOK || !strings.Contains(getRes.Body.String(), `"source":"bucket"`) || !strings.Contains(getRes.Body.String(), `"send_money"`) {
+		t.Fatalf("get bucket catalog failed: status=%d body=%s", getRes.Code, getRes.Body.String())
 	}
 }

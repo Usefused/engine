@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
-import { Link } from "@remix-run/react";
-import { ChevronDown, ExternalLink, Loader2, Search, UploadCloud } from "lucide-react";
-import { api, type ServiceAgentCard, type ServiceAgentCardSkill, type SpecificationImportPlan } from "~/lib/api";
+import { Check, ChevronDown, Copy, Loader2, Search, UploadCloud } from "lucide-react";
+import { api, type ServiceAgentCard, type ServiceAgentCardSkill, type SpecImportDiscoveryAuth, type SpecificationImportPlan } from "~/lib/api";
+import { DiscoveryAuthFields } from "~/components/forms/DiscoveryAuthFields";
 import { FieldLabel } from "~/components/forms/FieldLabel";
 import { ImportPlanPreviewCard } from "~/components/ImportPlanPreviewCard";
 import { ServiceCatalogHeader, ServiceCatalogOptions } from "~/components/integration-details/ServiceCatalogHeader";
@@ -15,17 +15,77 @@ import {
   OperationSummary,
 } from "~/components/OperationDetailsParts";
 import { handleDrawerKeyboard } from "~/lib/focus-trap";
+import { formatA2aOperationCallId } from "~/lib/mcp-catalog";
+
+const A2A_STANDARD_ACTIONS: ReadonlyArray<{ action: "sendMessage" | "getTask" | "cancelTask"; summary: string }> = [
+  { action: "sendMessage", summary: "Send a user message and start or continue an A2A task." },
+  { action: "getTask", summary: "Fetch task status and artifacts by task ID." },
+  { action: "cancelTask", summary: "Request cancellation of an in-progress A2A task." },
+];
+
+/** Displays the three canonical surface-qualified A2A action call IDs (`<slug>/a2a:*`) with one-click clipboard copy. */
+function A2aCallableActionsStrip({ callSlug }: { callSlug: string }) {
+  const [copiedAction, setCopiedAction] = useState<string | null>(null);
+  /** Copies one canonical `<slug>/a2a:<action>` operation identifier to the clipboard cleanly. */
+  async function copyA2aCallId(callId: string) {
+    try {
+      await navigator.clipboard.writeText(callId);
+      setCopiedAction(callId);
+    } catch {
+      // Clipboard denial must not display a false copied indicator.
+      setCopiedAction(null);
+    }
+  }
+  return (
+    <div className="border-b border-slate-100 px-4 py-3 sm:px-5" aria-label="A2A protocol actions">
+      <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+        Callable A2A actions
+      </p>
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        {A2A_STANDARD_ACTIONS.map(({ action, summary }) => {
+          const callId = formatA2aOperationCallId(callSlug, action);
+          const isCopied = copiedAction === callId;
+          return (
+            <div
+              key={action}
+              className="flex items-start justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/60 px-3 py-2"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="shrink-0 rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-bold text-purple-700">A2A</span>
+                  <code className="truncate text-xs font-medium text-slate-800">{callId}</code>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500">{summary}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => { void copyA2aCallId(callId); }}
+                aria-label={`Copy ${callId}`}
+                title={`Copy ${callId}`}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-500 hover:bg-slate-50 hover:text-slate-900 cursor-pointer"
+              >
+                {isCopied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 const inputClass = "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-100";
 const buttonClass = "inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50";
 
 export interface ServiceAgentTabProps {
+  serviceID?: string;
   serviceName: string;
   serviceSlug: string;
+  canonicalRef?: string;
   versionName: string;
   card?: ServiceAgentCard | null;
   canManage: boolean;
-  canReadAgents: boolean;
+  openImportRequest?: number;
   onSaved: () => void | Promise<void>;
 }
 
@@ -44,12 +104,14 @@ function filterSkills(skills: ServiceAgentCardSkill[], query: string): ServiceAg
 
 /** Lightweight Service Details tab displaying A2A Agent Card actions, detail sidebar, and import drawer. */
 export default function ServiceAgentTab({
+  serviceID,
   serviceName,
   serviceSlug,
+  canonicalRef,
   versionName,
   card,
   canManage,
-  canReadAgents,
+  openImportRequest,
   onSaved,
 }: ServiceAgentTabProps) {
   const [query, setQuery] = useState("");
@@ -58,6 +120,17 @@ export default function ServiceAgentTab({
   const [preview, setPreview] = useState<SpecificationImportPlan | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const handledOpenRequest = useRef(0);
+  const callSlug = canonicalRef || serviceSlug;
+
+  // Open the Agent Card import drawer immediately when triggered from the Service header's More actions menu.
+  useEffect(() => {
+    if (!canManage || !openImportRequest || openImportRequest <= handledOpenRequest.current) return;
+    handledOpenRequest.current = openImportRequest;
+    setPreview(null);
+    setError("");
+    setDrawerOpen(true);
+  }, [canManage, openImportRequest]);
 
   // Clear any open skill sidebar when the underlying Agent Card updates or switches versions.
   useEffect(() => {
@@ -81,14 +154,14 @@ export default function ServiceAgentTab({
   }
 
   /** Plans an Agent Card update through the unified /integrations/import/plan endpoint. */
-  async function plan(source: { url?: string; content?: string }) {
+  async function plan(source: { url?: string; content?: string; skip_discovery?: boolean; discovery_auth?: SpecImportDiscoveryAuth }) {
     // Reject calls when the service version target is missing.
     if (!serviceSlug || !versionName) {
       setError("Select an enabled service version before importing an Agent Card.");
       return;
     }
     setDrawerOpen(true);
-    setBusy("Validating Agent Card");
+    setBusy(source.skip_discovery ? "Registering Agent endpoint" : "Validating Agent Card");
     setError("");
     setPreview(null);
     try {
@@ -99,6 +172,8 @@ export default function ServiceAgentTab({
         destination_version: versionName,
         source_url: source.url,
         source_content: source.content,
+        ...(source.url && source.skip_discovery ? { skip_discovery: true } : {}),
+        ...(source.url && !source.skip_discovery && source.discovery_auth ? { discovery_auth: source.discovery_auth } : {}),
       });
       setPreview(next);
     } catch (cause) {
@@ -172,7 +247,7 @@ export default function ServiceAgentTab({
           <span role="status" className="text-xs text-slate-400">{visible.length} shown</span>
         </div>
 
-        {/* Metadata strip surfaces interface URL, version, and operational grants link cleanly. */}
+        {/* Metadata strip surfaces interface URL, version, and declared transport modes cleanly. */}
         {card && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 bg-slate-50/50 px-4 py-2.5 text-xs sm:px-5">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-600">
@@ -187,13 +262,11 @@ export default function ServiceAgentTab({
                 <span><span className="mr-1.5 text-slate-400">Modes</span>{card.defaultInputModes.join(", ")} → {card.defaultOutputModes?.join(", ")}</span>
               )}
             </div>
-            {canReadAgents && (
-              <Link to="/integrations/agents" className="inline-flex items-center gap-1 font-medium text-slate-700 hover:underline">
-                Manage grants & tokens <ExternalLink className="h-3 w-3" aria-hidden="true" />
-              </Link>
-            )}
           </div>
         )}
+
+        {/* Surface canonical surface-qualified A2A action call IDs (`<slug>/a2a:sendMessage`, `getTask`, `cancelTask`) with one-click copy. */}
+        {card && callSlug && <A2aCallableActionsStrip callSlug={callSlug} />}
 
         {/* Empty, search-miss, and populated capability states stay visually distinct. */}
         {!card && !drawerOpen && (
@@ -214,7 +287,11 @@ export default function ServiceAgentTab({
 
         {card && visible.length === 0 && (
           <p className="p-8 text-center text-sm text-slate-500">
-            {query.trim() ? "No matching skills." : "This Agent Card declares no skills."}
+            {query.trim()
+              ? "No matching skills."
+              : callSlug
+                ? `Endpoint-only A2A registration — ${formatA2aOperationCallId(callSlug, "sendMessage")}, ${formatA2aOperationCallId(callSlug, "getTask")}, and ${formatA2aOperationCallId(callSlug, "cancelTask")} are ready for execution.`
+                : "Endpoint-only A2A registration — standard A2A sendMessage, getTask, and cancelTask operations are ready for execution."}
           </p>
         )}
 
@@ -254,6 +331,7 @@ export default function ServiceAgentTab({
         <AgentSkillDetails
           skill={selectedSkill}
           card={card}
+          callSlug={callSlug}
           onClose={() => setSelectedSkill(null)}
         />
       )}
@@ -261,6 +339,7 @@ export default function ServiceAgentTab({
       {/* Owner imports use the same right-hand slide-over drawer as endpoint and webhook imports. */}
       {drawerOpen && canManage && (
         <AgentImportDrawer
+          serviceID={serviceID}
           serviceName={serviceName}
           versionName={versionName}
           hasExistingCard={Boolean(card)}
@@ -282,15 +361,21 @@ export default function ServiceAgentTab({
 function AgentSkillDetails({
   skill,
   card,
+  callSlug,
   onClose,
 }: {
   skill: ServiceAgentCardSkill;
   card: ServiceAgentCard;
+  callSlug: string;
   onClose: () => void;
 }) {
   const primaryInterface = card.supportedInterfaces?.find((iface) => iface.protocolBinding === "HTTP+JSON") ?? card.supportedInterfaces?.[0];
   const inputModes = card.defaultInputModes ?? [];
   const outputModes = card.defaultOutputModes ?? [];
+  const sendMessageCallId = callSlug ? formatA2aOperationCallId(callSlug, "sendMessage") : "";
+  const runtimeSnippet = sendMessageCallId
+    ? `const result = await fused.call(${JSON.stringify(sendMessageCallId)}, {\n  message: {\n    messageId: crypto.randomUUID(),\n    role: "user",\n    parts: [{ text: "Describe request for ${skill.name.replace(/"/g, '\\"')}" }],\n  },\n});`
+    : "";
 
   return createPortal(
     <OperationDetailsPanel
@@ -300,8 +385,8 @@ function AgentSkillDetails({
         <OperationDetailsHeader
           badge="SKILL"
           badgeClass="bg-purple-100 text-purple-700"
-          identity={skill.id}
-          copyLabel="Copy Skill ID"
+          identity={sendMessageCallId || skill.id}
+          copyLabel={sendMessageCallId ? `Copy ${sendMessageCallId}` : "Copy Skill ID"}
           closeLabel="Close skill details"
           kind={primaryInterface ? `A2A ${primaryInterface.protocolVersion}` : "A2A"}
           kindClass="bg-slate-50 text-slate-500 border-slate-200"
@@ -311,6 +396,17 @@ function AgentSkillDetails({
     >
       <OperationDetailsBody>
         <OperationSummary title={skill.name} description={skill.description} />
+
+        {runtimeSnippet && (
+          <OperationSection title="Use with Fused Runtime">
+            <OperationCodeExample
+              label="Runtime SDK example"
+              language="TypeScript"
+              code={runtimeSnippet}
+              copyLabel="Copy runtime SDK example"
+            />
+          </OperationSection>
+        )}
 
         {skill.tags?.length > 0 && (
           <OperationSection title="Tags">
@@ -354,6 +450,7 @@ function AgentSkillDetails({
 
 /** Right-hand slide-over drawer for importing or updating an A2A Agent Card, matching ServiceEndpointImport. */
 function AgentImportDrawer({
+  serviceID,
   serviceName,
   versionName,
   hasExistingCard,
@@ -366,6 +463,7 @@ function AgentImportDrawer({
   onChangeSource,
   onClose,
 }: {
+  serviceID?: string;
   serviceName: string;
   versionName: string;
   hasExistingCard: boolean;
@@ -373,7 +471,7 @@ function AgentImportDrawer({
   preview: SpecificationImportPlan | null;
   busy: string;
   error: string;
-  onPlan: (source: { url?: string; content?: string }) => Promise<void>;
+  onPlan: (source: { url?: string; content?: string; skip_discovery?: boolean; discovery_auth?: SpecImportDiscoveryAuth }) => Promise<void>;
   onApply: () => Promise<void>;
   onChangeSource: () => void;
   onClose: () => void;
@@ -383,6 +481,8 @@ function AgentImportDrawer({
   const [content, setContent] = useState("");
   const [fileName, setFileName] = useState("");
   const [localError, setLocalError] = useState("");
+  const [skipDiscovery, setSkipDiscovery] = useState(false);
+  const [discoveryAuth, setDiscoveryAuth] = useState<SpecImportDiscoveryAuth | undefined>(undefined);
   const panel = useRef<HTMLElement>(null);
 
   // Move focus into the drawer on open and restore the trigger on dismissal.
@@ -392,15 +492,21 @@ function AgentImportDrawer({
     return () => previous?.focus();
   }, []);
 
-  /** Submits the active URL or content mode to Registry plan validation. */
+  /** Submits the active URL (with optional endpoint-only flag or bucket discovery auth) or content mode to Registry plan validation. */
   function submit(event: FormEvent) {
     event.preventDefault();
     setLocalError("");
+    // Route URL mode with either endpoint-only registration or optional bucket discovery credentials.
     if (mode === "url") {
       if (!url.trim()) return;
-      void onPlan({ url: url.trim() });
+      void onPlan({
+        url: url.trim(),
+        ...(skipDiscovery ? { skip_discovery: true } : {}),
+        ...(!skipDiscovery && discoveryAuth ? { discovery_auth: discoveryAuth } : {}),
+      });
       return;
     }
+    // Require non-empty uploaded or pasted content in text mode.
     if (!content.trim()) {
       setLocalError("Upload a file or paste an Agent Card.");
       return;
@@ -411,7 +517,7 @@ function AgentImportDrawer({
   /** Traps keyboard navigation and handles Escape dismissal cleanly. */
   function handleKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
     handleDrawerKeyboard(event, panel.current, onClose, {
-      selector: 'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex="0"]',
+      selector: 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]',
       includePanelOnShiftTab: true,
     });
   }
@@ -479,19 +585,48 @@ function AgentImportDrawer({
             </div>
 
             {mode === "url" ? (
-              <label className="block space-y-1 text-xs font-medium text-slate-700">
-                <FieldLabel required>Agent Card URL</FieldLabel>
-                <input
-                  className={inputClass}
-                  required
-                  type="url"
-                  pattern="https?://.*"
-                  placeholder="https://agent.example.com/.well-known/agent-card.json"
-                  value={url}
-                  disabled={!!busy}
-                  onChange={(e) => setURL(e.target.value)}
-                />
-              </label>
+              <div className="space-y-3">
+                <label className="block space-y-1 text-xs font-medium text-slate-700">
+                  <FieldLabel required>Agent Card URL</FieldLabel>
+                  <input
+                    className={inputClass}
+                    required
+                    type="url"
+                    pattern="https?://.*"
+                    placeholder="https://agent.example.com/.well-known/agent-card.json"
+                    value={url}
+                    disabled={!!busy}
+                    onChange={(e) => setURL(e.target.value)}
+                  />
+                </label>
+                <p className="text-xs text-slate-500">
+                  Paste a direct Agent Card URL or an agent origin URL (Fused probes <code>/.well-known/agent-card.json</code> automatically).
+                </p>
+                <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={skipDiscovery}
+                    disabled={!!busy}
+                    onChange={(e) => setSkipDiscovery(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                  />
+                  <span>
+                    <span className="block font-medium text-slate-900">Register endpoint only (skip live Agent Card fetch)</span>
+                    <span className="mt-0.5 block text-slate-500">
+                      Registers the A2A JSON-RPC interface URL without probing the remote agent during import.
+                    </span>
+                  </span>
+                </label>
+                {!skipDiscovery && (
+                  <DiscoveryAuthFields
+                    serviceID={serviceID}
+                    error={error}
+                    disabled={!!busy}
+                    value={discoveryAuth}
+                    onChange={setDiscoveryAuth}
+                  />
+                )}
+              </div>
             ) : (
               <div className="space-y-3">
                 <div className="relative rounded-xl border-2 border-dashed border-slate-300 bg-white p-5 text-center hover:bg-slate-50">

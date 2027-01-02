@@ -7,49 +7,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/Usefused/engine/internal/engine"
-	"github.com/Usefused/engine/internal/engine/auth"
-	"github.com/Usefused/engine/internal/engine/executionevent"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/models"
-	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
 )
 
 type executionTransportContextKey struct{}
 
-type executionAuditState struct {
-	identity auth.RuntimeIdentity
-	// accountID identifies which account this execution belongs to. It must
-	// be threaded through from resolveExecutionIdentity's return value at the
-	// call site -- without it, recordEngineExecutionAudit has no way to
-	// populate models.EngineExecutionEvent.AccountID, and every published
-	// event ends up persisted with a NULL account_id. That makes the event
-	// exist in fused_engine_execution_events but permanently invisible to
-	// GetWorkspaceExecutionAnalytics, which filters on the caller's real
-	// account ID -- the Activity page then shows "No calls" no matter how
-	// many executions actually succeeded.
-	endpointName        string
-	startedAt           time.Time
-	match               *scopedEndpoint
-	selectedEnvironment string
-	environmentSource   string
-	providerHost        string
-	providerHTTPStatus  int
-	// idempotencyReplayed is true when this execution was served from the
-	// idempotency cache instead of dispatching to the vendor.
-	idempotencyReplayed bool
-}
-
 // contextWithExecutionTransport attaches one server-owned low-cardinality
-// execution ingress label to every physical receipt emitted below it.
+// execution ingress label to receipts emitted below it.
 func contextWithExecutionTransport(ctx context.Context, transport string) context.Context {
 	return context.WithValue(ctx, executionTransportContextKey{}, transport)
 }
@@ -60,103 +30,27 @@ func ContextWithRESTExecutionTransport(ctx context.Context) context.Context {
 	return contextWithExecutionTransport(ctx, models.EngineExecutionTransportREST)
 }
 
-// ContextWithMCPExecutionTransport marks only Engine-owned MCP adapter calls;
-// model-authored parameters cannot construct Go context values.
+// ContextWithMCPExecutionTransport marks only Engine-owned MCP adapter calls.
 func ContextWithMCPExecutionTransport(ctx context.Context) context.Context {
 	return contextWithExecutionTransport(ctx, models.EngineExecutionTransportMCP)
 }
 
-// ExecutionTransportFromContext defaults older in-process callers to SDK while
-// preserving explicit MCP and REST ingress labels.
+// ExecutionTransportFromContext returns the tagged ingress transport or defaults to REST.
 func ExecutionTransportFromContext(ctx context.Context) string {
+	// Preserve explicit transport labels attached by HTTP or MCP handlers.
 	if transport, ok := ctx.Value(executionTransportContextKey{}).(string); ok && transport != "" {
 		return transport
 	}
-	return models.EngineExecutionTransportSDK
+	return models.EngineExecutionTransportREST
 }
 
-// recordEngineExecutionAudit publishes one physical receipt with optional server-owned Unified correlation.
-func recordEngineExecutionAudit(ctx context.Context, span trace.Span, state executionAuditState, execErr error) {
-	event := models.EngineExecutionEvent{
-		ID:                  uuid.New(),
-		AccountID:           state.identity.AccountID,
-		AppFamilyID:         state.identity.AppFamilyID,
-		AppID:               state.identity.AppID,
-		AppTokenID:          state.identity.TokenID,
-		AppVersion:          state.identity.AppVersion,
-		Transport:           ExecutionTransportFromContext(ctx),
-		Direction:           models.EngineExecutionDirectionOutbound,
-		EndpointName:        state.endpointName,
-		HTTPMethod:          executionHTTPMethod(state.match),
-		RequestPath:         executionRequestPath(state.match),
-		Environment:         state.selectedEnvironment,
-		EnvironmentSource:   state.environmentSource,
-		ProviderHost:        state.providerHost,
-		Status:              models.EngineExecutionStatusSuccess,
-		StartedAt:           state.startedAt,
-		EndedAt:             time.Now(),
-		CreatedAt:           time.Now(),
-		IdempotencyKeyHash:  hashExecutionValue(idempotencyKeyFromContext(ctx)),
-		RequestBodyHash:     requestBodyHashFromContext(ctx),
-		IdempotencyReplayed: state.idempotencyReplayed,
-		AttemptCount:        1,
-	}
-	if state.providerHTTPStatus > 0 {
-		event.ProviderHTTPStatus = &state.providerHTTPStatus
-	}
-	event.LatencyMs = event.EndedAt.Sub(event.StartedAt).Milliseconds()
-	if executionFailed(execErr, state.providerHTTPStatus) {
-		event.Status = models.EngineExecutionStatusFailed
-		event.FailureReason = executionFailureReason(execErr, state.providerHTTPStatus)
-	}
-	if state.match != nil {
-		event.ServiceID = state.match.service.ID
-		event.ServiceVersionID = state.match.serviceVersionID
-		event.OperationID = state.match.endpoint.ID
-		event.ProviderProtocol = effectiveProviderProtocol(state.match.endpoint)
-	}
-	event.ProviderStatusClass = providerStatusClass(state.providerHTTPStatus, execErr)
-	event.FailureCategory, event.FailureCode = classifyExecutionFailure(execErr, state.providerHTTPStatus)
-	span.SetAttributes(
-		attribute.String("execution.outcome", event.Status),
-		attribute.String("execution.failure_category", event.FailureCategory),
-		attribute.String("execution.failure_code", event.FailureCode),
-	)
-	if spanContext := span.SpanContext(); spanContext.IsValid() {
-		event.TraceID = spanContext.TraceID().String()
-		event.SpanID = spanContext.SpanID().String()
-	}
-	executionevent.AttachUnifiedChild(ctx, &event)
-	attachExecutionTimings(ctx, &event)
-	if event.PaginationType != "" {
-		span.SetAttributes(
-			attribute.String("pagination.type", event.PaginationType),
-			attribute.Int64("pagination.page_count", event.PaginationPageCount),
-			attribute.Int64("pagination.item_count", event.PaginationItemCount),
-			attribute.Int64("pagination.byte_count", event.PaginationByteCount),
-			attribute.String("pagination.stop_reason", event.PaginationStopReason),
-		)
-	}
-	if event.RateLimitDecision != "" {
-		span.SetAttributes(
-			attribute.String("rate_limit.decision", event.RateLimitDecision),
-			attribute.Int64("rate_limit.policy_count", event.RateLimitPolicyCount),
-			attribute.StringSlice("rate_limit.scope_kinds", event.RateLimitScopeKinds),
-			attribute.StringSlice("rate_limit.units", event.RateLimitUnits),
-			attribute.Int64Slice("rate_limit.unit_totals", event.RateLimitUnitTotals),
-			attribute.String("rate_limit.retry_outcome", event.RateLimitRetryOutcome),
-			attribute.String("rate_limit.header_outcome", event.RateLimitHeaderOutcome),
-		)
-	}
-	if err := executionevent.Publish(ctx, event); err != nil {
-		slog.ErrorContext(ctx, "Failed to publish execution event", slog.Any("error", err), slog.String("event_id", event.ID.String()))
-	}
-}
-
+// providerStatusClass maps an HTTP status or transport error into a bounded status class label.
 func providerStatusClass(status int, execErr error) string {
+	// Numeric HTTP status codes bucket cleanly into 2xx/4xx/5xx classes.
 	if status > 0 {
 		return fmt.Sprintf("%dxx", status/100)
 	}
+	// Missing status with an error implies a transport/network failure before a response arrived.
 	if execErr != nil {
 		return "network"
 	}
@@ -165,32 +59,34 @@ func providerStatusClass(status int, execErr error) string {
 
 // classifyExecutionFailure maps execution evidence to bounded durable and OTEL dimensions without retaining raw errors.
 func classifyExecutionFailure(execErr error, status int) (string, string) {
+	// Preserve explicit contract-compatibility rejection codes.
 	if _, incompatible := fusedobject.ExecutionContractCompatibilityDetails(execErr); incompatible {
 		return "contract", fusedobject.ExecutionCapabilityRequiredCode
 	}
-	// Missing MCP connection identity is a caller-correctable auth input, not a provider rejection or network failure.
-	if errors.Is(execErr, errMCPEndUserRefRequired) {
-		return "auth", "end_user_ref_required"
-	}
-	// Caller pagination-policy decisions are already typed, so preserve their bounded reason instead of falling through to a network failure.
+	// Preserve typed caller pagination-policy decisions rather than collapsing to network failure.
 	if code, ok := paginationIntentFailureCode(execErr); ok {
 		return "pagination", code
 	}
+	// Preserve dispatcher pagination execution failure codes.
 	if code := engine.PaginationFailureCode(execErr); code != "" {
 		return "pagination", code
 	}
+	// Distinguish deadline expiry from caller cancellation.
 	if errors.Is(execErr, context.DeadlineExceeded) {
 		return "timeout", "deadline_exceeded"
 	}
 	if errors.Is(execErr, context.Canceled) {
 		return "engine", "cancelled"
 	}
+	// Classify Go HTTP client transport errors as network failures.
 	if isTransportExecutionFailure(execErr) {
 		return "network", "request_failed"
 	}
+	// Provider HTTP 4xx/5xx responses classify from status code alone.
 	if status >= http.StatusBadRequest {
 		return classifyExecutionFailureByStatus("", status)
 	}
+	// Absence of both error and HTTP failure implies success.
 	if execErr == nil {
 		return "", ""
 	}
@@ -200,48 +96,47 @@ func classifyExecutionFailure(execErr error, status int) (string, string) {
 // paginationIntentFailureCode maps only the closed Engine reason vocabulary into durable and OTEL-safe codes.
 func paginationIntentFailureCode(execErr error) (string, bool) {
 	var validationErr *engine.PaginationIntentValidationError
-	// Untyped failures continue through the existing status and transport classifiers.
+	// Untyped failures continue through the status and transport classifiers.
 	if !errors.As(execErr, &validationErr) {
 		return "", false
 	}
-	// A typed nil or future reason must remain bounded rather than emitting caller-controlled text.
+	// A typed nil defaults to a bounded code rather than panicking or leaking text.
 	if validationErr == nil {
 		return "intent_invalid", true
 	}
-	// Explicit mapping prevents a newly added reason from silently becoming an unbounded telemetry dimension.
+	// Explicit mapping prevents future reason variants from becoming unbounded telemetry dimensions.
 	switch validationErr.Reason {
 	case engine.PaginationIntentInvalidValue:
-		// Global bound failures remain distinct from operation-policy decisions.
 		return "intent_invalid_value", true
 	case engine.PaginationIntentNotSupported:
-		// Unsupported controls identify a non-paginated resolved operation without exposing its contract.
 		return "intent_not_supported", true
 	case engine.PaginationIntentBoundNotLower:
-		// Non-tightening controls retain their policy decision without recording the requested or effective bound.
 		return "intent_bound_not_lower", true
 	default:
-		// Future typed reasons collapse to one safe code until this allowlist is deliberately extended.
 		return "intent_invalid", true
 	}
 }
 
+// isTransportExecutionFailure reports whether execErr wraps a net/url transport error.
 func isTransportExecutionFailure(execErr error) bool {
 	var transport *url.Error
 	return errors.As(execErr, &transport)
 }
 
+// executionFailed reports whether an execution produced an error or HTTP >= 400 status.
 func executionFailed(execErr error, status int) bool {
 	return execErr != nil || status >= http.StatusBadRequest
 }
 
+// executionFailureReason maps failures into bounded, secret-free telemetry codes.
 func executionFailureReason(execErr error, status int) string {
-	// Durable receipts carry the same closed classification as OTEL. Raw
-	// transport errors can embed URLs, query values, headers, or credentials.
 	return executionFailureDescription(execErr, status)
 }
 
+// classifyExecutionFailureByStatus maps HTTP status and bounded sentinel text into (category, code).
 func classifyExecutionFailureByStatus(message string, status int) (string, string) {
 	message = strings.ToLower(message)
+	// Evaluate explicit HTTP status classes before falling back to bounded message categories.
 	switch {
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:
 		return "auth", "provider_auth"
@@ -260,31 +155,10 @@ func classifyExecutionFailureByStatus(message string, status int) (string, strin
 	}
 }
 
-func executionHTTPMethod(match *scopedEndpoint) string {
-	if match == nil {
-		return ""
-	}
-	switch strings.ToUpper(match.endpoint.Method) {
-	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch,
-		http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace, "QUERY", "SOAP":
-		return strings.ToUpper(match.endpoint.Method)
-	default:
-		return "CUSTOM"
-	}
-}
-
-func executionRequestPath(match *scopedEndpoint) string {
-	if match == nil {
-		return ""
-	}
-	if match.endpoint.NormalizedPath != "" {
-		return match.endpoint.NormalizedPath
-	}
-	return match.endpoint.Path
-}
-
+// attachExecutionTimings populates bounded timing, auth, pagination, and rate-limit receipt metadata.
 func attachExecutionTimings(ctx context.Context, event *models.EngineExecutionEvent) {
 	timings, ok := engine.ExecutionTimingsFromContext(ctx)
+	// Leave timing fields zeroed when no collector is attached to ctx.
 	if !ok {
 		return
 	}
@@ -308,22 +182,28 @@ func attachExecutionTimings(ctx context.Context, event *models.EngineExecutionEv
 	event.RateLimitUnitTotals = rateLimit.UnitTotals
 	event.RateLimitRetryOutcome = rateLimit.RetryOutcome
 	event.RateLimitHeaderOutcome = rateLimit.HeaderOutcome
+	// Skip JSON encoding when no timing spans were captured.
 	if len(snapshot) == 0 {
 		return
 	}
+	// Populate provider latency explicitly when captured by the dispatcher.
 	if providerMs, ok := snapshot["provider_total"]; ok {
 		value := int64(providerMs)
 		event.ProviderLatencyMs = &value
 	}
+	// Populate attempt count when multiple retries occurred.
 	if attempts := timings.Count("provider_attempt_count"); attempts > 0 {
 		event.AttemptCount = int(attempts)
 	}
+	// Encode the bounded millisecond map for receipt analytics.
 	if encoded, err := json.Marshal(snapshot); err == nil {
 		event.Timings = encoded
 	}
 }
 
+// hashExecutionValue returns the lowercase hex SHA-256 digest of a non-empty value.
 func hashExecutionValue(value string) string {
+	// Empty values stay empty so receipts distinguish omitted keys from hashed keys.
 	if value == "" {
 		return ""
 	}

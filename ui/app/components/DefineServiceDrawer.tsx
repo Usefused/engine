@@ -1,9 +1,10 @@
 import { ImportDiagnostics, ImportRepairMode } from "~/components/ImportDiagnostics";
 import { ImportPlanPreviewCard } from "~/components/ImportPlanPreviewCard";
+import { DiscoveryAuthFields } from "~/components/forms/DiscoveryAuthFields";
 import { FieldLabel } from "~/components/forms/FieldLabel";
 import { UploadCloud } from "lucide-react";
 import type { FormEvent } from "react";
-import type { SpecificationImportPlan, SpecificationImportDiagnostic } from "~/lib/api";
+import type { SpecImportDiscoveryAuth, SpecificationImportPlan, SpecificationImportDiagnostic } from "~/lib/api";
 
 export type ServiceImportMethod = "openapi" | "mcp" | "agent" | "docs";
 
@@ -45,6 +46,10 @@ export interface DefineServiceDrawerProps {
   canPublishToCloud?: boolean;
   publishToCloud?: boolean;
   setPublishToCloud?: (value: boolean) => void;
+  discoveryAuth?: SpecImportDiscoveryAuth;
+  setDiscoveryAuth?: (value: SpecImportDiscoveryAuth | undefined) => void;
+  skipDiscovery?: boolean;
+  setSkipDiscovery?: (value: boolean) => void;
 }
 
 const METHOD_META: Record<ServiceImportMethod, { label: string; hint: string; badge?: string; submitLabel: string; previewLabel: string }> = {
@@ -56,7 +61,7 @@ const METHOD_META: Record<ServiceImportMethod, { label: string; hint: string; ba
   },
   mcp: {
     label: "MCP Server",
-    hint: "Connect a public HTTPS Streamable HTTP MCP server. You can add API specs or an Agent Card later.",
+    hint: "Connect a Streamable HTTP MCP server over HTTPS (public or authenticated). You can add API specs or an Agent Card later.",
     submitLabel: "Discover MCP server",
     previewLabel: "Add MCP service",
   },
@@ -141,7 +146,8 @@ export function DefineServiceDrawer(props: DefineServiceDrawerProps) {
     requireVersion, setRequireVersion, importMethod, setImportMethod, newVersion, setNewVersion,
     sourceType, setSourceType, newUrl, setNewUrl, newContent, setNewContent, fileName, setFileName,
     starting, startError, setStartError, handleStart, handleChangeImportSource,
-    canPublishToCloud, publishToCloud, setPublishToCloud,
+    canPublishToCloud, publishToCloud, setPublishToCloud, discoveryAuth, setDiscoveryAuth,
+    skipDiscovery, setSkipDiscovery,
   } = props;
   const meta = METHOD_META[importMethod];
   const methods: ServiceImportMethod[] = ["openapi", "mcp", "agent", "docs"];
@@ -289,7 +295,7 @@ export function DefineServiceDrawer(props: DefineServiceDrawerProps) {
                         placeholder="https://example.com/mcp"
                         className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-[var(--brand-violet)]/20 focus:border-[var(--brand-violet)]"
                       />
-                      <p className="mt-1.5 text-xs text-slate-500">Must be publicly reachable over HTTPS without credentials, query parameters, or fragments.</p>
+                      <p className="mt-1.5 text-xs text-slate-500">HTTPS endpoint without embedded URL credentials, query parameters, or fragments.</p>
                     </div>
                   )}
 
@@ -375,6 +381,33 @@ export function DefineServiceDrawer(props: DefineServiceDrawerProps) {
                         </div>
                       )}
                     </>
+                  )}
+                  {/* Allow endpoint-only portfolio registration for MCP and A2A URLs (including public Cloud Registry services). */}
+                  {(importMethod === "mcp" || (importMethod === "agent" && sourceType === "url")) && setSkipDiscovery && (
+                    <label className="flex items-start gap-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(skipDiscovery)}
+                        disabled={starting}
+                        onChange={(e) => setSkipDiscovery(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-300 text-slate-900 focus:ring-slate-900"
+                      />
+                      <span>
+                        <span className="block font-medium text-slate-900">Register endpoint only (discover capabilities per bucket)</span>
+                        <span className="mt-0.5 block text-slate-500">
+                          Registers the endpoint URL without credentials or live probing so teams discover tools using their own buckets.
+                        </span>
+                      </span>
+                    </label>
+                  )}
+                  {/* Offer local bucket-secret discovery authentication on URL imports when not skipping discovery or targeting Cloud Registry. */}
+                  {importMethod !== "docs" && (importMethod === "mcp" || sourceType === "url") && !skipDiscovery && !publishToCloud && setDiscoveryAuth && (
+                    <DiscoveryAuthFields
+                      error={startError}
+                      disabled={starting}
+                      value={discoveryAuth}
+                      onChange={setDiscoveryAuth}
+                    />
                   )}
                 </div>
               )}

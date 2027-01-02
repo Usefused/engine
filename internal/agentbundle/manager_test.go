@@ -2,143 +2,90 @@ package agentbundle
 
 import (
 	"context"
-	"crypto/tls"
 	"net/http"
-	"net/http/httptest"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
 
-// TestLocalTLSPinsChild exercises the runtime boundary with local fixtures so failures cannot rely on external accounts.
-func TestLocalTLSPinsChild(t *testing.T) {
-	dir := t.TempDir()
-	transport, err := localTLS(dir)
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer transport.CloseIdleConnections()
-	pair, err := tls.LoadX509KeyPair(filepath.Join(dir, "local.crt"), filepath.Join(dir, "local.key"))
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if err != nil {
-		t.Fatal(err)
-	}
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(200) })
-	trusted := httptest.NewUnstartedServer(handler)
-	trusted.TLS = &tls.Config{Certificates: []tls.Certificate{pair}}
-	trusted.StartTLS()
-	defer trusted.Close()
-	client := &http.Client{Transport: transport}
-	response, err := client.Get(trusted.URL)
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if err != nil {
-		t.Fatal(err)
-	}
-	response.Body.Close()
-	wrong := httptest.NewTLSServer(handler)
-	defer wrong.Close()
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if response, err = client.Get(wrong.URL); err == nil {
-		response.Body.Close()
-		t.Fatal("trusted another local listener")
-	}
-}
-
-// TestManagerFailureDoesNotExposeEndpoint exercises the runtime boundary with local fixtures so failures cannot rely on external accounts.
+// TestManagerFailureDoesNotExposeEndpoint ensures invalid configuration fails closed without exposing a handler.
 func TestManagerFailureDoesNotExposeEndpoint(t *testing.T) {
-	manager, err := New(Options{EngineURL: "http://127.0.0.1:1234", CacheDir: t.TempDir(), ArchivePath: filepath.Join(t.TempDir(), "missing")})
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
+	manager, err := New(Options{EngineURL: "http://127.0.0.1:1234"})
+	// Baseline constructor accepts an Engine URL and defers full runtime validation to Start.
 	if err != nil {
 		t.Fatal(err)
 	}
 	manager.Start(context.Background())
 	defer manager.Close()
 	select {
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
+	// Startup must fail promptly when gateway and identity settings are missing.
 	case <-manager.done:
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
 	case <-time.After(3 * time.Second):
 		t.Fatal("manager did not report failure")
 	}
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
+	// Failed initialization must remain unavailable and never publish a transport.
 	if manager.Status().State != "unavailable" {
 		t.Fatal(manager.Status())
 	}
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if endpoint, _ := manager.Endpoint(); endpoint != "" {
-		t.Fatal(endpoint)
+	if endpoint, transport := manager.Endpoint(); endpoint != "" || transport != nil {
+		t.Fatalf("unexpected endpoint=%q transport=%v", endpoint, transport)
+	}
+	if manager.Handler() != nil {
+		t.Fatal("expected nil handler when unavailable")
 	}
 }
 
-// TestChildEnvironmentUsesEngineAuthority exercises the runtime boundary with local fixtures so failures cannot rely on external accounts.
-func TestChildEnvironmentUsesEngineAuthority(t *testing.T) {
-	t.Setenv("FUSED_ENGINE_URL", "http://wrong")
-	t.Setenv("HARNEST_DATABASE_URL", "shared")
-	t.Setenv("FUSED_API_KEY", "service")
-	env := strings.Join(childEnvironment(Options{EngineURL: "http://127.0.0.1:1234", GatewayURL: "https://registry.example/agent/v1", GatewayKey: "test-license", IdentityKey: "test-identity"}), "\n")
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if strings.Contains(env, "http://wrong") || strings.Contains(env, "HARNEST_DATABASE_URL=") || strings.Contains(env, "FUSED_API_KEY=") {
-		t.Fatal("inherited shared authority")
-	}
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if !strings.Contains(env, "FUSED_AGENT_GATEWAY_URL=https://registry.example/agent/v1") {
-		t.Fatal("missing configured model gateway")
-	}
-}
-
-// Opt-in real portable runtime smoke test; does not call a model or require a service key.
-func TestPortableRuntimeLifecycle(t *testing.T) {
-	archive := os.Getenv("FUSED_TEST_AGENT_ARCHIVE")
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if archive == "" {
-		t.Skip("portable runtime archive not supplied")
-	}
-	manager, err := New(Options{EngineURL: "http://127.0.0.1:1234", CacheDir: t.TempDir(), ArchivePath: archive, GatewayURL: "https://registry.invalid/agent/v1", GatewayKey: "test-license", IdentityKey: "test-identity", Model: "fused-agent"})
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
+// TestEmbeddedRuntimeLifecycle verifies zero-TCP startup, authentication enforcement, and clean shutdown revocation.
+func TestEmbeddedRuntimeLifecycle(t *testing.T) {
+	manager, err := New(Options{
+		EngineURL:       "http://127.0.0.1:1234",
+		GatewayURL:      "https://registry.invalid/agent/v1",
+		GatewayKey:      "test-license",
+		IdentityKey:     "test-identity-key-with-at-least-32-characters",
+		Model:           "fused-agent",
+		RegistryGateway: "true",
+	})
+	// Valid configuration must construct cleanly before starting the runtime.
 	if err != nil {
 		t.Fatal(err)
 	}
 	manager.Start(context.Background())
 	defer manager.Close()
-	deadline := time.After(2 * time.Minute)
-	for {
-		state := manager.Status()
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
-		if state.State == "ready" {
-			break
-		}
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
-		if state.State == "unavailable" {
-			t.Fatal(state.Message)
-		}
-		select {
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
-		case <-deadline:
-			t.Fatal("agent did not become ready")
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
+	waitAgentFixture(t, manager)
+
 	endpoint, transport := manager.Endpoint()
-	response, err := (&http.Client{Transport: transport}).Get(endpoint + "/agent")
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if err != nil {
-		t.Fatal(err)
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+
+	healthResp, err := client.Get(endpoint + "/healthz")
+	// Health endpoint must succeed over the in-memory round-tripper without authentication.
+	if err != nil || healthResp.StatusCode != http.StatusOK {
+		t.Fatalf("/healthz failed: resp=%v err=%v", healthResp, err)
 	}
-	response.Body.Close()
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if response.StatusCode != http.StatusOK {
-		t.Fatal(response.StatusCode)
+	healthResp.Body.Close()
+
+	unauthResp, err := client.Get(endpoint + "/agent")
+	// Unauthenticated callers must be rejected by the embedded OnAuthenticate hook.
+	if err != nil || unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /agent = %v err=%v, want 401", unauthResp, err)
 	}
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
+	unauthResp.Body.Close()
+
+	authedReq, _ := http.NewRequest(http.MethodGet, endpoint+"/agent", nil)
+	authedReq.Header.Set("Authorization", "Bearer "+agentTestIdentity("actor-one"))
+	authedResp, err := client.Do(authedReq)
+	// Verified Engine-signed identities must be admitted to /agent.
+	if err != nil || authedResp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated /agent = %v err=%v, want 200", authedResp, err)
+	}
+	authedResp.Body.Close()
+
+	// Closing the manager must transition state out of ready and revoke its transport.
 	if err := manager.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
 	if manager.Status().State == "ready" {
 		t.Fatal("agent still ready after shutdown")
+	}
+	if ep, rt := manager.Endpoint(); ep != "" || rt != nil {
+		t.Fatalf("endpoint survived shutdown: %q %v", ep, rt)
 	}
 }

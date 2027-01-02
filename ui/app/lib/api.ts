@@ -1,5 +1,11 @@
 import type { HostedEngineState, EngineUpgradeIntent } from "./hosted-engine-upgrade";
-import { mcpCatalogPath, type McpCatalogSnapshot, type McpCatalogPreview, type McpDiscoveryInput } from "./mcp-catalog.ts";
+import {
+  mcpCatalogPath,
+  type McpBucketDiscoveryRequest,
+  type McpCatalogPreview,
+  type McpCatalogResponse,
+  type McpCatalogSnapshot,
+} from "./mcp-catalog.ts";
 import { getCSRFToken, purgeLegacyBrowserCredential } from "./session";
 import { credentialedRequestInit, credentialedResponseLoginPath } from "./browser-request";
 import type { ServiceAuthOption } from "./service-auth";
@@ -630,6 +636,7 @@ export interface DiscoveryStartRequest {
   target_type?: "endpoints" | "webhooks";
   destination_version?: string;
   expected_target?: SpecificationImportTarget;
+  create_only?: boolean;
   is_public?: boolean;
   registry_target?: "local" | "cloud";
   name: string;
@@ -748,6 +755,13 @@ export interface SpecificationImportTarget {
   service_id: string;
   service_version_id: string;
   revision: number;
+}
+
+export interface SpecImportDiscoveryAuth {
+  bucket?: string;
+  secret: string;
+  service_id?: string;
+  header?: string;
 }
 
 export interface ServiceWebhookEditorSource extends SpecificationImportTarget {
@@ -1031,19 +1045,6 @@ export interface UnifiedExecutionStep {
   error_code?: string;
 }
 
-export interface PrivateExecutionDiagnostics {
-  execution_id: string;
-  version: string;
-  request: unknown;
-  response?: unknown;
-  diagnostics: {
-    error?: { phase: string; message: string; stack?: string; response?: string; truncated?: boolean };
-    calls: { ordinal: number; request: string; response: string; error?: string; truncated?: boolean }[];
-    incomplete: boolean;
-    truncated: boolean;
-  };
-}
-
 export interface EngineExecutionEventEntry {
   id: string;
   execution_kind?: "physical" | "unified";
@@ -1198,15 +1199,6 @@ export interface AppExecutionAnalytics extends EngineExecutionAnalyticsSummary {
   by_service: EngineExecutionBreakdown[];
 }
 
-export interface WorkspaceExecutionAnalytics extends EngineExecutionAnalyticsSummary {
-  inbound_calls: number;
-  by_service: EngineExecutionBreakdown[];
-  most_used_sdk?: EngineExecutionBreakdown | null;
-  most_used_service?: EngineExecutionBreakdown | null;
-  most_failed_service?: EngineExecutionBreakdown | null;
-  most_used_bucket?: EngineExecutionBreakdown | null;
-}
-
 export interface PublicServiceInsights {
   source: "fused_engines_aggregate";
   generated_at: string;
@@ -1271,14 +1263,6 @@ export interface GraphQLPage<T> {
   total: number;
 }
 
-export interface BucketSDKSummary {
-  id: string;
-  name: string;
-  kind: string;
-  active: boolean;
-  created_at?: string;
-}
-
 export interface BucketServiceSummary {
   service_id: string;
   service_name: string;
@@ -1326,60 +1310,6 @@ export interface ConnectionResource {
   updated_at?: string;
 }
 
-export interface WorkspaceConnectionBinding {
-  id: string;
-  source_kind: "literal" | "connection_resource";
-  literal_value?: string;
-  source_path?: string;
-  target_location: "base_url" | "header" | "query" | "path" | "body";
-  target_name?: string;
-  operation_ids: string[];
-  mode: "default" | "force";
-  provenance: "workspace" | "provider" | "fused";
-  source_profile_revision?: number;
-}
-
-export interface WorkspaceConnectionProfile {
-  service_id: string;
-  service_version_id: string;
-  auth_type: "oauth" | "oidc";
-  registry_profile_id?: string;
-  profile_revision: number;
-  profile_hash: string;
-  provenance: "workspace" | "provider" | "fused";
-  source?: "workspace" | "provider" | "fused";
-  has_workspace_override?: boolean;
-  is_public: boolean;
-  profile: Record<string, unknown>;
-  bindings: WorkspaceConnectionBinding[];
-}
-
-const workspaceConnectionProfileSelection = `
-  service_id
-  service_version_id
-  auth_type
-  registry_profile_id
-  profile_revision
-  profile_hash
-  provenance
-  source
-  has_workspace_override
-  is_public
-  profile
-  bindings {
-    id
-    source_kind
-    literal_value
-    source_path
-    target_location
-    target_name
-    operation_ids
-    mode
-    provenance
-    source_profile_revision
-  }
-`;
-
 export interface SecretMeta {
   exportable?: boolean;
   service_name?: string | null;
@@ -1416,50 +1346,45 @@ export interface OAuthConnectedApp {
   granted_at: string;
 }
 
-export interface BridgeInstallation { pairing_id: string; name: string; scope: "workspace" | "profiles"; profile_ids: string[]; generation: number; }
-export interface BridgeManifest { state: "online" | "offline"; profile_id: string; revision: string; manifest_hash: string; document: { operations: Array<{ connection_id: string; operation_id: string; contract_hash: string; contract_json: string }> }; }
-
-export type RegisteredAgent = { id: string; name: string; environment: string; owner: string; status: "active" | "disabled"; revision: number; card: { name: string; description: string; version: string; skills: Array<{ id: string; name: string; description: string; tags: string[] }> }; upstream: { url: string; bucket_id?: string; secret_ref?: string }; requires_agents: AgentSelection[] };
-export type AgentTokenMetadata = { id:string; name:string; expires_at:string; revoked_at?:string };
-export type AgentSelection = { agent: string; environment: string };
-export type AgentGrant = { caller: { kind: "agent" | "app"; id: string }; target_id: string; active: boolean; revision?: number };
-
 export const api = {
-  agents: {
-    /** Resolve a directly opened registration by its stable identity, independently from catalogue state. */
-    get: (id: string) => req<RegisteredAgent>(`/agents/${encodeURIComponent(id)}`),
-    /** List revocation handles without retrieving reusable runtime secrets. */
-    tokens: (id:string) => req<AgentTokenMetadata[]>(`/agents/${encodeURIComponent(id)}/tokens`),
-    /** Read the management catalogue under the current browser session's permissions. */
-    list: () => req<RegisteredAgent[]>("/agents"),
-    /** Register uploaded public card metadata alongside explicit deployment configuration. */
-    create: (input: Record<string, unknown>) => req<RegisteredAgent>("/agents", { method: "POST", body: JSON.stringify(input) }),
-    /** Preserve optimistic concurrency when replacing a card or changing lifecycle state. */
-    update: (id: string, input: Record<string, unknown>) => req<RegisteredAgent>(`/agents/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(input) }),
-    /** Both caller and dependency views use these same directed relationships. */
-    grants: (id: string) => req<AgentGrant[]>(`/agents/${encodeURIComponent(id)}/grants`),
-    /** Access approval requires the separate workspace access-management permission. */
-    grant: (id: string, caller: AgentGrant["caller"], active: boolean) => req<AgentGrant>(`/agents/${encodeURIComponent(id)}/grants`, { method: "PUT", body: JSON.stringify({ caller, active }) }),
-    /** Show a deployment credential once; persisted registrations never include its value. */
-    token: (id: string, name: string) => req<{ token: string; metadata: { id: string; expires_at: string } }>(`/agents/${encodeURIComponent(id)}/tokens`, { method: "POST", body: JSON.stringify({ name }) }),
-    /** Revocation uses the issued credential's opaque ID and never needs its secret value. */
-    revokeToken: (id: string, tokenID: string) => req<{ revoked: boolean }>(`/agents/${encodeURIComponent(id)}/tokens/${encodeURIComponent(tokenID)}`, { method: "DELETE" }),
-  },
-  bridges: {
-    /** Read only sanitized installation metadata through the normal browser session. */
-    list: () => req<{ bridges: BridgeInstallation[] }>("/bridges"),
-    /** Use Engine's persisted digest rather than hashing reformatted JSON in the browser. */
-    manifests: (id: string) => req<{ manifests: BridgeManifest[] }>(`/bridges/${encodeURIComponent(id)}/manifests`),
-    /** Revoke only the explicitly selected installation using the shared CSRF boundary. */
-    revoke: (id: string) => req<{ revoked: boolean }>(`/bridges/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  },
   mcpCatalog: {
-    /** Reads the caller's saved snapshot without contacting the upstream server. */
-    get: (serviceID: string, versionID: string, signal?: AbortSignal) => req<{ catalog: McpCatalogSnapshot | null }>(mcpCatalogPath(serviceID, versionID), { signal }),
-    /** Produces a bounded, server-owned preview before the user imports a catalog. */
-    discover: (serviceID: string, versionID: string, input: McpDiscoveryInput, signal?: AbortSignal) => req<McpCatalogPreview>(`${mcpCatalogPath(serviceID, versionID)}/discover`, { method: "POST", body: JSON.stringify(input), signal }),
-    /** Applies only the reviewed draft; the browser never supplies catalog definitions. */
-    apply: (serviceID: string, versionID: string, draftID: string, signal?: AbortSignal) => req<McpCatalogSnapshot>(`${mcpCatalogPath(serviceID, versionID)}/apply`, { method: "POST", body: JSON.stringify({ draft_id: draftID }), signal }),
+    /** Reads the saved bucket-scoped (or baseline) MCP snapshot and list of synced buckets without contacting upstream. */
+    get: (
+      serviceID: string,
+      versionID: string,
+      bucketOrSignal?: string | AbortSignal,
+      maybeSignal?: AbortSignal,
+    ) => {
+      // Support both get(serviceID, versionID, signal) and get(serviceID, versionID, bucket, signal) call shapes.
+      const bucket = typeof bucketOrSignal === "string" ? bucketOrSignal : undefined;
+      const signal = typeof bucketOrSignal === "string" ? maybeSignal : bucketOrSignal;
+      return req<McpCatalogResponse>(mcpCatalogPath(serviceID, versionID, bucket), { signal });
+    },
+    /** Produces a bounded, server-owned preview for a specific credential bucket using secret or OAuth connection auth. */
+    discover: (
+      serviceID: string,
+      versionID: string,
+      input: McpBucketDiscoveryRequest,
+      signal?: AbortSignal,
+    ) =>
+      req<McpCatalogPreview>(`${mcpCatalogPath(serviceID, versionID)}/discover`, {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal,
+      }),
+    /** Atomically promotes a reviewed bucket-scoped MCP catalog draft for the target bucket. */
+    apply: (
+      serviceID: string,
+      versionID: string,
+      bucket: string,
+      draftID: string,
+      signal?: AbortSignal,
+    ) =>
+      req<McpCatalogSnapshot>(`${mcpCatalogPath(serviceID, versionID)}/apply`, {
+        method: "POST",
+        body: JSON.stringify({ bucket, draft_id: draftID }),
+        signal,
+      }),
   },
   connectedApps: {
     // The authenticated Engine actor determines whose consents are returned.
@@ -1591,50 +1516,26 @@ export const api = {
       body: JSON.stringify({ query, variables }),
     }).then(unwrapGraphQLResponse),
 
-  appTokens: {
-    // Revocation uses the same exact family/name identity as the CLI and leaves token history intact.
-    revoke: (familyID: string, name: string) =>
-      req<void>(`/workspace/app-tokens?app_family_id=${encodeURIComponent(familyID)}&name=${encodeURIComponent(name)}`, { method: "DELETE", keepalive: true }),
-    // Runtime credentials belong to the stable app family and are returned only by this explicit issuance request.
-    generate: (familyID: string, input: { name: string; allow: string[]; expires_in?: number }) =>
-      req<{ token: string; name: string; expires_at: string | null }>(`/workspace/app-tokens?app_family_id=${encodeURIComponent(familyID)}`, { method: "POST", body: JSON.stringify(input) }),
-  },
-
-  schedules: {
-    /** Reads private saved inputs only through Engine's management permission checks. */
-    list: (appID: string) => req<{ schedules: import("./unified-app-schedule").UnifiedAppSchedule[] }>(`/apps/${encodeURIComponent(appID)}/schedules`),
-    /** Saves one reviewed revision; the client ID prevents duplicate schedules after uncertain responses. */
-    save: (appID: string, input: import("./unified-app-schedule").ScheduleInput) => req<{ id: string; saved: boolean }>(`/apps/${encodeURIComponent(appID)}/schedules`, { method: "PUT", body: JSON.stringify(input) }),
-    /** Deletes only the version of the schedule that the manager reviewed. */
-    remove: (appID: string, id: string, revision: number) => req<{ deleted: boolean }>(`/apps/${encodeURIComponent(appID)}/schedules/${encodeURIComponent(id)}?revision=${revision}`, { method: "DELETE" }),
-  },
-
   appConfig: {
-    /** Checks exact deployed connection metadata without dispatching provider operations. */
-    tryReadiness: (appID: string, operation: string, bucketID: string, userRef: string, signal?: AbortSignal) => req<import("./app-try-contract").TryReadiness>(`/apps/${encodeURIComponent(appID)}/try-readiness?${new URLSearchParams({ operation, ...(bucketID ? { bucket_id: bucketID } : {}), ...(userRef ? { end_user_ref: userRef } : {}) })}`, { signal, cache: "no-store" }),
-    // Read-only schema export respects app read access and never retrieves private source.
-    openAPI: (appID: string, operation: string, signal?: AbortSignal) => req<unknown>(`/apps/${encodeURIComponent(appID)}/openapi?operation=${encodeURIComponent(operation)}`, { signal }),
-    // Engine preserves the complete webhook bundle while reviewing one signing-secret replacement.
-    webhookSecretPlan: <T>(slug: string, secret: string) => req<T>("/webhook-config/signing-secret/plan", { method: "POST", body: JSON.stringify({ slug, secret }) }),
-    // Ordinary receipt readers can inspect the retained failure without requesting private diagnostics.
-    executionFailure: (appID: string, executionID: string) => req<{ code: string; message: string }>(`/apps/${encodeURIComponent(appID)}/executions/${encodeURIComponent(executionID)}/failure`),
-    // Private bodies require a fresh Engine permission check and never enter activity queries.
-    diagnostics: (appID: string, executionID: string) => req<PrivateExecutionDiagnostics>(`/apps/${encodeURIComponent(appID)}/executions/${encodeURIComponent(executionID)}/diagnostics`),
     // Read the authoritative serving pointer before offering an explicit traffic switch.
     traffic: (appID: string) => req<{ app_family_id: string; active_app_id: string }>(`/apps/${encodeURIComponent(appID)}/traffic`),
     // Compare against the reviewed pointer so another deployment cannot be silently overwritten.
     promote: (appID: string, expected: string) => req<{ app_family_id: string; active_app_id: string }>(`/apps/${encodeURIComponent(appID)}/promote`, { method: "POST", body: JSON.stringify({ expected_active_app_id: expected }) }),
-    // Exact private source is Engine-local and requires app edit authority.
-    source: <T>(appID: string) => req<T>(`/apps/${encodeURIComponent(appID)}/config`),
-    // plan validates an immutable app config without changing active state.
-    plan: <T>(kind: "sdk" | "mcp" | "unified-app" | "webhook", input: {
-      owner_team?: string;
-      config_key: string;
-      source_hash: string;
-      config: Record<string, unknown>;
+    // plan validates a strict fused/v1 App config without changing active state.
+    plan: <T>(kind: "unified-app", input: {
+      config_key?: string;
+      config: {
+        apiVersion: "fused/v1";
+        kind: "unified_app";
+        name: string;
+        version: string;
+        description?: string;
+        source?: string;
+        owner_team?: string;
+      };
     }) => req<T>(`/${kind}-config/plan`, { method: "POST", body: JSON.stringify(input) }),
-    // apply activates a previously validated immutable config plan.
-    apply: <T>(kind: "sdk" | "mcp" | "unified-app" | "webhook", input: { plan_id: string; source_hash: string }) =>
+    // apply activates the exact reviewed plan revision and Engine-computed source hash.
+    apply: <T>(kind: "unified-app", input: { plan_id: string; plan_revision: number; source_hash: string }) =>
       req<T>(`/${kind}-config/apply`, { method: "POST", body: JSON.stringify(input) }),
   },
 
@@ -1659,9 +1560,12 @@ export const api = {
       source_url?: string;
       source_content?: string;
       target_type?: "endpoints" | "webhooks" | "mcp" | "agent";
+      create_only?: boolean;
       destination_version?: string;
       expected_target?: SpecificationImportTarget;
       include_webhook_draft?: boolean;
+      skip_discovery?: boolean;
+      discovery_auth?: SpecImportDiscoveryAuth;
     }) => {
       const { registry_target, ...bodyInput } = input;
       // Attach explicit Cloud target header only when the caller opted into publishing to Fused Cloud Registry.
@@ -1787,22 +1691,7 @@ export const api = {
   },
 
   sdks: {
-    download: async (id: string, name: string, version: string) => {
-      const res = await fetch(`${BASE}/sdks/${id}/download`, {
-        credentials: "include",
-      });
-      handleCredentialedResponse(res);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const blob = await res.blob();
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${name}-v${version}.zip`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.URL.revokeObjectURL(url);
-    },
+    // deactivate permanently stops an immutable Fused App version on Engine.
     deactivate: (appId: string) => req<void>(`/apps/${appId}/`, { method: "DELETE" }),
     // archiveFamily releases a versionless app name while retaining its historical identity.
     archiveFamily: (appFamilyId: string) => req<void>(`/app-families/${appFamilyId}`, { method: "DELETE" }),
@@ -2154,26 +2043,6 @@ export const api = {
         )
         .then(({ engineExecutionAnalytics }) => engineExecutionAnalytics),
 
-    // getWorkspaceExecutionAnalytics summarizes the actor's authorized workspace.
-    getWorkspaceExecutionAnalytics: (
-      params: { startDate?: string; endDate?: string } = {}
-    ) =>
-      api
-        .mcpGraphql<{ workspaceExecutionAnalytics: WorkspaceExecutionAnalytics }>(
-          `query WorkspaceExecutionAnalytics($startDate: String, $endDate: String) {
-            workspaceExecutionAnalytics(start_date: $startDate, end_date: $endDate) {
-              total_calls successful_calls failed_calls inbound_calls average_latency_ms median_latency_ms p95_latency_ms
-              by_service { key label total_calls failed_calls inbound_calls p95_latency_ms }
-              most_used_sdk { key label total_calls failed_calls inbound_calls p95_latency_ms }
-              most_used_service { key label total_calls failed_calls inbound_calls p95_latency_ms }
-              most_failed_service { key label total_calls failed_calls inbound_calls p95_latency_ms }
-              most_used_bucket { key label total_calls failed_calls inbound_calls p95_latency_ms }
-            }
-          }`,
-          { startDate: params.startDate || null, endDate: params.endDate || null }
-        )
-        .then(({ workspaceExecutionAnalytics }) => workspaceExecutionAnalytics),
-
     // getPublicServiceInsights forwards every current aggregate scope supported
     // by Engine so callers can choose exact-version or service-wide results.
     getPublicServiceInsights: (params: {
@@ -2427,74 +2296,6 @@ export const api = {
           ({ rediscoverConnectionResources }) => rediscoverConnectionResources
         ),
 
-    // getWorkspaceConnectionProfile reads the exact service-version/auth tuple.
-    getWorkspaceConnectionProfile: (input: {
-      serviceId: string;
-      serviceVersionId: string;
-      authType: string;
-    }) =>
-      api
-        .mcpGraphql<{
-          workspaceConnectionProfile: WorkspaceConnectionProfile | null;
-        }>(
-          `query($serviceId: String!, $serviceVersionId: String!, $authType: String!) {
-            workspaceConnectionProfile(
-              service_id: $serviceId,
-              service_version_id: $serviceVersionId,
-              auth_type: $authType
-            ) {
-              ${workspaceConnectionProfileSelection}
-            }
-          }`,
-          input
-        )
-        .then(({ workspaceConnectionProfile }) => workspaceConnectionProfile),
-
-    // setWorkspaceConnectionProfile validates and replaces one exact workspace
-    // override without floating to another service version.
-    setWorkspaceConnectionProfile: (input: {
-      serviceId: string;
-      serviceVersionId: string;
-      version: string;
-      authType: string;
-      profile: Record<string, unknown>;
-    }) =>
-      api
-        .mcpGraphql<{ setWorkspaceConnectionProfile: WorkspaceConnectionProfile }>(
-          `mutation($serviceId: String!, $serviceVersionId: String!, $version: String!, $authType: String!, $profile: EngineJSON!) {
-            setWorkspaceConnectionProfile(
-              service_id: $serviceId,
-              service_version_id: $serviceVersionId, version: $version,
-              auth_type: $authType, profile: $profile
-            ) {
-              ${workspaceConnectionProfileSelection}
-            }
-          }`,
-          input
-        )
-        .then(({ setWorkspaceConnectionProfile }) => setWorkspaceConnectionProfile),
-
-    // resetWorkspaceConnectionProfile removes only the tuple's workspace
-    // override and leaves its Registry or Fused baseline intact.
-    resetWorkspaceConnectionProfile: (input: {
-      serviceId: string;
-      serviceVersionId: string;
-      authType: string;
-    }) =>
-      api
-        .mcpGraphql<{ resetWorkspaceConnectionProfile: WorkspaceConnectionProfile | null }>(
-          `mutation($serviceId: String!, $serviceVersionId: String!, $authType: String!) {
-            resetWorkspaceConnectionProfile(
-              service_id: $serviceId,
-              service_version_id: $serviceVersionId, auth_type: $authType
-            ) {
-              ${workspaceConnectionProfileSelection}
-            }
-          }`,
-          input
-        )
-        .then(({ resetWorkspaceConnectionProfile }) => resetWorkspaceConnectionProfile),
-
     // listNotifications reads the Engine's merged inbox (Engine-local
     // workspace_*/registry_* rows plus live provider drift) -- the same
     // query `fused-cli plan`/`apply` already prints from, now also readable
@@ -2634,8 +2435,749 @@ export const api = {
     },
   },
 
+  grants: {
+    // List Execution Grants visible to the current actor via Engine GraphQL.
+    list: (approvalStatus?: ExecutionGrantApprovalStatus) =>
+      api
+        .mcpGraphql<{ executionGrants: ExecutionGrant[] }>(
+          LIST_EXECUTION_GRANTS_QUERY
+        )
+        .then(({ executionGrants }) => ({
+          // Filter client-side when an explicit lifecycle status is requested so the GraphQL contract stays fixed.
+          grants: approvalStatus
+            ? executionGrants.filter((g) => g.approval_status === approvalStatus)
+            : executionGrants,
+        })),
+    // Load one hydrated Execution Grant (including bindings, approvals, and staged widening) via Engine GraphQL.
+    get: (ref: string) =>
+      api
+        .mcpGraphql<{ executionGrant: ExecutionGrant | null }>(
+          GET_EXECUTION_GRANT_QUERY,
+          { ref }
+        )
+        .then(({ executionGrant }) => {
+          // Reject null responses cleanly so detail pages render an explicit not-found message.
+          if (!executionGrant) throw new Error("Execution Grant not found.");
+          return { grant: executionGrant };
+        }),
+    // Create an Execution Grant via REST; Engine evaluates team-locked service approvals atomically.
+    create: (payload: CreateExecutionGrantRequest) =>
+      req<{ grant: ExecutionGrant }>("/v1/grants", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    // Update an Execution Grant via REST (applies pure narrowing immediately or stages widening for team approval).
+    update: (id: string, payload: CreateExecutionGrantRequest) =>
+      req<ExecutionGrantUpdateResponse>(`/v1/grants/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      }),
+    // Permanently delete an unreferenced Execution Grant and confirm deletion for callers expecting a receipt.
+    delete: (id: string) =>
+      req<void>(`/v1/grants/${encodeURIComponent(id)}`, { method: "DELETE" }).then(
+        () => ({ deleted: true as const })
+      ),
+    // Revoke an Execution Grant terminally, bumping grant_rev and synchronously invalidating all live sessions.
+    revoke: (id: string) =>
+      req<{ grant: ExecutionGrant }>(`/v1/grants/${encodeURIComponent(id)}/revoke`, {
+        method: "POST",
+        body: "{}",
+      }),
+    // List active, revoked, and expired static Execution Tokens under a Grant via Engine GraphQL.
+    listTokens: (grant: string) =>
+      api
+        .mcpGraphql<{ executionGrantTokens: ExecutionTokenSummary[] }>(
+          LIST_EXECUTION_GRANT_TOKENS_QUERY,
+          { grant }
+        )
+        .then(({ executionGrantTokens }) => ({
+          tokens: executionGrantTokens,
+        })),
+    // Mint a one-time break-glass static token under an approved Grant with allow_static_tokens enabled.
+    mintStaticToken: (id: string, payload: GrantStaticTokenCreateRequest) =>
+      req<ExecutionTokenResponse>(`/v1/grants/${encodeURIComponent(id)}/tokens`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    // Revoke a static Execution Token and cascade revocation to any derived substitute tokens.
+    revokeToken: (tokenId: string) =>
+      req<void>(`/v1/tokens/${encodeURIComponent(tokenId)}`, {
+        method: "DELETE",
+      }),
+    // Attach an OIDC trust binding immediately (201) or stage a zero-downtime team approval request (202).
+    addOIDCBinding: (id: string, payload: GrantOIDCBindingCreateRequest) =>
+      req<GrantOIDCBindingAddResponse>(
+        `/v1/grants/${encodeURIComponent(id)}/oidc-bindings`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      ),
+    // Remove an OIDC trust binding (strict narrowing), bumping grant_rev to invalidate older tokens.
+    deleteOIDCBinding: (id: string, bindingId: string) =>
+      req<void>(
+        `/v1/grants/${encodeURIComponent(id)}/oidc-bindings/${encodeURIComponent(bindingId)}`,
+        { method: "DELETE" }
+      ),
+    // Read live per-service/app approval rows and any staged widening change request via Engine GraphQL.
+    getApprovals: (grant: string) =>
+      api
+        .mcpGraphql<{ executionGrantApprovals: GrantApprovalsResponse }>(
+          GET_EXECUTION_GRANT_APPROVALS_QUERY,
+          { grant }
+        )
+        .then(({ executionGrantApprovals }) => executionGrantApprovals),
+    // Reads aggregate execution analytics for one Grant or across the entire workspace within an optional date window.
+    getAnalytics: (
+      grantOrParams:
+        | string
+        | { grant?: string; startDate?: string; endDate?: string } = {}
+    ) => {
+      // Accept either a bare grant identifier or an options object so Grant and Workspace surfaces share one query.
+      const params =
+        typeof grantOrParams === "string"
+          ? { grant: grantOrParams }
+          : grantOrParams;
+      return api
+        .mcpGraphql<{ grantExecutionAnalytics: GrantExecutionAnalytics }>(
+          GET_GRANT_EXECUTION_ANALYTICS_QUERY,
+          {
+            // Send null for omitted filters so the Engine treats them as unscoped workspace queries.
+            grant: params.grant || null,
+            startDate: params.startDate || null,
+            endDate: params.endDate || null,
+          }
+        )
+        .then(({ grantExecutionAnalytics }) => grantExecutionAnalytics);
+    },
+    // Lists paginated metadata-only execution logs for one Grant or across the entire workspace via Engine GraphQL.
+    listExecutionLogs: (
+      params: {
+        grant?: string;
+        startDate?: string;
+        endDate?: string;
+        status?: string;
+        search?: string;
+        limit?: number;
+        offset?: number;
+      } = {}
+    ) =>
+      api
+        .mcpGraphql<{
+          grantExecutionLogs: { items: GrantExecutionLogEntry[]; total: number };
+        }>(LIST_GRANT_EXECUTION_LOGS_QUERY, {
+          // Omit optional scope and window filters as null so Engine applies only active constraints.
+          grant: params.grant || null,
+          startDate: params.startDate || null,
+          endDate: params.endDate || null,
+          status: params.status || "",
+          search: params.search || "",
+          limit: params.limit ?? 10,
+          offset: params.offset ?? 0,
+        })
+        .then(({ grantExecutionLogs }) => grantExecutionLogs),
+    // Reveal raw persisted input/output payloads for one execution on explicit operator click (requires execution.payload.read).
+    getExecutionLogPayload: (executionId: string) =>
+      api
+        .mcpGraphql<{ executionLogPayload: GrantExecutionLogPayload | null }>(
+          GET_EXECUTION_LOG_PAYLOAD_QUERY,
+          { execution_id: executionId }
+        )
+        .then(({ executionLogPayload }) => executionLogPayload),
+    // Submit an owning-team approval for a Grant or pending staged change request.
+    approve: (id: string, payload: GrantApprovalDecisionRequest = {}) =>
+      req<GrantApprovalDecisionResponse>(
+        `/v1/grants/${encodeURIComponent(id)}/approvals/approve`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      ),
+    // Submit an owning-team rejection for a Grant or pending staged change request.
+    reject: (id: string, payload: GrantApprovalDecisionRequest = {}) =>
+      req<GrantApprovalDecisionResponse>(
+        `/v1/grants/${encodeURIComponent(id)}/approvals/reject`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      ),
+    // Withdraw an owning-team approval to revoke the Grant and synchronously kill all live tokens and sessions.
+    revokeApproval: (id: string, payload: GrantApprovalDecisionRequest = {}) =>
+      req<{ grant: ExecutionGrant }>(
+        `/v1/grants/${encodeURIComponent(id)}/approvals/revoke`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      ),
+  },
+
+  oidcProviders: {
+    // List all workspace-trusted external OIDC providers via Engine GraphQL.
+    list: () =>
+      api
+        .mcpGraphql<{ oidcProviders: OIDCProvider[] }>(LIST_OIDC_PROVIDERS_QUERY)
+        .then(({ oidcProviders }) => ({ providers: oidcProviders })),
+    // Load one workspace-trusted OIDC provider by name or UUID via Engine GraphQL.
+    get: (ref: string) =>
+      api
+        .mcpGraphql<{ oidcProvider: OIDCProvider | null }>(
+          GET_OIDC_PROVIDER_QUERY,
+          { ref }
+        )
+        .then(({ oidcProvider }) => {
+          // Reject absent providers cleanly rather than returning null.
+          if (!oidcProvider) throw new Error("OIDC provider not found.");
+          return { provider: oidcProvider };
+        }),
+    // Register a new trusted external OIDC provider with SSRF-hardened validation via REST.
+    create: (payload: CreateOIDCProviderRequest) =>
+      req<{ provider: OIDCProvider }>("/v1/oidc-providers", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+    // Delete an OIDC provider when no Execution Grant trust bindings reference it via REST.
+    delete: (id: string) =>
+      req<void>(`/v1/oidc-providers/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    // Run an SSRF-hardened JWKS/discovery verification dry-run against a configured OIDC provider via REST.
+    test: (id: string) =>
+      req<OIDCProviderTestResult>(
+        `/v1/oidc-providers/${encodeURIComponent(id)}/test`,
+        { method: "POST", body: "{}" }
+      ),
+  },
+
   health: () => req<{ status: string }>("/health"),
 };
+
+export type ExecutionGrantActorMode = "none" | "optional" | "required";
+export type ExecutionGrantApprovalStatus =
+  | "pending_approval"
+  | "approved"
+  | "rejected"
+  | "revoked";
+export type GrantServiceApprovalStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "revoked";
+export type GrantChangeRequestStatus =
+  | "pending"
+  | "applied"
+  | "rejected"
+  | "superseded";
+export type ExecutionTokenBindingMode = "dynamic" | "fixed";
+export type OIDCProviderUsage = "workload" | "actor" | "both";
+export type OIDCNetworkPolicy =
+  | "public_only"
+  | "pinned_ca_private"
+  | "static_jwks";
+export type OIDCClaimRuleOp = "eq" | "in" | "contains" | "prefix" | "exists";
+export type OIDCClaimScalar = string | number | boolean;
+
+export interface OIDCClaimRule {
+  claim?: string;
+  path?: string[];
+  op: OIDCClaimRuleOp;
+  value?: OIDCClaimScalar;
+  values?: OIDCClaimScalar[];
+}
+
+export interface GrantFixedBinding {
+  grant_id?: string;
+  service_id: string;
+  auth_name: string;
+  auth_connection_id: string;
+  resource_id?: string;
+  created_at?: string;
+}
+
+export interface GrantOIDCBinding {
+  id: string;
+  grant_id: string;
+  oidc_provider_id: string;
+  provider_name?: string;
+  provider_issuer?: string;
+  name: string;
+  claim_rules: OIDCClaimRule[];
+  actor_provider_id?: string;
+  actor_provider_name?: string;
+  actor_expected_audience?: string;
+  actor_claim_rules?: OIDCClaimRule[];
+  actor_end_user_ref_claim: string;
+  max_ttl_override_sec?: number;
+  enabled: boolean;
+  created_by_subject?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GrantServiceApproval {
+  id: string;
+  grant_id: string;
+  change_request_id?: string;
+  service_id?: string;
+  service_slug?: string;
+  app_family_id?: string;
+  app_slug?: string;
+  approving_team_id: string;
+  approving_team_slug?: string;
+  approving_team_name?: string;
+  scope_digest: string;
+  status: GrantServiceApprovalStatus;
+  decided_by_subject?: string;
+  decision_reason?: string;
+  decided_at?: string;
+  created_at: string;
+}
+
+export interface ProposedGrantSpec {
+  owner_team_id?: string;
+  default_bucket_id?: string;
+  service_buckets?: Record<string, string>;
+  webhook_buckets?: Record<string, string>;
+  allowed_operations?: string[];
+  version_pins?: Record<string, string>;
+  allowed_events?: string[];
+  allowed_transports?: string[];
+  binding_mode?: ExecutionTokenBindingMode;
+  actor_mode?: ExecutionGrantActorMode;
+  default_ttl_sec?: number;
+  max_ttl_sec?: number;
+  cap_ttl_to_subject_exp?: boolean;
+  allow_static_tokens?: boolean;
+  allow_developer_mint?: boolean;
+  can_delegate?: boolean;
+  max_child_ttl_sec?: number;
+  rate_limit_rpm?: number;
+  concurrency_limit?: number;
+  add_oidc_binding?: {
+    name?: string;
+    oidc_provider_id?: string;
+    claim_rules?: OIDCClaimRule[];
+  };
+}
+
+export interface GrantChangeRequest {
+  id: string;
+  grant_id: string;
+  base_grant_rev: number;
+  proposed_spec: ProposedGrantSpec;
+  proposed_scope_digest: string;
+  status: GrantChangeRequestStatus;
+  requested_by_subject?: string;
+  created_at: string;
+  resolved_at?: string;
+  approvals: GrantServiceApproval[];
+}
+
+export interface ExecutionGrant {
+  id: string;
+  name: string;
+  principal_id: string;
+  grant_rev: number;
+  owner_subject_id?: string;
+  owner_team_id?: string;
+  default_bucket_id?: string;
+  service_buckets: Record<string, string>;
+  webhook_buckets: Record<string, string>;
+  allowed_operations: string[];
+  version_pins: Record<string, string>;
+  allowed_events: string[];
+  allowed_transports: string[];
+  binding_mode: ExecutionTokenBindingMode;
+  actor_mode: ExecutionGrantActorMode;
+  default_ttl_sec: number;
+  max_ttl_sec: number;
+  cap_ttl_to_subject_exp: boolean;
+  allow_static_tokens: boolean;
+  allow_developer_mint: boolean;
+  can_delegate: boolean;
+  max_child_ttl_sec?: number;
+  rate_limit_rpm?: number;
+  concurrency_limit?: number;
+  approval_status: ExecutionGrantApprovalStatus;
+  scope_digest: string;
+  revoked_at?: string;
+  revoked_by_subject?: string;
+  created_at: string;
+  updated_at: string;
+  fixed_bindings?: GrantFixedBinding[];
+  oidc_bindings: GrantOIDCBinding[];
+  approvals: GrantServiceApproval[];
+  pending_change_request?: GrantChangeRequest;
+}
+
+export interface CreateExecutionGrantRequest {
+  name: string;
+  owner_team_id?: string;
+  default_bucket?: string;
+  default_bucket_id?: string;
+  service_buckets?: Record<string, string>;
+  webhook_buckets?: Record<string, string>;
+  allow?: string[];
+  events?: string[];
+  transports?: string[];
+  version_pins?: Record<string, string>;
+  binding_mode?: ExecutionTokenBindingMode;
+  actor_mode?: ExecutionGrantActorMode;
+  default_ttl_sec?: number;
+  max_ttl_sec?: number;
+  cap_ttl_to_subject_exp?: boolean;
+  allow_static_tokens?: boolean;
+  allow_developer_mint?: boolean;
+  can_delegate?: boolean;
+  max_child_ttl_sec?: number;
+  rate_limit_rpm?: number;
+  concurrency_limit?: number;
+}
+
+export interface GrantOIDCBindingCreateRequest {
+  name: string;
+  oidc_provider_id?: string;
+  provider?: string;
+  claim_rules: OIDCClaimRule[];
+  actor_provider_id?: string;
+  actor_provider?: string;
+  actor_expected_audience?: string;
+  actor_claim_rules?: OIDCClaimRule[];
+  actor_end_user_ref_claim?: string;
+  max_ttl_override_sec?: number;
+  enabled?: boolean;
+}
+
+export type GrantOIDCBindingAddResponse =
+  | {
+      binding: GrantOIDCBinding;
+      grant: ExecutionGrant;
+      status?: undefined;
+      change_request?: undefined;
+    }
+  | {
+      status: "pending_approval";
+      staged?: boolean;
+      change_request: GrantChangeRequest;
+      grant: ExecutionGrant;
+      binding?: undefined;
+    };
+
+export interface GrantApprovalsResponse {
+  grant_id: string;
+  grant_name: string;
+  grant_rev: number;
+  approval_status: ExecutionGrantApprovalStatus;
+  scope_digest: string;
+  approvals: GrantServiceApproval[];
+  pending_change_request?: GrantChangeRequest | null;
+}
+
+export interface GrantExecutionBreakdown {
+  key: string;
+  label: string;
+  total_calls: number;
+  failed_calls: number;
+  action_required_calls: number;
+  p95_latency_ms: number;
+}
+
+export interface GrantExecutionAnalytics {
+  total_calls: number;
+  successful_calls: number;
+  failed_calls: number;
+  action_required_calls: number;
+  average_latency_ms: number;
+  p95_latency_ms: number;
+  by_service: GrantExecutionBreakdown[];
+  by_operation: GrantExecutionBreakdown[];
+  by_transport: GrantExecutionBreakdown[];
+  by_grant: GrantExecutionBreakdown[];
+  by_bucket: GrantExecutionBreakdown[];
+  most_failed_service?: GrantExecutionBreakdown | null;
+}
+
+export interface GrantExecutionLogEntry {
+  execution_id: string;
+  operation: string;
+  kind: string;
+  version: string;
+  transport: string;
+  service_id?: string | null;
+  service_slug: string;
+  status: string;
+  status_code: number;
+  attempt: number;
+  principal_id: string;
+  grant_id?: string | null;
+  grant_name?: string | null;
+  token_id: string;
+  parent_token_id?: string | null;
+  bucket_id?: string | null;
+  bucket_name?: string | null;
+  auth_connection_id?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  error_retryable: boolean;
+  action_required_type?: string | null;
+  action_required_reason?: string | null;
+  action_required_service?: string | null;
+  has_input: boolean;
+  has_output: boolean;
+  created_at: string;
+  completed_at?: string | null;
+  latency_ms?: number | null;
+  provider_latency_ms?: number | null;
+  engine_latency_ms?: number | null;
+}
+
+export interface GrantExecutionLogPayload {
+  execution_id: string;
+  input_json?: string | null;
+  output_json?: string | null;
+  selector_json?: string | null;
+  pagination_json?: string | null;
+}
+
+export interface GrantApprovalDecisionRequest {
+  service?: string;
+  app?: string;
+  team?: string;
+  change_request_id?: string;
+  reason?: string;
+}
+
+export interface GrantApprovalDecisionResponse {
+  grant: ExecutionGrant;
+  change_request?: GrantChangeRequest;
+}
+
+export interface ExecutionGrantUpdateResponse {
+  grant: ExecutionGrant;
+  staged: boolean;
+  status?: "pending_approval";
+  change_request?: GrantChangeRequest;
+}
+
+export interface ExecutionTokenBindingResponse {
+  service_id: string;
+  auth_name: string;
+  auth_connection_id: string;
+  resource_id?: string;
+}
+
+export interface ExecutionTokenSummary {
+  id: string;
+  name: string;
+  policy_id?: string;
+  grant_id?: string;
+  grant_rev?: number;
+  parent_token_id?: string;
+  principal_id?: string;
+  default_bucket_id?: string;
+  service_buckets: Record<string, string>;
+  webhook_buckets: Record<string, string>;
+  allow?: string[];
+  allowed_operations?: string[];
+  version_pins: Record<string, string>;
+  events?: string[];
+  allowed_events?: string[];
+  transports?: string[];
+  allowed_transports?: string[];
+  binding_mode: ExecutionTokenBindingMode;
+  bindings?: ExecutionTokenBindingResponse[];
+  can_delegate: boolean;
+  max_child_ttl_sec?: number;
+  rate_limit_rpm?: number;
+  concurrency_limit?: number;
+  issued_by_subject_id?: string;
+  expires_at?: string;
+  revoked_at?: string;
+  last_used_at?: string;
+  created_at: string;
+}
+
+export interface ExecutionTokenResponse extends ExecutionTokenSummary {
+  token?: string;
+}
+
+export interface GrantStaticTokenCreateRequest {
+  name: string;
+  allow?: string[];
+  events?: string[];
+  transports?: string[];
+  version_pins?: Record<string, string>;
+  expires_in?: number;
+  rate_limit_rpm?: number;
+  concurrency_limit?: number;
+  can_delegate?: boolean;
+  max_child_ttl_sec?: number;
+}
+
+export interface OIDCProvider {
+  id: string;
+  name: string;
+  issuer: string;
+  jwks_uri: string;
+  discovery_uri?: string;
+  usage: OIDCProviderUsage;
+  expected_audience: string;
+  allowed_algs: string[];
+  network_policy: OIDCNetworkPolicy;
+  ca_bundle_pem?: string;
+  static_jwks?: unknown;
+  max_clock_skew_sec: number;
+  jwks_cache_ttl_sec: number;
+  max_assertion_ttl_sec: number;
+  enabled: boolean;
+  created_by_subject?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateOIDCProviderRequest {
+  name: string;
+  issuer: string;
+  jwks_uri?: string;
+  discovery_uri?: string;
+  usage?: OIDCProviderUsage;
+  expected_audience?: string;
+  allowed_algs?: string[];
+  network_policy?: OIDCNetworkPolicy;
+  ca_bundle_pem?: string;
+  static_jwks?: unknown;
+  max_clock_skew_sec?: number;
+  jwks_cache_ttl_sec?: number;
+  max_assertion_ttl_sec?: number;
+  enabled?: boolean;
+}
+
+export interface OIDCProviderTestResult {
+  ok: boolean;
+  key_count?: number;
+  kids?: string[];
+  issuer?: string;
+  jwks_uri?: string;
+  error?: string;
+}
+
+const GRANT_APPROVAL_GRAPHQL_FIELDS = `
+  id grant_id change_request_id service_id service_slug app_family_id app_slug
+  approving_team_id approving_team_slug approving_team_name scope_digest status
+  decided_by_subject decision_reason decided_at created_at
+`;
+
+const GRANT_OIDC_BINDING_GRAPHQL_FIELDS = `
+  id grant_id oidc_provider_id provider_name provider_issuer name claim_rules
+  actor_provider_id actor_expected_audience actor_claim_rules
+  actor_end_user_ref_claim max_ttl_override_sec enabled created_by_subject
+  created_at updated_at
+`;
+
+const EXECUTION_GRANT_GRAPHQL_FIELDS = `
+  id name principal_id grant_rev owner_subject_id owner_team_id
+  default_bucket_id service_buckets webhook_buckets allowed_operations
+  version_pins allowed_events allowed_transports binding_mode actor_mode
+  default_ttl_sec max_ttl_sec cap_ttl_to_subject_exp allow_static_tokens
+  allow_developer_mint can_delegate max_child_ttl_sec rate_limit_rpm
+  concurrency_limit approval_status scope_digest revoked_at revoked_by_subject
+  created_at updated_at
+  oidc_bindings { ${GRANT_OIDC_BINDING_GRAPHQL_FIELDS} }
+  fixed_bindings { service_id auth_name auth_connection_id resource_id created_at }
+  approvals { ${GRANT_APPROVAL_GRAPHQL_FIELDS} }
+  pending_change_request {
+    id grant_id base_grant_rev proposed_spec proposed_scope_digest status
+    requested_by_subject created_at resolved_at
+    approvals { ${GRANT_APPROVAL_GRAPHQL_FIELDS} }
+  }
+`;
+
+const OIDC_PROVIDER_GRAPHQL_FIELDS = `
+  id name issuer jwks_uri discovery_uri usage expected_audience allowed_algs
+  network_policy ca_bundle_pem static_jwks max_clock_skew_sec jwks_cache_ttl_sec
+  max_assertion_ttl_sec enabled created_by_subject created_at updated_at
+`;
+
+const LIST_EXECUTION_GRANTS_QUERY = `query ListExecutionGrants {
+  executionGrants {
+    ${EXECUTION_GRANT_GRAPHQL_FIELDS}
+  }
+}`;
+
+const GET_EXECUTION_GRANT_QUERY = `query GetExecutionGrant($ref: String!) {
+  executionGrant(ref: $ref) {
+    ${EXECUTION_GRANT_GRAPHQL_FIELDS}
+  }
+}`;
+
+const LIST_EXECUTION_GRANT_TOKENS_QUERY = `query ListExecutionGrantTokens($grant: String!) {
+  executionGrantTokens(grant: $grant, include_revoked: true, include_expired: true) {
+    id name grant_id grant_rev parent_token_id default_bucket_id
+    service_buckets webhook_buckets allowed_operations allowed_events
+    allowed_transports version_pins binding_mode
+    bindings { service_id auth_name auth_connection_id resource_id }
+    can_delegate max_child_ttl_sec rate_limit_rpm concurrency_limit
+    expires_at created_at last_used_at revoked_at
+  }
+}`;
+
+const GET_EXECUTION_GRANT_APPROVALS_QUERY = `query GetExecutionGrantApprovals($grant: String!) {
+  executionGrantApprovals(grant: $grant) {
+    grant_id grant_name grant_rev approval_status scope_digest
+    approvals { ${GRANT_APPROVAL_GRAPHQL_FIELDS} }
+    pending_change_request {
+      id grant_id base_grant_rev proposed_spec proposed_scope_digest status
+      requested_by_subject created_at resolved_at
+      approvals { ${GRANT_APPROVAL_GRAPHQL_FIELDS} }
+    }
+  }
+}`;
+
+const GET_GRANT_EXECUTION_ANALYTICS_QUERY = `query GetExecutionAnalytics($grant: String, $startDate: String, $endDate: String) {
+  grantExecutionAnalytics(grant: $grant, start_date: $startDate, end_date: $endDate) {
+    total_calls successful_calls failed_calls action_required_calls
+    average_latency_ms p95_latency_ms
+    by_service { key label total_calls failed_calls action_required_calls p95_latency_ms }
+    by_operation { key label total_calls failed_calls action_required_calls p95_latency_ms }
+    by_transport { key label total_calls failed_calls action_required_calls p95_latency_ms }
+    by_grant { key label total_calls failed_calls action_required_calls p95_latency_ms }
+    by_bucket { key label total_calls failed_calls action_required_calls p95_latency_ms }
+    most_failed_service { key label total_calls failed_calls action_required_calls p95_latency_ms }
+  }
+}`;
+
+const LIST_GRANT_EXECUTION_LOGS_QUERY = `query ListExecutionLogs($grant: String, $startDate: String, $endDate: String, $status: String, $search: String, $limit: Int, $offset: Int) {
+  grantExecutionLogs(grant: $grant, start_date: $startDate, end_date: $endDate, status: $status, search: $search, limit: $limit, offset: $offset) {
+    total
+    items {
+      execution_id operation kind version transport service_id service_slug
+      status status_code attempt principal_id grant_id grant_name
+      token_id parent_token_id bucket_id bucket_name auth_connection_id
+      error_code error_message error_retryable
+      action_required_type action_required_reason action_required_service
+      has_input has_output created_at completed_at latency_ms provider_latency_ms engine_latency_ms
+    }
+  }
+}`;
+
+const GET_EXECUTION_LOG_PAYLOAD_QUERY = `query GetExecutionLogPayload($execution_id: ID!) {
+  executionLogPayload(execution_id: $execution_id) {
+    execution_id input_json output_json selector_json pagination_json
+  }
+}`;
+
+const LIST_OIDC_PROVIDERS_QUERY = `query ListOIDCProviders {
+  oidcProviders {
+    ${OIDC_PROVIDER_GRAPHQL_FIELDS}
+  }
+}`;
+
+const GET_OIDC_PROVIDER_QUERY = `query GetOIDCProvider($ref: String!) {
+  oidcProvider(ref: $ref) {
+    ${OIDC_PROVIDER_GRAPHQL_FIELDS}
+  }
+}`;
 
 export type BillingState = {
   available: boolean;

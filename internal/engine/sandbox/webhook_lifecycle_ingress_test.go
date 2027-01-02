@@ -152,7 +152,7 @@ func (s *stubWebhookSubscriptionStore) BackfillConnectionWebhookSubscriptions(co
 }
 
 // ListManagedConnectionWebhooks satisfies store.WebhookSubscriptionStore for ingress test doubles.
-func (s *stubWebhookSubscriptionStore) ListManagedConnectionWebhooks(context.Context, uuid.UUID, uuid.UUID) ([]store.WorkspaceWebhook, error) {
+func (s *stubWebhookSubscriptionStore) ListManagedConnectionWebhooks(context.Context, uuid.UUID, uuid.UUID) ([]store.BucketWebhook, error) {
 	return nil, errors.New("not implemented in ingress stub")
 }
 
@@ -307,14 +307,15 @@ func buildDriveLifecyclePolicy(withHydrate bool) *webhooklifecycle.Config {
 	return cfg
 }
 
-// seedManagedWebhook registers a managed workspace webhook row in the in-memory ingress store.
-func seedManagedWebhook(slug string, eventExtractionPath string, sigPolicy *signaturepolicy.Config, lifecyclePolicy *webhooklifecycle.Config, authType string, secretRef string) *store.WorkspaceWebhook {
-	ww := &store.WorkspaceWebhook{
+// seedManagedWebhook registers a managed bucket webhook row in the in-memory ingress store.
+func seedManagedWebhook(slug string, eventExtractionPath string, sigPolicy *signaturepolicy.Config, lifecyclePolicy *webhooklifecycle.Config, authType string, secretRef string) *store.BucketWebhook {
+	bw := &store.BucketWebhook{
 		ID:                  uuid.New(),
 		AccountID:           uuid.New(),
+		BucketID:            uuid.New(),
 		ServiceID:           uuid.New(),
 		ServiceVersionID:    uuid.New(),
-		Label:               "docs-webhooks",
+		Name:                "docs-webhooks",
 		Slug:                slug,
 		AuthType:            authType,
 		EventExtractionPath: eventExtractionPath,
@@ -323,8 +324,8 @@ func seedManagedWebhook(slug string, eventExtractionPath string, sigPolicy *sign
 		SecretRef:           secretRef,
 		CallbackURL:         "https://engine.example.test/webhook/" + slug,
 	}
-	testWebhookConfigStore.set(slug, ww)
-	return ww
+	testWebhookConfigStore.set(slug, bw)
+	return bw
 }
 
 // TestWebhookLifecycleIngress_ChannelTokenVerificationAndAttribution verifies active/draining
@@ -489,9 +490,8 @@ func TestWebhookLifecycleIngress_ChannelTokenVerificationAndAttribution(t *testi
 	// 6. Predictable default URL treats channel_token verification as signed.
 	t.Run("predictable default route accepts channel_token config", func(t *testing.T) {
 		published = nil
-		defaultWW := *ww
-		defaultWW.Label = store.DefaultWebhookLabel
-		testWebhookConfigStore.setByServiceLabel("googledrive", store.DefaultWebhookLabel, &defaultWW)
+		defaultBW := *ww
+		testWebhookConfigStore.setByServiceDefault("googledrive", &defaultBW)
 		req := makePredictableWebhookRequest(http.MethodPost, "googledrive", "", map[string]string{
 			"X-Goog-Channel-ID":     "chan-active",
 			"X-Goog-Channel-Token":  "tok-secret-active",
@@ -726,35 +726,38 @@ func TestPublishHydratedWebhookEvent_SubjectHeadersAndEnvelope(t *testing.T) {
 	t.Cleanup(func() { webhookPublishFunc = origPublish })
 
 	accID := uuid.New()
+	bucketID := uuid.New()
 	svcID := uuid.New()
 	verID := uuid.New()
 	webhookID := uuid.New()
 	connID := uuid.New()
 
-	ww := store.WorkspaceWebhook{
+	bw := store.BucketWebhook{
 		ID:               webhookID,
 		AccountID:        accID,
+		BucketID:         bucketID,
 		ServiceID:        svcID,
 		ServiceVersionID: verID,
-		Label:            "docs.sync",
+		Name:             "docs-sync",
 		Slug:             "abc123456789",
 	}
 	sub := store.WebhookSubscription{
 		ID:               uuid.New(),
 		WebhookID:        webhookID,
+		BucketID:         bucketID,
 		AuthConnectionID: &connID,
 		UserRef:          "user-99",
 		ChannelID:        "chan-hydrated-1",
 	}
 
-	err := PublishHydratedWebhookEvent(context.Background(), ww, sub, "change", json.RawMessage(`{"fileId":"file-1"}`))
+	err := PublishHydratedWebhookEvent(context.Background(), bw, sub, "change", json.RawMessage(`{"fileId":"file-1"}`))
 	if err != nil {
 		t.Fatalf("PublishHydratedWebhookEvent() error = %v", err)
 	}
 	if got == nil {
 		t.Fatal("expected NATS message to be published")
 	}
-	wantSubject := "webhooks." + accID.String() + "." + svcID.String() + ".docs-sync.change"
+	wantSubject := "webhooks." + accID.String() + "." + bucketID.String() + "." + svcID.String() + ".docs-sync.change"
 	if got.Subject != wantSubject {
 		t.Fatalf("subject = %q, want %q", got.Subject, wantSubject)
 	}

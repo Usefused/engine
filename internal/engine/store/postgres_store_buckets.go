@@ -287,13 +287,16 @@ func lockAuthorizedBucketForDelete(ctx context.Context, tx pgx.Tx, name string, 
 	return bucketID, nil
 }
 
+// ensureBucketUnbound prevents deleting a bucket still referenced by bucket webhooks, active execution tokens, or token policies.
 func ensureBucketUnbound(ctx context.Context, tx pgx.Tx, bucketID uuid.UUID) error {
 	var bound bool
 	if err := tx.QueryRow(ctx, `SELECT
-		EXISTS (SELECT 1 FROM fused_app_family_buckets WHERE bucket_id = $1)
-		OR EXISTS (SELECT 1 FROM fused_workspace_webhooks WHERE secret_bucket_id = $1)`, bucketID).Scan(&bound); err != nil {
-		return fmt.Errorf("delete bucket: inspect app bindings: %w", err)
+		EXISTS (SELECT 1 FROM fused_bucket_webhooks WHERE bucket_id = $1)
+		OR EXISTS (SELECT 1 FROM fused_execution_tokens WHERE default_bucket_id = $1 AND revoked_at IS NULL)
+		OR EXISTS (SELECT 1 FROM fused_token_policies WHERE default_bucket_id = $1)`, bucketID).Scan(&bound); err != nil {
+		return fmt.Errorf("delete bucket: inspect bindings: %w", err)
 	}
+	// Reject deletion when any active webhook registration, token, or policy still depends on this bucket.
 	if bound {
 		return ErrBucketBound
 	}
@@ -452,82 +455,4 @@ func (s *postgresStore) DeleteBucketValue(ctx context.Context, bucketID uuid.UUI
 	`
 	_, err := s.db.Exec(ctx, query, bucketID, serviceID, keyName)
 	return err
-}
-
-func (s *postgresStore) ListBucketsForAppFamily(ctx context.Context, appFamilyID uuid.UUID) ([]Bucket, error) {
-	return s.ListAuthorizedBucketsForAppFamily(ctx, appFamilyID, accesscontrol.AuthorizedScope{All: true})
-}
-
-func (s *postgresStore) ListAuthorizedBucketsForAppFamily(ctx context.Context, appFamilyID uuid.UUID, scope accesscontrol.AuthorizedScope) ([]Bucket, error) {
-	if !scope.All && len(scope.IDs) == 0 {
-		return nil, nil
-	}
-	query := `
-		SELECT b.id, b.name, b.is_default, b.created_at, b.updated_at
-		FROM fused_buckets b
-		JOIN fused_app_family_buckets family_bucket ON b.id = family_bucket.bucket_id
-		WHERE family_bucket.app_family_id = $1 AND ($2 OR b.id = ANY($3::uuid[]))
-		ORDER BY b.created_at ASC
-	`
-	rows, err := s.db.Query(ctx, query, appFamilyID, scope.All, scope.IDs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var buckets []Bucket
-	for rows.Next() {
-		var b Bucket
-		if err := rows.Scan(&b.ID, &b.Name, &b.IsDefault, &b.CreatedAt, &b.UpdatedAt); err != nil {
-			return nil, err
-		}
-		buckets = append(buckets, b)
-	}
-	return buckets, rows.Err()
-}
-
-func (s *postgresStore) ListAppRuntimesForBucket(ctx context.Context, bucketID uuid.UUID, limit, offset int) ([]AppRuntime, int, error) {
-	return s.ListAuthorizedAppRuntimesForBucket(ctx, bucketID, accesscontrol.AuthorizedScope{All: true}, limit, offset)
-}
-
-func (s *postgresStore) ListAuthorizedAppRuntimesForBucket(ctx context.Context, bucketID uuid.UUID, scope accesscontrol.AuthorizedScope, limit, offset int) ([]AppRuntime, int, error) {
-	if !scope.All && len(scope.IDs) == 0 {
-		return nil, 0, nil
-	}
-	var total int
-	if err := s.db.QueryRow(ctx, `
-		SELECT COUNT(*)
-		FROM fused_apps app
-		JOIN fused_app_family_buckets link ON link.app_family_id = app.app_family_id
-		WHERE link.bucket_id = $1
-		  AND app.status IN ('active', 'deprecated')
-		  AND ($2 OR app.app_family_id = ANY($3::uuid[]))
-	`, bucketID, scope.All, scope.IDs).Scan(&total); err != nil {
-		return nil, 0, err
-	}
-	query := `
-		SELECT ` + appRuntimeSelectColumns + `
-		FROM fused_apps a
-		JOIN fused_app_families f ON f.app_family_id = a.app_family_id AND f.account_id = a.account_id
-		JOIN fused_app_family_buckets fb ON fb.app_family_id = f.app_family_id
-		WHERE fb.bucket_id = $1
-		  AND a.status IN ('active', 'deprecated')
-		  AND ($2 OR a.app_family_id = ANY($3::uuid[]))
-		ORDER BY a.created_at DESC
-		LIMIT $4 OFFSET $5
-	`
-	rows, err := s.db.Query(ctx, query, bucketID, scope.All, scope.IDs, limit, offset)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer rows.Close()
-	var scopes []AppRuntime
-	for rows.Next() {
-		scope, err := scanAppRuntime(rows)
-		if err != nil {
-			return nil, 0, err
-		}
-		scopes = append(scopes, *scope)
-	}
-	return scopes, total, rows.Err()
 }

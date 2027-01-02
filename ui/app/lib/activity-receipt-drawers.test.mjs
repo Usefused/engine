@@ -5,8 +5,7 @@ import { URL } from "node:url";
 
 const serviceActivity = readFileSync(new URL("../components/AnalyticsTab.tsx", import.meta.url), "utf8");
 const appRequests = readFileSync(new URL("../components/activity/AppRequestsPanel.tsx", import.meta.url), "utf8");
-const sdkDetails = readFileSync(new URL("../routes/integrations.sdks.$id.tsx", import.meta.url), "utf8");
-const mcpActivity = readFileSync(new URL("../routes/integrations.mcp_.$id.analytics.tsx", import.meta.url), "utf8");
+const unifiedAppDetails = readFileSync(new URL("../routes/integrations.unified-apps.$id.tsx", import.meta.url), "utf8");
 const sharedDrawer = readFileSync(new URL("../components/activity/ExecutionDetailsDrawer.tsx", import.meta.url), "utf8");
 const appInspector = readFileSync(new URL("../components/activity/AppExecutionInspector.tsx", import.meta.url), "utf8");
 const webhookLogs = readFileSync(new URL("../components/webhooks/WebhookLogsCard.tsx", import.meta.url), "utf8");
@@ -15,7 +14,7 @@ const agentProvider = readFileSync(new URL("../components/agent/FusedAgentProvid
 const integrationsLayout = readFileSync(new URL("../routes/integrations.tsx", import.meta.url), "utf8");
 const integrationsSidebar = readFileSync(new URL("../components/layout/IntegrationsSidebar.tsx", import.meta.url), "utf8");
 
-// Confirms App and MCP receipt rows open the same wide canonical detail drawer.
+// Confirms Fused App receipt rows open the shared wide canonical detail drawer.
 test("app receipt rows open shared execution details", () => {
   assert.match(appRequests, /role="button" tabIndex=\{0\} aria-haspopup="dialog"/);
   assert.match(appRequests, /onSelect=\{setSelectedEvent\}/);
@@ -24,8 +23,7 @@ test("app receipt rows open shared execution details", () => {
   assert.match(appInspector, /<ExecutionDetails event=\{selected\}/);
   // Historical receipts use their own immutable version ID, with the current app only as a missing-ID fallback.
   assert.match(appInspector, /new Map\(\[\[selected\.app_id \|\| appId, consumerName\]\]\)/);
-  assert.match(sdkDetails, /consumerName=\{sdk\.name\}/);
-  assert.match(mcpActivity, /consumerName=\{serverName\}/);
+  assert.match(unifiedAppDetails, /consumerName=\{app\.name\}/);
   assert.match(sharedDrawer, /xl:max-w-\[1080px\]/);
 });
 

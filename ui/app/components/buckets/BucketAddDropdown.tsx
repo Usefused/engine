@@ -46,7 +46,7 @@ export function BucketAddDropdown({ disabled, onSelect, allowedKinds }: BucketAd
           {allowedKinds.includes("secret") && <MenuItem icon={<KeyRound className="w-4 h-4" />} label="Service Auth" onClick={() => choose("secret")} />}
           {/* Bucket secrets are generic, service-independent credentials (no service selector); labeled plain "Secret" since it's the simpler/default case. */}
           {allowedKinds.includes("bucket_secret") && <MenuItem icon={<Lock className="w-4 h-4" />} label="Secret" onClick={() => choose("bucket_secret")} />}
-          {allowedKinds.includes("value") && <MenuItem icon={<Database className="w-4 h-4" />} label="Env" onClick={() => choose("value")} />}
+          {allowedKinds.includes("value") && <MenuItem icon={<Database className="w-4 h-4" />} label="Value" onClick={() => choose("value")} />}
         </div>
       )}
     </div>

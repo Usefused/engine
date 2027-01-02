@@ -11,11 +11,13 @@ import {
   type AppSelectorResourceType,
 } from "./app-builder-contract";
 
+/** Lists teams the authenticated caller can assign as Fused App owners. */
 export async function listAppOwningTeams(search = "", limit = 50, offset = 0): Promise<AppOwningTeamPage> {
   const data = await api.mcpGraphql<{ appOwningTeams: AppOwningTeamPage }>(APP_BUILDER_OPERATIONS.owningTeams, { search, limit, offset });
   return data.appOwningTeams;
 }
 
+/** Lists owner-scoped services or buckets authorized for app configuration. */
 export async function listAppBuildSelectors(
   ownerTeamId: string,
   resourceType: AppSelectorResourceType,
@@ -24,7 +26,7 @@ export async function listAppBuildSelectors(
   offset = 0,
 ): Promise<AppBuildSelectorPage> {
   const data = await api.mcpGraphql<{ appBuildSelectors: AppBuildSelectorPage }>(APP_BUILDER_OPERATIONS.selectors, {
-	ownerTeamId: ownerTeamId || null,
+    ownerTeamId: ownerTeamId || null,
     resourceType,
     search,
     limit,
@@ -33,31 +35,25 @@ export async function listAppBuildSelectors(
   return data.appBuildSelectors;
 }
 
+/** Validates an immutable Fused App config plan without activating a version. */
 export async function planApp(
   kind: AppKind,
   ownerTeamSlug: string,
   config: Record<string, unknown>,
 ): Promise<AppPlanResponse> {
-  const sourceHash = await sha256JSON(config);
-	return api.appConfig.plan<AppPlanResponse>(kind, appPlanInput(kind, ownerTeamSlug, sourceHash, config));
+  return api.appConfig.plan<AppPlanResponse>(kind, appPlanInput(kind, ownerTeamSlug, config));
 }
 
-/** Applies the reviewed plan with the caller's independent initial-token preference. */
-export async function applyApp<T>(kind: AppKind | "unified-app", plan: AppPlanResponse, generateExecutionToken = true): Promise<T> {
-  return api.appConfig.apply<T>(kind, appApplyInput(plan, generateExecutionToken));
+/** Applies the exact reviewed plan revision and Engine-computed source hash. */
+export async function applyApp<T>(kind: AppKind, plan: AppPlanResponse): Promise<T> {
+  return api.appConfig.apply<T>(kind, appApplyInput(plan));
 }
 
 /** Defers publication until credential readiness has been reviewed, preserving cancellation and fresh plan receipts. */
-export async function planAndApplyApp<T>(kind: AppKind, ownerTeamSlug: string, config: Record<string, unknown>, review: AppPlanReviewer, generateExecutionToken = true): Promise<T | null> {
-	const plan = await planApp(kind, ownerTeamSlug, config);
+export async function planAndApplyApp<T>(kind: AppKind, ownerTeamSlug: string, config: Record<string, unknown>, review: AppPlanReviewer): Promise<T | null> {
+  const plan = await planApp(kind, ownerTeamSlug, config);
   const approved = await review(plan, () => planApp(kind, ownerTeamSlug, config));
   // Cancelling credential setup leaves the reviewed config editable and creates no app.
   if (!approved) return null;
-  return applyApp<T>(kind, approved, generateExecutionToken);
-}
-
-async function sha256JSON(value: Record<string, unknown>): Promise<string> {
-  const bytes = new TextEncoder().encode(JSON.stringify(value));
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return `sha256:${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+  return applyApp<T>(kind, approved);
 }

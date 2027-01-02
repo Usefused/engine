@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/messaging"
 	"github.com/google/uuid"
 	server "github.com/nats-io/nats-server/v2/server"
@@ -373,8 +374,7 @@ func TestCachedStoreHardDeactivationInvalidatesOnlyAfterCommit(t *testing.T) {
 
 func TestCachedStoreAppStatusMutationsInvalidate(t *testing.T) {
 	appID := uuid.New()
-	firstBucket := uuid.New()
-	delegate := newRuntimeCacheDelegate(AppRuntime{AppID: appID, BucketID: firstBucket, Status: AppStatusActive})
+	delegate := newRuntimeCacheDelegate(AppRuntime{AppID: appID, Status: AppStatusActive})
 	cached := NewCachedStore(delegate, nil).(*cachedStore)
 	mustGetRuntime(t, cached, appID)
 
@@ -388,30 +388,6 @@ func TestCachedStoreAppStatusMutationsInvalidate(t *testing.T) {
 	requireRuntimeStatus(t, cached, appID, AppStatusActive)
 	if calls := delegate.loadCount(); calls != 3 {
 		t.Fatalf("runtime delegate loads = %d, want one per committed mutation generation", calls)
-	}
-}
-
-// TestCachedStoreAppFamilyServiceBucketMutationInvalidates verifies the
-// per-service bucket mutating method invalidates the cached runtime
-// projection, since a per-service override changes credential resolution for
-// every immutable version in the family.
-func TestCachedStoreAppFamilyServiceBucketMutationInvalidates(t *testing.T) {
-	appID, familyID, serviceID := uuid.New(), uuid.New(), uuid.New()
-	firstBucket, overrideBucket := uuid.New(), uuid.New()
-	delegate := newRuntimeCacheDelegate(AppRuntime{AppID: appID, BucketID: firstBucket, Status: AppStatusActive})
-	cached := NewCachedStore(delegate, nil).(*cachedStore)
-	mustGetRuntime(t, cached, appID)
-
-	if err := cached.SetAppFamilyServiceBucket(context.Background(), familyID, serviceID, overrideBucket); err != nil {
-		t.Fatalf("SetAppFamilyServiceBucket: %v", err)
-	}
-	// A committed override must force the next read to reload rather than
-	// serve the pre-override cached projection.
-	if runtime := mustGetRuntime(t, cached, appID); runtime.BucketID != overrideBucket {
-		t.Fatalf("runtime bucket after override = %s, want %s", runtime.BucketID, overrideBucket)
-	}
-	if calls := delegate.loadCount(); calls != 2 {
-		t.Fatalf("runtime delegate loads = %d, want initial fill plus override", calls)
 	}
 }
 
@@ -566,16 +542,6 @@ func (d *runtimeCacheDelegate) UndeprecateApp(context.Context, uuid.UUID) error 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.runtime.Status = AppStatusActive
-	return nil
-}
-
-// SetAppFamilyServiceBucket changes the fake runtime's bucket so tests can
-// assert the wrapper invalidates on the per-service override path without
-// needing a real per-service-aware runtime projection here.
-func (d *runtimeCacheDelegate) SetAppFamilyServiceBucket(_ context.Context, _, _, bucketID uuid.UUID) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.runtime.BucketID = bucketID
 	return nil
 }
 
@@ -737,6 +703,7 @@ func cloneRuntimePolicyForTest(policy *WorkspaceExecutionPolicyOverride) *Worksp
 	cloned.ServiceVersionID = cloneRuntimeUUIDForTest(policy.ServiceVersionID)
 	cloned.TimeoutMs = cloneRuntimeIntForTest(policy.TimeoutMs)
 	cloned.ServerVariables = cloneRuntimeMapForTest(policy.ServerVariables)
+	cloned.AfterHooks = fusedobject.CloneAfterHookPolicies(policy.AfterHooks)
 	return &cloned
 }
 

@@ -129,11 +129,6 @@ func assertUnifiedProviderAnalytics(t *testing.T, fixture executionActivityFixtu
 	if err != nil || workspace.TotalCalls != 1 {
 		t.Fatalf("workspace provider totals = %#v, %v", workspace, err)
 	}
-	mcp, err := fixture.repository.GetMCPAnalyticsDashboard(fixture.ctx, child.AppID)
-	// Session dashboards and tool breakdowns remain provider-level analytics.
-	if err != nil || mcp.TotalRequests != 1 {
-		t.Fatalf("MCP provider totals = %#v, %v", mcp, err)
-	}
 	filter.ServiceID, filter.AppFamilyID, filter.AppID = child.ServiceID, uuid.Nil, uuid.Nil
 	rows, total, err := fixture.repository.ListEngineExecutionEventsByService(fixture.ctx, filter)
 	stored := requireSingleExecutionEvent(t, rows, total, err)

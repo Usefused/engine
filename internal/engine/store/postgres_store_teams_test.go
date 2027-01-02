@@ -113,9 +113,9 @@ func TestPostgresTeamArchiveSeesWebhookApplyThatHeldTeamLockFirst(t *testing.T) 
 
 	configRepository := NewPostgresConfigRepository(pool)
 	plan, err := configRepository.CreateConfigPlan(ctx, CreateConfigPlanParams{
-		ConfigKey: "webhook:" + uuid.NewString(), ConfigType: ConfigTypeWebhook,
+		ConfigKey: "unified_app:archive-race:1.0.0", ConfigType: ConfigTypeUnifiedApp,
 		OwnerTeamID: &created.Team.ID, SourceHash: "sha256:archive-race",
-		DesiredState: json.RawMessage(`{"name":"archive-race"}`), CreatedBy: accountID,
+		DesiredState: json.RawMessage(`{"name":"archive-race","version":"1.0.0"}`), CreatedBy: accountID,
 		RequiredPermissions: testRequiredPermissions(created.Team.ID), SupersedeExisting: true,
 	})
 	if err != nil {
@@ -131,10 +131,18 @@ func TestPostgresTeamArchiveSeesWebhookApplyThatHeldTeamLockFirst(t *testing.T) 
 	}
 	applyResult := make(chan error, 1)
 	go func() {
-		_, err := configRepository.ApplyWebhookConfigPlan(ctx, ApplyWebhookConfigPlanParams{Plan: ApplyConfigPlanParams{
-			State:  UpsertConfigStateParams{ConfigKey: plan.ConfigKey, ConfigType: ConfigTypeWebhook, OwnerTeamID: &created.Team.ID, SourceHash: plan.SourceHash, DesiredState: plan.DesiredState, UpdatedBy: accountID},
-			PlanID: plan.ID, BaseGeneration: plan.BaseGeneration, ExpectedRevision: plan.Revision,
-		}})
+		_, err := configRepository.ApplyAppConfigPlan(ctx, ApplyAppConfigPlanParams{
+			Plan: ApplyConfigPlanParams{
+				State:  UpsertConfigStateParams{ConfigKey: plan.ConfigKey, ConfigType: ConfigTypeUnifiedApp, OwnerTeamID: &created.Team.ID, SourceHash: plan.SourceHash, DesiredState: plan.DesiredState, UpdatedBy: accountID},
+				PlanID: plan.ID, BaseGeneration: plan.BaseGeneration, ExpectedRevision: plan.Revision,
+			},
+			Scope: AppRuntime{
+				AccountID: accountID, Kind: AppKindUnifiedApp, Name: "archive-race", Version: "1.0.0",
+				ConfigKey: plan.ConfigKey, OwnerTeamID: created.Team.ID, Selections: json.RawMessage(`[]`),
+				ScopeSchemaVersion: 1, Status: AppStatusActive,
+			},
+			TargetLanguage: "typescript",
+		})
 		applyResult <- err
 	}()
 	waitForWebhookApplyPlanLock(t, ctx, pool)
@@ -150,10 +158,10 @@ func TestPostgresTeamArchiveSeesWebhookApplyThatHeldTeamLockFirst(t *testing.T) 
 	select {
 	case err := <-applyResult:
 		if err != nil {
-			t.Fatalf("real webhook apply: %v", err)
+			t.Fatalf("real app apply: %v", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("webhook apply did not resume after plan lock release")
+		t.Fatal("app apply did not resume after plan lock release")
 	}
 	select {
 	case err := <-archiveResult:

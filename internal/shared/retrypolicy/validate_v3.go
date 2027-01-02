@@ -2,6 +2,7 @@ package retrypolicy
 
 import (
 	"errors"
+	"net/http"
 	"regexp"
 	"strings"
 )
@@ -13,7 +14,7 @@ const (
 	maxV3Errors            = 16
 	maxV3RequiredHeaders   = 16
 	maxV3RetryAfterHeaders = 8
-	maxV3ElapsedMs         = int64(86_400_000)
+	maxV3ElapsedMs         = MaxV3ElapsedMs
 )
 
 var retryMethodPattern = regexp.MustCompile(`^[A-Z][A-Z0-9!#$%&'*+.^_` + "`" + `|~-]{0,31}$`)
@@ -100,8 +101,29 @@ func uniqueValidKinds(values []OperationKind) bool {
 	return true
 }
 
-func validV3OperationKind(value OperationKind) bool {
+// ValidOperationKind reports whether value belongs to the closed retrypolicy v3 operation kind enum.
+func ValidOperationKind(value OperationKind) bool {
+	// Admit strictly the six canonical protocol operation kinds.
 	return value == OperationRead || value == OperationWrite || value == OperationDelete || value == OperationStream || value == OperationQuery || value == OperationMutation
+}
+
+// validV3OperationKind forwards internal predicate checks to ValidOperationKind.
+func validV3OperationKind(value OperationKind) bool {
+	return ValidOperationKind(value)
+}
+
+// MethodRequiresIdempotencyKey reports whether method lacks standard HTTP idempotency semantics
+// and therefore requires an idempotency key to retry safely. Standard idempotent methods and
+// QUERY return false; unknown, empty, or extension methods fail closed and return true.
+func MethodRequiresIdempotencyKey(method string) bool {
+	// Classify RFC 9110 idempotent methods and HTTP QUERY as safe; fail closed for POST, PATCH, and extensions.
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions, http.MethodTrace, "QUERY":
+		return false
+	default:
+		// Extension and empty methods have no standard idempotency guarantee, so require a provider key.
+		return true
+	}
 }
 
 func validNonoverlappingStatuses(values []StatusRange) bool {
@@ -143,16 +165,21 @@ func validV3Idempotency(value IdempotencyKeyPredicate) bool {
 	return (value.Requirement == IdempotencyKeyAny || value.Requirement == IdempotencyKeyAbsent) && value.Header == ""
 }
 
+// unsafeRetryRule reports whether a retry rule can match a request that may duplicate provider
+// side effects without replay and idempotency guarantees.
 func unsafeRetryRule(value Predicates) bool {
+	// Unscoped rules can match any HTTP method or operation kind, so fail closed.
 	if len(value.Methods) == 0 && len(value.OperationKinds) == 0 {
 		return true
 	}
 	for _, method := range value.Methods {
-		if method == "POST" || method == "PATCH" {
+		// Reuse shared idempotency classification so validation, compilation, and runtime enforce identical rules.
+		if MethodRequiresIdempotencyKey(method) {
 			return true
 		}
 	}
 	for _, kind := range value.OperationKinds {
+		// Write and mutation kinds represent side-effecting operations regardless of HTTP verb.
 		if kind == OperationWrite || kind == OperationMutation {
 			return true
 		}

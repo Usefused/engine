@@ -8,19 +8,17 @@ import { JSDOM } from 'jsdom';
 import { serviceAppHref, findServiceAppSource } from './service-app-launch.ts';
 import { hasWorkspacePermission } from './current-actor-permissions.ts';
 
-/** Deep links preserve the chosen app kind and encode names without granting an operation scope. */
-test('service launch links retain exact identity for all three builders', () => {
+/** Deep links preserve the Unified App creation destination and encode names without granting an operation scope. */
+test('service launch links retain exact identity for Unified App creation', () => {
   const service = { id: 'exact-id', name: 'Mail & Calendar / personal' };
-  for (const path of ['/integrations/builder?tab=mcp', '/integrations/builder?tab=sdk', '/integrations/unified-apps/new']) {
-    const url = new URL(serviceAppHref(path, service), 'https://fused.example');
-    assert.equal(url.searchParams.get('serviceId'), service.id);
-    assert.equal(url.searchParams.get('serviceName'), service.name);
-    assert.equal(url.searchParams.get('mode'), 'manual');
-    assert.equal(url.pathname, path.split('?')[0]);
-    assert.equal(url.searchParams.get('tab'), new URL(path, 'https://fused.example').searchParams.get('tab'));
-    assert.equal(url.searchParams.has('operations'), false);
-    assert.equal(serviceAppHref(path), path);
-  }
+  const path = '/integrations/unified-apps/new';
+  const url = new URL(serviceAppHref(path, service), 'https://fused.example');
+  assert.equal(url.searchParams.get('serviceId'), service.id);
+  assert.equal(url.searchParams.get('serviceName'), service.name);
+  assert.equal(url.searchParams.get('mode'), 'manual');
+  assert.equal(url.pathname, path);
+  assert.equal(url.searchParams.has('operations'), false);
+  assert.equal(serviceAppHref(path), path);
 });
 
 /** Identical names and later selector pages must still resolve only the explicitly requested service. */
@@ -84,18 +82,14 @@ test('Use in App offers permitted destinations and hides when none are allowed',
     await act(async () => { /* Flush React permission changes before inspecting destinations. */ root.render(createElement(exports.CreateAppMenu, { service })); });
   }
   try {
-    await render(['sdk', 'mcp', 'unified_app', 'api']);
-    assert.match(container.textContent, /Use in App/);
-    await act(async () => { /* Open through the same button the service page renders. */ container.querySelector('button').click(); });
-    const links = [...container.querySelectorAll('[role="menuitem"]')];
-    assert.equal(links.length, 3);
-    assert.deepEqual(links.map((link) => link.querySelector('.font-semibold').textContent), ['MCP', 'Unified App', 'SDK']);
-    for (const link of links) assert.equal(new URL(link.href).searchParams.get('serviceId'), 'mail-id');
-    await render(['sdk']);
-    assert.equal(container.querySelectorAll('[role="menuitem"]').length, 1);
-    assert.match(container.querySelector('a').textContent, /SDK/);
+    await render(['unified_app']);
+    const link = container.querySelector('a');
+    assert.ok(link, 'Use in App must render directly as a link when app.unified_app.create is granted');
+    assert.match(link.textContent, /Use in App/);
+    assert.equal(new URL(link.href).pathname, '/integrations/unified-apps/new');
+    assert.equal(new URL(link.href).searchParams.get('serviceId'), 'mail-id');
     await render([]);
-    assert.equal(container.querySelector('button'), null);
+    assert.equal(container.querySelector('a'), null);
   } finally {
     await act(async () => { /* Dispose dismissal listeners before restoring the host document. */ root.unmount(); });
     dom.window.close();

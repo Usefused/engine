@@ -120,67 +120,6 @@ func (s *hybridMixedSDKStore) BuildInlineSDKServiceContracts(_ context.Context, 
 	return s.contracts, nil
 }
 
-// TestHybridRegistryProxyMixedSDKAttachesInlineContracts verifies mixed Local+Cloud SDK builds route to Local Registry with inline Cloud snapshots.
-func TestHybridRegistryProxyMixedSDKAttachesInlineContracts(t *testing.T) {
-	localSvc := uuid.New()
-	cloudSvc := uuid.New()
-	cloudVer := uuid.New()
-	var localReceived models.SDKGenerationRequest
-	var cloudCalled atomic.Int32
-
-	localRegistry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&localReceived)
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte(`{"job_id":"job-1","status":"pending"}`))
-	}))
-	defer localRegistry.Close()
-
-	cloudRegistry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		cloudCalled.Add(1)
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer cloudRegistry.Close()
-
-	entitlement.LiveEntitlement.Store(models.RuntimeEntitlement{Plan: "enterprise", LocalRegistryEnabled: true})
-	defer entitlement.LiveEntitlement.Reset()
-
-	mockStore := &hybridMixedSDKStore{
-		sources: map[uuid.UUID]string{
-			localSvc: sandbox.RegistrySourceLocal,
-			cloudSvc: sandbox.RegistrySourceCloud,
-		},
-		contracts: []models.InlineSDKServiceContract{{
-			ServiceID:        cloudSvc,
-			ServiceVersionID: cloudVer,
-			Version:          "v1",
-			Name:             "Linear",
-		}},
-	}
-	hybrid := NewHybridRegistryProxy(
-		NewRegistryProxy(cloudRegistry.URL, "fk_com_ent"),
-		NewRegistryProxy(localRegistry.URL, "fk_com_ent"),
-		mockStore,
-	)
-
-	payload, _ := json.Marshal(models.SDKGenerationRequest{
-		Name: "mixed-sdk",
-		Selections: []models.SDKSelection{
-			{ServiceID: localSvc, ServiceVersionID: uuid.New()},
-			{ServiceID: cloudSvc, ServiceVersionID: cloudVer},
-		},
-	})
-	req := httptest.NewRequest(http.MethodPost, "/sdks/generate", bytes.NewReader(payload))
-	rec := httptest.NewRecorder()
-	hybrid.Forward(rec, req, "")
-
-	if rec.Code != http.StatusAccepted || cloudCalled.Load() != 0 {
-		t.Fatalf("expected mixed SDK to compile on Local Registry without calling Cloud, status=%d cloudCalled=%d", rec.Code, cloudCalled.Load())
-	}
-	if len(localReceived.InlineContracts) != 1 || localReceived.InlineContracts[0].ServiceID != cloudSvc {
-		t.Fatalf("expected Cloud inline contract attached for Local Registry build, got %+v", localReceived.InlineContracts)
-	}
-}
-
 // TestHybridRegistryProxyImportRoutingAndCloudOptIn verifies Local-default imports and --cloud permission + public guards.
 func TestHybridRegistryProxyImportRoutingAndCloudOptIn(t *testing.T) {
 	var localImports, cloudImports atomic.Int32
@@ -363,54 +302,183 @@ func TestHybridRegistryProxyCloudPinnedMutationRequiresPublish(t *testing.T) {
 	}
 }
 
-// TestHybridRegistryProxyStripsUntrustedInlineContracts verifies caller inline_contracts are stripped and missing snapshot stores fail closed.
-func TestHybridRegistryProxyStripsUntrustedInlineContracts(t *testing.T) {
-	localSvcID, cloudSvcID := uuid.New(), uuid.New()
-	var localReceived models.SDKGenerationRequest
+// hybridDiscoverySecretStore provides in-memory buckets and encrypted secrets for discovery_auth proxy tests.
+type hybridDiscoverySecretStore struct {
+	store.Store
+	bucket  *store.Bucket
+	secrets map[string]*store.WorkspaceSecret
+}
+
+// GetBucket returns the configured fixture bucket when IDs match.
+func (s *hybridDiscoverySecretStore) GetBucket(_ context.Context, id uuid.UUID) (*store.Bucket, error) {
+	// Match only the configured test bucket ID.
+	if s.bucket != nil && s.bucket.ID == id {
+		return s.bucket, nil
+	}
+	return nil, store.ErrBucketNotFound
+}
+
+// GetBucketByName returns the configured fixture bucket when names match.
+func (s *hybridDiscoverySecretStore) GetBucketByName(_ context.Context, name string) (*store.Bucket, error) {
+	// Match only the configured test bucket name.
+	if s.bucket != nil && s.bucket.Name == name {
+		return s.bucket, nil
+	}
+	return nil, store.ErrBucketNotFound
+}
+
+// GetSecret looks up an encrypted secret by composite serviceID + keyName in the fixture map.
+func (s *hybridDiscoverySecretStore) GetSecret(_ context.Context, bucketID, serviceID uuid.UUID, keyName string) (*store.WorkspaceSecret, error) {
+	// Reject lookups targeting an unknown bucket.
+	if s.bucket == nil || s.bucket.ID != bucketID {
+		return nil, nil
+	}
+	return s.secrets[serviceID.String()+":"+keyName], nil
+}
+
+// buildHybridEncryptedSecret encrypts a fixture value with masterKey for discovery_auth tests.
+func buildHybridEncryptedSecret(t *testing.T, masterKey []byte, bucketID, serviceID uuid.UUID, keyName, credType, plaintext string) *store.WorkspaceSecret {
+	t.Helper()
+	encDEK, dek, err := store.WrapDEK(masterKey)
+	// Fail immediately if DEK wrapping fails in test setup.
+	if err != nil {
+		t.Fatalf("wrap DEK: %v", err)
+	}
+	encVal, err := store.EncryptWithDEK(dek, plaintext)
+	// Fail immediately if value encryption fails in test setup.
+	if err != nil {
+		t.Fatalf("encrypt secret value: %v", err)
+	}
+	return &store.WorkspaceSecret{
+		WorkspaceSecretMeta: store.WorkspaceSecretMeta{
+			ID:             uuid.New(),
+			BucketID:       bucketID,
+			ServiceID:      serviceID,
+			KeyName:        keyName,
+			CredentialType: credType,
+		},
+		EncryptedDEK:   encDEK,
+		EncryptedValue: encVal,
+	}
+}
+
+// TestHybridRegistryProxyDiscoveryAuthSupportsServiceAndBucketSecrets verifies service_id RBAC and header resolution for MCP and A2A plans.
+func TestHybridRegistryProxyDiscoveryAuthSupportsServiceAndBucketSecrets(t *testing.T) {
+	masterKey := []byte("0123456789abcdef0123456789abcdef")
+	bucketID := uuid.New()
+	stripeServiceID := uuid.New()
+	agentServiceID := uuid.New()
+
+	secretStore := &hybridDiscoverySecretStore{
+		bucket: &store.Bucket{ID: bucketID, Name: "default", IsDefault: true},
+		secrets: map[string]*store.WorkspaceSecret{
+			uuid.Nil.String() + ":secret:MCP_TOKEN":          buildHybridEncryptedSecret(t, masterKey, bucketID, uuid.Nil, "secret:MCP_TOKEN", "bucket_secret", "tok_generic_123"),
+			stripeServiceID.String() + ":bearerAuth":         buildHybridEncryptedSecret(t, masterKey, bucketID, stripeServiceID, "bearerAuth", "bearer", "sk_test_stripe_999"),
+			agentServiceID.String() + ":X-Agent-Discovery":   buildHybridEncryptedSecret(t, masterKey, bucketID, agentServiceID, "X-Agent-Discovery", "api_key", "agent_key_777"),
+		},
+	}
+
+	var forwardedHeaders map[string]string
 	localRegistry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&localReceived)
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = w.Write([]byte(`{"job_id":"job-local","status":"pending"}`))
+		var payload struct {
+			DiscoveryAuth    any               `json:"discovery_auth"`
+			DiscoveryHeaders map[string]string `json:"discovery_headers"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		// Ensure discovery_auth was stripped before forwarding to Local Registry.
+		if payload.DiscoveryAuth != nil {
+			t.Errorf("discovery_auth leaked to Local Registry: %#v", payload.DiscoveryAuth)
+		}
+		forwardedHeaders = payload.DiscoveryHeaders
+		_, _ = w.Write([]byte(`{"plan_id":"ok"}`))
 	}))
 	defer localRegistry.Close()
 
 	cloudRegistry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusAccepted)
+		t.Error("authenticated discovery unexpectedly contacted Cloud Registry")
+		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer cloudRegistry.Close()
 
 	entitlement.LiveEntitlement.Store(models.RuntimeEntitlement{Plan: "enterprise", LocalRegistryEnabled: true})
 	defer entitlement.LiveEntitlement.Reset()
 
-	provStore := &hybridProvenanceOnlyStore{sources: map[uuid.UUID]string{
-		localSvcID: sandbox.RegistrySourceLocal,
-		cloudSvcID: sandbox.RegistrySourceCloud,
-	}}
-	hybrid := NewHybridRegistryProxy(NewRegistryProxy(cloudRegistry.URL, "fk_com_ent"), NewRegistryProxy(localRegistry.URL, "fk_com_ent"), provStore)
+	hybrid := NewHybridRegistryProxy(
+		NewRegistryProxy(cloudRegistry.URL, "fk_com_ent"),
+		NewRegistryProxy(localRegistry.URL, "fk_com_ent"),
+		secretStore,
+	).WithWorkspaceSecrets(secretStore, masterKey)
 
-	// 1. Caller-supplied inline_contracts on a Local-only SDK build must be stripped before reaching Local Registry.
-	localPayload, _ := json.Marshal(models.SDKGenerationRequest{
-		Name:            "local-sdk",
-		Selections:      []models.SDKSelection{{ServiceID: localSvcID, ServiceVersionID: uuid.New()}},
-		InlineContracts: []models.InlineSDKServiceContract{{ServiceID: localSvcID, ServiceVersionID: uuid.New(), Name: "Spoofed"}},
-	})
-	recLocal := httptest.NewRecorder()
-	hybrid.Forward(recLocal, httptest.NewRequest(http.MethodPost, "/sdks/generate", bytes.NewReader(localPayload)), "")
-	if recLocal.Code != http.StatusAccepted || len(localReceived.InlineContracts) != 0 {
-		t.Fatalf("expected caller inline_contracts stripped on Local build, status=%d inlineLen=%d", recLocal.Code, len(localReceived.InlineContracts))
+	wsID := uuid.New()
+	bucketOnlySnap, err := accesscontrol.NewAuthorizationSnapshot(1,
+		accesscontrol.Grant{Permission: accesscontrol.PermissionCatalogueImport, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: wsID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
+	)
+	// Fail immediately if bucket-only test snapshot construction fails.
+	if err != nil {
+		t.Fatalf("build bucket-only snapshot: %v", err)
+	}
+	fullSnap, err := accesscontrol.NewAuthorizationSnapshot(1,
+		accesscontrol.Grant{Permission: accesscontrol.PermissionCatalogueImport, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: wsID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: stripeServiceID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: agentServiceID}},
+	)
+	// Fail immediately if full test snapshot construction fails.
+	if err != nil {
+		t.Fatalf("build full snapshot: %v", err)
+	}
+	bucketOnlyActor := accesscontrol.Actor{
+		Kind:          accesscontrol.SubjectUser,
+		SubjectID:     uuid.New(),
+		WorkspaceID:   wsID,
+		Authorization: bucketOnlySnap,
+	}
+	fullActor := accesscontrol.Actor{
+		Kind:          accesscontrol.SubjectUser,
+		SubjectID:     uuid.New(),
+		WorkspaceID:   wsID,
+		Authorization: fullSnap,
 	}
 
-	// 2. Mixed Local+Cloud SDK build without InlineSDKContractStore must fail closed with 409 rather than forwarding empty bytes.
-	mixedPayload, _ := json.Marshal(models.SDKGenerationRequest{
-		Name: "mixed-sdk",
-		Selections: []models.SDKSelection{
-			{ServiceID: localSvcID, ServiceVersionID: uuid.New()},
-			{ServiceID: cloudSvcID, ServiceVersionID: uuid.New()},
-		},
-	})
-	recMixed := httptest.NewRecorder()
-	hybrid.Forward(recMixed, httptest.NewRequest(http.MethodPost, "/sdks/generate", bytes.NewReader(mixedPayload)), "")
-	if recMixed.Code != http.StatusConflict {
-		t.Fatalf("expected 409 when InlineSDKContractStore is absent for mixed SDK, got %d (%s)", recMixed.Code, recMixed.Body.String())
+	// 1. Service-scoped credential without service.consume must fail closed with 403 Forbidden.
+	deniedBody := `{"name":"Stripe","slug":"stripe","target_type":"mcp","source_url":"https://mcp.stripe.com","discovery_auth":{"bucket":"default","service_id":"` + stripeServiceID.String() + `","secret":"bearerAuth"}}`
+	deniedReq := httptest.NewRequest(http.MethodPost, "/integrations/import/plan", strings.NewReader(deniedBody))
+	deniedReq = deniedReq.WithContext(accesscontrol.ContextWithActor(deniedReq.Context(), bucketOnlyActor))
+	deniedRec := httptest.NewRecorder()
+	hybrid.Forward(deniedRec, deniedReq, "")
+	if deniedRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without service.consume, got %d: %s", deniedRec.Code, deniedRec.Body.String())
+	}
+
+	// 2. Service-scoped Bearer credential with bucket.use + service.consume resolves Authorization: Bearer sk_test_stripe_999.
+	stripeReq := httptest.NewRequest(http.MethodPost, "/integrations/import/plan", strings.NewReader(deniedBody))
+	stripeReq = stripeReq.WithContext(accesscontrol.ContextWithActor(stripeReq.Context(), fullActor))
+	stripeRec := httptest.NewRecorder()
+	hybrid.Forward(stripeRec, stripeReq, "")
+	if stripeRec.Code != http.StatusOK || forwardedHeaders["Authorization"] != "Bearer sk_test_stripe_999" {
+		t.Fatalf("expected Authorization Bearer header from service credential, status=%d headers=%#v body=%s", stripeRec.Code, forwardedHeaders, stripeRec.Body.String())
+	}
+
+	// 3. Service-scoped api_key credential for A2A discovery defaults to its HTTP header key_name (X-Agent-Discovery).
+	a2aBody := `{"name":"Agent","slug":"agent","target_type":"agent","source_url":"https://agent.example.com","discovery_auth":{"bucket":"default","service_id":"` + agentServiceID.String() + `","secret":"X-Agent-Discovery"}}`
+	a2aReq := httptest.NewRequest(http.MethodPost, "/integrations/import/plan", strings.NewReader(a2aBody))
+	a2aReq = a2aReq.WithContext(accesscontrol.ContextWithActor(a2aReq.Context(), fullActor))
+	a2aRec := httptest.NewRecorder()
+	hybrid.Forward(a2aRec, a2aReq, "")
+	if a2aRec.Code != http.StatusOK || forwardedHeaders["X-Agent-Discovery"] != "agent_key_777" {
+		t.Fatalf("expected X-Agent-Discovery header for A2A api_key credential, status=%d headers=%#v body=%s", a2aRec.Code, forwardedHeaders, a2aRec.Body.String())
+	}
+
+	// 4. Generic bucket secret continues working with bucket.use alone.
+	genericBody := `{"name":"MCP","slug":"mcp","target_type":"mcp","source_url":"https://mcp.example.com","discovery_auth":{"bucket":"default","secret":"MCP_TOKEN"}}`
+	genericReq := httptest.NewRequest(http.MethodPost, "/integrations/import/plan", strings.NewReader(genericBody))
+	genericReq = genericReq.WithContext(accesscontrol.ContextWithActor(genericReq.Context(), bucketOnlyActor))
+	genericRec := httptest.NewRecorder()
+	hybrid.Forward(genericRec, genericReq, "")
+	if genericRec.Code != http.StatusOK || forwardedHeaders["Authorization"] != "Bearer tok_generic_123" {
+		t.Fatalf("expected generic bucket_secret Authorization Bearer header, status=%d headers=%#v body=%s", genericRec.Code, forwardedHeaders, genericRec.Body.String())
 	}
 }
+
+// hybridProvenanceOnlyStore is retained for hybrid provenance fixtures without inline SDK contracts.

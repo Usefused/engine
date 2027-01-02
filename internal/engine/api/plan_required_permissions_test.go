@@ -12,53 +12,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
-	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
 )
-
-// TestMCPConfigPlanResponseIncludesExactApplyPermissions keeps plan authorization explicit after server metadata admission.
-func TestMCPConfigPlanResponseIncludesExactApplyPermissions(t *testing.T) {
-	serviceID := uuid.New()
-	serviceVersionID := uuid.New()
-	s := &workspaceTestStore{
-		accountID: uuid.New(),
-		workspaceServices: []store.WorkspaceService{{
-			ServiceID: serviceID, ServiceName: "okta", Version: "2026-07-01",
-		}},
-		workspaceServiceVersions: map[uuid.UUID][]store.WorkspaceServiceVersion{
-			serviceID: {{ServiceID: serviceID, Version: "2026-07-01"}},
-		},
-	}
-	configStore := &mockConfigStore{}
-	registryClient := &mockRegistryClient{contractRevisions: map[string]sandbox.ServiceVersionRevision{
-		serviceID.String() + "|2026-07-01": {
-			ServiceID: serviceID, Version: "2026-07-01", ServiceVersionID: serviceVersionID, Revision: 1,
-		},
-	}}
-	router := newControlTestRouter(s.accountID)
-	router.Post("/mcp-config/plan", MCPConfigPlanHandler(configStore, s, registryClient))
-	body := []byte(`{
-		"source_hash":"abc",
-		"owner_team":"platform","config_key":"mcp:security:1.0.0",
-		"config":{"apiVersion":"fused/v1","kind":"mcp","name":"security","version":"1.0.0","description":"Review security activity in Okta.","bucket":"default","services":{"okta":{"version":"2026-07-01","select_all":true}}}
-	}`)
-	response := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/mcp-config/plan", bytes.NewReader(body))
-	request.Header.Set("X-API-Key", "fsk_test")
-	router.ServeHTTP(response, request)
-	if response.Code != http.StatusOK {
-		t.Fatalf("status = %d: %s", response.Code, response.Body.String())
-	}
-	var payload struct {
-		RequiredPermissions []requiredPermissionResponse `json:"required_permissions"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
-		t.Fatal(err)
-	}
-	if !hasRequiredPermission(payload.RequiredPermissions, "service.consume", "service", serviceID) {
-		t.Fatalf("required permissions = %#v", payload.RequiredPermissions)
-	}
-}
 
 // TestConfigBucketRequirementsIncludesEveryDistinctBucket proves a plan
 // touching a per-service override bucket in addition to the family default
@@ -183,7 +138,7 @@ func TestAppPlanUpdateRequiresFamilyManage(t *testing.T) {
 		AccountID: accountID, WorkspaceID: workspaceID, SubjectID: uuid.New(),
 	})
 	raw, count, err := configPlanRequiredPermissionsWithBuckets(
-		ctx, s, &store.ConfigState{LatestResourceID: &appID}, nil, nil, "Security SDK", "sdk",
+		ctx, s, &store.ConfigState{LatestResourceID: &appID}, nil, nil, "Billing Ops", "unified_app",
 	)
 	if err != nil {
 		t.Fatalf("required permissions: %v", err)
@@ -193,7 +148,7 @@ func TestAppPlanUpdateRequiresFamilyManage(t *testing.T) {
 		t.Fatalf("decode required permissions: %v", err)
 	}
 	want := accesscontrol.Requirement{
-		Permission: accesscontrol.PermissionAppSDKManage,
+		Permission: accesscontrol.PermissionAppUnifiedAppManage,
 		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID},
 	}
 	if count != 1 || len(requirements) != 1 || requirements[0] != want {

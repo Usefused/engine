@@ -24,14 +24,12 @@ export function IntegrationCatalogueCard({ href, title, icon, identity, badges, 
       <span className="sr-only">{title}</span>
     </Link>
     <div className="pointer-events-none">
-      <div className="flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-3">
-          {icon}
-          <div className="min-w-0"><h3 className="truncate text-sm font-semibold text-slate-900 group-hover:text-blue-700">{title}</h3>{identity}</div>
-        </div>
-        {/* Cards without badges must not reserve empty header space. */}
-        {badges && <div className="flex shrink-0 items-center gap-1.5">{badges}</div>}
+      <div className="flex min-w-0 items-start gap-3">
+        {icon}
+        <div className="min-w-0 flex-1"><h3 className="truncate text-sm font-semibold text-slate-900 group-hover:text-blue-700">{title}</h3>{identity}</div>
       </div>
+      {/* Place metadata badges on their own wrapping row so multi-badge version tags never crush the service title or URL. */}
+      {badges && <div className="mt-3 flex flex-wrap items-center gap-1.5 empty:hidden">{badges}</div>}
       {children}
     </div>
     {/* Only actionable catalogue cards need a footer; its controls retain their own hit targets. */}

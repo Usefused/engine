@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"errors"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -12,17 +11,6 @@ import (
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/store"
 )
-
-func TestConfigPlanEnvelopeRejectsLegacyOwnerTeamID(t *testing.T) {
-	request := httptest.NewRequest("POST", "/webhook-config/plan", strings.NewReader(`{
-		"source_hash":"sha256:test","config_key":"webhook:test",
-		"owner_team_id":"00000000-0000-0000-0000-000000000001",
-		"config":{"apiVersion":"fused/v1","kind":"webhook","name":"test","services":{}}
-	}`))
-	if _, _, err := decodeWebhookConfigPlanRequest(request); err == nil || !strings.Contains(err.Error(), "invalid request body") {
-		t.Fatalf("legacy owner_team_id error = %v", err)
-	}
-}
 
 func TestResolveConfigPlanOwnerDefaultsToActorAndKeepsImmutableOwner(t *testing.T) {
 	ctx := context.Background()
@@ -34,7 +22,7 @@ func TestResolveConfigPlanOwnerDefaultsToActorAndKeepsImmutableOwner(t *testing.
 		t.Fatalf("default owner = %#v, %v", resolved, err)
 	}
 	ownerTeamID := uuid.New()
-	current := &store.ConfigState{ConfigKey: "sdk:existing:1.0.0", ConfigType: store.ConfigTypeSDK, OwnerTeamID: &ownerTeamID}
+	current := &store.ConfigState{ConfigKey: "unified_app:existing:1.0.0", ConfigType: store.ConfigTypeUnifiedApp, OwnerTeamID: &ownerTeamID}
 	resolved, err = resolveConfigPlanOwner(ctx, repository, current, actor, "")
 	if err != nil || resolved.teamID == nil || *resolved.teamID != ownerTeamID {
 		t.Fatalf("inferred owner = %v, %v", resolved, err)
@@ -93,7 +81,7 @@ func TestPreflightAppOwnershipHidesMembershipReasonBehindAccessManage(t *testing
 	actor := controlTestOwnerActor(uuid.New())
 	actor.Authorization, _ = appPermissionTestSnapshot(1)
 	workspaceRequirement := accesscontrol.Requirement{
-		Permission: accesscontrol.PermissionAppSDKCreate,
+		Permission: accesscontrol.PermissionAppUnifiedAppCreate,
 		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: actor.WorkspaceID},
 	}
 	raw, _ := accesscontrol.MarshalRequiredPermissions([]accesscontrol.Requirement{workspaceRequirement})
@@ -111,7 +99,7 @@ func TestPreflightSubjectConfigOwnershipBindsPendingCreateToOwner(t *testing.T) 
 	ownerSubjectID := uuid.New()
 	actor := controlTestOwnerActor(uuid.New())
 	requirement := accesscontrol.Requirement{
-		Permission: accesscontrol.PermissionAppSDKCreate,
+		Permission: accesscontrol.PermissionAppUnifiedAppCreate,
 		Resource:   accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: actor.WorkspaceID},
 	}
 	raw, err := accesscontrol.MarshalRequiredPermissions([]accesscontrol.Requirement{requirement})

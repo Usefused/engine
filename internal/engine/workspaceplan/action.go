@@ -24,6 +24,8 @@ const (
 	ActionResetLocalExecutionPolicy               ActionType = "reset_local_execution_policy"
 	ActionSetLocalServiceVersionExecutionPolicy   ActionType = "set_local_service_version_execution_policy"
 	ActionResetLocalServiceVersionExecutionPolicy ActionType = "reset_local_service_version_execution_policy"
+	ActionSetServiceOwner                         ActionType = "set_service_owner"
+	ActionClearServiceOwner                       ActionType = "clear_service_owner"
 	ActionCreateBucketBinding                     ActionType = "create_bucket_binding"
 )
 
@@ -58,6 +60,8 @@ var actionAuthorization = map[ActionType]AuthorizationClass{
 	ActionResetLocalExecutionPolicy:               AuthorizationServiceManage,
 	ActionSetLocalServiceVersionExecutionPolicy:   AuthorizationServiceManage,
 	ActionResetLocalServiceVersionExecutionPolicy: AuthorizationServiceManage,
+	ActionSetServiceOwner:                         AuthorizationServiceManage,
+	ActionClearServiceOwner:                       AuthorizationServiceManage,
 	ActionCreateBucketBinding:                     AuthorizationCredentialsManage,
 }
 

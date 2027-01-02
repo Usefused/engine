@@ -51,7 +51,7 @@ export default function WebhookSelectionList({
           type="text"
           value={searchTerm}
           onChange={(e) => setSearchTerm(e.target.value)}
-          placeholder="Search proposed events..."
+          placeholder="Search events..."
           className="w-full pl-9 pr-8 py-1.5 bg-white border border-slate-200 rounded-md text-xs placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 transition-all text-slate-800"
         />
         {searchTerm && (
@@ -83,6 +83,7 @@ export default function WebhookSelectionList({
               >
                 <input
                   type="checkbox"
+                  aria-label={wh.name}
                   checked={isSelected}
                   disabled={disabled}
                   onChange={(e) => onToggle(id, e.target.checked)}

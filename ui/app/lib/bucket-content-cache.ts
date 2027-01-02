@@ -6,7 +6,7 @@ type ReadContents = (bucketId: string, pages: BucketContentPages, access: Bucket
 function sectionPages(section: BucketContentSection, pages: BucketContentPages): unknown {
   // Connected users also own the service-filter search, independently of the Services tab.
   if (section === "connected-users") return [pages.connections, pages.connectionServices];
-  if (section === "apps") return pages.sdks;
+  // Environment values map to the plaintext value page key.
   if (section === "env") return pages.values;
   return pages[section];
 }

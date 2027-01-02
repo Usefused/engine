@@ -4,54 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/Usefused/engine/internal/engine"
-	"github.com/google/uuid"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
-
-func TestEngineExecuteCoreEnforcesExecutionPolicyTimeout(t *testing.T) {
-	releaseVendor := make(chan struct{})
-	vendor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-r.Context().Done():
-		case <-releaseVendor:
-		}
-	}))
-	defer vendor.Close()
-	defer close(releaseVendor)
-
-	cache, endpoint := makeAnonymousPassthroughCache(t, vendor.URL)
-	timeoutMs := 10
-	cache.obj.TimeoutMs = &timeoutMs
-	appID := uuid.New()
-
-	started := time.Now()
-	err := engineExecuteCore(
-		context.Background(), cache, engine.NewDispatcher(), &dummyTokenValidator{},
-		appID.String(), "token", endpoint, map[string]any{}, nil, "", engine.NewBufferStream(),
-	)
-	var timeoutErr *executionTimeoutError
-	if !errors.As(err, &timeoutErr) {
-		t.Fatalf("execution error = %T %v, want executionTimeoutError", err, err)
-	}
-	if timeoutErr.TimeoutMs != timeoutMs {
-		t.Fatalf("timeout_ms = %d, want %d", timeoutErr.TimeoutMs, timeoutMs)
-	}
-	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
-		t.Fatalf("Engine policy was not enforced promptly; elapsed=%s", elapsed)
-	}
-	category, code := classifyExecutionFailure(err, 0)
-	if category != "timeout" || code != "deadline_exceeded" {
-		t.Fatalf("failure classification = %q/%q", category, code)
-	}
-}
 
 func TestExecutionPolicyTimeoutCancelsAndReturnsTypedError(t *testing.T) {
 	timeoutMs := 5

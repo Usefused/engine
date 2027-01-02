@@ -31,3 +31,28 @@ func TestLegacyRetryConfigFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// TestRetryPolicySharedBoundsAndMethodSafety verifies exported v3 ceilings, operation kind checks,
+// and fail-closed idempotency classification for unsafe and extension HTTP methods.
+func TestRetryPolicySharedBoundsAndMethodSafety(t *testing.T) {
+	// Verify operator ceilings stay aligned with database CHECK constraints.
+	if MaxV3Attempts != 16 || MaxV3ElapsedMs != 86_400_000 {
+		t.Fatalf("unexpected bounds: maxAttempts=%d maxElapsedMs=%d", MaxV3Attempts, MaxV3ElapsedMs)
+	}
+	for _, safe := range []string{"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE", "QUERY"} {
+		// Standard idempotent HTTP methods and QUERY do not require an explicit idempotency key.
+		if MethodRequiresIdempotencyKey(safe) {
+			t.Fatalf("expected MethodRequiresIdempotencyKey(%q) = false", safe)
+		}
+	}
+	for _, unsafe := range []string{"POST", "PATCH", "LOCK", "PROPFIND", ""} {
+		// Non-idempotent, extension, and blank methods must fail closed and require an idempotency key.
+		if !MethodRequiresIdempotencyKey(unsafe) {
+			t.Fatalf("expected MethodRequiresIdempotencyKey(%q) = true", unsafe)
+		}
+	}
+	// Verify closed operation kind vocabulary rejects unknown values.
+	if !ValidOperationKind(OperationRead) || !ValidOperationKind(OperationMutation) || ValidOperationKind(OperationKind("custom")) {
+		t.Fatal("ValidOperationKind returned unexpected classification")
+	}
+}

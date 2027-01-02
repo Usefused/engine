@@ -60,17 +60,17 @@ test("keeps the Registry repo-boundary manifest synchronized when present", (t) 
   }
 });
 
-// Pin the reviewed inventory, including agent-origin secret metadata without plaintext credential reads.
+// Pin the reviewed Fused v1 UI inventory after unifying Workspace Activity onto grantExecutionAnalytics.
 test("accounts for every current UI GraphQL call and document variant", () => {
   const scan = scanCurrentUI();
-  // The agent credential selector adds one Engine metadata query while Registry projections remain unchanged.
-  assert.equal(scan.call_count, 128);
-  assert.equal(scan.calls.length, 128);
-  assert.equal(scan.document_count, 146);
-  assert.equal(scan.documents.length, 146);
-  assert.equal(scan.documents.filter(/** Registry documents are validated against its separate schema. */ ({ endpoint }) => endpoint === "registry").length, 39);
-  assert.equal(scan.documents.filter(/** Engine documents retain their own schema-validation boundary. */ ({ endpoint }) => endpoint === "engine").length, 107);
-  assert.equal(scan.calls.reduce(/** Every expanded variant must belong to a scanned call. */ (count, call) => count + call.document_count, 0), 146);
+  // Exact counts catch accidental drops or unintended query expansion across Engine and Registry boundaries.
+  assert.equal(scan.call_count, 102);
+  assert.equal(scan.calls.length, 102);
+  assert.equal(scan.document_count, 120);
+  assert.equal(scan.documents.length, 120);
+  assert.equal(scan.documents.filter(/** Registry documents are validated against its separate schema. */ ({ endpoint }) => endpoint === "registry").length, 32);
+  assert.equal(scan.documents.filter(/** Engine documents retain their own schema-validation boundary. */ ({ endpoint }) => endpoint === "engine").length, 88);
+  assert.equal(scan.calls.reduce(/** Every expanded variant must belong to a scanned call. */ (count, call) => count + call.document_count, 0), 120);
 });
 
 test("resolves imported fragments and expands conditional and map variants", () => {
@@ -107,13 +107,13 @@ test("models runtime scalar interpolation without accepting structural interpola
   assert.ok(scan.documents.every(({ document }) => !document.includes("UI_DYNAMIC_VALUE")));
   assert.ok(scan.documents.some(({ file, document }) => (
     // App-kind filtering must remain a declared variable alongside the other catalogue filters.
-    file === "app/routes/integrations.sdks._index.tsx" && document.includes("query Applications($kind: String!, $search: String!, $archived: Boolean!, $limit: Int!, $offset: Int!)")
+    file === "app/routes/integrations.apps._index.tsx" && document.includes("query Applications($kind: String!, $search: String!, $archived: Boolean!, $limit: Int!, $offset: Int!)")
   )));
   assert.ok(scan.documents.some(({ file, document }) => (
-    file === "app/routes/integrations.sdks._index.tsx" && document.includes("deprecateApp(app_id: $appId")
+    file === "app/routes/integrations.apps._index.tsx" && document.includes("deprecateApp(app_id: $appId")
   )));
   assert.ok(scan.documents
-    .filter(({ file }) => file === "app/routes/integrations.sdks._index.tsx")
+    .filter(({ file }) => file === "app/routes/integrations.apps._index.tsx")
     .every(({ document }) => !document.includes("UI_DYNAMIC_VALUE")));
 
   const scalarRoot = fs.mkdtempSync(path.join(os.tmpdir(), "fused-ui-graphql-scalar-"));

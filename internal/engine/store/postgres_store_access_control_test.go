@@ -226,7 +226,7 @@ func TestResolveAppFamilyAccessIncludesTombstonesAndScopesAccount(t *testing.T) 
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO fused_app_families
 			(app_family_id, account_id, kind, canonical_name, display_name, target_language, owner_subject_id)
-		VALUES ($1, $2, 'sdk', 'historical-sdk', 'Historical SDK', 'typescript', $3)
+		VALUES ($1, $2, 'unified_app', 'historical-app', 'Historical Capability App', 'typescript', $3)
 	`, familyID, accountID, owner.SubjectID); err != nil {
 		t.Fatalf("insert tombstoned app family: %v", err)
 	}
@@ -294,7 +294,7 @@ func TestPostgresWorkspaceShareGrantsUsersAndOwningTeamsBoundedUse(t *testing.T)
 		t.Fatalf("CreateBucket: %v", err)
 	}
 	requirements := []accesscontrol.Requirement{
-		{Permission: accesscontrol.PermissionAppSDKCreate, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
+		{Permission: accesscontrol.PermissionAppUnifiedAppCreate, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
 		{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucket.ID}},
 	}
 	before, err := repository.PreflightAppOwnership(ctx, AppOwnershipPreflight{ActorSubjectID: userResult.User.ID, OwnerTeamID: teamResult.Team.ID, Requirements: requirements})
@@ -334,7 +334,7 @@ func TestPostgresWorkspaceShareGrantsUsersAndOwningTeamsBoundedUse(t *testing.T)
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO fused_app_families
 			(app_family_id, account_id, kind, canonical_name, display_name, target_language, owner_subject_id)
-		VALUES ($1, $2, 'sdk', 'retired-sdk', 'Retired SDK', 'typescript', $3)
+		VALUES ($1, $2, 'unified_app', 'retired-app', 'Retired Capability App', 'typescript', $3)
 	`, inactiveFamilyID, accountID, owner.SubjectID); err != nil {
 		t.Fatalf("insert inactive app family: %v", err)
 	}
@@ -502,8 +502,10 @@ func TestPostgresAuthorizedGraphQLCollectionsFilterBeforeTotals(t *testing.T) {
 	defer cancel()
 	defer pool.Close()
 	if _, err := pool.Exec(ctx, `
-		DELETE FROM fused_app_tokens;
-		DELETE FROM fused_app_family_buckets;
+		DELETE FROM fused_triggers;
+		DELETE FROM fused_execution_tokens;
+		DELETE FROM fused_token_policies;
+		DELETE FROM fused_bucket_webhooks;
 		DELETE FROM fused_apps;
 		DELETE FROM fused_app_tombstones;
 		DELETE FROM fused_app_families;
@@ -521,14 +523,14 @@ func TestPostgresAuthorizedGraphQLCollectionsFilterBeforeTotals(t *testing.T) {
 	allowedService, deniedService := uuid.New(), uuid.New()
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO fused_app_families (app_family_id, account_id, kind, canonical_name, display_name, owner_team_id)
-		VALUES ($1, $3, 'mcp', 'allowed', 'Allowed', $4), ($2, $3, 'mcp', 'denied', 'Denied', $4)
+		VALUES ($1, $3, 'unified_app', 'allowed', 'Allowed', $4), ($2, $3, 'unified_app', 'denied', 'Denied', $4)
 	`, allowedFamily, deniedFamily, accountID, ownerTeamID); err != nil {
 		t.Fatalf("insert app family fixtures: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO fused_apps (app_id, app_family_id, account_id, version, config_key, source_hash, status)
-		VALUES ($4, $1, $3, '1.0.0', 'mcp:allowed:1.0.0', 'allowed', 'active'),
-		       ($5, $2, $3, '1.0.0', 'mcp:denied:1.0.0', 'denied', 'active')
+		VALUES ($4, $1, $3, '1.0.0', 'unified_app:allowed:1.0.0', 'allowed', 'active'),
+		       ($5, $2, $3, '1.0.0', 'unified_app:denied:1.0.0', 'denied', 'active')
 	`, allowedFamily, deniedFamily, accountID, allowedArtifact, deniedArtifact); err != nil {
 		t.Fatalf("insert app fixtures: %v", err)
 	}
@@ -536,16 +538,12 @@ func TestPostgresAuthorizedGraphQLCollectionsFilterBeforeTotals(t *testing.T) {
 		t.Fatalf("insert bucket fixtures: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO fused_workspace_services (service_id, service_slug, service_name)
-		VALUES ($1, 'allowed-service', 'Allowed'), ($2, 'denied-service', 'Denied')`, allowedService, deniedService); err != nil {
+		VALUES ($1, '@provider/allowed-service', 'Allowed'), ($2, '@provider/denied-service', 'Denied')`, allowedService, deniedService); err != nil {
 		t.Fatalf("insert service fixtures: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO fused_workspace_service_versions (service_id, service_version_id, version)
 		VALUES ($1, gen_random_uuid(), '1.0.0'), ($2, gen_random_uuid(), '1.0.0')`, allowedService, deniedService); err != nil {
 		t.Fatalf("insert collection fixtures: %v", err)
-	}
-	if _, err := pool.Exec(ctx, `INSERT INTO fused_app_family_buckets (app_family_id, bucket_id) VALUES ($1, $3), ($2, $3)`,
-		allowedFamily, deniedFamily, allowedBucket); err != nil {
-		t.Fatalf("insert related app fixtures: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO fused_bucket_values (bucket_id, service_id, key_name, location, value)
 		VALUES ($1, $2, 'allowed', 'header', 'one'), ($1, $3, 'denied', 'header', 'two')`,
@@ -553,7 +551,7 @@ func TestPostgresAuthorizedGraphQLCollectionsFilterBeforeTotals(t *testing.T) {
 		t.Fatalf("insert related service fixtures: %v", err)
 	}
 
-	artifacts, artifactTotal, err := repository.ListAuthorizedMCPAppsByAccount(ctx, accountID, accesscontrol.AuthorizedScope{IDs: []uuid.UUID{allowedFamily}}, 10, 0)
+	artifacts, artifactTotal, err := repository.ListAuthorizedAppRuntimesByAccount(ctx, accountID, accesscontrol.AuthorizedScope{IDs: []uuid.UUID{allowedFamily}}, AppKindUnifiedApp.String(), 10, 0)
 	if err != nil || artifactTotal != 1 || len(artifacts) != 1 || artifacts[0].AppID != allowedArtifact {
 		t.Fatalf("authorized artifacts = %#v/%d, %v", artifacts, artifactTotal, err)
 	}
@@ -576,14 +574,6 @@ func TestPostgresAuthorizedGraphQLCollectionsFilterBeforeTotals(t *testing.T) {
 	page, serviceTotal, err := repository.ListAuthorizedWorkspaceServicesPage(ctx, accesscontrol.AuthorizedScope{IDs: []uuid.UUID{allowedService}}, nil, 10, 0)
 	if err != nil || serviceTotal != 1 || len(page) != 1 || page[0].ServiceID != allowedService {
 		t.Fatalf("authorized service page with nil names = %#v/%d, %v", page, serviceTotal, err)
-	}
-	linkedBuckets, err := repository.ListAuthorizedBucketsForAppFamily(ctx, allowedFamily, accesscontrol.AuthorizedScope{IDs: []uuid.UUID{allowedBucket}})
-	if err != nil || len(linkedBuckets) != 1 || linkedBuckets[0].ID != allowedBucket {
-		t.Fatalf("authorized linked buckets = %#v, %v", linkedBuckets, err)
-	}
-	linkedArtifacts, linkedArtifactTotal, err := repository.ListAuthorizedAppRuntimesForBucket(ctx, allowedBucket, accesscontrol.AuthorizedScope{IDs: []uuid.UUID{allowedFamily}}, 10, 0)
-	if err != nil || linkedArtifactTotal != 1 || len(linkedArtifacts) != 1 || linkedArtifacts[0].AppID != allowedArtifact {
-		t.Fatalf("authorized linked artifacts = %#v/%d, %v", linkedArtifacts, linkedArtifactTotal, err)
 	}
 	linkedServices, linkedServiceTotal, err := repository.ListAuthorizedBucketServiceSummaries(ctx, allowedBucket, accesscontrol.AuthorizedScope{IDs: []uuid.UUID{allowedService}}, "", 10, 0)
 	if err != nil || linkedServiceTotal != 1 || len(linkedServices) != 1 || linkedServices[0].ServiceID != allowedService {

@@ -594,6 +594,9 @@ func activateImportedService(ctx context.Context, s store.Store, contractFetcher
 		audit.outcome = "activation_check_failed"
 		return audit
 	}
+	// Evict short-lived proxied GraphQL read cache entries so immediate post-apply operation queries observe updated contracts.
+	invalidateGraphQLProxyCaches()
+
 	// Auto-registration admits execution immediately; SDK archiving belongs to a later generated SDK plan.
 	if err := materializeRuntimeContractSnapshot(ctx, s, contractFetcher, accountID, audit.serviceID, audit.serviceVersionID, resp.Version, apiKey); err != nil {
 		audit.outcome = "contract_snapshot_failed"

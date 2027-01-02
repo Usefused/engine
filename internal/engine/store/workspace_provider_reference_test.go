@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"errors"
 	"os"
 	"testing"
 
@@ -134,40 +133,5 @@ func TestWorkspaceProviderRepairRejectsUnprovenIdentity(t *testing.T) {
 				t.Fatalf("slug=%s err=%v", slug, err)
 			}
 		})
-	}
-}
-
-// TestWorkspaceProviderWebhookReferences prevents ambiguous ingress routing while retaining legacy case-insensitive aliases.
-func TestWorkspaceProviderWebhookReferences(t *testing.T) {
-	ctx, cancel, pool, repository := accessControlTestRepository(t)
-	defer cancel()
-	defer pool.Close()
-	owner := uuid.New()
-	// Ingress joins the singleton workspace to obtain the callback account identity.
-	if _, err := repository.BootstrapWorkspace(ctx, owner, "Provider reference test"); err != nil {
-		t.Fatal(err)
-	}
-	for _, ref := range []string{"@account-a/Plunk", "@account-b/plunk"} {
-		id, versionID := uuid.New(), uuid.New()
-		// Store mixed case deliberately to cover preexisting ingress compatibility.
-		if err := repository.AddWorkspaceServiceVersion(ctx, id, ref, "v1", versionID, "Plunk", owner); err != nil {
-			t.Fatal(err)
-		}
-		// Each service has the same label but a distinct immutable webhook target.
-		if _, err := seedOwnedWorkspaceWebhooks(ctx, repository, []WorkspaceWebhook{{ServiceID: id, ServiceVersionID: versionID, Label: "prod", Slug: uuid.NewString(), OwningConfigKey: "webhook:prod"}}); err != nil {
-			t.Fatal(err)
-		}
-		webhook, err := repository.GetWorkspaceWebhookByServiceAndLabel(ctx, ref, "prod")
-		// Qualified lookup remains exact even when two providers expose the same slug.
-		if err != nil || webhook.ServiceID != id {
-			t.Fatalf("reference=%s webhook=%v err=%v", ref, webhook, err)
-		}
-	}
-	for _, ref := range []string{"plunk", "@wrong/plunk"} {
-		_, err := repository.GetWorkspaceWebhookByServiceAndLabel(ctx, ref, "prod")
-		// Ambiguous bare aliases and explicitly wrong providers cannot pick an arbitrary webhook.
-		if !errors.Is(err, ErrWorkspaceWebhookNotFound) {
-			t.Fatalf("reference=%s err=%v", ref, err)
-		}
 	}
 }

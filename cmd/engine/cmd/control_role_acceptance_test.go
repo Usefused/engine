@@ -18,11 +18,9 @@ var acceptanceDynamicPermissions = map[dynamicRequirementKind][]accesscontrol.Pe
 	dynamicWorkspaceApply:     {accesscontrol.PermissionWorkspaceRead, accesscontrol.PermissionServiceManage, accesscontrol.PermissionBucketManage, accesscontrol.PermissionCredentialsManage},
 	dynamicConfigPlanAction:   {accesscontrol.PermissionWorkspaceUpdate},
 	dynamicWorkspacePlan:      {accesscontrol.PermissionWorkspaceRead, accesscontrol.PermissionServiceRead, accesscontrol.PermissionBucketRead},
-	dynamicDesiredConfigPlan:  {accesscontrol.PermissionAppSDKCreate, accesscontrol.PermissionServiceRead, accesscontrol.PermissionBucketRead},
-	dynamicDesiredConfigApply: {accesscontrol.PermissionAppSDKCreate, accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse},
-	dynamicSDKGenerate:        {accesscontrol.PermissionAppSDKCreate, accesscontrol.PermissionServiceConsume, accesscontrol.PermissionBucketUse},
-	dynamicAppAccess:          {accesscontrol.PermissionAppSDKManage, accesscontrol.PermissionAppSDKRead},
-	dynamicAppTokenAccess:     {accesscontrol.PermissionAppSDKTokensManage},
+	dynamicDesiredConfigPlan:  {accesscontrol.PermissionAppUnifiedAppCreate},
+	dynamicDesiredConfigApply: {accesscontrol.PermissionAppUnifiedAppCreate},
+	dynamicAppAccess:          {accesscontrol.PermissionAppUnifiedAppManage, accesscontrol.PermissionAppUnifiedAppRead},
 }
 
 type acceptanceRequirementResolver struct {
@@ -131,7 +129,7 @@ func acceptanceRoleAllowsPermission(role string, permission accesscontrol.Permis
 func acceptanceBuilderPermission(permission accesscontrol.Permission) bool {
 	switch permission {
 	case accesscontrol.PermissionWorkspaceRead,
-		accesscontrol.PermissionAppSDKCreate,
+		accesscontrol.PermissionAppUnifiedAppCreate,
 		accesscontrol.PermissionCatalogueRead,
 		accesscontrol.PermissionAccountRead,
 		accesscontrol.PermissionBillingRead,

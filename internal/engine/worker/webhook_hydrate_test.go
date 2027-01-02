@@ -133,7 +133,7 @@ type hydrateExecResponse struct {
 // ExecuteHydrateOperation returns the next scripted response while cloning params for later inspection.
 func (e *fakeHydrateExecutor) ExecuteHydrateOperation(
 	_ context.Context,
-	_ store.WorkspaceWebhook,
+	_ store.BucketWebhook,
 	_ store.WebhookSubscription,
 	operationID string,
 	params map[string]any,
@@ -191,12 +191,13 @@ func buildDriveHydrationClaim(deliveryMode webhooklifecycle.HydrateDeliveryMode,
 			ChannelID:        "chan-drive-1",
 			State:            json.RawMessage(`{"page_token":"` + initialPageToken + `"}`),
 		},
-		Webhook: store.WorkspaceWebhook{
+		Webhook: store.BucketWebhook{
 			ID:               webhookID,
 			AccountID:        uuid.New(),
+			BucketID:         uuid.New(),
 			ServiceID:        serviceID,
 			ServiceVersionID: uuid.New(),
-			Label:            "docs-webhooks",
+			Name:             "docs-webhooks",
 			Slug:             "drive-slug",
 			ManagedConfig: &store.WebhookManagedConfig{
 				Events: []string{"change"},
@@ -271,7 +272,7 @@ func TestWebhookHydrateWorker_MultiPageFanOutAdvancesDurableCursor(t *testing.T)
 	worker, err := NewWebhookHydrateWorker(hydrateStore, executor, WebhookHydrateOptions{
 		WorkerCount: 1,
 		LeaseOwner:  "hydrate-test-owner",
-		Publisher: func(_ context.Context, _ store.WorkspaceWebhook, sub store.WebhookSubscription, eventName string, payload json.RawMessage) error {
+		Publisher: func(_ context.Context, _ store.BucketWebhook, sub store.WebhookSubscription, eventName string, payload json.RawMessage) error {
 			var connID uuid.UUID
 			// Extract connection ID when subscription is connection-scoped.
 			if sub.AuthConnectionID != nil {
@@ -351,7 +352,7 @@ func TestWebhookHydrateWorker_MaxPagesPerPingQueuesContinuation(t *testing.T) {
 	worker, err := NewWebhookHydrateWorker(hydrateStore, executor, WebhookHydrateOptions{
 		WorkerCount: 1,
 		LeaseOwner:  "hydrate-bounded",
-		Publisher: func(context.Context, store.WorkspaceWebhook, store.WebhookSubscription, string, json.RawMessage) error {
+		Publisher: func(context.Context, store.BucketWebhook, store.WebhookSubscription, string, json.RawMessage) error {
 			publishedCount++
 			return nil
 		},
@@ -394,7 +395,7 @@ func TestWebhookHydrateWorker_PublishFailureAbortsWithoutAdvancingCursor(t *test
 	calls := 0
 	worker, err := NewWebhookHydrateWorker(hydrateStore, executor, WebhookHydrateOptions{
 		WorkerCount: 1,
-		Publisher: func(context.Context, store.WorkspaceWebhook, store.WebhookSubscription, string, json.RawMessage) error {
+		Publisher: func(context.Context, store.BucketWebhook, store.WebhookSubscription, string, json.RawMessage) error {
 			calls++
 			// Fail on the second item to verify partial page delivery never commits the cursor.
 			if calls == 2 {
@@ -440,7 +441,7 @@ func TestWebhookHydrateWorker_UnauthorizedMarksReconnectRequiredWithoutCursorCom
 			}
 			worker, err := NewWebhookHydrateWorker(hydrateStore, executor, WebhookHydrateOptions{
 				WorkerCount: 1,
-				Publisher: func(context.Context, store.WorkspaceWebhook, store.WebhookSubscription, string, json.RawMessage) error {
+				Publisher: func(context.Context, store.BucketWebhook, store.WebhookSubscription, string, json.RawMessage) error {
 					t.Fatal("publisher must not be called on auth error")
 					return nil
 				},
@@ -487,7 +488,7 @@ func TestWebhookHydrateWorker_BatchDeliveryMode(t *testing.T) {
 	var published []publishedHydrateEvent
 	worker, err := NewWebhookHydrateWorker(hydrateStore, executor, WebhookHydrateOptions{
 		WorkerCount: 1,
-		Publisher: func(_ context.Context, _ store.WorkspaceWebhook, sub store.WebhookSubscription, eventName string, payload json.RawMessage) error {
+		Publisher: func(_ context.Context, _ store.BucketWebhook, sub store.WebhookSubscription, eventName string, payload json.RawMessage) error {
 			published = append(published, publishedHydrateEvent{
 				EventName: eventName,
 				UserRef:   sub.UserRef,
@@ -537,7 +538,7 @@ func TestWebhookHydrateWorker_WakeTriggersImmediatePassAndCleanStop(t *testing.T
 		WorkerCount: 1,
 		Interval:    time.Hour,
 		NewTicker:   func(time.Duration) WebhookHydrateTicker { return ticker },
-		Publisher: func(context.Context, store.WorkspaceWebhook, store.WebhookSubscription, string, json.RawMessage) error {
+		Publisher: func(context.Context, store.BucketWebhook, store.WebhookSubscription, string, json.RawMessage) error {
 			return nil
 		},
 	})

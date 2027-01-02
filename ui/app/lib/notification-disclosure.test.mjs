@@ -18,13 +18,11 @@ test("contextual notification banners are collapsed by default", () => {
   assert.match(banner, /\{expanded \? \([\s\S]*<NotificationList[\s\S]*dense/);
 });
 
-// Every detail-page notification surface consumes the shared collapsed banner.
-test("service and SDK details share the contextual disclosure", () => {
+// Service detail notifications consume the shared collapsed disclosure banner.
+test("service details use the shared contextual disclosure", () => {
   const service = source("../routes/integrations.$id.tsx");
-  const sdk = source("../routes/integrations.sdks.$id.tsx");
 
   assert.match(service, /<NotificationBanner key=\{detail\.res\.service\.id\}/);
-  assert.match(sdk, /<NotificationBanner\s+key=\{sdk\.app_id\}/);
 });
 
 // The canonical Notifications page remains expanded because reviewing notifications is its primary task.

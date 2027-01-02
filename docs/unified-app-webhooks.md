@@ -1,72 +1,93 @@
-# Trigger a Unified App from a webhook
+# Bucket-Owned Webhooks & Webhook Triggers
 
-Unified Apps consume provider events from the existing Fused `WEBHOOKS` NATS stream. Register provider ingress with `kind: webhook` first, then attach that registration to the app and select event names alongside its operations:
+**Inbound named webhooks belong inside Buckets** (`fused_bucket_webhooks`), alongside the signing secrets, API credentials, and connected end-user OAuth accounts that verify and manage them. Reactive App handlers are decoupled from App source code as **Triggers** (`fused_triggers`), and backend services can also stream verified webhook events directly over Server-Sent Events (`GET /v1/events/stream`).
 
-In an app's Webhooks tab, **Add webhook trigger** lists existing webhook registrations. Choose one to open an unsaved successor version with that registration selected, then choose exact webhook events in the service picker. The editor also lets you search and select an existing registration, or create one when needed. The registration must cover every selected event service; validation checks coverage before deployment. Existing registrations alone do not trigger an app until a version selecting their events is deployed. `fused-cli describe '<goal>' --kind unified` can also resolve event intent, reuse a compatible registration, or create one before deploying the app. Review the generated TypeScript and webhook scope before confirming the describe proposal.
+## Why Webhooks Live Inside Buckets
 
-```yaml
-apiVersion: fused/v1
-kind: unified_app
-name: issue-handler
-version: "1.0.0"
-bucket: default
-source_path: issue-handler.ts
-webhook_attachment: team-events
-services:
-  jira:
-    version: "<enabled-service-version>"
-    operations: [getIssue]
-    webhooks: [issue.created, issue.updated]
+- **Atomic environment switching:** Switching an Execution Grant or Trigger from `staging` to `prod` bucket switches both outbound credentials and inbound webhook ingress atomically.
+- **Zero complexity for small teams:** Register default webhooks per service inside the `default` bucket (`default/acme-billing`, `default/github`).
+- **Multi-webhook & org/project isolation:** A bucket supports multiple independently owned named webhooks per service (`UNIQUE(bucket_id, service_id, name)`, default name `"default"`), each protected by `owning_config_key` so Team A editing one webhook cannot prune Team B's webhook in a shared bucket.
+- **Strict NATS subject isolation:** Every verified inbound event publishes onto:
+  ```text
+  webhooks.<account_id>.<bucket_id>.<service_id>.<webhook_name>.<event_name>
+  ```
+- **Org-level shared webhook buckets:** An org-level bucket (`org-github`) can hold one GitHub organization webhook registration while child-project Execution Grants bind `webhook_buckets: { "github": "org-github" }` using `bucket.webhooks.subscribe` — receiving `github:push` events without ever gaining outbound `github:*` API access or secret visibility.
+
+## 1. Register a Bucket-Owned Webhook
+
+Use the Bucket Webhooks control-plane API (or Fused UI):
+
+```http
+POST   /v1/buckets/{bucket_id}/webhooks
+GET    /v1/buckets/{bucket_id}/webhooks
+DELETE /v1/buckets/{bucket_id}/webhooks/{webhook_id}
 ```
-
-Use the exact operation and event names from your service contract. An app may select events without any provider operations when its code only validates or transforms the event. `webhooks_select_all: true` selects every event for that service within the attached registration. Omitted event selections do not start a consumer. The existing app plan/apply flow validates the attachment and its service coverage. Trigger changes require a new immutable app version.
-
-```sh
-fused-cli webhook apply -f .fused/webhooks/team-events.yaml
-fused-cli app plan -f .fused/unified_app/issue-handler.yaml
-fused-cli app apply -f .fused/unified_app/issue-handler.yaml
-```
-
-The hosted consumer starts automatically after apply, normally within five seconds. No SDK receiver process or additional public endpoint is needed. Direct registrations retain existing signature verification; managed webhook relays enter the same event stream.
-
-## Input contract
-
-The app's existing `execute({ input })` receives the same normalized JSON envelope delivered to SDK webhook receivers:
 
 ```json
 {
-  "body": { "issue": { "id": "123" } },
-  "headers": {},
-  "query": {},
-  "path": { "urlSlug": "team-events-jira", "eventName": "issue.created" }
+  "service_id": "d7346c62-6c74-4fc9-b769-7380f0b6a08d",
+  "service_version_id": "22222222-2222-4222-8222-222222222222",
+  "name": "default",
+  "event_extraction_path": "type",
+  "secret_ref": "${bucket.prod-billing.secret.stripe_webhook_secret}",
+  "callback_url": "https://engine.acme.internal"
 }
 ```
 
-Declare the envelope fields your app uses in its input schema and map the provider body inside TypeScript. For example:
+Literal signing secrets are unconditionally rejected; `secret_ref` must be a symbolic `${bucket.<bucket>.secret.<key>}` pointer validated on write.
+
+## 2. Consume Events: App Triggers vs. SSE Stream
+
+### Option A — Decoupled App Webhook Trigger (`POST /v1/triggers`)
+
+Bind a verified bucket webhook event to any deployed App function (`useFunction`) without modifying or redeploying App code:
+
+```http
+POST /v1/triggers HTTP/1.1
+Content-Type: application/json
+
+{
+  "name": "handle-invoice-paid",
+  "kind": "webhook",
+  "bucket_webhook_id": "33333333-3333-4333-8333-333333333333",
+  "event_name": "invoice.paid",
+  "app_slug": "billing-ops",
+  "entry_name": "onInvoicePaid",
+  "execution_token_id": "550e8400-e29b-41d4-a716-446655440000",
+  "enabled": true
+}
+```
+
+The App entry (`fused/apps/billing-ops.ts`) receives the normalized webhook event payload (`body`, `headers`, `query`, `path`) validated against its Zod `input` schema:
 
 ```ts
 import * as z from "zod/mini";
-import { buildUnifiedApp } from "@fused/unified-app";
+import { app, useFunction } from "@fused/unified-app";
 
-export default buildUnifiedApp({
-  input: z.object({ body: z.object({ issue: z.object({ id: z.string() }) }) }),
-  output: z.object({ issueId: z.string() }),
-  // Normalize the provider envelope before returning an app-specific result.
-  execute({ input }) {
-    return { issueId: input.body.issue.id };
-  },
+export default app("billing-ops", { version: "1.0.0" }, () => {
+  const onInvoicePaid = useFunction({
+    description: "Reconcile a paid invoice event.",
+    input: z.object({
+      body: z.object({ data: z.object({ object: z.object({ id: z.string() }) }) }),
+    }),
+    output: z.object({ invoiceId: z.string() }),
+    async execute({ body }, { fused }) {
+      const invoiceId = body.data.object.id;
+      await fused.call("acme-billing:getInvoice", { invoiceId });
+      return { invoiceId };
+    },
+  });
+
+  return { onInvoicePaid };
 });
 ```
 
-Existing selected operation bindings and `fused.forUserRef(...)` work inside this function. Map a trusted provider account identifier to the appropriate connected-user reference in app code; Fused does not infer a user or connection from arbitrary webhook fields. REST and MCP calls to the same app continue to use that same declared input schema.
+### Option B — Stream Verified Events to Runtime SDKs (`GET /v1/events/stream`)
 
-## Delivery and lifecycle
+Grant a backend workload `"transports": ["webhooks"]` and `"events": ["acme-billing:invoice.paid"]` (or `"github/repo-a:push"` when disambiguating multiple named webhooks) on its **Execution Grant**, then consume events directly over Server-Sent Events using `@fused/runtime` (`fused.streamEvents(...)` with `ackEvent`/`nackEvent`), `fused-runtime` (`fused.stream_events(...)`), or `github.com/Usefused/fused-go` (`client.StreamEvents(...)`), with optional `Last-Event-ID` resumption and durable acknowledgement via `POST /v1/events/ack` and `POST /v1/events/nack`.
 
-- Each family has its own durable NATS consumer. Multiple Fused replicas share that consumer, while unrelated apps and SDK receivers keep independent acknowledgement state.
-- New consumers begin at the deployed version's creation time, including events received before initial discovery. Restarting or promoting a family preserves its durable cursor. Events admitted after promotion use the current version; already admitted executions retain their original version.
-- Fused rechecks the current attachment, workspace, and event scope before every execution. Removing the active version or its event selections stops new automatic runs; subscription reconciliation follows within five seconds.
-- Event admission and execution-result creation commit together. A repeated event ID for the same family finds its existing admission, including after promotion. Lightweight event fences last 32 days, beyond the existing stream's 30-day retention; private results and diagnostics use `engine.execution_result_retention_days` (seven days by default, or `0` for indefinite retention).
-- Infrastructure failures before admission use the existing webhook retry limit and five-second delay. Once admitted, an event owns one execution. Authored failures are retained for inspection and acknowledged; they do not automatically repeat partially completed provider effects. The normal stale-execution recovery marks interrupted runs failed or indeterminate.
-- Inspect runs through the app's existing Requests and private diagnostics views. Results include `sourceWebhookEventId`; logical receipts use webhook transport and normal Unified App accounting. Automatic invocations do not create or borrow an execution token.
+## Delivery & Revocation Guarantees
 
-Fused-owned connected-auth lifecycle events remain on the existing SDK receiver surface. This trigger consumes explicitly attached provider events.
+- **Durable JetStream delivery:** Events retain durable consumer cursors across Engine restarts and multi-replica failovers with at-least-once delivery; handlers should remain idempotent.
+- **Instant teardown:** Revoking an Execution Grant, withdrawing team approval, or revoking a token immediately closes all matching live `/v1/events/stream` SSE connections via JetStream fan-out and halts trigger dispatch.
+- **Explicit end-user mapping:** Engine never infers an end-user OAuth connection from untrusted webhook payload fields; App code must map trusted provider account identifiers explicitly.

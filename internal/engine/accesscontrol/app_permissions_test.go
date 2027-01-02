@@ -8,48 +8,46 @@ import (
 	"github.com/google/uuid"
 )
 
-// TestAppCreationPermissionsAreIsolated exercises every pair of types, not only positive names.
+// TestAppCreationPermissionsAreIsolated verifies Capability App creation stays distinct and generic templates are never grantable.
 func TestAppCreationPermissionsAreIsolated(t *testing.T) {
 	workspace := ResourceRef{Type: ResourceWorkspace, ID: uuid.New()}
-	for _, ownType := range []string{"sdk", "unified_app", "mcp", "api", "webhook"} {
-		permission := AppPermission(ownType, PermissionAppCreate)
-		snapshot, err := NewAuthorizationSnapshot(1, Grant{Permission: permission, Resource: workspace})
-		// Fixture construction must use the same strict grant catalogue as production.
-		if err != nil {
-			t.Fatal(err)
-		}
-		actor := Actor{Authorization: snapshot}
-		for _, targetType := range []string{"sdk", "unified_app", "mcp", "api", "webhook"} {
-			err := (SnapshotAuthorizer{}).CheckAll(t.Context(), actor, Requirement{Permission: AppPermission(targetType, PermissionAppCreate), Resource: workspace})
-			// Only the explicitly granted type may pass a workspace creation check.
-			if (err == nil) != (ownType == targetType) {
-				t.Errorf("%s grant creating %s: %v", ownType, targetType, err)
-			}
+	snapshot, err := NewAuthorizationSnapshot(1, Grant{Permission: PermissionAppUnifiedAppCreate, Resource: workspace})
+	// Fixture construction must use the same strict grant catalogue as production.
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := Actor{Authorization: snapshot}
+	// Granted Capability App create permission must pass workspace creation checks.
+	if err := (SnapshotAuthorizer{}).CheckAll(t.Context(), actor, Requirement{Permission: PermissionAppUnifiedAppCreate, Resource: workspace}); err != nil {
+		t.Fatalf("unified_app create check failed: %v", err)
+	}
+	// Legacy draft app kinds must never map to valid permissions.
+	for _, retiredKind := range []string{"sdk", "mcp", "api", "webhook"} {
+		if ValidatePermission(AppPermission(retiredKind, PermissionAppCreate)) == nil {
+			t.Errorf("retired kind %q produced a valid permission", retiredKind)
 		}
 	}
-	for _, legacy := range []Permission{PermissionAppRead, PermissionAppUse, PermissionAppCreate, PermissionAppManage, PermissionAppTokensManage} {
-		// Legacy scope names cannot silently become all-type grants.
-		if ValidatePermission(legacy) == nil {
-			t.Errorf("legacy scope accepted: %s", legacy)
+	for _, template := range []Permission{PermissionAppRead, PermissionAppUse, PermissionAppCreate, PermissionAppManage} {
+		// Generic app templates cannot silently become directly grantable scopes.
+		if ValidatePermission(template) == nil {
+			t.Errorf("generic app template accepted: %s", template)
 		}
 	}
 }
 
-// TestAppConfigPermissionType verifies the shared SDK route cannot erase API delivery intent.
+// TestAppConfigPermissionType verifies only Capability App ("unified_app") configurations are admitted.
 func TestAppConfigPermissionType(t *testing.T) {
 	for _, test := range []struct{ route, document, want string }{
-		{"sdk", `{"kind":"sdk"}`, "sdk"},
-		{"sdk", `{"kind":"sdk","generate":false}`, "api"},
 		{"unified_app", `{"kind":"unified_app"}`, "unified_app"},
+		{"unified_app", `{}`, "unified_app"},
 		{"unified_app", `{"kind":"sdk"}`, ""},
-		{"mcp", `{"kind":"mcp"}`, "mcp"},
-		{"webhook", `{"kind":"webhook"}`, "webhook"},
-		{"mcp", `{"kind":"sdk"}`, ""},
-		{"sdk", `{"generate":"false"}`, ""},
+		{"sdk", `{"kind":"sdk"}`, ""},
+		{"mcp", `{"kind":"mcp"}`, ""},
+		{"webhook", `{"kind":"webhook"}`, ""},
 		{"unknown", `{}`, ""},
 	} {
 		got, err := AppTypeFromConfig(test.route, []byte(test.document))
-		// Invalid documents must fail before any side effects or resource lookup.
+		// Invalid or retired draft documents must fail before any side effects or resource lookup.
 		if got != test.want || (err != nil) != (test.want == "") {
 			t.Errorf("%s %s = %q, %v", test.route, test.document, got, err)
 		}
@@ -60,7 +58,7 @@ func TestAppConfigPermissionType(t *testing.T) {
 func TestCredentialSnapshotsDoNotShareOAuthScopes(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		workspace := ResourceRef{Type: ResourceWorkspace, ID: uuid.New()}
-		permissions := []Permission{PermissionAppMCPCreate, PermissionAppSDKCreate}
+		permissions := []Permission{PermissionTokenManage, PermissionAppUnifiedAppCreate}
 		// Both orders matter because the previous cache used whichever credential loaded last.
 		if reverse {
 			permissions[0], permissions[1] = permissions[1], permissions[0]

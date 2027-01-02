@@ -4,7 +4,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -126,34 +125,4 @@ func TestWebhookRegistrationSQLIsolation(t *testing.T) {
 	_, total, err = reader.ListWebhookActivity(fixture.ctx, filter)
 	require.NoError(t, err)
 	require.Zero(t, total)
-}
-
-// TestWebhookRegistrationLookupSQL prevents partial slug searches or service-filter mismatches on detail routes.
-func TestWebhookRegistrationLookupSQL(t *testing.T) {
-	ctx, cancel, pool, repository := accessControlTestRepository(t)
-	defer cancel()
-	defer pool.Close()
-	service := uuid.New()
-	_, err := pool.Exec(ctx, `INSERT INTO fused_workspace_services(service_id,service_name,service_slug) VALUES($1,'Payments','@stripe/payments')`, service)
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, `INSERT INTO fused_workspace_service_versions(service_id,service_version_id,version) VALUES($1,gen_random_uuid(),'1.0.0')`, service)
-	require.NoError(t, err)
-	_, err = pool.Exec(ctx, `INSERT INTO fused_workspace_webhooks(service_id,service_version_id,label,slug,owning_config_key) VALUES($1,gen_random_uuid(),'Events','exact-route','webhook:events'),($1,gen_random_uuid(),'Other','exact-route-longer','webhook:other')`, service)
-	require.NoError(t, err)
-	scope := accesscontrol.AuthorizedScope{IDs: []uuid.UUID{service}}
-	rows, total, err := repository.ListAuthorizedWorkspaceWebhookPage(ctx, scope, WorkspaceWebhookFilter{ServiceID: &service, Slug: "exact-route"}, 1, 0)
-	require.NoError(t, err)
-	require.Equal(t, 1, total)
-	require.Len(t, rows, 1)
-	require.Equal(t, "Events", rows[0].Label)
-	require.NotEqual(t, uuid.Nil, rows[0].ID)
-	rows, total, err = repository.ListAuthorizedWorkspaceWebhookPage(ctx, scope, WorkspaceWebhookFilter{ServiceID: &service, Slug: "exact"}, 1, 0)
-	require.NoError(t, err)
-	require.Zero(t, total)
-	require.Empty(t, rows)
-	other := uuid.New()
-	rows, total, err = repository.ListAuthorizedWorkspaceWebhookPage(ctx, scope, WorkspaceWebhookFilter{ServiceID: &other, Slug: "exact-route"}, 1, 0)
-	require.NoError(t, err)
-	require.Zero(t, total)
-	require.Empty(t, rows)
 }

@@ -13,6 +13,8 @@ type ConnectionRequiredError struct {
 	BucketID   string `json:"bucket_id"`
 	ServiceID  string `json:"service_id"`
 	EndUserRef string `json:"end_user_ref"`
+	// AuthName is retained inside Engine so in-band connect sessions target the exact missing OAuth scheme without leaking it on legacy error JSON.
+	AuthName string `json:"-"`
 }
 
 // Error returns a bounded diagnostic that excludes auth names and credentials.

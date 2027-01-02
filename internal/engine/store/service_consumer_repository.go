@@ -43,7 +43,7 @@ const listServiceConsumersSQL = `
 		JOIN fused_app_families family ON family.app_family_id = app.app_family_id AND family.account_id = app.account_id
 		CROSS JOIN LATERAL jsonb_array_elements(app.selections) selection
 		WHERE app.account_id = $1
-		  AND app.status IN ('building', 'active', 'deprecated')
+		  AND app.status IN ('active', 'deprecated')
 		  AND ($2 OR app.app_family_id = ANY($3::uuid[]))
 		  AND NULLIF(selection->>'service_id', '')::uuid = $4
 		ORDER BY app.created_at DESC, app.app_id`

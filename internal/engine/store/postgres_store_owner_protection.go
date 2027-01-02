@@ -111,15 +111,18 @@ func loadOwnerAuthorizedWorkspaceRole(ctx context.Context, tx pgx.Tx, teamID, wo
 	return binding, nil
 }
 
-func lockOwnerAuthorizedTeamForArchive(ctx context.Context, tx pgx.Tx, teamID, actorID uuid.UUID) (Team, int, int, error) {
-	team, bindingCount, activeAppCount, err := lockTeamForArchive(ctx, tx, teamID)
+// lockOwnerAuthorizedTeamForArchive locks a team for archival, counts all active blockers, and checks Owner protection.
+func lockOwnerAuthorizedTeamForArchive(ctx context.Context, tx pgx.Tx, teamID, actorID uuid.UUID) (Team, teamArchiveBlockers, error) {
+	team, blockers, err := lockTeamForArchive(ctx, tx, teamID)
+	// Abort archival when the team is missing or blocker counts cannot be loaded.
 	if err != nil {
-		return Team{}, 0, 0, err
+		return Team{}, teamArchiveBlockers{}, err
 	}
+	// Preserve Owner-management protection before evaluating or applying archival.
 	if err := ensureOwnerTeamAuthorized(ctx, tx, teamID, actorID, false); err != nil {
-		return Team{}, 0, 0, err
+		return Team{}, teamArchiveBlockers{}, err
 	}
-	return team, bindingCount, activeAppCount, nil
+	return team, blockers, nil
 }
 
 func ownerRoleRequested(resource accesscontrol.ResourceRef, role string) bool {

@@ -8,16 +8,25 @@ import (
 	"github.com/Usefused/engine/internal/engine/executionappvm"
 )
 
-// InspectCapabilityBundle evaluates declarations inside the QuickJS WASM sandbox.
+// maxCapabilityBundleBytes bounds compiled Capability App bundles admitted for WASM inspection.
+const maxCapabilityBundleBytes = 2 << 20
+
+// InspectCapabilityApp evaluates a v1 Capability App bundle inside QuickJS WASM and returns its validated manifest.
+func InspectCapabilityApp(ctx context.Context, bundle []byte) (executionappvm.CapabilityAppManifest, error) {
+	// Source size is bounded before allocating guest linear memory.
+	if len(bundle) == 0 || len(bundle) > maxCapabilityBundleBytes {
+		return executionappvm.CapabilityAppManifest{}, errors.New("capability bundle is invalid")
+	}
+	manifest, _, err := runCapabilityInspect(ctx, bundle)
+	return manifest, err
+}
+
+// InspectCapabilityBundle evaluates a v1 Capability App bundle inside QuickJS WASM and returns its validated manifest JSON.
 func InspectCapabilityBundle(ctx context.Context, bundle []byte) (json.RawMessage, error) {
 	// Source size is bounded before allocating guest linear memory.
 	if len(bundle) == 0 || len(bundle) > maxCapabilityBundleBytes {
 		return nil, errors.New("capability bundle is invalid")
 	}
-	return runCapabilityInspect(ctx, bundle)
-}
-
-// inspectCapabilityBundleInProcess exposes the same Goja inspector to package tests.
-func inspectCapabilityBundleInProcess(ctx context.Context, bundle []byte) (json.RawMessage, error) {
-	return executionappvm.InspectInProcess(ctx, bundle)
+	_, raw, err := runCapabilityInspect(ctx, bundle)
+	return raw, err
 }

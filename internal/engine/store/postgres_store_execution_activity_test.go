@@ -144,19 +144,20 @@ func TestWorkspaceExecutionAnalyticsRanksCanonicalReceiptDimensions(t *testing.T
 }
 
 // seedWorkspaceExecutionAnalyticsDimensions creates only Engine-local labels
-// and family-to-bucket mappings required by the aggregate SQL joins.
+// and token-to-bucket mappings required by the aggregate SQL joins.
 func seedWorkspaceExecutionAnalyticsDimensions(t *testing.T, fixture executionActivityFixture) {
 	t.Helper()
 	accountID := fixture.event.AccountID
 	ownerTeamID := seedAppOwnerTeam(t, fixture.ctx, fixture.pool)
 	serviceB, secondSDKFamilyID, mcpFamilyID := workspaceAnalyticsDimensionIDs(fixture.event)
 	sdkFamilyID := fixture.event.AppFamilyID
+	// Seed Capability App families using the v1 unified_app kind constraint.
 	if _, err := fixture.pool.Exec(fixture.ctx, `
 		INSERT INTO fused_app_families
 			(app_family_id, account_id, kind, canonical_name, display_name, target_language, owner_team_id)
-		VALUES ($1, $4, 'sdk', 'jira', 'Jira SDK', 'typescript', $5),
-		       ($2, $4, 'sdk', 'plunk', 'Plunk SDK', 'typescript', $5),
-		       ($3, $4, 'mcp', 'nimble', 'Nimble MCP', NULL, $5)`,
+		VALUES ($1, $4, 'unified_app', 'jira', 'Jira SDK', 'typescript', $5),
+		       ($2, $4, 'unified_app', 'plunk', 'Plunk SDK', 'typescript', $5),
+		       ($3, $4, 'unified_app', 'nimble', 'Nimble MCP', NULL, $5)`,
 		sdkFamilyID, secondSDKFamilyID, mcpFamilyID, accountID, ownerTeamID); err != nil {
 		t.Fatalf("seed workspace analytics app families: %v", err)
 	}
@@ -165,10 +166,17 @@ func seedWorkspaceExecutionAnalyticsDimensions(t *testing.T, fixture executionAc
 	if _, err := fixture.pool.Exec(fixture.ctx, `INSERT INTO fused_buckets (id, name) VALUES ($1, 'Primary'), ($2, 'Secondary')`, primaryBucketID, secondaryBucketID); err != nil {
 		t.Fatalf("seed workspace analytics buckets: %v", err)
 	}
+	primaryTokenID := fixture.event.AppTokenID
+	secondaryTokenID := workspaceAnalyticsSecondaryTokenID(sdkFamilyID)
+	// Map execution tokens to default buckets on the v1 fused_execution_tokens table for bucket highlights.
 	if _, err := fixture.pool.Exec(fixture.ctx, `
-		INSERT INTO fused_app_family_buckets (app_family_id, bucket_id)
-		VALUES ($1, $4), ($2, $5), ($3, $4)`, sdkFamilyID, secondSDKFamilyID, mcpFamilyID, primaryBucketID, secondaryBucketID); err != nil {
-		t.Fatalf("seed workspace analytics bucket mappings: %v", err)
+		INSERT INTO fused_execution_tokens
+			(id, token_hash, name, principal_id, default_bucket_id, allowed_operations)
+		VALUES ($1, $5, 'primary-token', $1, $3, ARRAY['jira:list']),
+		       ($2, $6, 'secondary-token', $2, $4, ARRAY['plunk:send'])`,
+		primaryTokenID, secondaryTokenID, primaryBucketID, secondaryBucketID,
+		"hash-primary-"+primaryTokenID.String(), "hash-secondary-"+secondaryTokenID.String()); err != nil {
+		t.Fatalf("seed workspace analytics execution tokens: %v", err)
 	}
 	serviceA := fixture.event.ServiceID
 	if _, err := fixture.pool.Exec(fixture.ctx, `
@@ -176,6 +184,11 @@ func seedWorkspaceExecutionAnalyticsDimensions(t *testing.T, fixture executionAc
 		VALUES ($1, 'jira', 'Jira'), ($2, 'nimble', 'Nimble')`, serviceA, serviceB); err != nil {
 		t.Fatalf("seed workspace analytics services: %v", err)
 	}
+}
+
+// workspaceAnalyticsSecondaryTokenID derives a deterministic execution token UUID for secondary-bucket traffic.
+func workspaceAnalyticsSecondaryTokenID(baseFamilyID uuid.UUID) uuid.UUID {
+	return uuid.NewSHA1(baseFamilyID, []byte("secondary-token"))
 }
 
 // workspaceAnalyticsDimensionIDs derives stable fixture identities shared by
@@ -190,11 +203,14 @@ func workspaceAnalyticsDimensionIDs(base models.EngineExecutionEvent) (uuid.UUID
 // out-of-range and cross-account controls without querying during construction.
 func workspaceExecutionAnalyticsEvents(base models.EngineExecutionEvent) []models.EngineExecutionEvent {
 	serviceB, secondSDKFamilyID, mcpFamilyID := workspaceAnalyticsDimensionIDs(base)
+	secondaryEvent := workspaceAnalyticsEvent(base, secondSDKFamilyID, uuid.New(), serviceB, models.EngineExecutionTransportSDK, models.EngineExecutionDirectionOutbound, models.EngineExecutionStatusSuccess, base.StartedAt)
+	// Attribute the secondary family's call to the secondary bucket's execution token.
+	secondaryEvent.AppTokenID = workspaceAnalyticsSecondaryTokenID(base.AppFamilyID)
 	events := []models.EngineExecutionEvent{
 		workspaceAnalyticsEvent(base, base.AppFamilyID, base.AppID, base.ServiceID, models.EngineExecutionTransportSDK, models.EngineExecutionDirectionOutbound, models.EngineExecutionStatusSuccess, base.StartedAt),
 		workspaceAnalyticsEvent(base, base.AppFamilyID, base.AppID, base.ServiceID, models.EngineExecutionTransportSDK, models.EngineExecutionDirectionOutbound, models.EngineExecutionStatusFailed, base.StartedAt),
 		workspaceAnalyticsEvent(base, base.AppFamilyID, base.AppID, serviceB, models.EngineExecutionTransportSDK, models.EngineExecutionDirectionOutbound, models.EngineExecutionStatusFailed, base.StartedAt),
-		workspaceAnalyticsEvent(base, secondSDKFamilyID, uuid.New(), serviceB, models.EngineExecutionTransportSDK, models.EngineExecutionDirectionOutbound, models.EngineExecutionStatusSuccess, base.StartedAt),
+		secondaryEvent,
 		workspaceAnalyticsEvent(base, mcpFamilyID, uuid.New(), serviceB, models.EngineExecutionTransportMCP, models.EngineExecutionDirectionOutbound, models.EngineExecutionStatusSuccess, base.StartedAt),
 		workspaceAnalyticsEvent(base, mcpFamilyID, uuid.New(), serviceB, models.EngineExecutionTransportMCP, models.EngineExecutionDirectionOutbound, models.EngineExecutionStatusSuccess, base.StartedAt),
 		workspaceAnalyticsEvent(base, mcpFamilyID, uuid.New(), serviceB, models.EngineExecutionTransportMCP, models.EngineExecutionDirectionOutbound, models.EngineExecutionStatusSuccess, base.StartedAt),
@@ -218,9 +234,9 @@ func workspaceAnalyticsEvent(base models.EngineExecutionEvent, familyID, appID, 
 	event.ServiceID, event.Transport, event.Direction, event.Status = serviceID, transport, direction, status
 	event.StartedAt, event.EndedAt, event.CreatedAt = startedAt, startedAt, startedAt
 	event.EndpointName, event.LatencyMs, event.AttemptCount = "fixture.operation", 10, 1
+	// Webhook receipts intentionally carry no app family or execution token identity.
 	if transport == models.EngineExecutionTransportWebhook {
-		// Webhook receipts intentionally carry no SDK/MCP family identity.
-		event.AppFamilyID, event.AppID, event.AppVersion = uuid.Nil, uuid.Nil, ""
+		event.AppFamilyID, event.AppID, event.AppTokenID, event.AppVersion = uuid.Nil, uuid.Nil, uuid.Nil, ""
 	}
 	return event
 }

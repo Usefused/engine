@@ -2,6 +2,7 @@ import { RequiredIndicator } from "~/components/forms/FieldLabel";
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { Check, Copy, X } from "lucide-react";
+import { OperationCodeExample, OperationSection } from "~/components/OperationDetailsParts";
 import { SchemaViewer } from "~/components/SchemaViewer";
 import { handleDrawerKeyboard } from "~/lib/focus-trap";
 import { mcpItemKey, type McpCatalogItem, type McpCatalogKind } from "~/lib/mcp-catalog";
@@ -13,8 +14,64 @@ export const catalogTypeBadges: Record<McpCatalogKind, { label: string; color: s
   resource_templates: { label: "TEMPLATE", color: "bg-orange-100 text-orange-700 border-orange-200" },
 };
 
+const MCP_SAMPLE_BY_TYPE: Record<string, string> = {
+  number: "0",
+  integer: "0",
+  boolean: "true",
+  array: "[]",
+  object: "{}",
+};
+
+/** Extracts required property placeholder lines for an MCP tool's declared JSON Schema. */
+function mcpToolRequiredLines(item: McpCatalogItem): string[] {
+  const rawProps = item.inputSchema?.properties;
+  // Return empty when inputSchema has no object property map.
+  if (!rawProps || typeof rawProps !== "object" || Array.isArray(rawProps)) return [];
+  const props = rawProps as Record<string, { type?: string }>;
+  const required = Array.isArray(item.inputSchema?.required)
+    ? item.inputSchema.required.filter((entry): entry is string => typeof entry === "string")
+    : [];
+  return required.slice(0, 6).map((name) => {
+    const sample = MCP_SAMPLE_BY_TYPE[props[name]?.type ?? ""] ?? '"string"';
+    return `  ${JSON.stringify(name)}: ${sample},`;
+  });
+}
+
+/** Extracts required argument placeholder lines for an MCP prompt declaration. */
+function mcpPromptRequiredLines(item: McpCatalogItem): string[] {
+  return (item.arguments ?? [])
+    .filter((arg) => arg.required)
+    .slice(0, 6)
+    .map((arg) => `  ${JSON.stringify(arg.name)}: "string",`);
+}
+
+/** Renders a concise Fused Runtime SDK call snippet for one surface-qualified `<slug>/mcp:<op>` capability. */
+function buildMcpRuntimeCallExample(callId: string, kind: McpCatalogKind, item: McpCatalogItem): string {
+  const lines =
+    kind === "tools"
+      ? mcpToolRequiredLines(item)
+      : kind === "prompts"
+        ? mcpPromptRequiredLines(item)
+        : [];
+  // Keep zero-argument capabilities concise on a single line.
+  if (lines.length === 0) {
+    return `const result = await fused.call(${JSON.stringify(callId)}, {});`;
+  }
+  return `const result = await fused.call(${JSON.stringify(callId)}, {\n${lines.join("\n")}\n});`;
+}
+
 /** Gives imported capabilities a readable overview while retaining their complete provider definition. */
-export function McpCatalogDetails({ kind, item, onClose }: { kind: McpCatalogKind; item: McpCatalogItem; onClose: () => void }) {
+export function McpCatalogDetails({
+  kind,
+  item,
+  callId,
+  onClose,
+}: {
+  kind: McpCatalogKind;
+  item: McpCatalogItem;
+  callId?: string;
+  onClose: () => void;
+}) {
   const [view, setView] = useState<"overview" | "definition">("overview");
   const panel = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
@@ -45,7 +102,7 @@ export function McpCatalogDetails({ kind, item, onClose }: { kind: McpCatalogKin
   return createPortal(<div className="contents">
     <div className="fixed inset-0 z-40 bg-slate-900/20 transition-opacity" onClick={onClose} />
     <div ref={panel} role="dialog" aria-modal="true" aria-label={`${badge.label} details: ${item.name}`} tabIndex={-1} data-fused-detail-sidebar className="fixed inset-y-0 right-0 z-50 flex w-full flex-col overflow-hidden border-l border-slate-200 bg-white text-slate-900 shadow-2xl outline-none sm:max-w-[640px]">
-      <McpDetailsHeading kind={kind} item={item} onClose={onClose} />
+      <McpDetailsHeading kind={kind} item={item} callId={callId} onClose={onClose} />
       <div className="flex shrink-0 gap-6 border-b border-slate-200 px-5 sm:px-8" role="tablist" aria-label="MCP details view">
         {/* Both views inspect the same saved definition without contacting the upstream server. */}
         {(["overview", "definition"] as const).map((tab) => <button key={tab} type="button" role="tab" id={`mcp-${tab}-tab`} aria-selected={view === tab} tabIndex={view === tab ? 0 : -1} onKeyDown={changeTab} aria-controls="mcp-details-content" onClick={() => setView(tab)} className={`border-b-2 py-3 text-sm font-medium transition-colors ${view === tab ? "border-slate-950 text-slate-950" : "border-transparent text-slate-500 hover:text-slate-900"}`}>{tab === "overview" ? "Overview" : "Definition"}</button>)}
@@ -55,6 +112,17 @@ export function McpCatalogDetails({ kind, item, onClose }: { kind: McpCatalogKin
         {view === "definition" ? <pre className="overflow-x-auto rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs leading-6 text-slate-700">{JSON.stringify(item, null, 2)}</pre> : <div className="space-y-7">
           {/* Provider prose stays inert and keeps its original paragraph breaks. */}
           {item.description && <p className="whitespace-pre-wrap text-sm leading-6 text-slate-600">{item.description}</p>}
+          {/* Surface the exact `<slug>/mcp:<op>` Fused Runtime call example whenever a service slug is known. */}
+          {callId && (
+            <OperationSection title="Use with Fused Runtime">
+              <OperationCodeExample
+                label="Runtime SDK example"
+                language="TypeScript"
+                code={buildMcpRuntimeCallExample(callId, kind, item)}
+                copyLabel="Copy runtime SDK example"
+              />
+            </OperationSection>
+          )}
           <McpResourceFacts item={item} />
           <McpPromptArguments argumentsList={item.arguments} />
           <McpSchema title="Input" schema={item.inputSchema} />
@@ -65,17 +133,29 @@ export function McpCatalogDetails({ kind, item, onClose }: { kind: McpCatalogKin
   </div>, document.body);
 }
 
-/** Keeps one capability identity visible and gives secondary actions proper touch targets. */
-function McpDetailsHeading({ kind, item, onClose }: { kind: McpCatalogKind; item: McpCatalogItem; onClose: () => void }) {
+/** Keeps the surface-qualified `<slug>/mcp:<op>` call ID visible and copyable alongside raw capability metadata. */
+function McpDetailsHeading({
+  kind,
+  item,
+  callId,
+  onClose,
+}: {
+  kind: McpCatalogKind;
+  item: McpCatalogItem;
+  callId?: string;
+  onClose: () => void;
+}) {
   const [copied, setCopied] = useState(false);
   const badge = catalogTypeBadges[kind];
   const identity = mcpItemKey(kind, item);
-  // A provider title is optional; the original identifier remains copyable in either case.
+  // Copy the surface-qualified `<slug>/mcp:<op>` call ID when known, falling back to raw protocol identity.
+  const copyTarget = callId || identity;
+  // A provider title is optional; the canonical call ID remains copyable in either case.
   const title = item.title || item.name;
   /** Confirms copying only after the browser accepts the public capability identifier. */
   async function copyIdentifier() {
     try {
-      await navigator.clipboard.writeText(identity);
+      await navigator.clipboard.writeText(copyTarget);
       setCopied(true);
     } catch {
       // Clipboard denial must not show a false success confirmation.
@@ -89,13 +169,13 @@ function McpDetailsHeading({ kind, item, onClose }: { kind: McpCatalogKind; item
     </div>
     <div className="flex items-start justify-between gap-4">
       <h2 className="min-w-0 break-words text-xl font-semibold leading-7 tracking-tight sm:text-2xl sm:leading-8">{title}</h2>
-      <button type="button" onClick={copyIdentifier} aria-label="Copy MCP identifier" title="Copy MCP identifier" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition-colors hover:bg-slate-50">
+      <button type="button" onClick={copyIdentifier} aria-label={callId ? `Copy ${callId}` : "Copy MCP identifier"} title={callId ? `Copy ${callId}` : "Copy MCP identifier"} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition-colors hover:bg-slate-50">
         {/* Success changes the icon without moving the title or copy target. */}
         {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
       </button>
     </div>
-    {/* Show the wire identifier separately only when it differs from the display title. */}
-    {title !== identity && <p className="mt-2 break-all font-mono text-xs leading-5 text-slate-500">{identity}</p>}
+    {/* Show the canonical `<slug>/mcp:<op>` call ID (or raw wire identity when slug is unavailable) cleanly in monospace. */}
+    {(callId || title !== identity) && <p className="mt-2 break-all font-mono text-xs leading-5 text-slate-500">{copyTarget}</p>}
     <span role="status" className="sr-only">{copied && "Identifier copied"}</span>
   </header>;
 }

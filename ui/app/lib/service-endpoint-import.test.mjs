@@ -54,6 +54,7 @@ function harness(overrides = {}) {
     "~/lib/webhook-editor-import": importContract,
     // Preview presentation stays stubbed so controller tests stay focused on review/apply state.
     "~/components/ImportPlanPreviewCard": { ImportPlanPreviewCard: () => null },
+    "~/components/forms/DiscoveryAuthFields": { DiscoveryAuthFields: () => null },
     "~/lib/api": { api: { integrations: {
       // Capture the real pinned request and optionally simulate a mismatched server receipt.
       async planImport(input) { calls.push({ kind: "plan", input }); return { ...plan, ...overrides.plan }; },

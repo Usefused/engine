@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/paginationpolicy"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -38,20 +39,31 @@ func (s *postgresStore) UpsertWorkspaceExecutionPolicyOverride(ctx context.Conte
 		return nil, fmt.Errorf("marshal incoming_webhook_config: %w", err)
 	}
 	serverVariables, err := json.Marshal(override.ServerVariables)
+	// Abort before issuing SQL when server variable encoding fails.
 	if err != nil {
 		return nil, fmt.Errorf("marshal server_variables: %w", err)
 	}
+	var afterHooks []byte
+	// Persist empty hook slices as SQL NULL so unset and empty after_hooks read back uniformly as nil.
+	if len(override.AfterHooks) > 0 {
+		afterHooks, err = json.Marshal(override.AfterHooks)
+		// Abort before issuing SQL when post-call hook serialization fails.
+		if err != nil {
+			return nil, fmt.Errorf("marshal after_hooks: %w", err)
+		}
+	}
 
 	conflictTarget := "(service_id) WHERE service_version_id IS NULL"
+	// Route version-scoped overrides to the partial unique index keyed by service_version_id.
 	if override.ServiceVersionID != nil {
 		conflictTarget = "(service_version_id) WHERE service_version_id IS NOT NULL"
 	}
 	query := fmt.Sprintf(`
 		INSERT INTO fused_workspace_execution_policies (
 			service_id, service_version_id, rate_limit, retry_config,
-			timeout_ms, pagination, event_extraction_path, incoming_webhook_config, base_url, server_variables
+			timeout_ms, pagination, event_extraction_path, incoming_webhook_config, base_url, server_variables, after_hooks
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 		ON CONFLICT %s DO UPDATE SET
 			rate_limit = EXCLUDED.rate_limit,
 			retry_config = EXCLUDED.retry_config,
@@ -61,13 +73,14 @@ func (s *postgresStore) UpsertWorkspaceExecutionPolicyOverride(ctx context.Conte
 			incoming_webhook_config = EXCLUDED.incoming_webhook_config,
 			base_url = EXCLUDED.base_url,
 			server_variables = EXCLUDED.server_variables,
+			after_hooks = EXCLUDED.after_hooks,
 			updated_at = NOW()
 		RETURNING id, service_id, service_version_id, rate_limit, retry_config,
 		          timeout_ms, pagination, event_extraction_path, incoming_webhook_config,
-		          base_url, server_variables, created_at, updated_at`, conflictTarget)
+		          base_url, server_variables, after_hooks, created_at, updated_at`, conflictTarget)
 	row := s.db.QueryRow(ctx, query, override.ServiceID, override.ServiceVersionID,
 		nullableJSON(rateLimit), nullableJSON(retryConfig), override.TimeoutMs, nullableJSON(pagination),
-		override.EventExtractionPath, nullableJSON(incomingWebhookConfig), override.BaseURL, nullableJSON(serverVariables))
+		override.EventExtractionPath, nullableJSON(incomingWebhookConfig), override.BaseURL, nullableJSON(serverVariables), nullableJSON(afterHooks))
 	return scanWorkspaceExecutionPolicyOverride(row)
 }
 
@@ -81,7 +94,7 @@ func (s *postgresStore) GetEffectiveWorkspaceExecutionPolicyOverride(ctx context
 	query := `
 		SELECT id, service_id, service_version_id, rate_limit, retry_config, timeout_ms,
 		       pagination, event_extraction_path, incoming_webhook_config,
-		       base_url, server_variables, created_at, updated_at
+		       base_url, server_variables, after_hooks, created_at, updated_at
 		FROM fused_workspace_execution_policies
 		WHERE service_id = $1 AND (service_version_id = $2 OR service_version_id IS NULL)
 		ORDER BY service_version_id NULLS LAST
@@ -123,7 +136,7 @@ func (s *postgresStore) GetEffectiveWorkspaceExecutionPolicyOverrides(ctx contex
 		       policy.id, policy.service_id, policy.service_version_id,
 		       policy.rate_limit, policy.retry_config, policy.timeout_ms, policy.pagination,
 		       policy.event_extraction_path, policy.incoming_webhook_config,
-		       policy.base_url, policy.server_variables, policy.created_at, policy.updated_at
+		       policy.base_url, policy.server_variables, policy.after_hooks, policy.created_at, policy.updated_at
 		FROM unnest($1::uuid[], $2::uuid[]) AS input(service_id, service_version_id)
 		JOIN LATERAL (
 			SELECT * FROM fused_workspace_execution_policies candidate
@@ -140,7 +153,7 @@ func (s *postgresStore) GetWorkspaceExecutionPolicyOverrides(ctx context.Context
 		       policy.id, policy.service_id, policy.service_version_id,
 		       policy.rate_limit, policy.retry_config, policy.timeout_ms, policy.pagination,
 		       policy.event_extraction_path, policy.incoming_webhook_config,
-		       policy.base_url, policy.server_variables, policy.created_at, policy.updated_at
+		       policy.base_url, policy.server_variables, policy.after_hooks, policy.created_at, policy.updated_at
 		FROM unnest($1::uuid[], $2::uuid[]) AS input(service_id, service_version_id)
 		JOIN fused_workspace_execution_policies policy
 		  ON policy.service_id = input.service_id
@@ -163,17 +176,20 @@ type workspaceExecutionPolicyRows interface {
 	Err() error
 }
 
+// collectWorkspaceExecutionPolicyOverrides scans batched policy rows and decodes JSONB columns into the result map.
 func collectWorkspaceExecutionPolicyOverrides(rows workspaceExecutionPolicyRows, result map[WorkspaceExecutionPolicyRef]*WorkspaceExecutionPolicyOverride) (map[WorkspaceExecutionPolicyRef]*WorkspaceExecutionPolicyOverride, error) {
 	for rows.Next() {
 		var ref WorkspaceExecutionPolicyRef
 		var override WorkspaceExecutionPolicyOverride
-		var rateLimit, retryConfig, pagination, incomingWebhookConfig, serverVariables []byte
+		var rateLimit, retryConfig, pagination, incomingWebhookConfig, serverVariables, afterHooks []byte
+		// Abort batch loading on column scan mismatches rather than serving partial overrides.
 		if err := rows.Scan(&ref.ServiceID, &ref.ServiceVersionID, &override.ID, &override.ServiceID, &override.ServiceVersionID,
 			&rateLimit, &retryConfig, &override.TimeoutMs, &pagination, &override.EventExtractionPath,
-			&incomingWebhookConfig, &override.BaseURL, &serverVariables, &override.CreatedAt, &override.UpdatedAt); err != nil {
+			&incomingWebhookConfig, &override.BaseURL, &serverVariables, &afterHooks, &override.CreatedAt, &override.UpdatedAt); err != nil {
 			return nil, err
 		}
-		if err := decodeWorkspaceExecutionPolicyJSON(&override, rateLimit, retryConfig, pagination, incomingWebhookConfig, serverVariables); err != nil {
+		// Reject corrupt JSONB policy payloads fail-closed during batch decoding.
+		if err := decodeWorkspaceExecutionPolicyJSON(&override, rateLimit, retryConfig, pagination, incomingWebhookConfig, serverVariables, afterHooks); err != nil {
 			return nil, err
 		}
 		result[ref] = &override
@@ -205,41 +221,63 @@ func nullableJSON(payload []byte) []byte {
 // by the upsert's RETURNING clause and the effective-row read.
 func scanWorkspaceExecutionPolicyOverride(row interface{ Scan(...any) error }) (*WorkspaceExecutionPolicyOverride, error) {
 	var override WorkspaceExecutionPolicyOverride
-	var rateLimit, retryConfig, pagination, incomingWebhookConfig, serverVariables []byte
+	var rateLimit, retryConfig, pagination, incomingWebhookConfig, serverVariables, afterHooks []byte
 	err := row.Scan(&override.ID, &override.ServiceID, &override.ServiceVersionID,
 		&rateLimit, &retryConfig, &override.TimeoutMs, &pagination, &override.EventExtractionPath,
-		&incomingWebhookConfig, &override.BaseURL, &serverVariables, &override.CreatedAt, &override.UpdatedAt)
+		&incomingWebhookConfig, &override.BaseURL, &serverVariables, &afterHooks, &override.CreatedAt, &override.UpdatedAt)
+	// Return scan errors (including pgx.ErrNoRows) untouched for caller handling.
 	if err != nil {
 		return nil, err
 	}
-	if err := decodeWorkspaceExecutionPolicyJSON(&override, rateLimit, retryConfig, pagination, incomingWebhookConfig, serverVariables); err != nil {
+	// Validate and decode stored JSONB policy documents before returning the override.
+	if err := decodeWorkspaceExecutionPolicyJSON(&override, rateLimit, retryConfig, pagination, incomingWebhookConfig, serverVariables, afterHooks); err != nil {
 		return nil, err
 	}
 	return &override, nil
 }
 
-func decodeWorkspaceExecutionPolicyJSON(override *WorkspaceExecutionPolicyOverride, rateLimit, retryConfig, pagination, incomingWebhookConfig, serverVariables []byte) error {
+// decodeWorkspaceExecutionPolicyJSON unmarshals nullable JSONB columns onto override while validating invariants.
+func decodeWorkspaceExecutionPolicyJSON(override *WorkspaceExecutionPolicyOverride, rateLimit, retryConfig, pagination, incomingWebhookConfig, serverVariables, afterHooks []byte) error {
+	// Decode optional rate_limit override when column is non-NULL.
 	if err := unmarshalIfPresent(rateLimit, &override.RateLimit); err != nil {
 		return fmt.Errorf("decode rate_limit: %w", err)
 	}
+	// Decode optional retry_config override when column is non-NULL.
 	if err := unmarshalIfPresent(retryConfig, &override.RetryConfig); err != nil {
 		return fmt.Errorf("decode retry_config: %w", err)
 	}
+	// Decode optional pagination override when column is non-NULL.
 	if err := unmarshalIfPresent(pagination, &override.Pagination); err != nil {
 		return fmt.Errorf("decode pagination: %w", err)
 	}
+	// Re-validate stored pagination contracts fail-closed before execution reads them.
 	if override.Pagination != nil {
 		if err := paginationpolicy.Validate((*paginationpolicy.Config)(override.Pagination)); err != nil {
 			return fmt.Errorf("decode pagination: %w", err)
 		}
 	}
+	// Decode optional incoming_webhook_config override when column is non-NULL.
 	if err := unmarshalIfPresent(incomingWebhookConfig, &override.IncomingWebhookConfig); err != nil {
 		return fmt.Errorf("decode incoming_webhook_config: %w", err)
 	}
+	// Decode optional workspace-local server_variables map when column is non-NULL.
 	if len(serverVariables) > 0 {
 		err := json.Unmarshal(serverVariables, &override.ServerVariables)
+		// Reject corrupted JSONB server_variables maps fail-closed.
 		if err != nil {
 			return fmt.Errorf("decode server_variables: %w", err)
+		}
+	}
+	// Decode and validate workspace-local after_hooks when column is non-NULL; NULL leaves AfterHooks nil.
+	if len(afterHooks) > 0 {
+		if err := json.Unmarshal(afterHooks, &override.AfterHooks); err != nil {
+			return fmt.Errorf("decode after_hooks: %w", err)
+		}
+		// Normalize empty JSON arrays (or literal JSON null) to nil for canonical comparison.
+		if len(override.AfterHooks) == 0 {
+			override.AfterHooks = nil
+		} else if err := fusedobject.ValidateAfterHookPolicies(override.AfterHooks); err != nil {
+			return fmt.Errorf("decode after_hooks: %w", err)
 		}
 	}
 	return nil

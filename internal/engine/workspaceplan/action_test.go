@@ -2,9 +2,11 @@ package workspaceplan
 
 import "testing"
 
+// TestEveryWorkspaceActionHasAuthorizationClass verifies every registered workspace plan action maps to a valid authorization class.
 func TestEveryWorkspaceActionHasAuthorizationClass(t *testing.T) {
-	if len(actionAuthorization) != 20 {
-		t.Fatalf("registered action count = %d, want 20", len(actionAuthorization))
+	// Keep the exact registered action count synchronized with actionAuthorization.
+	if len(actionAuthorization) != 22 {
+		t.Fatalf("registered action count = %d, want 22", len(actionAuthorization))
 	}
 	for action, class := range actionAuthorization {
 		if action == "" || class == AuthorizationUnknown || !action.Valid() {

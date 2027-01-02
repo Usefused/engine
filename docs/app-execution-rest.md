@@ -1,283 +1,101 @@
-# REST app execution
+# HTTP Runtime Execution API
 
-Fused exposes one data-plane REST route for an immutable SDK version or a
-stable Unified App family. SDK apps invoke a selected provider operation; Unified Apps invoke
-their authored `execute`. The route is shared, but the response shapes differ.
+Fused exposes **one workspace-level HTTP runtime surface** governed entirely by the presenting **Execution Token**—a revocable opaque root token (`fused-tok-...`) minted via OIDC token exchange (`POST /v1/tokens/exchange`), developer mint (`fused-cli grant mint`), or opt-in break-glass static issuance, or a depth-1 narrowed substitute token (`fused-sub-...` via `POST /v1/tokens/substitute`):
+
+| Method & Route | Purpose |
+| --- | --- |
+| `POST /v1/execute` | Execute any flat-catalog operation (`<service>:<operation>`, `<service>/mcp:<tool>`, `<service>/a2a:<action>`, or `<app>:<function>`) authorized by the bearer token. |
+| `GET /v1/catalog` | Discover the exact operations, JSON Schemas, idempotency modes, and webhook events visible to the bearer token. |
+| `GET /v1/executions/{execution_id}` | Poll or inspect a durable execution receipt (using `X-Execution-Read-Handle` when returned). |
+| `POST /v1/executions/{execution_id}/rerun` | Re-run a failed or `action_required` durable execution using its retained canonical input. |
+| `POST /v1/connect/sessions` | Start an end-user OAuth connect session strictly within the presenting token's scope. |
+| `GET /v1/connect/status` | Check end-user OAuth connection status within the presenting token's scope. |
+| `POST /v1/tokens/exchange` | Exchange native workload OIDC assertions (+ optional `actor_token`) for short-lived revocable opaque tokens (`fused-tok-...`). |
+| `POST /v1/tokens/substitute` | Derive a parent-only depth-1 narrowed opaque substitute token (`fused-sub-...`) from a delegable root token (`can_delegate = true`). |
+| `POST /v1/tokens/revoke` | Self-revoke the presenting opaque token (`fused-tok-...` or `fused-sub-...`) immediately across replicas. |
+| `GET /v1/events/stream` | Subscribe to verified inbound webhook deliveries over Server-Sent Events (SSE). |
+| `POST /v1/events/ack` / `POST /v1/events/nack` | Acknowledge or negatively acknowledge a durable JetStream webhook event delivery. |
+
+All runtime responses set `Cache-Control: no-store`. Unknown or ungranted operations fail closed.
+
+## Execute (`POST /v1/execute`)
 
 ```http
-POST /v1/apps/{app_id}/executions
-Authorization: Bearer <family-execution-token>
+POST /v1/execute HTTP/1.1
+Host: engine.acme.internal
+Authorization: Bearer <execution-token>
 Content-Type: application/json
-Idempotency-Key: issue-from-search-42
+Idempotency-Key: refund-inv-123
+Prefer: wait=10
 ```
-
-The bearer credential is an app-family execution token, not a workspace API key, control-plane credential, provider token, or MCP session token. SDK callers supply the exact version `app_id`. Unified App callers supply `app_family_id` or a URL-encoded app name; Fused resolves the persisted traffic target on each request and validates the family token against that version. Unified App version IDs are rejected with `400 app_family_id_required`. Responses use `Cache-Control: no-store`.
-
-The UI and CLI advertise name-based Unified App execution URLs by default while retaining UUID identity fields. For example, `POST /v1/apps/billing-checkout/executions` accepts the same body and bearer token as the family-ID URL. Names use Fused’s canonical case-insensitive Unicode normalization and resolve only within the family bound to that token, so another workspace’s same-named app cannot be selected. Encode names as one URL path segment. UUID-shaped references retain ID semantics. Name routes also support result reads, search, rerun, and replay with their existing permissions and read-handle requirements. SDK execution continues to require an exact version ID; a name never guesses an SDK version.
-
-## Request
-
-The body is a strict JSON document. Unknown and duplicate fields are rejected.
 
 ```json
 {
-  "operation": "createIssue",
+  "operation": "acme-billing:getInvoice",
   "input": {
-    "fields": {
-      "project": { "key": "ENG" },
-      "summary": "Review search result",
-      "issuetype": { "name": "Task" }
-    }
+    "invoiceId": "inv_123"
   },
   "selector": {
     "environment": "production",
-    "end_user_ref": "customer-42",
-    "auth_type": "oauth",
-    "auth_name": "jira",
-    "resource_id": "9e751c48-4d16-4eb5-8880-f0f9accd6db4"
+    "end_user_ref": "cust_42",
+    "auth_type": "oauth2",
+    "auth_name": "acme_oauth",
+    "resource_id": "9e751c48-4d16-4eb5-8880-f0f9accd6db4",
+    "return_url": "https://app.acme.example/connected"
+  },
+  "pagination": {
+    "max_pages": 3
   }
 }
 ```
 
-`operation` names one selected physical operation. Fused returns `409 operation_ambiguous` if multiple physical operations share that name. `input` must be a non-null JSON object; `selector` may contain only the five routing fields shown above. Graph fields such as `targets` and `selectors` are rejected.
+- **`operation`** names one canonical flat-catalog target:
+  - Primary service operation (`<service-slug>:<operation-key>`, e.g., `acme-billing:getInvoice`) — dispatches directly in Go with zero JavaScript workers.
+  - Upstream MCP tool (`<service-slug>/mcp:<tool>`, e.g., `github/mcp:get_me`) — dispatches through Engine's MCP runtime.
+  - A2A agent action (`<service-slug>/a2a:<action>`, e.g., `dispute-agent/a2a:sendMessage`) — dispatches through Engine's A2A client.
+  - Fused App function (`<app-slug>:<function-name>`, e.g., `billing-ops:refundInvoice`) — runs inside Engine's embedded WebAssembly sandbox with AST-sealed internal manifest grants.
+- **`input`** defaults to `{}` and is bounded to 1 MiB of strict JSON (unknown top-level request fields are rejected).
+- **`selector`** accepts only non-secret routing fields (`environment`, `end_user_ref`, `auth_type`, `auth_name`, `resource_id`, `return_url`). On `fixed`-binding tokens (including tokens minted with a verified `actor_token`), runtime `end_user_ref` overrides are rejected fail-closed.
+- **`pagination`** optionally supplies `{ "max_pages": N }` bounded by Engine policy.
+- **`Prefer`** supports RFC 7240 `respond-async` (returns HTTP `202` with a durable receipt immediately) and `wait=0..30` (bounded wait window in seconds).
 
-Fused accepts at most 1 MiB of request JSON. Provider credentials and arbitrary secret-shaped selector fields cannot be supplied through this route.
+## Durable Execution Receipts, Inline OAuth `action_required` & Idempotency
 
-## Idempotency
-
-`Idempotency-Key` is optional for physical execution. Supply it exactly once with at most 256 bytes. Physical replay identity binds the canonical full public request—operation, input, and selector—so a key cannot be reused to change routing. Reuse for different intent returns `409 idempotency_conflict`.
-
-## Responses
-
-A physical response contains one provider JSON value and the provider status code:
-
-```json
-{
-  "app_id": "cfd33528-5b36-416c-b439-9a1d34cb8860",
-  "operation": "createIssue",
-  "kind": "physical",
-  "status_code": 201,
-  "results": [
-    { "id": "10042", "key": "ENG-42" }
-  ]
-}
-```
-
-For physical operations selected by a Unified App, `app_family_id` replaces
-`app_id` in this response. This SDK app response is a physical operation wrapper. It does not have the
-Unified App execution record's `executionId`, `readHandle`, or typed `output`.
-This initial REST surface accepts only a single JSON provider response up to
-1 MiB. Non-JSON media returns `502 response_not_json`; oversized JSON returns
-`502 response_too_large`. Generated SDK and MCP transports retain their existing
-media capabilities.
-
-Errors are bounded Fused-owned envelopes. Provider bodies and tokens are never returned:
+Every `POST /v1/execute`, `GET /v1/executions/{execution_id}`, and `POST /v1/executions/{execution_id}/rerun` returns a canonical `RuntimeExecutionReceipt`:
 
 ```json
 {
-  "error": {
-    "code": "connection_required",
-    "message": "a provider connection is required",
-    "details": {
-      "bucket_id": "047bcf05-723c-403d-a14f-b33dc050df66",
-      "service_id": "d7346c62-6c74-4fc9-b769-7380f0b6a08d",
-      "end_user_ref": "customer-42"
-    }
-  }
+  "execution_id": "01944c2e-7b5e-7a10-9f43-8b1f2e3a4c5d",
+  "operation": "billing-ops:refundInvoice",
+  "kind": "app",
+  "status": "completed",
+  "status_code": 200,
+  "output": {
+    "invoiceId": "inv_123",
+    "refundId": "re_987",
+    "status": "succeeded"
+  },
+  "read_handle": "64-hex-char-caller-handle",
+  "idempotency_key": "refund-inv-123",
+  "replayed": false,
+  "attempt": 1,
+  "created_at": "2026-12-29T12:00:00Z",
+  "completed_at": "2026-12-29T12:00:01Z"
 }
 ```
 
-Actionable connection, reconnect, resource-selection, and environment failures include only safe routing details. Authentication failures are `401`; a valid token without the requested app scope is `403 app_scope_unavailable`; token policy denial is `403 operation_not_allowed`; missing operations are `404 operation_not_found`.
+- **Inline OAuth `action_required` flow:** Passing `selector.end_user_ref` on an OAuth-protected operation when that user has not yet connected (or must reconnect) automatically returns `status: "action_required"` with `action_required.authorize_url`, `action_required.expires_at`, `action_required.service`, and `read_handle`. Redirect the user to `authorize_url`, then call `POST /v1/executions/{execution_id}/rerun` with `X-Execution-Read-Handle` to resume without pre-registering the connection upfront.
+- **Operator execution attribution & payloads:** Control-plane attribution (Grant, Bucket, Token, Parent Token, Connection), Engine vs. Provider latency breakdown, and `execution.payload.read`-gated request/response payloads are inspected via `fused-cli logs <execution-id> [--full]` or the **Activity** (`/integrations/activity`) and **Grant Analytics** Execution Receipt drawer.
+- **Idempotency scoping:** `Idempotency-Key` (up to 256 printable-ASCII bytes) is scoped by `(principal_id, scope_fingerprint, operation, idempotency_key_hash)` in `fused_execution_requests`. Because `principal_id` is durable on the originating **Execution Grant**, retries and `GET /v1/executions/{execution_id}` polls work seamlessly across short-lived token rotations. Reusing the same key with different input or routing returns `409 idempotency_conflict`.
+- **Sanitized errors:** Failures return bounded Fused error envelopes (`code`, `message`, `retryable`) without leaking provider secrets, bearer tokens, allowlists, or raw upstream response bodies. Authentication failures return `401`; unauthorized operations or transports return `403`; missing operations return `404`; cluster-wide quota exhaustion returns `429`.
 
-Physical executions publish normal execution receipts with `transport = "rest"`.
+## Catalog Discovery (`GET /v1/catalog`)
 
-## Unified Apps on the same route
+`GET /v1/catalog` returns only the flat-catalog operations and inbound webhook events authorized for the presenting bearer token (with `input_schema`, `output_schema`, `idempotency`, and `transports`). For zero-secret local type generation without minting a runtime token, run `fused-cli grant sync <name>` using your CLI login session.
 
-A `kind: unified_app` App runs one TypeScript `execute({ input })`. Send its
-Zod-validated input to `POST /v1/apps/{app_family_id}/executions`:
+## App Sandbox Isolation
 
-```json
-{"operation":"execute","input":{"name":"Jane"}}
-```
+Authored TypeScript Apps (`fused/apps/*.ts`) execute inside a capability-empty WebAssembly linear-memory sandbox (`wazero` + `quickjs-ng`) across Linux, macOS, and Windows with zero WASI filesystem, network, or environment imports:
 
-The REST request cannot supply `selector`, `selectors`, `targets`, or
-`pagination`; authored code selects its workspace operations and may pass a
-page bound to `fused.fetch`. The family URL and execution token stay unchanged
-when traffic switches. New requests resolve the promoted version; Fused never
-guesses a latest version when the traffic target is absent. Exact version IDs
-remain internal execution and control-plane identities.
-
-An accepted execution receives `appFamilyId`, the executed `version`, a durable
-`executionId`, `status`, typed
-`output`, and a caller-held `readHandle`. Queued or running executions return
-HTTP 202; a terminal execution may return HTTP 200 with `status: "failed"`, so
-check the recorded status. The stored data document remains searchable but is
-not returned in execution responses. It is limited to 512 KiB, and terminal
-results are retained for seven days by default. Operators can set
-`engine.execution_result_retention_days` to a positive number of days or `0`
-for indefinite retention. Results without an expiry omit `expiresAt`.
-
-```http
-GET /v1/apps/{app_family_id}/executions/{execution_id}
-Authorization: Bearer <family-execution-token>
-X-Execution-Read-Handle: <handle-from-execute>
-```
-
-Search uses `GET /v1/apps/{app_family_id}/executions` with a URL-encoded `where` JSON
-object such as `{"data.customerId":"cus_123"}`. It requires an app token
-with the `execution:read` grant and accepts only data
-paths declared in the compiled App's `fetch.searchable` list. The search page
-defaults to 20 results and accepts `limit` from 1 to 100.
-
-`POST /v1/apps/{app_family_id}/executions/{execution_id}/replay` uses the same token
-and read handle to run against recorded calls without provider effects.
-`POST /v1/apps/{app_family_id}/executions/{execution_id}/rerun` uses the retained
-input and calls providers again; it also requires an `Idempotency-Key`.
-Both actions create a new execution and require the source to belong to the
-current App version. An older source returns `409 app_version_not_current`;
-submit a new invocation to run the new contract. Historical reads by execution
-ID use the same family URL and handle after promotion. Search uses the current
-version and its declared searchable paths.
-
-## Export an OpenAPI document
-
-Export the callable schema for one immutable SDK Version ID from Fused
-control plane:
-
-```http
-GET /apps/{app_id}/openapi
-X-API-Key: <control-plane-credential>
-```
-
-The path accepts the exact SDK `app_id` UUID (shown as **Version ID** by
-`fused-cli`), not an SDK name, SDK ID, or a request for the latest version.
-The caller needs `app.read` on that SDK. This GET uses the ordinary
-Fused control credential; an SDK execution token cannot authorize it.
-
-The response is an OpenAPI 3.1 JSON document for that pinned version's selected
-physical operations. It documents only the real
-`POST /v1/apps/{app_id}/executions` route, pins `app_id` to the exported Version
-ID, and declares the SDK-wide execution token as that POST route's Bearer
-credential. The exported document never contains the control credential,
-execution-token value, provider credentials, or Registry ingestion evidence.
-
-Use the optional exact operation filter when a consumer needs one operation or
-the complete document would exceed the 16 MiB export limit:
-
-```http
-GET /apps/{app_id}/openapi?operation=createIssue
-X-API-Key: <control-plane-credential>
-```
-
-The filter is the exact physical operation name; it does not select
-by request shape. A missing operation returns `404`. Because every document is
-derived from one immutable app version, export it on demand instead of relying
-on a generic checked-in example that could drift from the selected schemas.
-
-### Unified App compilation and host isolation
-
-Inline-source planning type-checks and bundles TypeScript in Node without evaluating authored code. Fused inspects declarations and runs Unified Apps in its OS-confined Goja worker. Local manifest/client generation invokes `fused-engine inspect-unified-app-bundle`. There is no fallback to Node VM or unconfined in-process evaluation.
-
-One cached QuickJS WebAssembly bytecode entry serves each app family on each Fused instance. The sandbox compiles its immutable JavaScript bundle once at load time and reuses that bytecode until the version retires. Each invocation receives a fresh QuickJS runtime and realm inside WebAssembly linear memory, including fresh module state and globals; no runtime objects or host callbacks are cached. Cached executions report zero compilation duration in the existing phase metadata. Each family supports the configured `engine.unified_apps.max_worker_concurrency` (default 4), further limited by the account's `MaxUnifiedAppConcurrency` and the Engine-wide execution budget. Its bounded admission gate allows the configured worker capacity plus 28 running-or-waiting requests (32 total at the default); saturation rejects new requests. Different families run concurrently. Provider/database calls within each invocation are limited to four active calls and 32 total calls. Fused retains authorization and credentials outside the WASM linear memory. Promotion drains the old version before retiring its cached bytecode. No Docker container or OS child process is launched per app or per request.
-
-Resident family admission follows the live `MaxUnifiedAppFamilies` account entitlement. Explicit zero denies new families; negative/missing limits remain unlimited. Family loading occurs outside the manager's global mutex so an unrelated family can continue executing. Two compiler pipelines and four transient inspection/direct-execution slots are admitted concurrently. Compiler diagnostics are bounded to 64 KiB. Account limits are not memory reservations; deployment-level memory and CPU limits remain necessary.
-
-Across Linux, macOS, and Windows, authored code runs inside a capability-empty WebAssembly linear-memory sandbox (`wazero` + `quickjs-ng`) with zero WASI filesystem, network, or environment imports. Each runtime is bounded by a 64 MiB JS heap cap, a 96 MiB WASM linear-memory ceiling, and a 384 KiB call-stack cap. Request execution has a 30-second context deadline; declaration inspection has five seconds. No custom `seccomp.json`, AppArmor profile, Linux namespaces, `chroot`, or macOS `sandbox-exec` profile is required.
-
-`/health` reports `unified_app_worker_ready` from a real sandbox probe. `FUSED_UNIFIED_APP_WORKER_REQUIRED=true` returns HTTP 503 when that probe fails. Source compilation still requires Node. MCP continues to use its existing Node/session runtime.
-
-<a id="engine-wide-execution-admission"></a>
-
-### Fused-wide execution admission
-
-All Unified App invocations (direct, attached SDK/MCP, replay, and rerun) share
-one execution budget per Fused server, in addition to existing plan and
-per-family limits. The default is `max(1, GOMAXPROCS - 1)` concurrent invocations,
-computed when Fused configuration loads. On a two-CPU Fused this normally admits
-one invocation at a time, leaving scheduling headroom for control requests.
-This limits concurrent work; it is not a dedicated CPU reservation. An invocation
-holds its slot while awaiting provider calls too, so I/O-heavy deployments may
-need a higher measured limit.
-
-Configure these in `engine.yaml`:
-
-```yaml
-engine:
-  unified_apps:
-    max_concurrency: 1
-    max_worker_concurrency: 4
-    queue_capacity: 256
-    queue_timeout_seconds: 5
-```
-
-Omitted fields use the defaults below. Explicit environment overrides take
-precedence over YAML; YAML takes precedence over defaults. These are Fused
-operator settings, not per-app source configuration. Restart Fused after
-changing them. The worker Compose example passes through only explicitly set
-admission environment variables, preserving mounted YAML settings.
-
-Equivalent environment overrides:
-
-| Setting | Default | Allowed range |
-| --- | --- | --- |
-| `FUSED_UNIFIED_APP_MAX_CONCURRENCY` | `max(1, GOMAXPROCS - 1)` | 1–1024 |
-| `FUSED_UNIFIED_APP_MAX_WORKER_CONCURRENCY` | 4 per app worker | 1–1024 |
-| `FUSED_UNIFIED_APP_QUEUE_CAPACITY` | 256 waiting requests | 1–65536 |
-| `FUSED_UNIFIED_APP_QUEUE_TIMEOUT_SECONDS` | 5 seconds | 1–300 |
-
-Invalid overrides fail startup. Changes require restarting Fused. Queued
-families receive turns in round-robin order; requests within a family remain FIFO.
-Each family has a running-plus-waiting bound of configured worker capacity plus 28 (32 by default). Queue
-waits respect caller cancellation and Fused shutdown. A disconnected caller's
-running slot is retained until its worker completes or is terminated, preventing
-abandoned work from bypassing the budget. Cold worker startup for an invocation
-uses the same budget.
-
-Admission failures are retained as terminal execution results with public error
-codes `execution_capacity_exceeded` (queue full) or `execution_queue_timeout`
-(wait expired). No authored code or provider operation starts for these failures.
-Read the execution envelope's status and error code, not HTTP status alone.
-Fused does not automatically retry executions. Existing execution receipts and
-permission-gated private diagnostics remain the history source.
-
-Fused-owned OTEL provider exports `engine.unified_app.admission.wait`
-(seconds) and `engine.unified_app.admission.requests`, with bounded `outcome`
-values `admitted`, `full`, `timeout`, and `cancelled`. The runtime span also carries
-`admission.wait_ms` and `admission.outcome`. These measurements exclude payloads,
-credentials, and error text. Budgets are per Fused instance, not a distributed
-quota across replicas.
-
-### Unified App failure messages
-
-A failed execution returns its authored exception in `error.message`, alongside
-the stable error code and execution ID. `throw new Error("Customer not found")`
-therefore produces an actionable caller-facing message. Messages are bounded to
-64 KiB; stack traces and raw provider requests/responses remain in permission-gated
-private diagnostics. Do not put secrets in intentionally thrown messages.
-
-Configure missing provider credentials with the service and bucket identified in
-the error, for example
-`fused-cli connect 'stripe' --bucket 'production' --type 'basic' --auth-name 'basicAuth'`.
-The picker marks configured methods as editable and collects replacement values
-without displaying existing secrets.
-Immutable IDs remain available in structured credential errors and are used as a
-fallback when readable metadata is unavailable or ambiguous. Replay preserves the
-same credential failure seen by the live app.
-
-
-### Higher per-plan concurrency
-
-Set `max_unified_app_concurrency` on each Registry plan (0–1024; zero disables execution, `-1` is invalid). Existing defaults remain Dev 2 and Scale-Up/Enterprise 4. Then size the Engine independently, for example:
-
-```yaml
-engine:
-  unified_apps:
-    max_concurrency: 32
-    max_worker_concurrency: 16
-    queue_capacity: 256
-    queue_timeout_seconds: 5
-```
-
-With this deployment, a plan allowance of 8 permits eight concurrent executions per app; an allowance of 24 is capped at 16 per worker. All apps together share the 32-execution Engine budget. Plan updates arrive through the existing entitlement heartbeat; deployment capacity changes require an Engine restart. Higher concurrency requires upgrading both Registry and Engine, including the matching execution-worker binary. The child acknowledges its configured capacity before traffic is admitted.
-
-The per-worker Linux memory cap remains 128 MiB, and CPU, execution deadlines, and per-invocation host-call limits remain enforced. Raising concurrency shares that same memory budget among more interpreters; it does not reserve more memory or guarantee throughput. Validate the chosen capacity against your app's memory use and deployment resources.
+- **Per-family bytecode caching & per-call isolation:** Engine compiles each immutable bundle once at load time and creates a fresh runtime and realm per invocation (64 MiB JS heap cap, 96 MiB WASM linear memory ceiling, 384 KiB call-stack cap, 30s execution deadline). Credentials and authorization remain strictly outside WASM memory.
+- **Startup enforcement & cluster-wide Grant quotas:** Engine initializes its bounded in-process WASM runtime pool at startup (failing fast if initialization ever fails) and enforces `[token, parent, grant]` `rateLimitRpm` and `concurrencyLimit` ceilings across replicas via NATS JetStream KV (`FUSED_TOKEN_QUOTAS`) before starting authored code or provider calls.

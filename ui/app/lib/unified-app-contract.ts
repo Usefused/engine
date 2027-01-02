@@ -10,6 +10,7 @@ export interface UnifiedDraft {
   description: string;
   source: string;
   services: Record<string, UnifiedServicePin>;
+  ownerTeam?: string;
   webhookAttachment?: string;
   serviceSettings?: Record<string, { service_id: string; config: Record<string, unknown> }>;
   configSettings?: Record<string, unknown>;
@@ -42,60 +43,90 @@ export class UnifiedSourceClarificationError extends AppDescriptionClarification
   constructor(message: string) { super(message); this.name = "UnifiedSourceClarificationError"; }
 }
 
-/** Rejects ambiguous or malformed model output before it enters a reviewable app config. */
+/** Rejects ambiguous, retired, or malformed model output before it enters a reviewable Fused v1 app config. */
 export function decodeUnifiedSource(raw: string): string {
   // Mirror CLI byte bounds so browser and terminal admit the same source envelope.
   if (new TextEncoder().encode(raw).length > 128 * 1024) throw new Error("Unified App draft exceeds the size limit.");
   const draft = JSON.parse(raw);
   // Clarification must preserve the goal for revision, never produce an empty shell.
   if (typeof draft.clarification === "string" && draft.clarification.trim()) throw new UnifiedSourceClarificationError(draft.clarification);
-  // Engine remains the compiler authority; this guard rejects incomplete model responses early.
-  if (typeof draft.source !== "string" || new TextEncoder().encode(draft.source).length > 64 * 1024 || !draft.source.includes("buildUnifiedApp")) throw new Error("The draft must contain bounded buildUnifiedApp TypeScript source.");
+  // Reject missing or oversized source before running structural checks.
+  if (typeof draft.source !== "string" || new TextEncoder().encode(draft.source).length > 64 * 1024) {
+    throw new Error('The draft must contain bounded Fused v1 TypeScript source using app(...) and useFunction(...).');
+  }
+  // Reject retired v0 buildUnifiedApp source fail-closed so legacy drafts cannot bypass v1 validation.
+  if (/\bbuildUnifiedApp\b/.test(draft.source)) {
+    throw new Error('Retired buildUnifiedApp source is no longer supported. Use export default app("<name>", { version: "1.0.0" }, () => { ... }) with useFunction(...) from "@fused/unified-app".');
+  }
+  // Engine remains the compiler authority; this guard rejects incomplete non-v1 model responses early.
+  if (!/\bapp\s*(?:<[^;]*>\s*)?\(/.test(draft.source) || !/\buseFunction\s*(?:<[^;]*>\s*)?\(/.test(draft.source)) {
+    throw new Error('The draft must contain bounded Fused v1 TypeScript source using app(...) and useFunction(...).');
+  }
   return draft.source;
 }
 
 export interface UnifiedSourceRevision { source: string; explanation: string }
 
-/** Keeps a completed code review separate from both failed generation and source changes requiring approval. */
-export function decodeUnifiedSourceRevision(raw: string): UnifiedSourceRevision {
+/** Parses and bounds a raw JSON review envelope before validating its source or explanation fields. */
+function parseReviewEnvelope(raw: string): { source: string; explanation: string; clarification?: unknown } {
   // A diagnosis shares the source envelope limit and cannot carry unbounded prose.
   if (new TextEncoder().encode(raw).length > 128 * 1024) throw new Error("Unified App review exceeds the size limit.");
   const result = JSON.parse(raw);
   // Reject malformed review envelopes before reading model-controlled properties.
-  if (!result || typeof result !== "object" || Array.isArray(result) || typeof result.source !== "string") throw new Error("The review must contain source or an explanation.");
-  // Older Registry versions can return source without a review summary.
+  if (!result || typeof result !== "object" || Array.isArray(result) || typeof result.source !== "string") {
+    throw new Error("The review must contain source or an explanation.");
+  }
   const explanation = result.explanation ?? "";
   // Explanations are plain text, not another source or tool protocol.
-  if (typeof explanation !== "string" || new TextEncoder().encode(explanation).length > 8 * 1024) throw new Error("The review explanation must contain at most 8 KiB of text.");
+  if (typeof explanation !== "string" || new TextEncoder().encode(explanation).length > 8 * 1024) {
+    throw new Error("The review explanation must contain at most 8 KiB of text.");
+  }
+  return { source: result.source, explanation, clarification: result.clarification };
+}
+
+/** Keeps a completed code review separate from both failed generation and source changes requiring approval. */
+export function decodeUnifiedSourceRevision(raw: string): UnifiedSourceRevision {
+  const result = parseReviewEnvelope(raw);
   // A genuine question remains actionable rather than being shown as a completed review.
-  if (typeof result.clarification === "string" && result.clarification.trim()) throw new UnifiedSourceClarificationError(result.clarification);
-  // Every proposed edit must pass the same source checks as an initial draft.
-  if (result.source.trim()) return { source: decodeUnifiedSource(raw), explanation: explanation.trim() };
+  if (typeof result.clarification === "string" && result.clarification.trim()) {
+    throw new UnifiedSourceClarificationError(result.clarification);
+  }
+  // Every proposed edit must pass the same Fused v1 source checks as an initial draft.
+  if (result.source.trim()) return { source: decodeUnifiedSource(raw), explanation: result.explanation.trim() };
   // An empty response is not a successful review; unchanged source needs an actual finding.
-  if (!explanation.trim()) throw new Error("The review must contain source or an explanation.");
-  return { source: "", explanation: explanation.trim() };
+  if (!result.explanation.trim()) throw new Error("The review must contain source or an explanation.");
+  return { source: "", explanation: result.explanation.trim() };
 }
 
-/** Shares current form metadata between the visible TypeScript declaration and the deployment configuration. */
-export function unifiedMetadata(draft: UnifiedDraft, name: string, version: string, bucket: string): Record<string, unknown> {
-  // Explicit empty event lists clear earlier settings when the picker removes a trigger.
-  const services = Object.fromEntries(Object.entries(draft.services).map(([key, pin]) => [key, { ...unifiedServiceSettings(draft, key), version: pin.version, operations: pin.operations, webhooks: pin.webhooks ?? [] }]));
-  const hasEvents = unifiedDraftHasEvents(draft);
-  const config: Record<string, unknown> = { ...draft.configSettings, apiVersion: "fused/v1", kind: "unified_app", name: name.trim(), description: draft.description, version: version.trim(), bucket: bucket.trim(), services };
-  // The declaration owns metadata only; embedding source would recursively duplicate the file inside itself.
-  delete config.source; delete config.source_path; delete config.bundle_digest; delete config.webhook_attachment;
-  // Form previews remain available while the author is still choosing a required registration.
-  if (hasEvents && draft.webhookAttachment?.trim()) config.webhook_attachment = draft.webhookAttachment.trim();
-  return config;
+/** Projects current form identity fields for synchronization with the Fused v1 app(...) header. */
+export function unifiedMetadata(draft: UnifiedDraft, name: string, version: string, ownerTeam = ""): Record<string, unknown> {
+  const metadata: Record<string, unknown> = {
+    name: name.trim(),
+    version: version.trim(),
+  };
+  // Prefer explicit form ownerTeam while preserving draft ownership when non-empty; omit blank ownership cleanly.
+  const resolvedOwner = (ownerTeam || draft.ownerTeam || "").trim();
+  if (resolvedOwner) metadata.ownerTeam = resolvedOwner;
+  return metadata;
 }
 
-/** Includes reviewed source and event scope in the desired state consumed by Unified App planning. */
-export function unifiedConfig(draft: UnifiedDraft, name: string, version: string, bucket: string): Record<string, unknown> {
-  // User-reviewed identity is required before compilation or service activation.
-  if (!name.trim() || !version.trim() || !bucket.trim()) throw new Error("Name, version, and a bucket are required.");
-  // A selected event without an applied registration would never reach the hosted worker.
-  if (unifiedDraftHasEvents(draft) && !draft.webhookAttachment?.trim()) throw new Error("Choose a webhook registration for the selected events.");
-  return { ...unifiedMetadata(draft, name, version, bucket), source: draft.source };
+/** Builds the strict fused/v1 App config document accepted by POST /unified-app-config/plan. */
+export function unifiedConfig(draft: UnifiedDraft, name: string, version: string, ownerTeam = ""): Record<string, unknown> {
+  // User-reviewed identity and TypeScript source are required before compilation.
+  if (!name.trim() || !version.trim()) throw new Error("Name and version are required.");
+  if (!draft.source.trim()) throw new Error("Unified App source is required.");
+  const doc: Record<string, unknown> = {
+    apiVersion: "fused/v1",
+    kind: "unified_app",
+    name: name.trim(),
+    version: version.trim(),
+    source: draft.source,
+  };
+  // Omit empty optional fields so Engine's strict JSON decoder receives only explicit values.
+  if (draft.description?.trim()) doc.description = draft.description.trim();
+  const resolvedOwner = (ownerTeam || draft.ownerTeam || "").trim();
+  if (resolvedOwner) doc.owner_team = resolvedOwner;
+  return doc;
 }
 
 /** Decodes published source templates for review before installation. */

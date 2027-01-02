@@ -21,12 +21,16 @@ type ServiceMetadata struct {
 	Description               string    `json:"description"`
 	// Provider is pinned catalogue identity, allowing qualified local selection after Registry deletion.
 	Provider *models.ServiceProviderIdentity `json:"provider,omitempty"`
-	BaseURL  string                          `json:"base_url"`
-	Servers  Servers                         `json:"servers,omitempty"`
+	BaseURL        string                          `json:"base_url"`
+	DeferredMCPURL string                          `json:"deferred_mcp_url,omitempty"`
+	Servers        Servers                         `json:"servers,omitempty"`
 	// ServerVariables are workspace-local execution inputs and must never be
 	// persisted in Registry snapshots or emitted through runtime telemetry.
 	ServerVariables map[string]string `json:"-"`
-	AuthConfigs     AuthConfigs       `json:"auth_configs"`
+	// AfterHooks are workspace-local post-call PII tokenization hooks and must
+	// never be persisted in Registry snapshots or published to other consumers.
+	AfterHooks  []AfterHookPolicy `json:"-"`
+	AuthConfigs AuthConfigs       `json:"auth_configs"`
 	RawWSDL         string            `json:"raw_wsdl,omitempty"`
 	// Definitions belong to this exact version and are serialized once, never on every operation.
 	SchemaDefinitions map[string]SchemaContract `json:"schema_definitions,omitempty"`

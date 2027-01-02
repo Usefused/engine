@@ -136,7 +136,7 @@ func TestGoogleManagedAuthLive(t *testing.T) {
 	managed := managedauthclient.NewConnectClient(brokerURL, client, nil)
 	persistent := &liveGoogleStore{connectAdminMockStore: fixture.store, postgres: consumer, completed: make(chan uuid.UUID, 1)}
 	router := newControlTestRouter(fixture.store.accountID)
-	router.Mount("/workspace", WorkspaceHandler(persistent, fixture.verifier, fixture.masterKey, persistent, managed, "http://localhost:8081/workspace/connect/callback"))
+	router.Mount("/workspace", WorkspaceHandler(persistent, fixture.verifier, fixture.masterKey, managed, "http://localhost:8081/workspace/connect/callback"))
 	connectionID := liveGoogleConsent(t, router, fixture.startPath(), persistent.completed)
 	liveGoogleVerifyAndRefresh(t, consumer, brokerPool, consumerPool, connectionID, fixture.masterKey, managed)
 	require.NoError(t, client.Disable(t.Context()))

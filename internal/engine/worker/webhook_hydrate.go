@@ -49,7 +49,7 @@ type WebhookHydrateStore interface {
 type WebhookHydrateOperationExecutor interface {
 	ExecuteHydrateOperation(
 		ctx context.Context,
-		webhook store.WorkspaceWebhook,
+		webhook store.BucketWebhook,
 		sub store.WebhookSubscription,
 		operationID string,
 		params map[string]any,
@@ -59,7 +59,7 @@ type WebhookHydrateOperationExecutor interface {
 // WebhookHydrateEventPublisher publishes one hydrated item or batch onto the NATS webhook bus.
 type WebhookHydrateEventPublisher func(
 	ctx context.Context,
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	sub store.WebhookSubscription,
 	eventName string,
 	payload json.RawMessage,
@@ -808,7 +808,7 @@ func boundedHydrateMaxPages(configured int) int {
 // buildHydrateOperationParams resolves hydrate.step.bindings into the Engine dispatcher's
 // parameter map and applies the active pagination token on follow-up pages.
 func buildHydrateOperationParams(
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	sub store.WebhookSubscription,
 	lifecycle *webhooklifecycle.Config,
 	hydrate *webhooklifecycle.HydrateConfig,
@@ -844,7 +844,7 @@ func buildHydrateOperationParams(
 // resolveHydrateBindingValue evaluates one literal or closed ${webhook.*} binding expression.
 func resolveHydrateBindingValue(
 	rawValue any,
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	sub store.WebhookSubscription,
 	lifecycle *webhooklifecycle.Config,
 	state map[string]any,
@@ -878,7 +878,7 @@ func resolveHydrateBindingValue(
 // resolveHydrateWebhookField resolves built-in ${webhook.<field>} references from webhook and subscription rows.
 func resolveHydrateWebhookField(
 	field string,
-	webhook store.WorkspaceWebhook,
+	webhook store.BucketWebhook,
 	sub store.WebhookSubscription,
 	lifecycle *webhooklifecycle.Config,
 	now time.Time,

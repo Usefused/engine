@@ -26,7 +26,6 @@ import (
 )
 
 const (
-	appTokensRoute                    = "/app-tokens"
 	workspaceServiceActivationTimeout = 45 * time.Second
 )
 
@@ -57,18 +56,17 @@ type ServiceVerifier interface {
 //
 // Workspace membership lives in the Engine's own DB. Proxying it to the Registry would
 // serve stale or wrong data; the Engine is the authoritative source here.
-func WorkspaceHandler(s store.Store, verifier ServiceVerifier, masterKey []byte, tokenRevoker AppTokenRevoker, managedConnect *managedauthclient.ConnectClient, redirectURIs ...string) http.Handler {
+func WorkspaceHandler(s store.Store, verifier ServiceVerifier, masterKey []byte, managedConnect *managedauthclient.ConnectClient, redirectURIs ...string) http.Handler {
 	r := chi.NewRouter()
 	redirectURI := firstRedirectURI(redirectURIs)
 	r.Post("/services", addServiceHandler(s, verifier))
 	// Private webhook bodies stay under the authenticated workspace control namespace and exact receipt scope.
 	r.Get("/services/{service_id}/webhooks/{registration_id}/receipts/{event_id}/diagnostics", WebhookDiagnosticsHandler(s, masterKey))
-	// Imported catalogs remain private; mutations additionally require authoritative service ownership.
-	ownership, _ := verifier.(ServiceVisibilityResolver)
+	// Bucket-scoped MCP catalogs let each team sync factual capabilities using their bucket's credentials or OAuth connections.
 	catalogFetcher, _ := verifier.(registryMCPCatalogFetcher)
 	r.Get("/services/{id}/versions/{version_id}/mcp-catalog", GetMCPCatalogHandlerWithRegistry(s, catalogFetcher))
-	r.Post("/services/{id}/versions/{version_id}/mcp-catalog/discover", DiscoverMCPCatalogHandler(s, masterKey, ownership))
-	r.Post("/services/{id}/versions/{version_id}/mcp-catalog/apply", ApplyMCPCatalogHandler(s, ownership))
+	r.Post("/services/{id}/versions/{version_id}/mcp-catalog/discover", DiscoverMCPCatalogHandler(s, masterKey, catalogFetcher))
+	r.Post("/services/{id}/versions/{version_id}/mcp-catalog/apply", ApplyMCPCatalogHandler(s))
 	r.Post("/services/{id}/versions/{version_id}/refresh", RefreshServiceContractHandler(s, runtimeContractFetcher(verifier)))
 	r.Delete("/services/{id}", removeServiceHandler(s))
 
@@ -97,9 +95,6 @@ func WorkspaceHandler(s store.Store, verifier ServiceVerifier, masterKey []byte,
 	r.Put("/secrets", UpsertSecretHandler(s, masterKey))
 	r.Put("/secrets/bulk", UpsertSecretsHandler(s, masterKey))
 	r.Delete("/secrets", DeleteSecretHandler(s))
-
-	r.Post(appTokensRoute, GenerateAppTokenHandler(s))
-	r.Delete(appTokensRoute, RevokeAppTokenHandler(tokenRevoker))
 
 	return r
 }

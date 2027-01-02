@@ -1,6 +1,6 @@
 ---
 name: workspace-drafts
-description: Explain Fused workspace pages and revise visible non-sensitive form drafts for services, webhooks, settings, SDKs, MCP servers, and apps.
+description: Explain Fused workspace pages and revise visible non-sensitive form drafts for services, Execution Grants, Fused Apps, webhooks, buckets, and settings.
 ---
 
 # Workspace drafts

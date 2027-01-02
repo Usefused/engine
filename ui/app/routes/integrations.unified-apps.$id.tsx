@@ -1,14 +1,9 @@
 import { UnifiedAppHeaderActions } from "~/components/apps/UnifiedAppHeaderActions";
-import { UnifiedAppWebhooks } from "~/components/apps/UnifiedAppWebhooks";
 import { unifiedAppTabs, selectedUnifiedAppTab } from "~/lib/unified-app-tabs";
-import { UnifiedAppSchedules } from "~/components/apps/UnifiedAppSchedules";
 import { useEffect, useState, type ReactNode } from "react";
 import { useNavigate, useParams, useSearchParams } from "@remix-run/react";
-import { UnifiedAppContract } from "~/components/apps/UnifiedAppContract";
-import { UnifiedAppUsage } from "~/components/apps/UnifiedAppUsage";
 import { AppConnectedServices } from "~/components/apps/AppConnectedServices";
 import { AppExecutionEndpoint } from "~/components/apps/AppExecutionEndpoint";
-import { AppExecutionTokens } from "~/components/apps/AppExecutionTokens";
 import { Loader2 } from "lucide-react";
 import { api } from "~/lib/api";
 import { deleteAppFamilyWithFeedback } from "~/lib/app-family-deactivation";
@@ -24,6 +19,26 @@ import { AppRequestsPanel } from "~/components/activity/AppRequestsPanel";
 import { useToast } from "~/components/Toast";
 
 interface UnifiedApp { app_id: string; app_family_id: string; name: string; description: string; version: string; status: string; kind: string; created_at: string; selections: AppSelectionPayload[] }
+
+/** Derives the next patch SemVer string for creating a successor Fused v1 App version. */
+function nextAppPatchVersion(current: string): string {
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(current.trim());
+  // Fall back to 1.0.1 when an existing version string is non-standard SemVer.
+  if (!match) return "1.0.1";
+  return `${match[1]}.${match[2]}.${Number.parseInt(match[3], 10) + 1}`;
+}
+
+/** Builds the Fused v1 successor-version authoring URL carrying immutable family identity and next patch version. */
+function newVersionHref(app: UnifiedApp): string {
+  const query = new URLSearchParams({
+    app: app.app_id,
+    name: app.name,
+    version: nextAppPatchVersion(app.version),
+  });
+  // Carry the current app description forward when present so operators can refine it in the successor version.
+  if (app.description?.trim()) query.set("description", app.description);
+  return `/integrations/unified-apps/new?${query.toString()}`;
+}
 
 /** Loads every immutable version of one Unified App family for history display and full-app deletion. */
 function readUnifiedAppVersions(family: string): Promise<AppVersionHistoryItem[]> {
@@ -86,7 +101,7 @@ export default function UnifiedAppDetails() {
     try {
       await api.sdks.deactivate(version.id);
       // Removing the viewed immutable resource requires leaving its now-invalid URL.
-      if (version.id === id) navigate("/integrations/sdks?type=unified_app");
+      if (version.id === id) navigate("/integrations/apps");
       else {
         setVersions((items) => items.filter((item) => item.id !== version.id));
         setTraffic(null);
@@ -104,8 +119,8 @@ export default function UnifiedAppDetails() {
     await deleteAppFamilyWithFeedback({
       familyId: app.app_family_id,
       name: app.name,
-      kindLabel: "Unified App",
-      redirectTo: "/integrations/sdks?type=unified_app",
+      kindLabel: "Fused App",
+      redirectTo: "/integrations/apps",
       listVersions: (familyId) => readUnifiedAppVersions(familyId).then((items) => items.map((item) => ({ app_id: item.id }))),
       deactivate: api.sdks.deactivate,
       archiveFamily: api.sdks.archiveFamily,
@@ -146,22 +161,21 @@ export default function UnifiedAppDetails() {
   }
 
   // Failed loading never fabricates an empty successful app or activity summary.
-  if (error) return <div className="space-y-4"><AppDetailBackLink to="/integrations/sdks?type=unified_app" /><p role="alert" className="text-red-700">{error}</p></div>;
-  if (!app) return <p role="status" className="flex items-center gap-2 text-slate-500"><Loader2 className="h-4 w-4 animate-spin" />Loading Unified App…</p>;
+  if (error) return <div className="space-y-4"><AppDetailBackLink to="/integrations/apps" /><p role="alert" className="text-red-700">{error}</p></div>;
+  if (!app) return <p role="status" className="flex items-center gap-2 text-slate-500"><Loader2 className="h-4 w-4 animate-spin" />Loading App…</p>;
   const canReadActivity = hasResourcePermission(access, "app.unified_app.read", "APP", app.app_family_id) && hasWorkspacePermission(access, "audit.read");
   const canManage = hasResourcePermission(access, "app.unified_app.manage", "APP", app.app_family_id);
-  // Publishing requires access to both the private source and catalogue management.
-  const canPublishTemplate = canManage && hasWorkspacePermission(access, "catalogue.manage");
-  // Historical schemas remain readable, but only the current version offers live invocation controls.
-  const executionFamilyID = traffic === id ? app.app_family_id : undefined;
-  const tabs = unifiedAppTabs(canManage, canReadActivity);
+  // Creating a successor Fused v1 App version requires both family management and workspace app creation authority.
+  const canCreateVersion = canManage && hasWorkspacePermission(access, "app.unified_app.create");
+  const newVersionTo = canCreateVersion ? newVersionHref(app) : undefined;
+  const tabs = unifiedAppTabs(canReadActivity);
   // Unknown or denied deep links resolve to Overview without mounting unauthorized consumers.
   const active = selectedUnifiedAppTab(tabs, params.get("tab"));
   return <div className="space-y-6">
-    <AppDetailBackLink to="/integrations/sdks?type=unified_app" />
-    {/* Private source, successor deployment, and family deletion require management of this exact family. */}
-    <AppDetailHeader kind="unified_app" name={app.name} summary={app.description} status={app.status} version={app.version} createdAt={app.created_at} action={<div className="flex shrink-0 items-center gap-2"><UnifiedAppUsage key={id} app={app} executionFamilyID={executionFamilyID} />{canManage && <UnifiedAppHeaderActions key={id} appID={id} canPublishTemplate={canPublishTemplate} canDelete={canManage} deleting={deletingApp} onDelete={deleteApp} />}</div>} />
-    <AppDetailTabs label="Unified App details" active={active} tabs={tabs} onChange={(tab) => setParams({ tab })} />
+    <AppDetailBackLink to="/integrations/apps" />
+    {/* Family deletion and successor-version creation remain gated on exact management authority for this App family. */}
+    <AppDetailHeader name={app.name} summary={app.description} status={app.status} version={app.version} createdAt={app.created_at} action={canManage ? <div className="flex shrink-0 items-center gap-2"><UnifiedAppHeaderActions key={id} newVersionTo={newVersionTo} canDelete={canManage} deleting={deletingApp} onDelete={deleteApp} /></div> : undefined} />
+    <AppDetailTabs label="App details" active={active} tabs={tabs} onChange={(tab) => setParams({ tab })} />
     <UnifiedAppTabBody
       active={active}
       app={app}
@@ -211,15 +225,11 @@ function UnifiedAppTabBody({
   if (active === "overview") {
     return (
       <div className="space-y-6">
-        <section aria-label="API endpoint" className="rounded-xl border border-slate-200 bg-white p-5">
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="font-semibold text-slate-900">API endpoint</h2>
-            <AppExecutionTokens familyID={app.app_family_id} kind="unified_app" />
-          </div>
-          <AppExecutionEndpoint appID={app.app_family_id} appName={app.name} />
-          <p className="mt-2 text-xs text-slate-500">This URL follows the active version. Your URL and tokens stay the same when traffic switches.</p>
+        <section aria-label="Runtime endpoint" className="rounded-xl border border-slate-200 bg-white p-5">
+          <h2 className="font-semibold text-slate-900">Runtime endpoint</h2>
+          <AppExecutionEndpoint />
+          <p className="mt-2 text-xs text-slate-500">Invoke capability functions from this app using a workspace execution token through the unified runtime endpoint.</p>
         </section>
-        <UnifiedAppContract key={id} appID={id} version={app.version} />
         <section aria-label="Connected services" className="space-y-3">
           <h2 className="font-semibold text-slate-900">Connected services</h2>
           <AppConnectedServices selections={selections} />
@@ -227,12 +237,8 @@ function UnifiedAppTabBody({
       </div>
     );
   }
-  if (active === "analytics") return <AppActivityOverview key={id} appId={id} downloads={null} pendingDriftCount={0} hostedSource services={services} />;
+  if (active === "analytics") return <AppActivityOverview key={id} appId={id} services={services} />;
   if (active === "requests") return <AppRequestsPanel key={id} appId={id} consumerName={app.name} />;
-  // Webhook management follows current traffic even when viewing a retained version.
-  if (active === "webhooks") return <UnifiedAppWebhooks key={traffic || id} appID={traffic || id} active={Boolean(traffic)} />;
-  // Scheduling reuses the current family traffic target even when viewing a retained version.
-  if (active === "schedules") return <UnifiedAppSchedules key={app.app_family_id} appID={id} />;
   if (active === "changes") return <AppVersionSelect versions={versions} current={{ id, version: app.version, created_at: app.created_at }} activeId={traffic} busy={busy} canDelete={canManage} onSelect={onSelectVersion} onDelete={onDeleteVersion} actions={versionActions} />;
   return null;
 }

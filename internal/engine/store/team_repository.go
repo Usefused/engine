@@ -107,13 +107,26 @@ type TeamBindingMutationResult struct {
 	Changed               bool
 }
 
+// TeamArchiveConflictError reports active bindings, apps, owned services, owned grants,
+// pending approvals, or active operation grants blocking archival.
 type TeamArchiveConflictError struct {
-	BindingCount   int
-	ActiveAppCount int
+	BindingCount         int
+	ActiveAppCount       int
+	OwnedServiceCount    int
+	OwnedGrantCount      int
+	PendingApprovalCount int
+	OperationGrantCount  int
 }
 
+// Error formats the active blocker counts preventing a team from being archived.
 func (e *TeamArchiveConflictError) Error() string {
-	return fmt.Sprintf("%v: %d binding(s), %d active app(s)", ErrTeamArchiveConflict, e.BindingCount, e.ActiveAppCount)
+	// Include operation grants when present to keep existing conflict messages concise otherwise.
+	if e.OperationGrantCount > 0 {
+		return fmt.Sprintf("%v: %d binding(s), %d active app(s), %d owned service(s), %d owned grant(s), %d pending approval(s), %d operation grant(s)",
+			ErrTeamArchiveConflict, e.BindingCount, e.ActiveAppCount, e.OwnedServiceCount, e.OwnedGrantCount, e.PendingApprovalCount, e.OperationGrantCount)
+	}
+	return fmt.Sprintf("%v: %d binding(s), %d active app(s), %d owned service(s), %d owned grant(s), %d pending approval(s)",
+		ErrTeamArchiveConflict, e.BindingCount, e.ActiveAppCount, e.OwnedServiceCount, e.OwnedGrantCount, e.PendingApprovalCount)
 }
 
 func (e *TeamArchiveConflictError) Unwrap() error { return ErrTeamArchiveConflict }

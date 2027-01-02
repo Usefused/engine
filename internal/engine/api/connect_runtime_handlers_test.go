@@ -119,7 +119,7 @@ func TestStartConnectSessionRequiresConfiguredPublicURL(t *testing.T) {
 	response := httptest.NewRecorder()
 	// The real control router supplies the actor while omitting a callback to model a non-OAuth deployment.
 	router := newControlTestRouter(fixture.store.accountID)
-	router.Mount("/workspace", WorkspaceHandler(fixture.store, fixture.verifier, fixture.masterKey, fixture.store, nil))
+	router.Mount("/workspace", WorkspaceHandler(fixture.store, fixture.verifier, fixture.masterKey, nil))
 	router.ServeHTTP(response, request)
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing public URL status = %d, want 503: %s", response.Code, response.Body.String())
@@ -344,24 +344,24 @@ func attachConnectTestArtifact(fixture *connectRuntimeFixture) uuid.UUID {
 		AuthType: "oauth", AuthName: "bearerAuth",
 	}})
 	fixture.store.appRuntimes = map[uuid.UUID]*store.AppRuntime{
-		appID: {AccountID: fixture.store.accountID, AppID: appID, BucketID: fixture.bucketID, ScopeSchemaVersion: models.AppScopeSchemaVersion, Selections: selections, Kind: store.AppKindSDK},
+		appID: {AccountID: fixture.store.accountID, AppID: appID, ScopeSchemaVersion: models.AppScopeSchemaVersion, Selections: selections, Kind: store.AppKindUnifiedApp},
 	}
 	return appID
 }
 
-// TestValidateConnectAuditSDKRejectsUntrustedAttribution keeps SDK audit identity separate from credential routing.
+// TestValidateConnectAuditSDKRejectsUntrustedAttribution keeps Capability App audit identity separate from credential routing.
 func TestValidateConnectAuditSDKRejectsUntrustedAttribution(t *testing.T) {
 	fixture := newConnectRuntimeFixture(t)
 	appID := attachConnectTestArtifact(&fixture)
 	ownerContext := accesscontrol.ContextWithActor(t.Context(), controlTestOwnerActor(fixture.store.accountID))
-	// A visible SDK is accepted before exercising opaque denial cases.
+	// A visible Capability App is accepted before exercising opaque denial cases.
 	if err := validateConnectAuditSDK(ownerContext, fixture.store, appID); err != nil {
-		t.Fatalf("validate authorized SDK attribution: %v", err)
+		t.Fatalf("validate authorized app attribution: %v", err)
 	}
-	fixture.store.appRuntimes[appID].Kind = store.AppKindMCP
-	// An MCP Version ID cannot be recorded through the CLI's SDK-only audit selector.
+	fixture.store.appRuntimes[appID].Kind = store.AppKind("unknown")
+	// An invalid app kind cannot be recorded through the audit selector.
 	assertConnectAuditSDKDenied(t, validateConnectAuditSDK(ownerContext, fixture.store, appID))
-	fixture.store.appRuntimes[appID].Kind = store.AppKindSDK
+	fixture.store.appRuntimes[appID].Kind = store.AppKindUnifiedApp
 	unauthorized, err := appPermissionTestSnapshot(1)
 	// An empty valid snapshot models a caller with no app-family visibility.
 	if err != nil {
@@ -461,18 +461,6 @@ func TestArtifactConnectScopePolicyIsAppliedBeforeProviderScopes(t *testing.T) {
 	}
 	if _, err := applyAppConnectScopePolicy(call.appConnectScopes, []string{"write"}); err == nil {
 		t.Fatal("expected a scope outside the artifact policy to be rejected")
-	}
-}
-
-// TestArtifactConnectScopePolicyRejectsRemovedSelectionField proves connect
-// cannot grant provider scopes from an obsolete persisted app contract.
-func TestArtifactConnectScopePolicyRejectsRemovedSelectionField(t *testing.T) {
-	fixture := newConnectAdminFixture()
-	legacy := []byte(`[{"service_id":"` + fixture.serviceID.String() + `","service_version_id":"` + uuid.NewString() + `","definition_schema_version":3}]`)
-	_, found := appRuntimeServiceSelection(models.AppScopeSchemaVersion, legacy, fixture.serviceID)
-	// Obsolete selection fields must fail closed before SDK consent policy is constructed.
-	if found {
-		t.Fatal("legacy selection unexpectedly admitted")
 	}
 }
 
@@ -1088,7 +1076,7 @@ func setRuntimeApplicationCredentialIdentity(fixture *connectRuntimeFixture, aut
 // chi params and auth middleware behavior, not just handler internals.
 func buildConnectRuntimeRouter(f connectRuntimeFixture) http.Handler {
 	r := newControlTestRouter(f.store.accountID)
-	r.Mount("/workspace", WorkspaceHandler(f.store, f.verifier, f.masterKey, f.store, nil, "https://engine.example.com/workspace/connect/callback"))
+	r.Mount("/workspace", WorkspaceHandler(f.store, f.verifier, f.masterKey, nil, "https://engine.example.com/workspace/connect/callback"))
 	return r
 }
 

@@ -2,8 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,7 +24,6 @@ import (
 	"github.com/Usefused/engine/internal/engine/oauthprovider"
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
-	"github.com/Usefused/engine/internal/shared/models"
 )
 
 // This file is the Engine-native GraphQL surface for MCP server management:
@@ -86,9 +83,7 @@ func MountMCPGraphQLRoute(mux interface {
 	if err != nil {
 		return fmt.Errorf("build mcp graphql schema: %w", err)
 	}
-	// GraphQL preflight shares the canonical service-reference capability with workspace and webhook flows.
-	slugResolver, _ := registryClient.(ServiceSlugResolver)
-	resources := graphQLAuthorizationResources{store: s, configStore: configStore, slugResolver: slugResolver, revisionSink: firstAuthorizationRevisionSink(revisionSinks)}
+	resources := graphQLAuthorizationResources{store: s, revisionSink: firstAuthorizationRevisionSink(revisionSinks)}
 	mux.Post("/engine/graphql", mcpGraphQLHandler(schema, resources))
 	return nil
 }
@@ -141,14 +136,6 @@ func mcpGraphQLHandler(schema graphql.Schema, resourceResolvers ...graphQLAuthor
 		execStart := time.Now()
 		bw := newBufferedResponseWriter()
 		h.ServeHTTP(bw, r.WithContext(ctx))
-		if len(plan.deployments) > 0 {
-			revisionLoader, _ := resources.store.(accesscontrol.AuthorizationRevisionLoader)
-			if revisionLoader != nil && resources.revisionSink != nil {
-				// A deployment can create its owner binding. Publish that revision
-				// before the response allows an immediate follow-up request.
-				syncAuthorizationRevision(ctx, revisionLoader, resources.revisionSink)
-			}
-		}
 		execDur := time.Since(execStart)
 		setEngineGraphQLServerTiming(bw.Header(), engineGraphQLTiming{
 			auth:      authDur,
@@ -207,7 +194,7 @@ func authorizeEngineGraphQL(r *http.Request, schema *graphql.Schema, actor acces
 		err = authorizeGraphQLPlan(ctx, actor, plan)
 	}
 	if err == nil {
-		err = resolveDynamicGraphQLResources(ctx, &plan, resources, actor.AccountID, actor.WorkspaceID, r.Header.Get("X-API-Key"))
+		err = resolveDynamicGraphQLResources(ctx, &plan, resources, actor.AccountID)
 		// Capture only resolved permissions so audit and denial output identify the app type.
 		if err == nil {
 			plan.requirements, err = accesscontrol.ResolveAppRequirements(ctx, actor, plan.requirements)
@@ -229,24 +216,18 @@ func authorizeEngineGraphQL(r *http.Request, schema *graphql.Schema, actor acces
 	return plan, err
 }
 
-func resolveDynamicGraphQLResources(ctx context.Context, plan *graphQLAuthorizationPlan, resources graphQLAuthorizationResources, accountID, workspaceID uuid.UUID, apiKey string) error {
-	deploymentRequirements, err := resources.resolveDeployments(ctx, workspaceID, plan.deployments, apiKey)
-	if err != nil {
-		return err
-	}
-	deploymentRequirements, err = resources.resolveAppRequirements(ctx, accountID, deploymentRequirements)
-	if err != nil {
-		return err
-	}
+// resolveDynamicGraphQLResources resolves exact connection and app family resource IDs prior to authorization checks.
+func resolveDynamicGraphQLResources(ctx context.Context, plan *graphQLAuthorizationPlan, resources graphQLAuthorizationResources, accountID uuid.UUID) error {
 	connectionRequirements, connections, err := resources.resolveConnections(ctx, plan.connections)
+	// Stop before authorization if referenced connections cannot be resolved.
 	if err != nil {
 		return err
 	}
 	appRequirements, err := resources.resolveApps(ctx, accountID, plan.apps)
+	// Stop before authorization if referenced app versions cannot be resolved to their family boundary.
 	if err != nil {
 		return err
 	}
-	plan.mergeRequirements(deploymentRequirements)
 	plan.mergeRequirements(connectionRequirements)
 	plan.mergeRequirements(appRequirements)
 	plan.resolvedConnections = connections
@@ -314,135 +295,20 @@ func writeEngineGraphQLAuthorizationError(w http.ResponseWriter, ctx context.Con
 	accesscontrol.WriteAuthorizationError(w, err, ctx)
 }
 
-// ─── Types ──────────────────────────────────────────────────────────────────
-
-var mcpTransportURLsGraphQLType = graphql.NewObject(graphql.ObjectConfig{
-	Name: "MCPTransportURLs",
-	Fields: graphql.Fields{
-		"streamable_http":           &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
-		"sse":                       &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
-		"versioned_streamable_http": &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
-		"versioned_sse":             &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
-	},
-})
-
-var mcpServerType = graphql.NewObject(graphql.ObjectConfig{
-	Name: "MCPServer",
-	Fields: graphql.Fields{
-		"id":                &graphql.Field{Type: graphql.String},
-		"name":              &graphql.Field{Type: graphql.String},
-		"version":           &graphql.Field{Type: graphql.String},
-		"config_key":        &graphql.Field{Type: graphql.String},
-		"default_transport": &graphql.Field{Type: graphql.String},
-		"transport_urls":    &graphql.Field{Type: mcpTransportURLsGraphQLType},
-		"stable":            &graphql.Field{Type: graphql.Boolean},
-		"stable_version_id": &graphql.Field{Type: graphql.String},
-		"execution_token":   &graphql.Field{Type: graphql.String},
-		"active":            &graphql.Field{Type: graphql.Boolean},
-		"deactivated_at":    &graphql.Field{Type: graphql.String},
-		"created_at":        &graphql.Field{Type: graphql.String},
-	},
-})
-
-var mcpServerListType = graphql.NewObject(graphql.ObjectConfig{
-	Name: "MCPServerList",
-	Fields: graphql.Fields{
-		"items": &graphql.Field{Type: graphql.NewList(mcpServerType)},
-		"total": &graphql.Field{Type: graphql.Int},
-	},
-})
-
-var mcpToolUsageType = graphql.NewObject(graphql.ObjectConfig{
-	Name: "MCPToolUsage",
-	Fields: graphql.Fields{
-		"tool_name":       &graphql.Field{Type: graphql.String},
-		"count":           &graphql.Field{Type: graphql.Int},
-		"failed":          &graphql.Field{Type: graphql.Int},
-		"average_latency": &graphql.Field{Type: graphql.Float},
-	},
-})
-
-var mcpServiceUsageType = graphql.NewObject(graphql.ObjectConfig{
-	Name: "MCPServiceUsage",
-	Fields: graphql.Fields{
-		"service_name":    &graphql.Field{Type: graphql.String},
-		"count":           &graphql.Field{Type: graphql.Int},
-		"failed":          &graphql.Field{Type: graphql.Int},
-		"average_latency": &graphql.Field{Type: graphql.Float},
-	},
-})
-
-var mcpSessionSummaryType = graphql.NewObject(graphql.ObjectConfig{
-	Name: "MCPSessionSummary",
-	Fields: graphql.Fields{
-		"id":                &graphql.Field{Type: graphql.String},
-		"app_token_id":      &graphql.Field{Type: graphql.String},
-		"session_id":        &graphql.Field{Type: graphql.String},
-		"protocol_version":  &graphql.Field{Type: graphql.String},
-		"started_at":        &graphql.Field{Type: graphql.String},
-		"last_activity_at":  &graphql.Field{Type: graphql.String},
-		"ended_at":          &graphql.Field{Type: graphql.String},
-		"end_reason":        &graphql.Field{Type: graphql.String},
-		"client_name":       &graphql.Field{Type: graphql.String},
-		"client_version":    &graphql.Field{Type: graphql.String},
-		"initial_client_ip": &graphql.Field{Type: graphql.String},
-	},
-})
-
-var mcpTokenActivityType = graphql.NewObject(graphql.ObjectConfig{
-	Name: "MCPTokenActivity",
-	Fields: graphql.Fields{
-		"id":                   &graphql.Field{Type: graphql.String},
-		"name":                 &graphql.Field{Type: graphql.String},
-		"binding_mode":         &graphql.Field{Type: graphql.String},
-		"status":               &graphql.Field{Type: graphql.String},
-		"issued_by_subject_id": &graphql.Field{Type: graphql.String},
-		"execution_count":      &graphql.Field{Type: graphql.Float},
-		"session_count":        &graphql.Field{Type: graphql.Float},
-		"created_at":           &graphql.Field{Type: graphql.String},
-		"last_used_at":         &graphql.Field{Type: graphql.String},
-		"terminated_at":        &graphql.Field{Type: graphql.String},
-		"termination_reason":   &graphql.Field{Type: graphql.String},
-	},
-})
-
-var mcpAnalyticsDashboardType = graphql.NewObject(graphql.ObjectConfig{
-	Name: "MCPAnalyticsDashboard",
-	Fields: graphql.Fields{
-		"total_requests":  &graphql.Field{Type: graphql.Int},
-		"failed_requests": &graphql.Field{Type: graphql.Int},
-		"average_latency": &graphql.Field{Type: graphql.Float},
-		"active_agents":   &graphql.Field{Type: graphql.Int},
-		"tool_usage":      &graphql.Field{Type: graphql.NewList(mcpToolUsageType)},
-		"service_usage":   &graphql.Field{Type: graphql.NewList(mcpServiceUsageType)},
-		"recent_sessions": &graphql.Field{Type: graphql.NewList(mcpSessionSummaryType)},
-		"token_activity":  &graphql.Field{Type: graphql.NewList(mcpTokenActivityType)},
-	},
-})
-
-// newMCPGraphQLSchema keeps session history and execution Activity behind the shared Engine authorization surface.
-// newMCPGraphQLSchema assembles Engine-owned reads and mutations, including the authorized prompt discovery bridge.
 // newMCPGraphQLSchema wires authorized Engine reads and mutations to their shared dependencies.
 func newMCPGraphQLSchema(configStore store.ConfigRepository, s store.Store, verifier ServiceVerifier, registryClient sandbox.RegistryClient, masterKey []byte, oauthProvider OAuthProviderService, managedConnect *managedauthclient.ConnectClient, redirectURIs ...string) (graphql.Schema, error) {
 	publicInsightReader := newPublicInsightReader(registryClient)
-	packageDownloads, _ := registryClient.(sandbox.SDKPackageDownloadCountClient)
 	query := graphql.NewObject(graphql.ObjectConfig{
-		// The endpoint started with MCP operations, but it now owns broader
-		// Engine reads like buckets and Connect auth. The root type name appears
-		// in GraphQL validation errors, so keep it aligned with that surface.
+		// EngineQuery owns Engine-local workspace, bucket, connection, RBAC, audit,
+		// analytics, and Capability App catalogue reads.
 		Name: "EngineQuery",
 		Fields: graphql.Fields{
-			// Prompt discovery shares the Registry classifier without accepting arbitrary candidate payloads.
-			"classifyPromptOperation": classifyPromptOperationGraphQLField(registryClient),
-			"appScaffoldRequirements": appScaffoldRequirementsGraphQLField(s),
-			"currentActorAccess":      currentActorAccessGraphQLField(),
-			"app":                     appGraphQLField(s, packageDownloads),
-			"apps":                    appsGraphQLField(s, packageDownloads),
-			// Application grouping includes latest presentation metadata while detail reads stay exact-version scoped.
-			"appFamilies":                 appFamiliesGraphQLField(s, packageDownloads),
-			"appVersions":                 appVersionsGraphQLField(s, packageDownloads),
+			"currentActorAccess":          currentActorAccessGraphQLField(),
+			"app":                         appGraphQLField(s),
+			"apps":                        appsGraphQLField(s),
+			"appFamilies":                 appFamiliesGraphQLField(s),
+			"appVersions":                 appVersionsGraphQLField(s),
 			"appServices":                 appServicesGraphQLField(s),
-			"mcpAppOperations":            mcpAppOperationsGraphQLField(s),
 			"accessExplanation":           accessExplanationGraphQLField(s),
 			"auditEvents":                 auditEventsGraphQLField(s),
 			"appBuildSelectors":           appBuildSelectorsGraphQLField(s),
@@ -453,6 +319,8 @@ func newMCPGraphQLSchema(configStore store.ConfigRepository, s store.Store, veri
 			"teamMembers":                 teamMembersGraphQLField(s),
 			"teams":                       teamsGraphQLField(s),
 			"team":                        teamGraphQLField(s),
+			"operationGrants":             operationGrantsGraphQLField(s),
+			"operationGrantImpact":        operationGrantImpactGraphQLField(s),
 			"workspaceShares":             workspaceSharesGraphQLField(s),
 			"bucketReference":             bucketReferenceGraphQLField(s),
 			"serviceReference":            serviceReferenceGraphQLField(s),
@@ -460,10 +328,6 @@ func newMCPGraphQLSchema(configStore store.ConfigRepository, s store.Store, veri
 			"appFamilyReference":          appFamilyReferenceGraphQLField(s),
 			"workspaceConnectionProfile":  workspaceConnectionProfileGraphQLField(s),
 			"workspaceConnectionProfiles": workspaceConnectionProfilesGraphQLField(s),
-			"mcpServers":                  mcpServersField(s),
-			"mcpServerByName":             mcpServerByNameField(s),
-			"mcpAnalytics":                mcpAnalyticsField(s),
-			"mcpSessions":                 mcpSessionsField(s),
 			"bucketSummaries":             bucketSummariesGraphQLField(s),
 			"bucketSummary":               bucketSummaryGraphQLField(s),
 			"bucketSummaryPage":           bucketSummaryPageGraphQLField(s),
@@ -471,10 +335,6 @@ func newMCPGraphQLSchema(configStore store.ConfigRepository, s store.Store, veri
 			"workspaceServices":           workspaceServicesGraphQLField(s, verifier),
 			"workspaceServiceIds":         workspaceServiceIDsGraphQLField(s),
 			"workspaceServicePage":        workspaceServicePageGraphQLField(s, verifier),
-			"workspaceWebhooks":           workspaceWebhooksGraphQLField(s),
-			// The catalogue lists only persisted registrations, avoiding one resolver call per service.
-			"workspaceWebhookPage":        workspaceWebhookPageGraphQLField(s),
-			"workspaceWebhook":            workspaceWebhookGraphQLField(s),
 			"webhookEvents":               webhookEventsGraphQLField(s),
 			"webhookAnalytics":            webhookAnalyticsGraphQLField(s),
 			"engineExecutionEvents":       engineExecutionEventsGraphQLField(s),
@@ -482,12 +342,13 @@ func newMCPGraphQLSchema(configStore store.ConfigRepository, s store.Store, veri
 			"appExecutionAnalytics":       appExecutionAnalyticsGraphQLField(s),
 			"engineExecutionAnalytics":    engineExecutionAnalyticsGraphQLField(s),
 			"workspaceExecutionAnalytics": workspaceExecutionAnalyticsGraphQLField(s),
+			"executionLog":                executionLogGraphQLField(s),
+			"executionLogPayload":         executionLogPayloadGraphQLField(s),
+			"grantExecutionAnalytics":     grantExecutionAnalyticsGraphQLField(s),
+			"grantExecutionLogs":          grantExecutionLogsGraphQLField(s),
 			"publicServiceInsights":       publicServiceInsightsGraphQLField(s, publicInsightReader),
 			"serviceConsumers":            serviceConsumersGraphQLField(s),
 			"workspaceNotifications":      workspaceNotificationsGraphQLField(configStore, s, registryClient),
-			"appTokens":                   appTokensGraphQLField(s),
-			"sdkBuckets":                  sdkBucketsGraphQLField(s),
-			"bucketSDKPage":               bucketSDKPageGraphQLField(s),
 			"bucketServicePage":           bucketServicePageGraphQLField(s, verifier),
 			"bucketValues":                bucketValuesGraphQLField(s),
 			"bucketValuePage":             bucketValuePageGraphQLField(s),
@@ -498,6 +359,16 @@ func newMCPGraphQLSchema(configStore store.ConfigRepository, s store.Store, veri
 			"connectionResources":         connectionResourcesGraphQLField(s),
 			"oauthClients":                oauthClientsGraphQLField(oauthProvider),
 			"oauthScopeCatalog":           oauthScopeCatalogGraphQLField(),
+			"executionGrants":             executionGrantsGraphQLField(s),
+			"executionGrant":              executionGrantGraphQLField(s),
+			"executionGrantTokens":        executionGrantTokensGraphQLField(s),
+			"executionGrantApprovals":     executionGrantApprovalsGraphQLField(s),
+			"oidcProviders":               oidcProvidersGraphQLField(s),
+			"oidcProvider":                oidcProviderGraphQLField(s),
+			"signingKeys":                 signingKeysGraphQLField(s),
+			"workspaceServiceOwner":       workspaceServiceOwnerGraphQLField(s),
+			"publishedServices":           publishedServicesGraphQLField(s),
+			"publishedService":            publishedServiceGraphQLField(s),
 		},
 	})
 	mutation := graphql.NewObject(graphql.ObjectConfig{
@@ -521,6 +392,8 @@ func newMCPGraphQLSchema(configStore store.ConfigRepository, s store.Store, veri
 			"revokeTeamBucketAccess":            revokeTeamBucketAccessGraphQLField(s),
 			"grantTeamAppAccess":                grantTeamAppAccessGraphQLField(s),
 			"revokeTeamAppAccess":               revokeTeamAppAccessGraphQLField(s),
+			"grantOperationAccess":              grantOperationAccessGraphQLField(s),
+			"revokeOperationAccess":             revokeOperationAccessGraphQLField(s),
 			"grantWorkspaceBucketAccess":        grantWorkspaceBucketAccessGraphQLField(s),
 			"revokeWorkspaceBucketAccess":       revokeWorkspaceBucketAccessGraphQLField(s),
 			"grantWorkspaceAppAccess":           grantWorkspaceAppAccessGraphQLField(s),
@@ -528,7 +401,6 @@ func newMCPGraphQLSchema(configStore store.ConfigRepository, s store.Store, veri
 			"setWorkspaceConnectionProfile":     setWorkspaceConnectionProfileGraphQLField(s, verifier, registryClient),
 			"resetWorkspaceConnectionProfile":   resetWorkspaceConnectionProfileGraphQLField(s),
 			"updateWorkspaceNotificationStatus": updateWorkspaceNotificationStatusGraphQLField(configStore),
-			"deployMcpServer":                   deployMCPServerField(configStore, s, registryClient),
 			"deprecateApp":                      deprecateAppGraphQLField(s),
 			"undeprecateApp":                    undeprecateAppGraphQLField(s),
 			"deactivateApp":                     deactivateAppGraphQLField(s),
@@ -558,109 +430,14 @@ func registryBatchRuntimeContractFetcher(registryClient sandbox.RegistryClient) 
 	return fetcher
 }
 
-// ─── mcpServers(limit, offset) ─────────────────────────────────────────────
-
-func mcpServersField(s store.Store) *graphql.Field {
-	return &graphql.Field{
-		Type: mcpServerListType,
-		Args: graphql.FieldConfigArgument{
-			"limit":  &graphql.ArgumentConfig{Type: graphql.Int, DefaultValue: 10},
-			"offset": &graphql.ArgumentConfig{Type: graphql.Int, DefaultValue: 0},
-		},
-		Resolve: func(p graphql.ResolveParams) (interface{}, error) {
-			actor, err := actorFromContext(p.Context)
-			if err != nil {
-				return nil, err
-			}
-			limit, _ := p.Args["limit"].(int)
-			offset, _ := p.Args["offset"].(int)
-			if limit <= 0 {
-				limit = 10
-			}
-			authorized, err := graphQLAuthorizedScope(p.Context, accesscontrol.PermissionAppRead, accesscontrol.ResourceApp)
-			if err != nil {
-				return nil, err
-			}
-			scopes, total, err := s.ListAuthorizedMCPAppsByAccount(p.Context, actor.accountID, authorized, limit, offset)
-			if err != nil {
-				return nil, fmt.Errorf("list mcp servers: %w", err)
-			}
-			items := make([]map[string]interface{}, 0, len(scopes))
-			for _, scope := range scopes {
-				items = append(items, mcpServerFields(requestFromContext(p.Context), scope))
-			}
-			return map[string]interface{}{"items": items, "total": total}, nil
-		},
-	}
-}
-
+// graphQLAuthorizedScope resolves the caller's authorized resource scope for collection queries.
 func graphQLAuthorizedScope(ctx context.Context, permission accesscontrol.Permission, resource accesscontrol.ResourceType) (accesscontrol.AuthorizedScope, error) {
 	actor, ok := accesscontrol.ActorFromContext(ctx)
+	// Require an authenticated actor before computing any resource scope.
 	if !ok {
 		return accesscontrol.AuthorizedScope{}, accesscontrol.ErrAuthenticationRequired
 	}
 	return (accesscontrol.SnapshotAuthorizer{}).Scope(ctx, actor, permission, resource)
-}
-
-// ─── mcpServerByName(name, version) ────────────────────────────────────────
-
-func mcpServerByNameField(s store.Store) *graphql.Field {
-	return &graphql.Field{
-		Type: mcpServerType,
-		Args: graphql.FieldConfigArgument{
-			"name":    &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.String)},
-			"version": &graphql.ArgumentConfig{Type: graphql.String, DefaultValue: ""},
-		},
-		Resolve: func(p graphql.ResolveParams) (interface{}, error) {
-			ctx, span := otel.Tracer("engine").Start(p.Context, "engine.graphql.mcp_servers.get_by_name")
-			defer span.End()
-
-			actor, err := actorFromContext(ctx)
-			if err != nil {
-				return nil, err
-			}
-			name := p.Args["name"].(string)
-			version := p.Args["version"].(string)
-
-			scope, err := s.GetMCPAppByName(ctx, actor.accountID, name, version)
-			if err != nil {
-				if errors.Is(err, store.ErrAppRuntimeNotFound) {
-					// A strict not-found error lets clients distinguish a missing local app
-					// version from an empty optional field without consulting Registry state.
-					if version != "" {
-						return nil, fmt.Errorf("no MCP server found with name %s and version %s", name, version)
-					}
-					return nil, fmt.Errorf("no MCP server found with name %s", name)
-				}
-				return nil, fmt.Errorf("failed to fetch mcp server: %w", err)
-			}
-			return mcpServerFields(requestFromContext(ctx), *scope), nil
-		},
-	}
-}
-
-// mcpServerFields is the one place an store.AppRuntime becomes the MCPServer
-// GraphQL shape, shared by the list query and every mutation below that
-// returns the server it just acted on -- one mapping, not five copies that
-// could drift on which fields it exposes.
-func mcpServerFields(r *http.Request, scope store.AppRuntime) map[string]interface{} {
-	// Empty status belongs to compatibility projections that predate explicit
-	// lifecycle state; persisted versions must still be runnable.
-	active := scope.Status == "" || scope.Status.Runnable()
-	transportURLs := mcpTransportURLsForApp(r, scope.AppFamilyID, scope.AppID, scope.StableAppID)
-	return map[string]interface{}{
-		"id":                scope.AppID.String(),
-		"name":              scope.Name,
-		"version":           scope.Version,
-		"config_key":        scope.ConfigKey,
-		"default_transport": mcpDefaultTransport,
-		"transport_urls":    mcpTransportURLsGraphQLValue(transportURLs),
-		"stable":            scope.StableAppID == scope.AppID,
-		"stable_version_id": optionalUUIDString(scope.StableAppID),
-		"active":            active,
-		"deactivated_at":    "",
-		"created_at":        scope.CreatedAt.Format(mcpGraphQLTimeFormat),
-	}
 }
 
 const mcpGraphQLTimeFormat = "2006-01-02T15:04:05Z07:00"
@@ -677,141 +454,6 @@ func optionalGraphQLUUIDValue(value uuid.UUID) interface{} {
 		return nil
 	}
 	return value.String()
-}
-
-// ─── mcpAnalytics(app_id) ────────────────────────────────────────────────────
-
-func mcpAnalyticsField(s store.Store) *graphql.Field {
-	return &graphql.Field{
-		Type: mcpAnalyticsDashboardType,
-		Args: graphql.FieldConfigArgument{
-			"app_id": &graphql.ArgumentConfig{Type: graphql.NewNonNull(graphql.String)},
-		},
-		Resolve: func(p graphql.ResolveParams) (interface{}, error) {
-			actor, err := actorFromContext(p.Context)
-			if err != nil {
-				return nil, err
-			}
-			appID, err := uuid.Parse(p.Args["app_id"].(string))
-			if err != nil {
-				return nil, fmt.Errorf("invalid app_id")
-			}
-			app, err := appOwnedBy(p.Context, s, actor.accountID, appID)
-			if err != nil {
-				return nil, err
-			}
-			dashboard, err := s.GetMCPAnalyticsDashboard(p.Context, appID)
-			if err != nil {
-				return nil, fmt.Errorf("load mcp analytics: %w", err)
-			}
-			tokens, err := s.ListAppTokens(p.Context, app.AppFamilyID)
-			if err != nil {
-				return nil, fmt.Errorf("load mcp token activity: %w", err)
-			}
-			return mcpAnalyticsDashboardFields(dashboard, tokens), nil
-		},
-	}
-}
-
-// mcpAnalyticsDashboardFields shares the safe session projection with the paginated history endpoint.
-func mcpAnalyticsDashboardFields(d *models.MCPAnalyticsDashboard, tokens []store.AppTokenMetadata) map[string]interface{} {
-	toolUsage := make([]map[string]interface{}, 0, len(d.ToolUsage))
-	for _, u := range d.ToolUsage {
-		toolUsage = append(toolUsage, map[string]interface{}{
-			"tool_name": u.ToolName, "count": u.Count, "failed": u.Failed, "average_latency": u.AverageLatencyMs,
-		})
-	}
-	serviceUsage := make([]map[string]interface{}, 0, len(d.ServiceUsage))
-	for _, u := range d.ServiceUsage {
-		serviceUsage = append(serviceUsage, map[string]interface{}{
-			"service_name": u.ServiceName, "count": u.Count, "failed": u.Failed, "average_latency": u.AverageLatencyMs,
-		})
-	}
-	sessions := mcpSessionHistoryFields(d.RecentSessions)
-	return map[string]interface{}{
-		"total_requests": d.TotalRequests, "failed_requests": d.FailedRequests,
-		"average_latency": d.AverageLatencyMs, "active_agents": d.ActiveAgents,
-		"tool_usage": toolUsage, "service_usage": serviceUsage, "recent_sessions": sessions,
-		"token_activity": mcpTokenActivityFields(tokens),
-	}
-}
-
-func mcpTokenActivityFields(tokens []store.AppTokenMetadata) []map[string]interface{} {
-	items := make([]map[string]interface{}, 0, len(tokens))
-	for _, token := range tokens {
-		// Activity intentionally omits raw allowlists and credential IDs. Audit
-		// readers need lifecycle/use evidence, not another token-management API.
-		items = append(items, map[string]interface{}{
-			"id": token.ID.String(), "name": token.Name,
-			"binding_mode": string(token.BindingMode), "status": string(token.Status),
-			"issued_by_subject_id": formatOptionalGraphQLUUID(token.IssuedBySubjectID),
-			"execution_count":      float64(token.ExecutionCount), "session_count": float64(token.SessionCount),
-			"created_at": formatGraphQLTime(token.CreatedAt), "last_used_at": formatOptionalGraphQLTime(token.LastUsedAt),
-			"terminated_at": formatOptionalGraphQLTime(token.TerminatedAt), "termination_reason": token.TerminationReason,
-		})
-	}
-	return items
-}
-
-// ─── deployMcpServer and shared app lifecycle ────────────────────────────────
-
-// deployMCPServerField accepts the complete declarative app config and delegates
-// to the same plan/apply services as CLI, avoiding a second selections-only
-// creation contract.
-func deployMCPServerField(configStore store.ConfigRepository, s store.Store, registryClient sandbox.RegistryClient) *graphql.Field {
-	return &graphql.Field{
-		Type: mcpServerType,
-		Args: graphql.FieldConfigArgument{
-			"config":     &graphql.ArgumentConfig{Type: graphql.NewNonNull(engineJSONType)},
-			"owner_team": &graphql.ArgumentConfig{Type: graphql.String},
-		},
-		Resolve: func(p graphql.ResolveParams) (interface{}, error) {
-			actor, err := actorFromContext(p.Context)
-			if err != nil {
-				return nil, err
-			}
-			raw, err := json.Marshal(p.Args["config"])
-			if err != nil {
-				return nil, fmt.Errorf("invalid mcp config")
-			}
-			var doc sdkConfigDocument
-			if err := decodeAppConfigJSON(raw, &doc); err != nil {
-				return nil, fmt.Errorf("invalid mcp config")
-			}
-			if err := validateAppConfigDocument(doc, "mcp"); err != nil {
-				return nil, err
-			}
-			ownerTeamSlug := strings.TrimSpace(graphQLArgString(p, "owner_team"))
-			controlActor, ok := accesscontrol.ActorFromContext(p.Context)
-			if !ok {
-				return nil, accesscontrol.ErrAuthenticationRequired
-			}
-			hash := sha256.Sum256(raw)
-			configKey := fmt.Sprintf("mcp:%s:%s", doc.Name, doc.Version)
-			request := requestFromContext(p.Context)
-			apiKey := ""
-			if request != nil {
-				apiKey = request.Header.Get("X-API-Key")
-			}
-			planResult, err := createMCPConfigPlan(p.Context, configStore, s, registryClient, sdkPlanCall{
-				apiKey: apiKey, accountID: actor.accountID, actor: controlActor,
-				request: SDKConfigPlanRequest{ConfigKey: configKey, SourceHash: fmt.Sprintf("sha256:%x", hash), OwnerTeamSlug: ownerTeamSlug, Config: raw}, document: doc,
-			})
-			if err != nil {
-				return nil, err
-			}
-			result, err := executeMCPConfigApply(p.Context, configStore, s, registryClient, sdkApplyCall{
-				apiKey: apiKey, accountID: actor.accountID, actor: controlActor,
-				planID: planResult.plan.ID, planRevision: planResult.plan.Revision, sourceHash: planResult.plan.SourceHash,
-			})
-			if err != nil {
-				return nil, err
-			}
-			fields := mcpServerFields(request, result.Scope)
-			fields["execution_token"] = result.ExecutionToken
-			return fields, nil
-		},
-	}
 }
 
 // appLifecycleMutationField builds a traced GraphQL boolean mutation that
@@ -896,7 +538,7 @@ func undeprecateAppGraphQLField(s store.Store) *graphql.Field {
 	)
 }
 
-// deactivateAppGraphQLField deactivates an app and terminates live MCP sessions when applicable.
+// deactivateAppGraphQLField deactivates an immutable Capability App version.
 func deactivateAppGraphQLField(s store.Store) *graphql.Field {
 	return appLifecycleMutationField(
 		s,
@@ -906,15 +548,7 @@ func deactivateAppGraphQLField(s store.Store) *graphql.Field {
 		"deactivated",
 		func(graphql.ResolveParams) (func(context.Context, accesscontrol.Actor, *store.App) error, error) {
 			return func(ctx context.Context, actor accesscontrol.Actor, app *store.App) error {
-				// Persist deactivation before dropping active runtime sessions.
-				if err := applifecycle.New(s).Deactivate(ctx, app.AppID, actor.SubjectID); err != nil {
-					return err
-				}
-				// MCP-only apps (no SDK generator version) terminate live sessions immediately on deactivation.
-				if app.GeneratorVersion == "" {
-					sandbox.TerminateMCPSessionsForApp(app.AppID.String())
-				}
-				return nil
+				return applifecycle.New(s).Deactivate(ctx, app.AppID, actor.SubjectID)
 			}, nil
 		},
 	)

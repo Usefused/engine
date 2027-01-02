@@ -108,7 +108,7 @@ consumer token against Google without printing identity data. Setup takes
 `DATABASE_URL`, `METADATA_FILE`, `BUCKET_OUTPUT_FILE`, and Fused's base64
 `FUSED_ENCRYPTION_KEY`; only broker setup receives the Google client pair. The
 Registry harness takes `LICENSE_OUTPUT_FILE` for mode-0600 license output and
-`SERVICE_FIXTURE_FILE` for credential-free GraphQL provider metadata.
+`SERVICE_FIXTURE_FILE` for non-secret GraphQL provider metadata.
 
 This proves local communication between independently running Fused deployments. It does
 not establish production deployment readiness: authenticated broker audience

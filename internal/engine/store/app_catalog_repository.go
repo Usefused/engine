@@ -16,23 +16,19 @@ import (
 )
 
 type AppCatalogItem struct {
-	AppFamilyID                uuid.UUID
-	AppID                      uuid.UUID
-	StableAppID                uuid.UUID
-	Name                       string
-	Description                string
-	FusedIntelligentClassifier bool
-	HostedMCP                  bool
-	Version                    string
-	Kind                       AppKind
-	DeliveryMode               AppDeliveryMode
-	Status                     AppStatus
-	CreatedAt                  time.Time
-	TargetLanguage             string
-	GeneratorVersion           string
-	Readme                     string
-	Selections                 []models.SDKSelection
-	PlannedDeactivationAt      *time.Time
+	AppFamilyID           uuid.UUID
+	AppID                 uuid.UUID
+	ActiveAppID           uuid.UUID
+	Name                  string
+	Description           string
+	Version               string
+	Kind                  AppKind
+	Status                AppStatus
+	CreatedAt             time.Time
+	TargetLanguage        string
+	BundleDigest          string
+	Selections            []models.SDKSelection
+	PlannedDeactivationAt *time.Time
 }
 
 type AppServiceSummary struct {
@@ -52,20 +48,20 @@ type AppCatalogRepository interface {
 	ListAuthorizedAppServiceSummaries(context.Context, uuid.UUID, uuid.UUID, accesscontrol.AuthorizedScope) ([]AppServiceSummary, error)
 }
 
-// appCatalogSelect shares exact-plan description recovery with runtime identity reads.
+// appCatalogSelect projects Capability App versions and their promoted family pointer.
 const appCatalogSelect = `
 	SELECT app.app_family_id, app.app_id,
-	       COALESCE(family.mcp_stable_app_id, '00000000-0000-0000-0000-000000000000'::uuid),
+	       COALESCE(family.unified_active_app_id, '00000000-0000-0000-0000-000000000000'::uuid),
 	       family.display_name,
-	       COALESCE(plan.description, ''), COALESCE((plan.resolved_payload->>'fused-intelligent-classifier')::boolean, false), app.version,
-	       family.kind, COALESCE(family.delivery_mode, 'sdk'), app.status, app.hosted_mcp, app.created_at, COALESCE(family.target_language, ''),
-	       COALESCE(app.generator_version, ''), COALESCE(plan.resolved_payload->>'readme', ''), app.selections,
+	       COALESCE(plan.description, ''), app.version,
+	       family.kind, app.status, app.created_at, COALESCE(family.target_language, ''),
+	       COALESCE(app.bundle_digest, ''), app.selections,
 	       app.planned_deactivation_at
 	FROM fused_apps app
 	JOIN fused_app_families family
 	  ON family.app_family_id = app.app_family_id AND family.account_id = app.account_id
 	LEFT JOIN LATERAL (
-		SELECT applied.resolved_payload, ` + appliedAppDescriptionSQL + ` AS description
+		SELECT COALESCE(applied.resolved_payload->>'description', applied.desired_state->>'description', '') AS description
 		FROM fused_config_plans applied
 		WHERE applied.config_key = app.config_key AND applied.source_hash = app.source_hash
 		  AND applied.status = 'applied'
@@ -130,12 +126,16 @@ func (s *postgresStore) ListAuthorizedAppsByFamily(ctx context.Context, accountI
 	return scanAppCatalogItems(rows)
 }
 
-// ListAuthorizedAppServiceSummaries counts absent or JSON-null physical lists as empty for imported-only apps.
+// ListAuthorizedAppServiceSummaries counts absent or JSON-null physical lists as empty for imported-only apps
+// and uses the greater of endpoint_ids or semantic operation_names so Capability App selections report accurate counts.
 func (s *postgresStore) ListAuthorizedAppServiceSummaries(ctx context.Context, accountID, appID uuid.UUID, scope accesscontrol.AuthorizedScope) ([]AppServiceSummary, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT service.service_id, COALESCE(service.service_slug, ''), COALESCE(service.service_name, ''),
 		       COALESCE(version.version, ''), COALESCE((selection->>'select_all')::boolean, false),
-		       jsonb_array_length(COALESCE(NULLIF(selection->'endpoint_ids', 'null'::jsonb), '[]'::jsonb)),
+		       GREATEST(
+		         jsonb_array_length(COALESCE(NULLIF(selection->'endpoint_ids', 'null'::jsonb), '[]'::jsonb)),
+		         jsonb_array_length(COALESCE(NULLIF(selection->'operation_names', 'null'::jsonb), '[]'::jsonb))
+		       ),
 		       jsonb_array_length(COALESCE(NULLIF(selection->'webhook_ids', 'null'::jsonb), '[]'::jsonb))
 		FROM fused_apps app
 		CROSS JOIN LATERAL jsonb_array_elements(app.selections) selection
@@ -164,14 +164,15 @@ func (s *postgresStore) ListAuthorizedAppServiceSummaries(ctx context.Context, a
 type appCatalogScanner interface{ Scan(...any) error }
 
 // scanAppCatalogItem preserves the fixed SQL projection order for one immutable
-// catalogue version and its family promotion state.
+// Capability App version and its family promotion state.
 func scanAppCatalogItem(row appCatalogScanner) (*AppCatalogItem, error) {
 	var item AppCatalogItem
 	var selections json.RawMessage
-	err := row.Scan(&item.AppFamilyID, &item.AppID, &item.StableAppID, &item.Name, &item.Description, &item.FusedIntelligentClassifier,
-		&item.Version, &item.Kind, &item.DeliveryMode, &item.Status, &item.HostedMCP, &item.CreatedAt, &item.TargetLanguage,
-		&item.GeneratorVersion, &item.Readme, &selections, &item.PlannedDeactivationAt)
-	if err == nil {
+	err := row.Scan(&item.AppFamilyID, &item.AppID, &item.ActiveAppID, &item.Name, &item.Description,
+		&item.Version, &item.Kind, &item.Status, &item.CreatedAt, &item.TargetLanguage,
+		&item.BundleDigest, &selections, &item.PlannedDeactivationAt)
+	// Decode stored selections defensively without breaking empty Capability App selection arrays.
+	if err == nil && len(selections) > 0 {
 		err = json.Unmarshal(selections, &item.Selections)
 	}
 	return &item, err

@@ -32,7 +32,7 @@ func TestUnifiedAppBundleDigestIsVersionIdentity(t *testing.T) {
 
 // TestUnifiedAppBundleAdmissionBounds protects the database artifact limit and object-shaped manifest contract.
 func TestUnifiedAppBundleAdmissionBounds(t *testing.T) {
-	valid := UnifiedAppBundle{AppID: uuid.New(), SourceHash: "sha256:source", BundleJS: "exports.run = () => 1;", Manifest: json.RawMessage(`{"schemaVersion":1,"inputSchema":{},"outputSchema":{},"searchable":[],"selectedOperations":[]}`)}
+	valid := UnifiedAppBundle{AppID: uuid.New(), SourceHash: "sha256:source", BundleJS: "exports.run = () => 1;", Manifest: json.RawMessage(`{"schemaVersion":1,"app":{"name":"demo","version":"1.0.0"},"entries":{}}`)}
 	cases := []struct {
 		name    string
 		bundle  UnifiedAppBundle
@@ -56,7 +56,7 @@ func TestUnifiedAppBundleAdmissionBounds(t *testing.T) {
 	}
 }
 
-// TestUnifiedAppBundleImmutableVersions verifies exact-version writes, reads, and cascade cleanup in PostgreSQL.
+// TestUnifiedAppBundleImmutableVersions verifies exact-version writes, promotion, reads, and cascade cleanup in PostgreSQL.
 func TestUnifiedAppBundleImmutableVersions(t *testing.T) {
 	databaseURL := os.Getenv("DATABASE_URL")
 	// Durable bundle behavior needs an explicitly configured local PostgreSQL integration database.
@@ -65,21 +65,11 @@ func TestUnifiedAppBundleImmutableVersions(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
-	pool, err := db.InitEnginePostgres(ctx, databaseURL)
-	// Schema initialization must include the bundle table before exact app versions are seeded.
-	if err != nil {
-		t.Fatalf("initialize Engine database: %v", err)
-	}
+	pool := isolatedBootstrapPool(t, ctx, databaseURL)
 	t.Cleanup(pool.Close)
 	accountID, familyID, firstID, secondID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	teamID := seedAppOwnerTeam(t, ctx, pool)
-	// Cleanup removes only this test's identities, preserving unrelated developer data.
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_apps WHERE app_id IN ($1, $2)`, firstID, secondID)
-		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_app_families WHERE app_family_id = $1`, familyID)
-		_, _ = pool.Exec(context.Background(), `DELETE FROM fused_teams WHERE id = $1`, teamID)
-	})
-	_, err = pool.Exec(ctx, `
+	_, err := pool.Exec(ctx, `
 		INSERT INTO fused_app_families (app_family_id, account_id, kind, canonical_name, display_name, target_language, owner_team_id)
 		VALUES ($1, $2, 'unified_app', $3, 'Bundle test', 'typescript', $4)
 	`, familyID, accountID, "bundle-"+familyID.String(), teamID)
@@ -87,44 +77,37 @@ func TestUnifiedAppBundleImmutableVersions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed app family: %v", err)
 	}
-	manifest := json.RawMessage(`{"schemaVersion":1,"inputSchema":{},"outputSchema":{},"searchable":[],"selectedOperations":[]}`)
+	manifest := json.RawMessage(`{"schemaVersion":1,"app":{"name":"demo","version":"1.0.0"},"entries":{}}`)
 	first := UnifiedAppBundle{AppID: firstID, SourceHash: "sha256:first", BundleJS: "exports.run = () => 1;", Manifest: manifest}
 	second := UnifiedAppBundle{AppID: secondID, SourceHash: "sha256:second", BundleJS: "exports.run = () => 2;", Manifest: manifest}
 	_, err = pool.Exec(ctx, `
-		INSERT INTO fused_apps (app_id, app_family_id, account_id, version, config_key, source_hash, bundle_digest, hosted_mcp, status, scope_schema_version, selections)
-		VALUES ($1, $3, $4, '1.0.0', $5, 'sha256:first', $7, true, 'active', $9, '[]'),
-		       ($2, $3, $4, '2.0.0', $6, 'sha256:second', $8, true, 'active', $9, '[]')
+		INSERT INTO fused_apps (app_id, app_family_id, account_id, version, config_key, source_hash, bundle_digest, status, scope_schema_version, selections)
+		VALUES ($1, $3, $4, '1.0.0', $5, 'sha256:first', $7, 'active', $9, '[]'),
+		       ($2, $3, $4, '2.0.0', $6, 'sha256:second', $8, 'active', $9, '[]')
 	`, firstID, secondID, familyID, accountID, "bundle:first:"+firstID.String(), "bundle:second:"+secondID.String(), UnifiedAppBundleDigest([]byte(first.BundleJS)), UnifiedAppBundleDigest([]byte(second.BundleJS)), models.AppScopeSchemaVersion)
 	// Persistence must see both exact version foreign-key targets before saving artifacts.
 	if err != nil {
 		t.Fatalf("seed app versions: %v", err)
 	}
 	repository := NewPostgresStore(pool).(UnifiedAppBundleStore)
-	targets := NewPostgresStore(pool).(UnifiedAppTargetStore)
-	warm := NewPostgresStore(pool).(UnifiedAppWarmStore)
-	routes := NewPostgresStore(pool).(interface {
-		ResolveMCPRoute(context.Context, uuid.UUID) (*MCPRouteTarget, error)
-	})
+	promotion := NewPostgresStore(pool).(UnifiedAppPromotionStore)
 	assertUnifiedAppBundleRequiresPlannedDigest(t, ctx, pool, repository, first)
-	assertUnifiedAppBundleCreation(t, ctx, repository, targets, warm, routes, familyID, first, second)
+	assertUnifiedAppBundleCreation(t, ctx, repository, promotion, familyID, first, second)
 	assertUnifiedAppTrafficPromotion(t, ctx, pool, familyID, firstID, secondID)
-	assertUnifiedAppAttachmentResolution(t, ctx, pool, accountID, familyID)
 	assertUnifiedAppBundleReads(t, ctx, repository, first, second)
 	assertUnifiedAppBundleRejectsTampering(t, ctx, pool, repository, firstID)
-	assertUnifiedAppBundleCascade(t, ctx, pool, repository, targets, databaseURL, firstID, secondID)
+	assertUnifiedAppBundleCascade(t, ctx, pool, repository, promotion, databaseURL, familyID, firstID, secondID)
 }
 
 // assertUnifiedAppBundleRequiresPlannedDigest proves an app.manage caller cannot supply code absent from the plan.
 func assertUnifiedAppBundleRequiresPlannedDigest(t *testing.T, ctx context.Context, pool *pgxpool.Pool, repository UnifiedAppBundleStore, first UnifiedAppBundle) {
 	t.Helper()
-	// An app.manage caller cannot attach compiled code before the exact version has a planned digest.
 	if _, err := pool.Exec(ctx, `UPDATE fused_apps SET bundle_digest = NULL WHERE app_id = $1`, first.AppID); err != nil {
 		t.Fatalf("remove planned digest: %v", err)
 	}
 	if err := repository.CreateUnifiedAppBundle(ctx, first); !errors.Is(err, ErrUnifiedAppBundleNotFound) {
 		t.Fatalf("unpinned bundle error = %v, want unavailable version", err)
 	}
-	// A pinned digest for different compiled bytes is equally unable to authorize this artifact.
 	if _, err := pool.Exec(ctx, `UPDATE fused_apps SET bundle_digest = $2 WHERE app_id = $1`, first.AppID, UnifiedAppBundleDigest([]byte("different"))); err != nil {
 		t.Fatalf("set wrong planned digest: %v", err)
 	}
@@ -139,7 +122,6 @@ func assertUnifiedAppBundleRequiresPlannedDigest(t *testing.T, ctx context.Conte
 // assertUnifiedAppBundleRejectsTampering keeps stored-byte corruption from executing under a valid source label.
 func assertUnifiedAppBundleRejectsTampering(t *testing.T, ctx context.Context, pool *pgxpool.Pool, repository UnifiedAppBundleStore, appID uuid.UUID) {
 	t.Helper()
-	// Even database corruption cannot turn an attached artifact into executable code with a valid source label.
 	if _, err := pool.Exec(ctx, `UPDATE fused_unified_app_bundles SET bundle_js = $2 WHERE app_id = $1`, appID, "exports.run = () => 99;"); err != nil {
 		t.Fatalf("mutate stored bundle for integrity test: %v", err)
 	}
@@ -149,88 +131,26 @@ func assertUnifiedAppBundleRejectsTampering(t *testing.T, ctx context.Context, p
 }
 
 // assertUnifiedAppBundleCreation proves exact siblings, semantic retry, and write-once conflict behavior.
-func assertUnifiedAppBundleCreation(t *testing.T, ctx context.Context, repository UnifiedAppBundleStore, targets UnifiedAppTargetStore, warm UnifiedAppWarmStore, routes interface {
-	ResolveMCPRoute(context.Context, uuid.UUID) (*MCPRouteTarget, error)
-}, familyID uuid.UUID, first, second UnifiedAppBundle) {
-	t.Helper()
-	assertUnifiedAppBundlePromotion(t, ctx, repository, targets, first, second)
-	assertUnifiedAppPromotedRoutes(t, ctx, routes, familyID, first.AppID, second.AppID)
-	assertUnifiedAppWarmTarget(t, ctx, warm, familyID, second)
-	assertUnifiedAppBundleRetryAndRollback(t, ctx, repository, targets, first, second)
-}
-
-// assertUnifiedAppBundlePromotion proves only an attached bundle can become a traffic target.
-func assertUnifiedAppBundlePromotion(t *testing.T, ctx context.Context, repository UnifiedAppBundleStore, targets UnifiedAppTargetStore, first, second UnifiedAppBundle) {
+func assertUnifiedAppBundleCreation(t *testing.T, ctx context.Context, repository UnifiedAppBundleStore, promotion UnifiedAppPromotionStore, familyID uuid.UUID, first, second UnifiedAppBundle) {
 	t.Helper()
 	// Applying a version alone cannot interrupt the previous ready version.
-	assertUnifiedAppTarget(t, ctx, targets, first.AppID, false)
-	assertUnifiedAppTarget(t, ctx, targets, second.AppID, false)
-	// Distinct app IDs in one family must retain their own compiled source and manifest.
+	assertUnifiedAppTarget(t, ctx, promotion, familyID, uuid.Nil)
 	if err := repository.CreateUnifiedAppBundle(ctx, first); err != nil {
 		t.Fatalf("create first bundle: %v", err)
 	}
-	assertUnifiedAppTarget(t, ctx, targets, first.AppID, true)
+	assertUnifiedAppTarget(t, ctx, promotion, familyID, first.AppID)
 	if err := repository.CreateUnifiedAppBundle(ctx, second); err != nil {
 		t.Fatalf("create second bundle: %v", err)
 	}
-	// The new ready version is the only admitted target.
-	assertUnifiedAppTarget(t, ctx, targets, first.AppID, false)
-	assertUnifiedAppTarget(t, ctx, targets, second.AppID, true)
-}
+	assertUnifiedAppTarget(t, ctx, promotion, familyID, second.AppID)
 
-// assertUnifiedAppPromotedRoutes checks both pinned and stable MCP routes after promotion.
-func assertUnifiedAppPromotedRoutes(t *testing.T, ctx context.Context, routes interface {
-	ResolveMCPRoute(context.Context, uuid.UUID) (*MCPRouteTarget, error)
-}, familyID, firstID, secondID uuid.UUID) {
-	t.Helper()
-	// A pinned MCP route cannot bypass the new family target after promotion.
-	if _, err := routes.ResolveMCPRoute(ctx, firstID); !errors.Is(err, ErrAppNotFound) {
-		t.Fatalf("old pinned MCP route error = %v, want not found", err)
-	}
-	if route, err := routes.ResolveMCPRoute(ctx, secondID); err != nil || route == nil || route.AppID != secondID {
-		t.Fatalf("current pinned MCP route = %#v, %v", route, err)
-	}
-	// The stable family route must move only with the ready bundle, not with an earlier apply.
-	if route, err := routes.ResolveMCPRoute(ctx, familyID); err != nil || route == nil || route.AppID != secondID || !route.Stable {
-		t.Fatalf("current stable MCP route = %#v, %v", route, err)
-	}
-}
-
-// assertUnifiedAppWarmTarget requires exactly the promoted version in the prewarm query.
-func assertUnifiedAppWarmTarget(t *testing.T, ctx context.Context, warm UnifiedAppWarmStore, familyID uuid.UUID, second UnifiedAppBundle) {
-	t.Helper()
-	listed, err := warm.ListWarmUnifiedAppBundles(ctx)
-	// An invalid target list cannot be treated as an empty warm plan.
-	if err != nil {
-		t.Fatalf("list warm unified apps: %v", err)
-	}
-	var fixtureTargets int
-	for _, candidate := range listed {
-		// Other fixture families may share an integration database, but this family gets exactly one warm worker.
-		if candidate.FamilyID == familyID {
-			fixtureTargets++
-			if candidate.AppID != second.AppID || candidate.BundleJS != second.BundleJS {
-				t.Fatalf("warm target for fixture family = %#v", candidate)
-			}
-		}
-	}
-	if fixtureTargets != 1 {
-		t.Fatalf("warm target count for fixture family = %d, want 1", fixtureTargets)
-	}
-}
-
-// assertUnifiedAppBundleRetryAndRollback preserves immutable bytes while changing only the family pointer.
-func assertUnifiedAppBundleRetryAndRollback(t *testing.T, ctx context.Context, repository UnifiedAppBundleStore, targets UnifiedAppTargetStore, first, second UnifiedAppBundle) {
-	t.Helper()
 	// JSONB equality makes a semantically identical retry idempotent despite whitespace.
 	identical := first
-	identical.Manifest = json.RawMessage(`{ "schemaVersion": 1, "inputSchema": {}, "outputSchema": {}, "searchable": [], "selectedOperations": [] }`)
+	identical.Manifest = json.RawMessage(`{ "schemaVersion": 1, "app": { "name": "demo", "version": "1.0.0" }, "entries": {} }`)
 	if err := repository.CreateUnifiedAppBundle(ctx, identical); err != nil {
 		t.Fatalf("retry identical bundle: %v", err)
 	}
-	// An explicit exact-version reapply can roll the family back without replacing immutable code.
-	assertUnifiedAppTarget(t, ctx, targets, first.AppID, true)
-	assertUnifiedAppTarget(t, ctx, targets, second.AppID, false)
+	assertUnifiedAppTarget(t, ctx, promotion, familyID, first.AppID)
 	changed := first
 	changed.BundleJS = "exports.run = () => 99;"
 	// Replacing any compiled script for the same app version must be rejected.
@@ -239,13 +159,12 @@ func assertUnifiedAppBundleRetryAndRollback(t *testing.T, ctx context.Context, r
 	}
 }
 
-// assertUnifiedAppTarget verifies that promotion changes one family pointer, never both siblings.
-func assertUnifiedAppTarget(t *testing.T, ctx context.Context, targets UnifiedAppTargetStore, appID uuid.UUID, want bool) {
+// assertUnifiedAppTarget verifies the family traffic pointer equals wantID.
+func assertUnifiedAppTarget(t *testing.T, ctx context.Context, promotion UnifiedAppPromotionStore, familyID, wantID uuid.UUID) {
 	t.Helper()
-	active, err := targets.IsUnifiedAppTrafficTarget(ctx, appID)
-	// A failed target query cannot masquerade as a correctly denied version.
-	if err != nil || active != want {
-		t.Fatalf("unified app target %s = %t, %v; want %t", appID, active, err, want)
+	target, err := promotion.UnifiedAppTrafficTarget(ctx, familyID)
+	if err != nil || target != wantID {
+		t.Fatalf("UnifiedAppTrafficTarget(%s) = %s, %v; want %s", familyID, target, err, wantID)
 	}
 }
 
@@ -253,22 +172,19 @@ func assertUnifiedAppTarget(t *testing.T, ctx context.Context, targets UnifiedAp
 func assertUnifiedAppBundleReads(t *testing.T, ctx context.Context, repository UnifiedAppBundleStore, first, second UnifiedAppBundle) {
 	t.Helper()
 	loadedFirst, err := repository.GetUnifiedAppBundle(ctx, first.AppID)
-	// The rejected replacement cannot alter the retained exact-version bundle.
 	if err != nil || loadedFirst.BundleJS != first.BundleJS || loadedFirst.SourceHash != first.SourceHash {
 		t.Fatalf("first bundle = (%#v, %v)", loadedFirst, err)
 	}
 	loadedSecond, err := repository.GetUnifiedAppBundle(ctx, second.AppID)
-	// Fetch by app ID must not resolve to another version in the same family.
 	if err != nil || loadedSecond.BundleJS != second.BundleJS || loadedSecond.AppID != second.AppID {
 		t.Fatalf("second bundle = (%#v, %v)", loadedSecond, err)
 	}
 }
 
 // assertUnifiedAppBundleCascade proves version deletion removes only its own compiled artifact.
-func assertUnifiedAppBundleCascade(t *testing.T, ctx context.Context, pool *pgxpool.Pool, repository UnifiedAppBundleStore, targets UnifiedAppTargetStore, databaseURL string, firstID, secondID uuid.UUID) {
+func assertUnifiedAppBundleCascade(t *testing.T, ctx context.Context, pool *pgxpool.Pool, repository UnifiedAppBundleStore, promotion UnifiedAppPromotionStore, databaseURL string, familyID, firstID, secondID uuid.UUID) {
 	t.Helper()
 	_, err := pool.Exec(ctx, `DELETE FROM fused_apps WHERE app_id = $1`, firstID)
-	// Version deletion must cascade only its own compiled artifact.
 	if err != nil {
 		t.Fatalf("delete first app version: %v", err)
 	}
@@ -284,5 +200,5 @@ func assertUnifiedAppBundleCascade(t *testing.T, ctx context.Context, pool *pgxp
 		t.Fatalf("restart Engine schema after target deletion: %v", err)
 	}
 	restarted.Close()
-	assertUnifiedAppTarget(t, ctx, targets, secondID, false)
+	assertUnifiedAppTarget(t, ctx, promotion, familyID, uuid.Nil)
 }

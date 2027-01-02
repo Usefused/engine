@@ -136,7 +136,7 @@ func validateConnectAuditSDK(ctx context.Context, s store.Store, appID uuid.UUID
 	return nil
 }
 
-// resolveConnectAuditSDKFamily resolves only SDK kind and ownership metadata needed for audit authorization.
+// resolveConnectAuditSDKFamily resolves only Capability App kind and ownership metadata needed for audit authorization.
 func resolveConnectAuditSDKFamily(ctx context.Context, s store.Store, accountID, appID uuid.UUID) (uuid.UUID, error) {
 	app, err := s.GetApp(ctx, appID)
 	// Missing or cross-account versions cannot contribute a trusted family identity.
@@ -144,8 +144,8 @@ func resolveConnectAuditSDKFamily(ctx context.Context, s store.Store, accountID,
 		return uuid.Nil, store.ErrAppNotFound
 	}
 	family, err := s.GetAppFamily(ctx, app.AppFamilyID)
-	// MCP families and cross-account metadata are never valid for the CLI's SDK-only audit selector.
-	if err != nil || family == nil || family.AccountID != accountID || family.Kind != store.AppKindSDK {
+	// Non-Capability-App or cross-account families are rejected fail-closed.
+	if err != nil || family == nil || family.AccountID != accountID || family.Kind != store.AppKindUnifiedApp {
 		return uuid.Nil, store.ErrAppFamilyNotFound
 	}
 	return family.AppFamilyID, nil
@@ -503,21 +503,15 @@ func connectApplicationCredentialRemediation(call connectAdminCall, authType, au
 	return "Run " + missing.Command() + ", then retry the connection."
 }
 
-// resolveExplicitConnectCredentialSource admits one enabled source scheme through the planner's set-based local snapshot path.
+// resolveExplicitConnectCredentialSource admits one enabled workspace source service and auth scheme from local snapshots.
 func resolveExplicitConnectCredentialSource(ctx context.Context, s store.Store, call connectAdminCall) (connectauth.ApplicationCredentialSource, error) {
 	parsed, err := parseAppAuthReference(call.authRef)
 	// Invalid syntax must stop before any workspace identity can be resolved from its segments.
 	if err != nil {
 		return connectauth.ApplicationCredentialSource{}, connectRuntimeHTTPError{status: http.StatusBadRequest, code: "invalid_connect_auth_ref", message: "auth_ref must use ${bucket.auth.<service>.<authName>} or ${fused.bucket.auth.<service>.<authName>}"}
 	}
-	contracts, err := connectGenerationContractStore(s)
-	// Both reference forms resolve their service key against the local planning
-	// snapshot before any identity is persisted on consent state.
-	if err != nil {
-		return connectauth.ApplicationCredentialSource{}, err
-	}
-	sourceID, err := resolveConnectCredentialSourceID(ctx, contracts, parsed.ServiceKey)
-	// Preserve the bounded identity-resolution error returned by the shared local lookup.
+	sourceService, err := resolveConnectCredentialSourceService(ctx, s, parsed.ServiceKey)
+	// Missing or unactivated local services cannot float to Registry discovery.
 	if err != nil {
 		return connectauth.ApplicationCredentialSource{}, err
 	}
@@ -529,72 +523,64 @@ func resolveExplicitConnectCredentialSource(ctx context.Context, s store.Store, 
 		if parsed.AuthName != call.authName {
 			return connectauth.ApplicationCredentialSource{}, connectRuntimeHTTPError{status: http.StatusBadRequest, code: "connect_auth_ref_incompatible", message: "managed auth reference scheme does not match the target auth scheme"}
 		}
-		return connectauth.ApplicationCredentialSource{ServiceID: sourceID, AuthType: call.authType, AuthName: parsed.AuthName, Managed: true}, nil
+		return connectauth.ApplicationCredentialSource{ServiceID: sourceService.ServiceID, AuthType: call.authType, AuthName: parsed.AuthName, Managed: true}, nil
 	}
-	version, err := resolveConnectCredentialSourceVersion(ctx, s, sourceID)
-	// A source without one pinned workspace version cannot authorize credential reuse.
-	if err != nil {
-		return connectauth.ApplicationCredentialSource{}, err
-	}
-	// Contract compatibility must be proven before the source identity is persisted on consent state.
-	if err := validateConnectCredentialSourceContract(ctx, contracts, sourceID, version, call.authType, parsed.AuthName); err != nil {
+	// Contract compatibility must be proven from the pinned local snapshot before persisting source identity.
+	if err := validateConnectCredentialSourceContract(ctx, s, sourceService.ServiceID, sourceService.ServiceVersionID, call.authType, parsed.AuthName); err != nil {
 		return connectauth.ApplicationCredentialSource{}, err
 	}
 	// A self-reference obscures the direct family without providing reusable routing.
-	if sourceID == call.serviceID && parsed.AuthName == call.authName {
+	if sourceService.ServiceID == call.serviceID && parsed.AuthName == call.authName {
 		return connectauth.ApplicationCredentialSource{}, connectRuntimeHTTPError{status: http.StatusBadRequest, code: "connect_auth_ref_self", message: "a credential cannot reference itself"}
 	}
-	return connectauth.ApplicationCredentialSource{ServiceID: sourceID, AuthType: call.authType, AuthName: parsed.AuthName}, nil
+	return connectauth.ApplicationCredentialSource{ServiceID: sourceService.ServiceID, AuthType: call.authType, AuthName: parsed.AuthName}, nil
 }
 
-// connectGenerationContractStore exposes the exact local planning snapshot required for credential-source admission.
-func connectGenerationContractStore(s store.Store) (store.GenerationContractStore, error) {
-	contracts, ok := s.(store.GenerationContractStore)
-	// Source routing must fail closed when the Engine cannot reuse the SDK/MCP planning boundary.
+// resolveConnectCredentialSourceService resolves one enabled workspace service by canonical slug, name, or UUID.
+func resolveConnectCredentialSourceService(ctx context.Context, s store.Store, serviceKey string) (store.WorkspaceService, error) {
+	services, err := s.ListWorkspaceServices(ctx, nil)
+	// Preserve storage errors distinctly from absent workspace membership.
+	if err != nil {
+		return store.WorkspaceService{}, connectRuntimeHTTPError{status: http.StatusConflict, code: "connect_auth_ref_unavailable", message: "referenced credential source is unavailable"}
+	}
+	normalizedKey := strings.ToLower(strings.TrimSpace(serviceKey))
+	var matched *store.WorkspaceService
+	for i := range services {
+		ws := services[i]
+		// Match exact UUID, canonical slug, or canonical display name without Registry fallback.
+		if ws.ServiceID.String() == serviceKey || strings.ToLower(strings.TrimSpace(ws.ServiceSlug)) == normalizedKey || strings.ToLower(strings.TrimSpace(ws.ServiceName)) == normalizedKey {
+			// Ambiguous canonical keys fail closed rather than picking an arbitrary service.
+			if matched != nil && matched.ServiceID != ws.ServiceID {
+				return store.WorkspaceService{}, connectRuntimeHTTPError{status: http.StatusConflict, code: "connect_auth_ref_unavailable", message: "referenced credential source is ambiguous"}
+			}
+			copyWS := ws
+			matched = &copyWS
+		}
+	}
+	// Require one enabled workspace service with an active pinned version.
+	if matched == nil || matched.ServiceID == uuid.Nil {
+		return store.WorkspaceService{}, connectRuntimeHTTPError{status: http.StatusBadRequest, code: "connect_auth_ref_unavailable", message: "referenced credential source is not enabled in the workspace"}
+	}
+	if matched.ServiceVersionID == uuid.Nil || strings.TrimSpace(matched.Version) == "" {
+		return store.WorkspaceService{}, connectRuntimeHTTPError{status: http.StatusConflict, code: "connect_auth_ref_unavailable", message: "referenced credential source has no enabled version"}
+	}
+	return *matched, nil
+}
+
+// validateConnectCredentialSourceContract admits the exact referenced scheme from the pinned local snapshot.
+func validateConnectCredentialSourceContract(ctx context.Context, s store.Store, sourceID, serviceVersionID uuid.UUID, targetAuthType, sourceAuthName string) error {
+	snapshots, ok := s.(store.ServiceContractSnapshotStore)
+	// Source routing must fail closed when local service contract storage is unavailable.
 	if !ok {
-		return nil, connectRuntimeHTTPError{status: http.StatusServiceUnavailable, code: "local_contract_store_unavailable", message: "local service contract storage is unavailable"}
+		return connectRuntimeHTTPError{status: http.StatusServiceUnavailable, code: "local_contract_store_unavailable", message: "local service contract storage is unavailable"}
 	}
-	return contracts, nil
-}
-
-// resolveConnectCredentialSourceID resolves one explicit service key without falling through to Registry discovery.
-func resolveConnectCredentialSourceID(ctx context.Context, contracts store.GenerationContractStore, serviceKey string) (uuid.UUID, error) {
-	resolved, err := contracts.ResolveGenerationServiceIDsByKeys(ctx, []string{serviceKey})
-	// Transport or local-store failure is distinct from a syntactically valid but unavailable source.
-	if err != nil {
-		return uuid.Nil, connectRuntimeHTTPError{status: http.StatusConflict, code: "connect_auth_ref_unavailable", message: "referenced credential source is unavailable"}
-	}
-	sourceID, found := resolved[serviceKey]
-	// Missing or ambiguous local identity cannot float to a similarly named Registry service.
-	if !found || sourceID == uuid.Nil {
-		return uuid.Nil, connectRuntimeHTTPError{status: http.StatusBadRequest, code: "connect_auth_ref_unavailable", message: "referenced credential source is not enabled in the workspace"}
-	}
-	return sourceID, nil
-}
-
-// resolveConnectCredentialSourceVersion pins standalone reuse to the source's one enabled workspace version.
-func resolveConnectCredentialSourceVersion(ctx context.Context, s store.Store, sourceID uuid.UUID) (string, error) {
-	services, err := s.ListAuthorizedWorkspaceServices(ctx, accesscontrol.AuthorizedScope{IDs: []uuid.UUID{sourceID}}, nil)
-	// Preserve an internal resolution failure rather than misreporting it as absent workspace membership.
-	if err != nil {
-		return "", connectRuntimeHTTPError{status: http.StatusInternalServerError, code: "connect_auth_ref_resolution_failed", message: "referenced credential source could not be resolved"}
-	}
-	// One exact source ID must retain one enabled workspace projection and pinned version.
-	if len(services) != 1 || services[0].ServiceID != sourceID || strings.TrimSpace(services[0].Version) == "" {
-		return "", connectRuntimeHTTPError{status: http.StatusConflict, code: "connect_auth_ref_unavailable", message: "referenced credential source has no enabled version"}
-	}
-	return services[0].Version, nil
-}
-
-// validateConnectCredentialSourceContract admits the exact referenced scheme from the pinned source snapshot.
-func validateConnectCredentialSourceContract(ctx context.Context, contracts store.GenerationContractStore, sourceID uuid.UUID, version, targetAuthType, sourceAuthName string) error {
-	authContracts, err := contracts.ListGenerationAuthContracts(ctx, []store.GenerationAuthSelection{{ServiceID: sourceID, Version: version}}, false)
-	// An unavailable immutable contract cannot be replaced by current Registry metadata.
-	if err != nil {
+	metadata, err := snapshots.GetServiceContractMetadata(ctx, sourceID, serviceVersionID)
+	// An unavailable immutable snapshot cannot be replaced by live Registry metadata.
+	if err != nil || metadata == nil {
 		return connectRuntimeHTTPError{status: http.StatusConflict, code: "connect_auth_ref_unavailable", message: "referenced credential source contract is unavailable"}
 	}
 	// Exact family and scheme admission prevents a later sibling auth definition from changing the credential route.
-	if len(authContracts) != 1 || !appAuthContractContainsSource(authContracts[0].AuthConfigs, targetAuthType, sourceAuthName) {
+	if !appAuthContractContainsSource(metadata.AuthConfigs, targetAuthType, sourceAuthName) {
 		return connectRuntimeHTTPError{status: http.StatusBadRequest, code: "connect_auth_ref_incompatible", message: "referenced credential source does not declare a compatible auth scheme"}
 	}
 	return nil

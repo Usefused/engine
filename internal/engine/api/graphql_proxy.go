@@ -47,13 +47,43 @@ type proxyCacheEntry struct {
 	expiresAt time.Time
 }
 
+var (
+	activeGraphQLProxyCachesMu sync.Mutex
+	activeGraphQLProxyCaches   []*proxyResponseCache
+)
+
+// invalidateGraphQLProxyCaches evicts cached GraphQL read responses across active handlers after REST or GraphQL Registry writes.
+func invalidateGraphQLProxyCaches() {
+	activeGraphQLProxyCachesMu.Lock()
+	caches := append([]*proxyResponseCache(nil), activeGraphQLProxyCaches...)
+	activeGraphQLProxyCachesMu.Unlock()
+	for _, c := range caches {
+		// Guard nil entries defensively before clearing cached read entries.
+		if c != nil {
+			c.clear()
+		}
+	}
+}
+
 func newProxyResponseCache(ttl time.Duration) *proxyResponseCache {
-	return &proxyResponseCache{
+	c := &proxyResponseCache{
 		entries:  make(map[string]*list.Element, 1024),
 		order:    list.New(),
 		ttl:      ttl,
 		capacity: 1024,
 	}
+	activeGraphQLProxyCachesMu.Lock()
+	activeGraphQLProxyCaches = append(activeGraphQLProxyCaches, c)
+	activeGraphQLProxyCachesMu.Unlock()
+	return c
+}
+
+// clear drops all cached GraphQL read entries so immediate read-after-write queries observe freshly committed Registry state.
+func (c *proxyResponseCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = make(map[string]*list.Element, c.capacity)
+	c.order.Init()
 }
 
 func (c *proxyResponseCache) get(key string) (proxyCacheEntry, bool) {

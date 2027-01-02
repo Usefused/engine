@@ -4,8 +4,9 @@ import test from "node:test";
 import { URL } from "node:url";
 
 import {
-  generatedMethodPath,
-  typescriptSDKCallExample,
+  catalogOperationRef,
+  catalogServiceTarget,
+  runtimeCallExample,
 } from "./sdk-code-example.ts";
 
 const endpoint = {
@@ -33,51 +34,47 @@ const endpointSidebarSource = readFileSync(
   "utf8"
 );
 
-// This test locks the displayed call path to the generator's numeric operation
-// identifier rule while preserving the exact parameter keys.
-test("renders a valid generated TypeScript call for a numeric operationId", () => {
+// Verify flat-catalog target normalization preserves scoped canonical refs and slugifies plain service names.
+test("renders a Fused v1 fused.call example with exact parameter keys", () => {
+  assert.equal(catalogServiceTarget("@acme/transfer-wise"), "@acme/transfer-wise");
+  assert.equal(catalogOperationRef("Transfer Wise", endpoint), "transfer-wise:3dsChallengeResultPost");
   assert.equal(
-    generatedMethodPath("Transfer Wise", endpoint),
-    "sdk.TransferWise.profiles.operation3dsChallengeResultPost"
-  );
-  assert.equal(
-    typescriptSDKCallExample("Transfer Wise", endpoint),
-    `const result = await sdk.TransferWise.profiles.operation3dsChallengeResultPost({
+    runtimeCallExample("Transfer Wise", endpoint),
+    `const result = await fused.call("transfer-wise:3dsChallengeResultPost", {
   "profileId": 123,
   "X-External-Correlation-Id": "string", // optional
 });`
   );
 });
 
-// This test keeps request-body and root-payload examples aligned with generated
-// method signatures without copying source examples into the browser.
-test("includes required object fields and separates array payload roots", () => {
+// Verify structured request bodies appear under `body: { ... }` and root array payloads under `body: []`.
+test("includes required request body fields and array payload roots under body", () => {
   assert.match(
-    typescriptSDKCallExample("Wise", endpoint, {
+    runtimeCallExample("@acme/wise", endpoint, {
       type: "object",
       required: ["challengeResult"],
       properties: { challengeResult: { type: "string" } },
     }),
-    /"challengeResult": "string"/
+    /fused\.call\("@acme\/wise:3dsChallengeResultPost",[\s\S]*body: \{[\s\S]*"challengeResult": "string"/
   );
   assert.match(
-    typescriptSDKCallExample("Wise", { ...endpoint, parameters: [] }, { type: "array", items: { type: "string" } }),
-    /operation3dsChallengeResultPost\(\[\]\);/
+    runtimeCallExample("wise", { ...endpoint, parameters: [] }, { type: "array", items: { type: "string" } }),
+    /fused\.call\("wise:3dsChallengeResultPost", \{\n {2}body: \[\],\n\}\);/
   );
 });
 
-// This contract keeps the labelled operation identity and copyable generated
-// example attached to the endpoint detail surface that users inspect.
-test("endpoint details labels operationId and renders the generated example", () => {
+// Verify EndpointDetailsSidebar exposes Operation ID and the v1 Runtime SDK example without legacy generated SDK references.
+test("endpoint details labels operationId and renders the Fused v1 runtime example", () => {
   assert.match(endpointSidebarSource, /\["Operation ID", endpoint\.name\]/);
-  assert.match(endpointSidebarSource, /<GeneratedSDKExample/);
-  assert.match(endpointSidebarSource, /Copy generated SDK example/);
-  assert.match(endpointSidebarSource, /typescriptSDKCallExample\(serviceName, endpoint, requestSchema\)/);
+  assert.match(endpointSidebarSource, /<RuntimeSDKExample/);
+  assert.match(endpointSidebarSource, /Copy runtime SDK example/);
+  assert.match(endpointSidebarSource, /runtimeCallExample\(serviceRef, endpoint, requestSchema\)/);
+  assert.doesNotMatch(endpointSidebarSource, /Generated SDK/);
 });
 
-// Inbound event schemas and parameters must never become outbound SDK arguments.
-test("webhook examples subscribe with the generated enum instead of calling a service", () => {
-  const code = typescriptSDKCallExample("Square", {
+// Verify inbound webhook events render a durable event-stream subscription instead of an outbound fused.call.
+test("webhook examples subscribe via fused.events.subscribe instead of calling a service", () => {
+  const code = runtimeCallExample("square", {
     ...endpoint,
     isWebhook: true,
     name: "booking.custom_attribute.owned.deleted",
@@ -86,20 +83,27 @@ test("webhook examples subscribe with the generated enum instead of calling a se
     required: ["customerSecret"],
     properties: { customerSecret: { type: "string" } },
   });
-  assert.match(code, /FusedWebhooks\.listen\(/);
-  assert.match(code, /process\.env\.FUSED_SDK_TOKEN!/);
-  assert.match(code, /receiver\.on\(\s+SquareWebhook\.BOOKING_CUSTOM_ATTRIBUTE_OWNED_DELETED,/);
-  assert.match(code, /async \(payload, ctx\) =>/);
-  assert.match(code, /ctx\.ack\(\)/);
-  assert.match(code, /receiver\.close\(\)/);
-  assert.doesNotMatch(code, /const result|await sdk\.|profileId|customerSecret/);
+  assert.match(code, /for await \(const event of fused\.events\.subscribe\(\{/);
+  assert.match(code, /events: \["square:booking\.custom_attribute\.owned\.deleted"\]/);
+  assert.match(code, /await event\.ack\(\);/);
+  assert.doesNotMatch(code, /fused\.call|FusedWebhooks|FUSED_SDK_TOKEN|profileId|customerSecret/);
 });
 
-// Empty incoming contracts still expose status, and known shapes retain the
-// viewer's webhook observation context when expanded.
+// Empty incoming contracts still expose status, and known shapes retain the webhook observation context when expanded.
 test("webhook schema sections retain pending and observation guidance", () => {
   assert.match(endpointSidebarSource, /endpoint\.isWebhook && webhookSchemaPending\(schema\)/);
   assert.match(endpointSidebarSource, /Event body schema pending/);
   assert.match(endpointSidebarSource, /incoming webhook events in real time/);
   assert.match(endpointSidebarSource, /isWebhookEvent=\{endpoint\.isWebhook\}/);
+});
+
+// MCP and A2A operations emit surface-qualified `<service>/mcp:<op>` and `<service>/a2a:<action>` examples.
+test("MCP and A2A runtime examples use surface-qualified call identifiers", () => {
+  const mcpOp = { ...endpoint, name: "get_me", provider_protocol: "mcp", path: "/mcp/tools/get_me", parameters: [] };
+  const a2aOp = { ...endpoint, name: "sendMessage", provider_protocol: "a2a", path: "/message:send", parameters: [] };
+  assert.equal(catalogOperationRef("github-mcp", mcpOp), "github-mcp/mcp:get_me");
+  assert.equal(catalogOperationRef("@acme/billing", mcpOp), "@acme/billing/mcp:get_me");
+  assert.equal(catalogOperationRef("dispute-agent", a2aOp), "dispute-agent/a2a:sendMessage");
+  assert.equal(runtimeCallExample("github-mcp", mcpOp), `const result = await fused.call("github-mcp/mcp:get_me", {});`);
+  assert.equal(runtimeCallExample("dispute-agent", a2aOp), `const result = await fused.call("dispute-agent/a2a:sendMessage", {});`);
 });

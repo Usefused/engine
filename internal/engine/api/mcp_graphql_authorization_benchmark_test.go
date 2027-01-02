@@ -16,48 +16,31 @@ import (
 	"github.com/Usefused/engine/internal/engine/store"
 )
 
-const graphQLPreflightDatabaseQueryLimit = 3
+const graphQLPreflightDatabaseQueryLimit = 1
 
 type graphQLPreflightStore struct {
 	store.Store
-	bucket              store.Bucket
-	bucketQueries       int
-	localServiceQueries int
+	familyID   uuid.UUID
+	appID      uuid.UUID
+	appQueries int
 }
 
-func (s *graphQLPreflightStore) GetBucketsByNames(context.Context, []string) ([]store.Bucket, error) {
-	s.bucketQueries++
-	return []store.Bucket{s.bucket}, nil
+// ResolveAppFamilyAccess models the single batched app-to-family lookup during GraphQL preflight.
+func (s *graphQLPreflightStore) ResolveAppFamilyAccess(_ context.Context, _ uuid.UUID, appIDs []uuid.UUID) (map[uuid.UUID]uuid.UUID, error) {
+	s.appQueries++
+	resolved := make(map[uuid.UUID]uuid.UUID, len(appIDs))
+	for _, id := range appIDs {
+		// Return the seeded family ID only for the known fixture app version.
+		if id == s.appID {
+			resolved[id] = s.familyID
+		}
+	}
+	return resolved, nil
 }
 
-func (s *graphQLPreflightStore) ResolveWorkspaceServiceIDsByKeys(context.Context, []string) (map[string]uuid.UUID, error) {
-	s.localServiceQueries++
-	// The fixture deliberately exercises the single batched Registry fallback.
-	return map[string]uuid.UUID{}, nil
-}
-
+// databaseQueries reports total store round-trips executed by GraphQL authorization preflight.
 func (s *graphQLPreflightStore) databaseQueries() int {
-	return s.bucketQueries + s.localServiceQueries
-}
-
-type graphQLPreflightConfigStore struct {
-	store.ConfigRepository
-	queries int
-}
-
-func (s *graphQLPreflightConfigStore) GetConfigStatesByKeys(context.Context, []string) (map[string]store.ConfigState, error) {
-	s.queries++
-	return map[string]store.ConfigState{}, nil
-}
-
-type graphQLPreflightSlugResolver struct {
-	serviceID uuid.UUID
-	queries   int
-}
-
-func (r *graphQLPreflightSlugResolver) ResolveServiceIDsBySlugs(context.Context, []string, string) (map[string]uuid.UUID, error) {
-	r.queries++
-	return map[string]uuid.UUID{"github": r.serviceID}, nil
+	return s.appQueries
 }
 
 type graphQLPreflightFixture struct {
@@ -66,8 +49,6 @@ type graphQLPreflightFixture struct {
 	actor       accesscontrol.Actor
 	resources   graphQLAuthorizationResources
 	store       *graphQLPreflightStore
-	configStore *graphQLPreflightConfigStore
-	resolver    *graphQLPreflightSlugResolver
 }
 
 type graphQLTotalRequestPrincipalLoader struct {
@@ -75,17 +56,20 @@ type graphQLTotalRequestPrincipalLoader struct {
 	loads     int
 }
 
+// LoadControlPrincipal returns the cached benchmark principal and tracks miss count.
 func (l *graphQLTotalRequestPrincipalLoader) LoadControlPrincipal(context.Context, string) (accesscontrol.ControlPrincipal, error) {
 	l.loads++
 	return l.principal, nil
 }
 
+// TestGraphQLAuthorizationPreflightQueryCountIsBounded proves batched preflight stays O(1) as aliased roots grow.
 func TestGraphQLAuthorizationPreflightQueryCountIsBounded(t *testing.T) {
 	for _, fieldCount := range []int{1, 10, 25} {
 		t.Run("fields_"+strconv.Itoa(fieldCount), func(t *testing.T) {
 			fixture := newGraphQLPreflightFixture(t, fieldCount)
 			request := fixture.request(t.Context())
 			plan, err := authorizeEngineGraphQL(request, &fixture.schema, fixture.actor, fixture.resources, false)
+			// Valid aliased app queries must pass authorization without scaling query count.
 			if err != nil {
 				t.Fatalf("authorize GraphQL preflight: %v", err)
 			}
@@ -95,13 +79,11 @@ func TestGraphQLAuthorizationPreflightQueryCountIsBounded(t *testing.T) {
 			if got := fixture.databaseQueries(); got != graphQLPreflightDatabaseQueryLimit {
 				t.Fatalf("database queries = %d, want bounded count %d", got, graphQLPreflightDatabaseQueryLimit)
 			}
-			if fixture.resolver.queries != 1 {
-				t.Fatalf("Registry resolution calls = %d, want one batch", fixture.resolver.queries)
-			}
 		})
 	}
 }
 
+// BenchmarkAuthorizationAcceptance tracks GraphQL preflight and warm-credential total request overhead.
 func BenchmarkAuthorizationAcceptance(b *testing.B) {
 	for _, fieldCount := range []int{1, 10, 25} {
 		name := "fields_" + strconv.Itoa(fieldCount)
@@ -114,6 +96,7 @@ func BenchmarkAuthorizationAcceptance(b *testing.B) {
 	}
 }
 
+// TestGraphQLTotalRequestBenchmarkMiddlewareUsesCredentialCache proves repeated requests reuse the warm credential cache.
 func TestGraphQLTotalRequestBenchmarkMiddlewareUsesCredentialCache(t *testing.T) {
 	actor := benchmarkActor(t, uuid.New())
 	loader, authenticator := benchmarkTotalRequestAuthenticator(t, actor, nil)
@@ -137,6 +120,7 @@ func TestGraphQLTotalRequestBenchmarkMiddlewareUsesCredentialCache(t *testing.T)
 	}
 }
 
+// benchmarkGraphQLPreflight measures per-operation preflight cost for aliased roots.
 func benchmarkGraphQLPreflight(b *testing.B, fieldCount int) {
 	fixture := newGraphQLPreflightFixture(b, fieldCount)
 	request := fixture.request(context.Background())
@@ -149,9 +133,9 @@ func benchmarkGraphQLPreflight(b *testing.B, fieldCount int) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(fixture.databaseQueries())/float64(b.N), "db_queries/op")
-	b.ReportMetric(float64(fixture.resolver.queries)/float64(b.N), "external_queries/op")
 }
 
+// benchmarkGraphQLTotalRequest measures end-to-end GraphQL execution with warm credential caching.
 func benchmarkGraphQLTotalRequest(b *testing.B, fieldCount int) {
 	workspaceID, bucketID := uuid.New(), uuid.New()
 	testStore := &workspaceTestStore{
@@ -189,6 +173,7 @@ func benchmarkGraphQLTotalRequest(b *testing.B, fieldCount int) {
 	}
 }
 
+// benchmarkTotalRequestAuthenticator warms an in-memory authenticator for benchmark runs.
 func benchmarkTotalRequestAuthenticator(tb testing.TB, actor accesscontrol.Actor, grants []accesscontrol.Grant) (*graphQLTotalRequestPrincipalLoader, *accesscontrol.Authenticator) {
 	tb.Helper()
 	loader := &graphQLTotalRequestPrincipalLoader{principal: accesscontrol.ControlPrincipal{
@@ -206,6 +191,7 @@ func benchmarkTotalRequestAuthenticator(tb testing.TB, actor accesscontrol.Actor
 	return loader, authenticator
 }
 
+// benchmarkControlActorMiddleware injects the authenticated control actor before delegating.
 func benchmarkControlActorMiddleware(authenticator *accesscontrol.Authenticator, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		actor, err := authenticator.AuthenticateControlCredential(request.Context(), strings.TrimSpace(request.Header.Get("X-API-Key")))
@@ -217,63 +203,60 @@ func benchmarkControlActorMiddleware(authenticator *accesscontrol.Authenticator,
 	})
 }
 
+// newGraphQLPreflightFixture constructs an authorized multi-alias app-analytics preflight fixture.
 func newGraphQLPreflightFixture(tb testing.TB, fieldCount int) graphQLPreflightFixture {
 	tb.Helper()
-	workspaceID, bucketID, serviceID := uuid.New(), uuid.New(), uuid.New()
+	workspaceID, appID, familyID := uuid.New(), uuid.New(), uuid.New()
 	testStore := &workspaceTestStore{accountID: uuid.New()}
 	schema, err := newMCPGraphQLSchema(&mockConfigStore{}, testStore, &mockVerifier{}, &mockRegistryClient{}, testMasterKey, nil, nil)
 	if err != nil {
 		tb.Fatalf("create benchmark schema: %v", err)
 	}
-	preflightStore := &graphQLPreflightStore{bucket: store.Bucket{ID: bucketID, Name: "production"}}
-	configStore := &graphQLPreflightConfigStore{}
-	resolver := &graphQLPreflightSlugResolver{serviceID: serviceID}
+	preflightStore := &graphQLPreflightStore{appID: appID, familyID: familyID}
 	actor := benchmarkActor(tb, workspaceID,
-		accesscontrol.Grant{Permission: accesscontrol.PermissionWorkspaceRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionAppCreate, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketID}},
-		accesscontrol.Grant{Permission: accesscontrol.PermissionServiceConsume, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceService, ID: serviceID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionAppUnifiedAppRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionAuditRead, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID}},
 	)
 	return graphQLPreflightFixture{
-		schema: schema, requestBody: graphQLDeploymentQueryBody(tb, fieldCount), actor: actor,
-		resources: graphQLAuthorizationResources{store: preflightStore, configStore: configStore, slugResolver: resolver},
-		store:     preflightStore, configStore: configStore, resolver: resolver,
+		schema: schema, requestBody: graphQLAppAnalyticsQueryBody(tb, appID, fieldCount), actor: actor,
+		resources: graphQLAuthorizationResources{store: preflightStore},
+		store:     preflightStore,
 	}
 }
 
+// request builds a fresh POST /engine/graphql HTTP request carrying the benchmark payload.
 func (f graphQLPreflightFixture) request(ctx context.Context) *http.Request {
 	request := httptest.NewRequest(http.MethodPost, "/engine/graphql", strings.NewReader(string(f.requestBody)))
 	request.Header.Set("Content-Type", "application/json")
 	return request.WithContext(ctx)
 }
 
+// databaseQueries delegates to the underlying preflight store counter.
 func (f graphQLPreflightFixture) databaseQueries() int {
-	return f.store.databaseQueries() + f.configStore.queries
+	return f.store.databaseQueries()
 }
 
-func graphQLDeploymentQueryBody(tb testing.TB, fieldCount int) []byte {
+// graphQLAppAnalyticsQueryBody generates a GraphQL query with fieldCount aliased appExecutionAnalytics roots.
+func graphQLAppAnalyticsQueryBody(tb testing.TB, appID uuid.UUID, fieldCount int) []byte {
 	tb.Helper()
 	var query strings.Builder
-	query.WriteString("mutation Deploy($config: EngineJSON!) {")
+	query.WriteString("query {")
 	for index := range fieldCount {
 		query.WriteString(" field")
 		query.WriteString(strconv.Itoa(index))
-		query.WriteString(": deployMcpServer(config: $config) { id }")
+		query.WriteString(`: appExecutionAnalytics(app_id: "`)
+		query.WriteString(appID.String())
+		query.WriteString(`") { total_calls }`)
 	}
 	query.WriteString(" }")
-	body, err := json.Marshal(map[string]any{
-		"query": query.String(),
-		"variables": map[string]any{"config": map[string]any{
-			"apiVersion": "fused/v1", "kind": "mcp", "name": "team-agent", "version": "1.0.0", "bucket": "production",
-			"services": map[string]any{"github": map[string]any{"version": "1.0.0"}},
-		}},
-	})
+	body, err := json.Marshal(map[string]string{"query": query.String()})
 	if err != nil {
-		tb.Fatalf("marshal deployment request: %v", err)
+		tb.Fatalf("marshal app analytics request: %v", err)
 	}
 	return body
 }
 
+// graphQLBucketQueryBody generates a GraphQL query with fieldCount aliased bucketSummary roots.
 func graphQLBucketQueryBody(tb testing.TB, bucketID uuid.UUID, fieldCount int) []byte {
 	tb.Helper()
 	var query strings.Builder
@@ -281,9 +264,9 @@ func graphQLBucketQueryBody(tb testing.TB, bucketID uuid.UUID, fieldCount int) [
 	for index := range fieldCount {
 		query.WriteString(" field")
 		query.WriteString(strconv.Itoa(index))
-		query.WriteString(": bucketSummary(bucket_id: \"")
+		query.WriteString(`: bucketSummary(bucket_id: "`)
 		query.WriteString(bucketID.String())
-		query.WriteString("\") { id }")
+		query.WriteString(`") { id }`)
 	}
 	query.WriteString(" }")
 	body, err := json.Marshal(map[string]string{"query": query.String()})

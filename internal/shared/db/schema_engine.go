@@ -8,14 +8,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// mcpSessionEndReasonConstraint keeps every durable session termination cause on the clean schema.
-const mcpSessionEndReasonConstraint = `CONSTRAINT chk_fused_mcp_sessions_end_reason CHECK (
-	end_reason IS NULL OR end_reason IN (
-		'client_terminated', 'client_disconnected', 'idle_timeout', 'max_lifetime', 'token_expired',
-		'token_revoked', 'app_deactivated', 'engine_shutdown', 'runtime_failed', 'tool_call_timeout'
-	)
-)`
-
 // initEngineSchema reconciles the supported clean schema directly and does not
 // attempt to upgrade databases from retired pre-baseline layouts.
 func initEngineSchema(ctx context.Context, pool *pgxpool.Pool) error {
@@ -355,27 +347,6 @@ func engineSchemaQueries() []string {
 			CONSTRAINT uq_workspace_buckets UNIQUE (name)
 		);`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_buckets_name_ci ON fused_buckets(lower(name));`,
-
-		// Connect auth config is bucket-scoped, not SDK-scoped. SDKs already
-		// attach to buckets, so this lets a regenerated or sibling SDK reuse
-		// the same OAuth/OIDC app setup without copying secrets.
-		`CREATE TABLE IF NOT EXISTS fused_connect_configs (
-			id                       uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-			bucket_id                uuid NOT NULL REFERENCES fused_buckets(id) ON DELETE CASCADE,
-			service_id               uuid NOT NULL,
-			auth_type                text NOT NULL,
-			auth_name                text NOT NULL,
-			enabled                  boolean NOT NULL DEFAULT true,
-			encrypted_dek            text NOT NULL,
-			encrypted_client_id      text NOT NULL,
-			encrypted_client_secret  text NOT NULL,
-			redirect_uri             text NOT NULL,
-			created_at               timestamptz DEFAULT NOW(),
-			updated_at               timestamptz DEFAULT NOW(),
-			CONSTRAINT uq_fused_connect_configs UNIQUE (bucket_id, service_id)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_connect_configs_bucket
-		ON fused_connect_configs(bucket_id);`,
 
 		// User connections live in the same bucket credential namespace as
 		// workspace secrets. The unique key intentionally excludes app_id: SDKs
@@ -818,21 +789,31 @@ func engineSchemaQueries() []string {
 		`CREATE INDEX IF NOT EXISTS idx_fused_workspace_service_versions_latest
 		ON fused_workspace_service_versions(service_id, enabled_at DESC, id DESC);`,
 
-		// Imported MCP catalogs are private actor-owned attachments; they never mutate Registry execution contracts.
-		`CREATE TABLE IF NOT EXISTS fused_service_mcp_catalogs (
-            service_id uuid NOT NULL, service_version_id uuid NOT NULL, subject_id uuid NOT NULL,
+		// Drop retired actor-scoped MCP catalog prototype tables before ensuring bucket-scoped catalog tables exist.
+		`DROP TABLE IF EXISTS fused_service_mcp_catalog_revisions;`,
+		`DROP TABLE IF EXISTS fused_service_mcp_catalogs;`,
+		// Bucket-scoped MCP catalogs store factual capability snapshots discovered with a specific bucket's secret or OAuth connection.
+		`CREATE TABLE IF NOT EXISTS fused_bucket_mcp_catalogs (
+            bucket_id uuid NOT NULL REFERENCES fused_buckets(id) ON DELETE CASCADE,
+            service_id uuid NOT NULL,
+            service_version_id uuid NOT NULL,
             current_id uuid,
-            PRIMARY KEY(service_id,service_version_id,subject_id),
+            PRIMARY KEY(bucket_id,service_id,service_version_id),
             FOREIGN KEY(service_id,service_version_id) REFERENCES fused_workspace_service_versions(service_id,service_version_id) ON DELETE CASCADE
         );`,
-		// A server-owned preview becomes an immutable approved revision; only approval metadata changes.
-		`CREATE TABLE IF NOT EXISTS fused_service_mcp_catalog_revisions (
-            id uuid PRIMARY KEY, service_id uuid NOT NULL, service_version_id uuid NOT NULL, subject_id uuid NOT NULL,
-            base_id uuid, bucket_id uuid, payload jsonb NOT NULL CHECK(jsonb_typeof(payload)='object'),
-            expires_at timestamptz NOT NULL, applied_at timestamptz,
-            FOREIGN KEY(service_id,service_version_id,subject_id) REFERENCES fused_service_mcp_catalogs(service_id,service_version_id,subject_id) ON DELETE CASCADE
+		// Immutable server-owned previews become approved bucket revisions upon atomic promotion.
+		`CREATE TABLE IF NOT EXISTS fused_bucket_mcp_catalog_revisions (
+            id uuid PRIMARY KEY,
+            bucket_id uuid NOT NULL,
+            service_id uuid NOT NULL,
+            service_version_id uuid NOT NULL,
+            base_id uuid,
+            payload jsonb NOT NULL CHECK(jsonb_typeof(payload)='object'),
+            expires_at timestamptz NOT NULL,
+            applied_at timestamptz,
+            FOREIGN KEY(bucket_id,service_id,service_version_id) REFERENCES fused_bucket_mcp_catalogs(bucket_id,service_id,service_version_id) ON DELETE CASCADE
         );`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_service_mcp_catalog_revisions_scope ON fused_service_mcp_catalog_revisions(service_id,service_version_id,subject_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_fused_bucket_mcp_catalog_revisions_scope ON fused_bucket_mcp_catalog_revisions(bucket_id,service_id,service_version_id);`,
 
 		// Activated runtime contract snapshots are Engine-local copies of the
 		// Registry's GraphQL projection for one exact service version. They are
@@ -874,14 +855,36 @@ func engineSchemaQueries() []string {
 		`CREATE TABLE IF NOT EXISTS fused_service_contract_endpoints (
 			snapshot_id     uuid NOT NULL REFERENCES fused_service_contract_snapshots(id) ON DELETE CASCADE,
 			endpoint_id     uuid NOT NULL,
+			surface         text NOT NULL DEFAULT '',
 			name            text NOT NULL,
 			method          text NOT NULL DEFAULT '',
 			path            text NOT NULL DEFAULT '',
 			normalized_path text NOT NULL DEFAULT '',
+			stable_key      text,
 			operation_json  jsonb NOT NULL,
 			PRIMARY KEY (snapshot_id, endpoint_id),
-			UNIQUE (snapshot_id, name)
+			UNIQUE (snapshot_id, surface, name)
 		);`,
+		// Existing Engines add stable_key and surface in place, drop the legacy surface-unaware name constraint, and backfill safely across concurrent boots.
+		`DO $$
+		BEGIN
+			-- Serialize column and uniqueness convergence across concurrent Engine startups.
+			LOCK TABLE fused_service_contract_endpoints IN SHARE ROW EXCLUSIVE MODE;
+			ALTER TABLE fused_service_contract_endpoints ADD COLUMN IF NOT EXISTS stable_key text;
+			UPDATE fused_service_contract_endpoints
+			SET stable_key = NULLIF(operation_json->>'stable_key', '')
+			WHERE stable_key IS NULL AND operation_json ? 'stable_key' AND operation_json->>'stable_key' <> '';
+			ALTER TABLE fused_service_contract_endpoints ADD COLUMN IF NOT EXISTS surface text NOT NULL DEFAULT '';
+			UPDATE fused_service_contract_endpoints
+			SET surface = lower(operation_json->>'provider_protocol')
+			WHERE surface = '' AND lower(COALESCE(operation_json->>'provider_protocol', '')) IN ('mcp', 'a2a');
+			ALTER TABLE fused_service_contract_endpoints DROP CONSTRAINT IF EXISTS fused_service_contract_endpoints_snapshot_id_name_key;
+		END $$;`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_contract_endpoints_surface_name
+		ON fused_service_contract_endpoints(snapshot_id, surface, name);`,
+		`CREATE INDEX IF NOT EXISTS idx_fused_service_contract_endpoints_stable_key
+		ON fused_service_contract_endpoints(stable_key)
+		WHERE stable_key IS NOT NULL;`,
 		// Admission and deletion share a service-scoped transaction lock so stale refreshes cannot restore purged content.
 		`CREATE OR REPLACE FUNCTION fused_guard_deleted_service_contract() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN
@@ -949,55 +952,11 @@ func engineSchemaQueries() []string {
 		`CREATE INDEX IF NOT EXISTS idx_fused_service_changelog_cache_service_id
 		ON fused_service_changelog_cache(service_id, registry_created_at DESC);`,
 
-		// Webhook registrations are workspace-local so ingress resolves a request
-		// with one indexed read. auth_type/auth_location/
-		// auth_key_name/signature_header/verification_headers/
-		// event_extraction_path are denormalized from the service's
-		// IncomingWebhookConfig at apply time rather than joined per request
-		// -- this is what keeps ingress to exactly one query. A workspace can
-		// register multiple independent, human-labeled webhooks for the same
-		// service (e.g. one per repo, one per environment); label is not an
-		// event filter, just an identity so re-applying the same workspace
-		// YAML updates the existing row instead of minting a new slug.
-		`CREATE TABLE IF NOT EXISTS fused_workspace_webhooks (
-			id                    uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-			service_id            uuid NOT NULL,
-			service_version_id    uuid NOT NULL,
-			label                 text NOT NULL,
-			slug                  text NOT NULL,
-			auth_type             text NOT NULL DEFAULT '',
-			auth_location         text NOT NULL DEFAULT '',
-			auth_key_name         text NOT NULL DEFAULT '',
-			signature_header      text NOT NULL DEFAULT '',
-			verification_headers  text[] NOT NULL DEFAULT '{}',
-			event_extraction_path text NOT NULL DEFAULT '',
-			signature_policy      jsonb,
-			callback_url          text NOT NULL DEFAULT '',
-			-- The canonical reference preserves the configured key while the
-			-- immutable bucket ID prevents delete/recreate of the same name from
-			-- silently redirecting webhook verification to another team's bucket.
-			secret_ref            text NOT NULL DEFAULT '',
-			secret_bucket_id      uuid REFERENCES fused_buckets(id) ON DELETE RESTRICT,
-			CHECK ((secret_ref = '' AND secret_bucket_id IS NULL)
-				OR (secret_ref <> '' AND secret_bucket_id IS NOT NULL)),
-			-- Every registration is owned by exactly one kind: webhook config.
-			-- Ownership is immutable through the conflict-qualified batch upsert.
-			owning_config_key     text NOT NULL CHECK (owning_config_key <> ''),
-			created_at            timestamptz DEFAULT NOW(),
-			updated_at            timestamptz DEFAULT NOW(),
-			UNIQUE(service_id, label),
-			UNIQUE(slug)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_workspace_webhooks_slug
-		ON fused_workspace_webhooks(slug);`,
-
-		// Config-as-code state is Engine-owned because workspace policy and SDK
-		// generation plans must be checked against the workspace allowlist before
-		// any Registry-side generation is allowed.
+		// Config-as-code state is Engine-owned for workspace policy, Capability App publication, and Execution Grant plans.
 		`CREATE TABLE IF NOT EXISTS fused_config_states (
 			id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
 			config_key        text NOT NULL,
-			config_type       text NOT NULL CHECK (config_type IN ('workspace', 'sdk', 'mcp', 'unified_app', 'webhook')),
+			config_type       text NOT NULL CHECK (config_type IN ('workspace', 'unified_app', 'grant')),
 			owner_subject_id  uuid REFERENCES fused_subjects(id) ON DELETE RESTRICT,
 			owner_team_id     uuid REFERENCES fused_teams(id) ON DELETE RESTRICT,
 			source_hash       text NOT NULL,
@@ -1010,18 +969,18 @@ func engineSchemaQueries() []string {
 			updated_at        timestamptz DEFAULT NOW(),
 			UNIQUE(config_key),
 			CONSTRAINT chk_fused_config_states_owner CHECK (
-				(config_type = 'workspace' AND owner_subject_id IS NULL AND owner_team_id IS NULL) OR
-				(config_type IN ('sdk', 'mcp', 'unified_app', 'webhook') AND
+				(config_type IN ('workspace', 'grant') AND owner_subject_id IS NULL AND owner_team_id IS NULL) OR
+				(config_type = 'unified_app' AND
 				 (owner_subject_id IS NOT NULL)::int + (owner_team_id IS NOT NULL)::int = 1)
 			)
 		);`,
-		// Live config state must admit the same distinct hosted App kind as a fresh database.
+		// Live config state admits workspace, Capability App, and declarative Execution Grant kinds on the clean v1 schema.
 		`ALTER TABLE fused_config_states DROP CONSTRAINT IF EXISTS fused_config_states_config_type_check;
-		ALTER TABLE fused_config_states ADD CONSTRAINT fused_config_states_config_type_check CHECK (config_type IN ('workspace', 'sdk', 'mcp', 'unified_app', 'webhook'));
+		ALTER TABLE fused_config_states ADD CONSTRAINT fused_config_states_config_type_check CHECK (config_type IN ('workspace', 'unified_app', 'grant'));
 		ALTER TABLE fused_config_states DROP CONSTRAINT IF EXISTS chk_fused_config_states_owner;
 		ALTER TABLE fused_config_states ADD CONSTRAINT chk_fused_config_states_owner CHECK (
-			(config_type = 'workspace' AND owner_subject_id IS NULL AND owner_team_id IS NULL) OR
-			(config_type IN ('sdk', 'mcp', 'unified_app', 'webhook') AND
+			(config_type IN ('workspace', 'grant') AND owner_subject_id IS NULL AND owner_team_id IS NULL) OR
+			(config_type = 'unified_app' AND
 			 (owner_subject_id IS NOT NULL)::int + (owner_team_id IS NOT NULL)::int = 1)
 		);`,
 		`CREATE OR REPLACE FUNCTION fused_reject_config_identity_change()
@@ -1048,7 +1007,7 @@ func engineSchemaQueries() []string {
 		`CREATE TABLE IF NOT EXISTS fused_config_plans (
 			id               uuid PRIMARY KEY DEFAULT gen_random_uuid(),
 			config_key       text NOT NULL,
-			config_type      text NOT NULL CHECK (config_type IN ('workspace', 'sdk', 'mcp', 'unified_app', 'webhook')),
+			config_type      text NOT NULL CHECK (config_type IN ('workspace', 'unified_app', 'grant')),
 			owner_subject_id uuid REFERENCES fused_subjects(id) ON DELETE RESTRICT,
 			owner_team_id    uuid REFERENCES fused_teams(id) ON DELETE RESTRICT,
 			source_hash      text NOT NULL,
@@ -1069,18 +1028,18 @@ func engineSchemaQueries() []string {
 			applied_at       timestamptz,
 			superseded_at    timestamptz,
 			CONSTRAINT chk_fused_config_plans_owner CHECK (
-				(config_type = 'workspace' AND owner_subject_id IS NULL AND owner_team_id IS NULL) OR
-				(config_type IN ('sdk', 'mcp', 'unified_app', 'webhook') AND
+				(config_type IN ('workspace', 'grant') AND owner_subject_id IS NULL AND owner_team_id IS NULL) OR
+				(config_type = 'unified_app' AND
 				 (owner_subject_id IS NOT NULL)::int + (owner_team_id IS NOT NULL)::int = 1)
 			)
 		);`,
-		// Plan receipts use the same kind and owner invariant before apply can reserve a lease.
+		// Plan receipts enforce workspace, Capability App, and declarative Grant kinds cleanly before apply reserves a lease.
 		`ALTER TABLE fused_config_plans DROP CONSTRAINT IF EXISTS fused_config_plans_config_type_check;
-		ALTER TABLE fused_config_plans ADD CONSTRAINT fused_config_plans_config_type_check CHECK (config_type IN ('workspace', 'sdk', 'mcp', 'unified_app', 'webhook'));
+		ALTER TABLE fused_config_plans ADD CONSTRAINT fused_config_plans_config_type_check CHECK (config_type IN ('workspace', 'unified_app', 'grant'));
 		ALTER TABLE fused_config_plans DROP CONSTRAINT IF EXISTS chk_fused_config_plans_owner;
 		ALTER TABLE fused_config_plans ADD CONSTRAINT chk_fused_config_plans_owner CHECK (
-			(config_type = 'workspace' AND owner_subject_id IS NULL AND owner_team_id IS NULL) OR
-			(config_type IN ('sdk', 'mcp', 'unified_app', 'webhook') AND
+			(config_type IN ('workspace', 'grant') AND owner_subject_id IS NULL AND owner_team_id IS NULL) OR
+			(config_type = 'unified_app' AND
 			 (owner_subject_id IS NOT NULL)::int + (owner_team_id IS NOT NULL)::int = 1)
 		);`,
 		// A database-owned revision detects direct configuration writes between partial apply attempts.
@@ -1283,10 +1242,15 @@ func engineSchemaQueries() []string {
 			-- column on this table (see LocalObjectCache.applyExecutionPolicyOverride).
 			base_url                text,
 			server_variables        jsonb,
+			-- after_hooks stores workspace-local ordered post-call PII tokenization hooks;
+			-- like server_variables, these never cross Registry publication boundaries.
+			after_hooks             jsonb,
 			created_at timestamptz NOT NULL DEFAULT NOW(),
 			updated_at timestamptz NOT NULL DEFAULT NOW(),
 			CHECK (timeout_ms IS NULL OR timeout_ms BETWEEN 1 AND 86400000)
 		);`,
+		// Existing Engine databases gain workspace-local post-call hook storage without recreating policy rows.
+		`ALTER TABLE fused_workspace_execution_policies ADD COLUMN IF NOT EXISTS after_hooks jsonb;`,
 		// Every configuration write route advances the same revision; progress commits record their own resulting value.
 		`CREATE OR REPLACE FUNCTION fused_bump_workspace_apply_revision() RETURNS trigger AS $$
 		BEGIN
@@ -1314,6 +1278,38 @@ func engineSchemaQueries() []string {
 		// Exactly one version-override row per version.
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_workspace_execution_policies_version_override
 		ON fused_workspace_execution_policies(service_version_id) WHERE service_version_id IS NOT NULL;`,
+
+		// Published cross-repo service extensions store immutable versioned defaults
+		// (headers, auth, retry, timeout, cache, and per-operation policies) authored via service(...).
+		`CREATE TABLE IF NOT EXISTS fused_published_services (
+			service_ref               text NOT NULL,
+			version                   text NOT NULL,
+			owner_team_id             uuid NULL REFERENCES fused_teams(id),
+			owner_subject_id          uuid NULL REFERENCES fused_subjects(id),
+			parent_service_id         uuid NOT NULL,
+			parent_service_version_id uuid NOT NULL,
+			default_headers           jsonb,
+			dynamic_headers           jsonb,
+			auth_policy               jsonb,
+			retry_config              jsonb,
+			timeout_ms                int CHECK (timeout_ms IS NULL OR timeout_ms BETWEEN 1 AND 86400000),
+			cache_policy              jsonb,
+			operation_policies        jsonb,
+			hook_bundle               jsonb,
+			source_hash               text NOT NULL,
+			created_at                timestamptz NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (service_ref, version),
+			CONSTRAINT chk_fused_published_services_principal CHECK ((owner_team_id IS NOT NULL) <> (owner_subject_id IS NOT NULL))
+		);`,
+		// Lookup index accelerates resolving the latest compatible major version for a service_ref.
+		`CREATE INDEX IF NOT EXISTS idx_fused_published_services_ref_created
+		ON fused_published_services(service_ref, created_at DESC);`,
+		// Parent version index accelerates runtime policy resolution on POST /v1/execute and Capability App fused.call(...).
+		`CREATE INDEX IF NOT EXISTS idx_fused_published_services_parent_version
+		ON fused_published_services(parent_service_id, parent_service_version_id, created_at DESC);`,
+		// Partial owner team index accelerates team archival blocker checks in lockTeamForArchive.
+		`CREATE INDEX IF NOT EXISTS idx_fused_published_services_owner_team
+		ON fused_published_services(owner_team_id) WHERE owner_team_id IS NOT NULL;`,
 
 		// JetStream coordinates live provider limits. This table is its eventual
 		// projection for recovery and audit queries; the complete scope key keeps
@@ -1345,45 +1341,28 @@ func engineSchemaQueries() []string {
 		`CREATE INDEX IF NOT EXISTS idx_fused_provider_rate_limit_states_updated
 		ON fused_provider_rate_limit_states(updated_at);`,
 
-		// --- App-family tables ---
+		// --- Capability App family tables ---
 
-		// App families are the stable authorization and configuration boundary
-		// for SDK and MCP applications. One family represents one logical SDK
-		// or MCP across all its versions. Tokens, ownership, team access, and
-		// credential-bucket configuration belong to the family, not to
-		// individual versions.
+		// Capability App families own logical slug identity, team/subject ownership, and
+		// the promoted active version across immutable Capability App publications.
 		`CREATE TABLE IF NOT EXISTS fused_app_families (
-			app_family_id       uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-			account_id          uuid NOT NULL,
-			kind                text NOT NULL CHECK (kind IN ('sdk', 'mcp', 'unified_app')),
-			canonical_name      text NOT NULL,
-			display_name        text NOT NULL,
-			target_language     text,
-			delivery_mode       text,
-			mcp_stable_app_id       uuid,
-			mcp_stable_route_initialized boolean NOT NULL DEFAULT false,
-			unified_active_app_id uuid,
+			app_family_id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+			account_id                 uuid NOT NULL,
+			kind                       text NOT NULL CHECK (kind = 'unified_app'),
+			canonical_name             text NOT NULL,
+			display_name               text NOT NULL,
+			target_language            text,
+			unified_active_app_id      uuid,
 			unified_target_initialized boolean NOT NULL DEFAULT false,
-			owner_subject_id    uuid REFERENCES fused_subjects(id) ON DELETE RESTRICT,
-			owner_team_id       uuid REFERENCES fused_teams(id) ON DELETE RESTRICT,
-			archived_at          timestamptz,
-			archived_by_subject_id uuid REFERENCES fused_subjects(id) ON DELETE RESTRICT,
-			created_at          timestamptz NOT NULL DEFAULT NOW(),
-			updated_at          timestamptz NOT NULL DEFAULT NOW(),
+			owner_subject_id           uuid REFERENCES fused_subjects(id) ON DELETE RESTRICT,
+			owner_team_id              uuid REFERENCES fused_teams(id) ON DELETE RESTRICT,
+			archived_at                timestamptz,
+			archived_by_subject_id     uuid REFERENCES fused_subjects(id) ON DELETE RESTRICT,
+			created_at                 timestamptz NOT NULL DEFAULT NOW(),
+			updated_at                 timestamptz NOT NULL DEFAULT NOW(),
 			CONSTRAINT chk_fused_app_families_owner CHECK (
 				(owner_subject_id IS NOT NULL)::int +
 				(owner_team_id IS NOT NULL)::int = 1
-			),
-			CONSTRAINT chk_fused_app_families_language CHECK (
-				(kind IN ('sdk', 'unified_app') AND target_language IS NOT NULL)
-				OR (kind = 'mcp' AND target_language IS NULL)
-			),
-			CONSTRAINT chk_fused_app_families_delivery_mode CHECK (
-				(kind = 'sdk' AND (delivery_mode IS NULL OR delivery_mode IN ('sdk', 'api')))
-				OR (kind IN ('mcp', 'unified_app') AND delivery_mode IS NULL)
-			),
-			CONSTRAINT chk_fused_app_families_stable_mcp CHECK (
-				mcp_stable_app_id IS NULL OR mcp_stable_route_initialized
 			),
 			UNIQUE (app_family_id, account_id)
 		);`,
@@ -1396,24 +1375,11 @@ func engineSchemaQueries() []string {
 			ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS archived_at timestamptz;
 			ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS archived_by_subject_id uuid REFERENCES fused_subjects(id) ON DELETE RESTRICT;
 			ALTER TABLE fused_app_families DROP CONSTRAINT IF EXISTS fused_app_families_account_id_kind_canonical_name_key;
+			ALTER TABLE fused_app_families DROP CONSTRAINT IF EXISTS fused_app_families_kind_check;
+			ALTER TABLE fused_app_families ADD CONSTRAINT fused_app_families_kind_check CHECK (kind = 'unified_app');
 			CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_app_families_active_identity
 				ON fused_app_families(account_id, kind, canonical_name)
 				WHERE archived_at IS NULL;
-		END $$;`,
-		// Existing databases need the same family-kind admission as fresh installs before a Unified App can apply.
-		`DO $$
-		BEGIN
-			ALTER TABLE fused_app_families DROP CONSTRAINT IF EXISTS fused_app_families_kind_check;
-			ALTER TABLE fused_app_families ADD CONSTRAINT fused_app_families_kind_check CHECK (kind IN ('sdk', 'mcp', 'unified_app'));
-			ALTER TABLE fused_app_families DROP CONSTRAINT IF EXISTS chk_fused_app_families_language;
-			ALTER TABLE fused_app_families ADD CONSTRAINT chk_fused_app_families_language CHECK (
-				(kind IN ('sdk', 'unified_app') AND target_language IS NOT NULL) OR (kind = 'mcp' AND target_language IS NULL)
-			);
-			ALTER TABLE fused_app_families DROP CONSTRAINT IF EXISTS chk_fused_app_families_delivery_mode;
-			ALTER TABLE fused_app_families ADD CONSTRAINT chk_fused_app_families_delivery_mode CHECK (
-				(kind = 'sdk' AND (delivery_mode IS NULL OR delivery_mode IN ('sdk', 'api')))
-				OR (kind IN ('mcp', 'unified_app') AND delivery_mode IS NULL)
-			);
 		END $$;`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_app_families_account_kind
 			ON fused_app_families(account_id, kind, created_at DESC);`,
@@ -1421,175 +1387,33 @@ func engineSchemaQueries() []string {
 			ON fused_app_families(account_id, archived_at DESC, app_family_id)
 			WHERE archived_at IS NOT NULL;`,
 
-		// Each app is one immutable version and its exact execution scope.
-		// Kind and target_language are read through the family to avoid
-		// duplicating them on every version row.
+		// Each app row is one immutable Capability App version and its compiled bundle digest.
 		`CREATE TABLE IF NOT EXISTS fused_apps (
-			app_id                 uuid PRIMARY KEY,
-			app_family_id          uuid NOT NULL,
-			account_id             uuid NOT NULL,
-			version                text NOT NULL,
-			config_key             text NOT NULL,
-			source_hash            text NOT NULL DEFAULT '',
-			bundle_digest          text CHECK (bundle_digest IS NULL OR bundle_digest ~ '^sha256:[0-9a-f]{64}$'),
-			capability_hash        text NOT NULL DEFAULT '',
-			scope_schema_version   integer NOT NULL DEFAULT 1,
-			selections             jsonb NOT NULL DEFAULT '[]'::jsonb,
-			generator_version      text,
-			sdk_generation_job_id  text,
-			sdk_generation_status  text CONSTRAINT chk_fused_apps_sdk_generation_status CHECK (sdk_generation_status IS NULL OR sdk_generation_status IN ('pending', 'complete', 'failed', 'skipped')),
-			hosted_mcp             boolean NOT NULL DEFAULT false,
-			status                 text NOT NULL
-			                       CHECK (status IN ('building', 'active', 'deprecated')),
-			CONSTRAINT chk_fused_apps_sdk_generation_state CHECK (
-				(sdk_generation_job_id IS NULL AND sdk_generation_status IS NULL)
-				OR (
-					sdk_generation_status = 'skipped'
-					AND status IN ('active', 'deprecated')
-					AND (
-						sdk_generation_job_id IS NULL
-						OR (
-							btrim(sdk_generation_job_id) <> ''
-							AND octet_length(sdk_generation_job_id) <= 255
-						)
-					)
-				)
-				OR (
-					sdk_generation_job_id IS NOT NULL
-					AND btrim(sdk_generation_job_id) <> ''
-					AND octet_length(sdk_generation_job_id) <= 255
-					AND sdk_generation_status IS NOT NULL
-					AND (
-						(status = 'building' AND sdk_generation_status IN ('pending', 'failed'))
-						OR (status IN ('active', 'deprecated') AND sdk_generation_status = 'complete')
-					)
-				)
-			),
-			CONSTRAINT chk_fused_apps_sdk_skipped_jobless CHECK (
-				sdk_generation_status IS DISTINCT FROM 'skipped' OR sdk_generation_job_id IS NULL
-			),
-			deprecation_message    text,
-			deprecated_at          timestamptz,
+			app_id                  uuid PRIMARY KEY,
+			app_family_id           uuid NOT NULL,
+			account_id              uuid NOT NULL,
+			version                 text NOT NULL,
+			config_key              text NOT NULL,
+			source_hash             text NOT NULL DEFAULT '',
+			bundle_digest           text CHECK (bundle_digest IS NULL OR bundle_digest ~ '^sha256:[0-9a-f]{64}$'),
+			capability_hash         text NOT NULL DEFAULT '',
+			scope_schema_version    integer NOT NULL DEFAULT 1,
+			selections              jsonb NOT NULL DEFAULT '[]'::jsonb,
+			generator_version       text,
+			status                  text NOT NULL
+			                        CHECK (status IN ('active', 'deprecated')),
+			deprecation_message     text,
+			deprecated_at           timestamptz,
 			planned_deactivation_at timestamptz,
-			created_by             uuid REFERENCES fused_subjects(id) ON DELETE RESTRICT,
-			created_at             timestamptz NOT NULL DEFAULT NOW(),
-			activated_at           timestamptz,
+			created_by              uuid REFERENCES fused_subjects(id) ON DELETE RESTRICT,
+			created_at              timestamptz NOT NULL DEFAULT NOW(),
+			activated_at            timestamptz,
 			UNIQUE (app_family_id, version),
 			UNIQUE (account_id, config_key),
 			FOREIGN KEY (app_family_id, account_id)
 				REFERENCES fused_app_families(app_family_id, account_id)
 				ON DELETE RESTRICT
 		);`,
-		// Existing app-family Engines gain durable SDK build recovery columns in
-		// place; no app identity or runtime selection is rewritten.
-		`ALTER TABLE fused_apps ADD COLUMN IF NOT EXISTS sdk_generation_job_id text;`,
-		`ALTER TABLE fused_apps ADD COLUMN IF NOT EXISTS sdk_generation_status text;`,
-		// The delivery marker is immutable per version and keeps MCP route admission independent of mutable plans.
-		`ALTER TABLE fused_apps ADD COLUMN IF NOT EXISTS hosted_mcp boolean NOT NULL DEFAULT false;`,
-		// Existing versions have no approved compiled code identity, so they cannot attach a bundle retroactively.
-		`ALTER TABLE fused_apps ADD COLUMN IF NOT EXISTS bundle_digest text CHECK (bundle_digest IS NULL OR bundle_digest ~ '^sha256:[0-9a-f]{64}$');`,
-		// Existing SDK families bind to the delivery class already evidenced by their durable versions; mixed history fails closed.
-		`DO $$
-		BEGIN
-			ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS delivery_mode text;
-			IF EXISTS (
-				SELECT 1
-				FROM fused_app_families family
-				WHERE family.kind = 'sdk'
-				  AND EXISTS (SELECT 1 FROM fused_apps app WHERE app.app_family_id = family.app_family_id AND app.sdk_generation_status = 'skipped')
-				  AND EXISTS (SELECT 1 FROM fused_apps app WHERE app.app_family_id = family.app_family_id AND app.sdk_generation_status IS DISTINCT FROM 'skipped')
-			) THEN
-				RAISE EXCEPTION 'existing SDK family mixes API and generated-package delivery modes';
-			END IF;
-			UPDATE fused_app_families family
-			SET delivery_mode = CASE
-				WHEN EXISTS (SELECT 1 FROM fused_apps app WHERE app.app_family_id = family.app_family_id AND app.sdk_generation_status = 'skipped') THEN 'api'
-				WHEN EXISTS (SELECT 1 FROM fused_apps app WHERE app.app_family_id = family.app_family_id) THEN 'sdk'
-				ELSE NULL
-			END
-			WHERE family.kind = 'sdk' AND family.delivery_mode IS NULL;
-			IF NOT EXISTS (
-				SELECT 1 FROM pg_constraint
-				WHERE conname = 'chk_fused_app_families_delivery_mode'
-				  AND conrelid = 'fused_app_families'::regclass
-			) THEN
-				ALTER TABLE fused_app_families
-				ADD CONSTRAINT chk_fused_app_families_delivery_mode CHECK (
-					(kind = 'sdk' AND (delivery_mode IS NULL OR delivery_mode IN ('sdk', 'api')))
-					OR (kind = 'mcp' AND delivery_mode IS NULL)
-				);
-			END IF;
-		END $$;`,
-		`DO $$
-		BEGIN
-			IF NOT EXISTS (
-				SELECT 1 FROM pg_constraint
-				WHERE conname = 'chk_fused_apps_sdk_generation_status'
-				  AND conrelid = 'fused_apps'::regclass
-			) THEN
-				ALTER TABLE fused_apps
-				ADD CONSTRAINT chk_fused_apps_sdk_generation_status
-				CHECK (sdk_generation_status IS NULL OR sdk_generation_status IN ('pending', 'complete', 'failed', 'skipped'));
-			END IF;
-		END $$;`,
-		// Direct API rows never acquire Registry generation authority, including on Engines upgraded from the earlier skipped-state constraint.
-		`DO $$
-		BEGIN
-			IF NOT EXISTS (
-				SELECT 1 FROM pg_constraint
-				WHERE conname = 'chk_fused_apps_sdk_skipped_jobless'
-				  AND conrelid = 'fused_apps'::regclass
-			) THEN
-				ALTER TABLE fused_apps
-				ADD CONSTRAINT chk_fused_apps_sdk_skipped_jobless
-				CHECK (sdk_generation_status IS DISTINCT FROM 'skipped' OR sdk_generation_job_id IS NULL);
-			END IF;
-		END $$;`,
-		// Generation coherence prevents direct SQL or old callers from making pending SDK work runnable or terminal work building.
-		`DO $$
-		BEGIN
-			-- The lock serializes constraint convergence across concurrent Engine startups.
-			LOCK TABLE fused_apps IN SHARE ROW EXCLUSIVE MODE;
-			IF EXISTS (
-				SELECT 1 FROM pg_constraint
-				WHERE conname = 'chk_fused_apps_sdk_generation_state'
-				  AND conrelid = 'fused_apps'::regclass
-				  AND pg_get_constraintdef(oid) NOT LIKE '%sdk_generation_status = ''skipped''%'
-			) THEN
-				ALTER TABLE fused_apps DROP CONSTRAINT chk_fused_apps_sdk_generation_state;
-			END IF;
-			IF NOT EXISTS (
-				SELECT 1 FROM pg_constraint
-				WHERE conname = 'chk_fused_apps_sdk_generation_state'
-				  AND conrelid = 'fused_apps'::regclass
-			) THEN
-				ALTER TABLE fused_apps
-				ADD CONSTRAINT chk_fused_apps_sdk_generation_state CHECK (
-				(sdk_generation_job_id IS NULL AND sdk_generation_status IS NULL)
-				OR (
-					sdk_generation_status = 'skipped'
-					AND status IN ('active', 'deprecated')
-					AND (
-						sdk_generation_job_id IS NULL
-						OR (
-							btrim(sdk_generation_job_id) <> ''
-							AND octet_length(sdk_generation_job_id) <= 255
-						)
-					)
-				)
-				OR (
-					sdk_generation_job_id IS NOT NULL
-					AND btrim(sdk_generation_job_id) <> ''
-					AND octet_length(sdk_generation_job_id) <= 255
-					AND sdk_generation_status IS NOT NULL
-					AND (
-						(status = 'building' AND sdk_generation_status IN ('pending', 'failed'))
-						OR (status IN ('active', 'deprecated') AND sdk_generation_status = 'complete')
-					)
-				)
-			);
-			END IF;
-		END $$;`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_apps_family_status
 			ON fused_apps(app_family_id, status, created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_apps_account_status
@@ -1604,14 +1428,12 @@ func engineSchemaQueries() []string {
 			source_hash text NOT NULL,
 			created_at timestamptz NOT NULL DEFAULT NOW()
 		);`,
-		// A family selects one ready Unified App version. Backfill only families
-		// without a target so restarts never undo an explicit later promotion.
+		// A family selects one ready Capability App version; restarts never undo an explicit promotion.
 		`DO $$
 		BEGIN
 			LOCK TABLE fused_app_families IN SHARE ROW EXCLUSIVE MODE;
 			ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS unified_active_app_id uuid;
 			ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS unified_target_initialized boolean NOT NULL DEFAULT false;
-			-- Existing promoted pointers are intentional even if their marker predates this schema.
 			UPDATE fused_app_families
 			SET unified_target_initialized = true
 			WHERE kind = 'unified_app' AND unified_active_app_id IS NOT NULL
@@ -1629,18 +1451,9 @@ func engineSchemaQueries() []string {
 			FROM ready
 			WHERE family.kind = 'unified_app' AND family.app_family_id = ready.app_family_id
 			  AND NOT family.unified_target_initialized;
-			-- Empty families are initialized too, so a later restart cannot infer a target.
 			UPDATE fused_app_families
 			SET unified_target_initialized = true
 			WHERE kind = 'unified_app' AND NOT unified_target_initialized;
-			-- Legacy MCP promotions may have run before a bundle was ready; restore the selected version's route.
-			UPDATE fused_app_families family
-			SET mcp_stable_app_id = CASE WHEN app.hosted_mcp THEN app.app_id ELSE NULL END,
-			    mcp_stable_route_initialized = true
-			FROM fused_apps app
-			WHERE family.kind = 'unified_app'
-			  AND family.unified_active_app_id = app.app_id
-			  AND family.mcp_stable_app_id IS DISTINCT FROM CASE WHEN app.hosted_mcp THEN app.app_id ELSE NULL END;
 			IF NOT EXISTS (
 				SELECT 1 FROM pg_constraint
 				WHERE conname = 'fk_fused_app_families_execution_active'
@@ -1653,77 +1466,7 @@ func engineSchemaQueries() []string {
 				ON DELETE SET NULL (unified_active_app_id);
 			END IF;
 		END $$;`,
-		// Result rows keep sensitive execution state after an app version is deactivated.
-		// Queryable JSONB relies on the Engine database's encryption at rest.
-		`CREATE TABLE IF NOT EXISTS fused_unified_app_results (
-			id uuid PRIMARY KEY,
-			account_id uuid NOT NULL,
-			app_family_id uuid NOT NULL,
-			app_id uuid NOT NULL,
-			app_version text NOT NULL,
-			app_token_id uuid NOT NULL,
-			read_handle_hash text NOT NULL CHECK (read_handle_hash ~ '^[0-9a-f]{64}$'),
-			idempotency_key_hash text CHECK (idempotency_key_hash IS NULL OR idempotency_key_hash ~ '^[0-9a-f]{64}$'),
-			status text NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'indeterminate')),
-			input jsonb NOT NULL,
-			output jsonb,
-			data jsonb NOT NULL DEFAULT 'null'::jsonb,
-			error_code text NOT NULL DEFAULT '',
-			error_message text NOT NULL DEFAULT '',
-			source_execution_id uuid,
-			mode text NOT NULL DEFAULT 'live' CHECK (mode IN ('live', 'replay', 'rerun')),
-			created_at timestamptz NOT NULL DEFAULT NOW(),
-			updated_at timestamptz NOT NULL DEFAULT NOW(),
-			completed_at timestamptz,
-			expires_at timestamptz,
-			CHECK (octet_length(data::text) <= 524288),
-			CHECK (octet_length(input::text) <= 524288),
-			CHECK (output IS NULL OR octet_length(output::text) <= 524288),
-			CHECK (mode <> 'rerun' OR (source_execution_id IS NOT NULL AND idempotency_key_hash IS NOT NULL)),
-			CHECK ((status IN ('queued', 'running') AND completed_at IS NULL AND expires_at IS NULL)
-				OR (status IN ('succeeded', 'failed', 'indeterminate') AND completed_at IS NOT NULL AND expires_at >= completed_at + INTERVAL '24 hours'))
-		);`,
-		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS idempotency_key_hash text;`,
-		// Webhook provenance is retained with the private result; automatic runs carry no caller token.
-		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS source_webhook_event_id text;`,
-		// Scheduled inputs are encrypted; occurrence advancement and result reservation share a transaction.
-		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS source_schedule_id uuid;`,
-		// Credential-free caller chains allow safe recovery through SDK, MCP and nested apps.
-		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS recovery_origin jsonb;`,
-		// Retain runtime routing independently of authored input and mutable family defaults.
-		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS runtime_bucket_id uuid;`,
-		`CREATE TABLE IF NOT EXISTS fused_unified_app_schedules (
-			id uuid PRIMARY KEY, account_id uuid NOT NULL, app_family_id uuid NOT NULL REFERENCES fused_app_families(app_family_id),
-			name text NOT NULL CHECK (octet_length(name) BETWEEN 1 AND 128),
-			cron text NOT NULL DEFAULT '', timezone text NOT NULL, run_at timestamptz,
-			enabled boolean NOT NULL DEFAULT true, revision bigint NOT NULL DEFAULT 1,
-			next_run_at timestamptz, last_execution_id uuid, last_app_id uuid,
-			last_status text NOT NULL DEFAULT '' CHECK(last_status IN ('','running','succeeded','failed','indeterminate')),
-			last_started_at timestamptz, encrypted_dek text NOT NULL, encrypted_input text NOT NULL,
-			created_by uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT NOW(),
-			CHECK ((run_at IS NULL) <> (cron=''))
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_schedules_due ON fused_unified_app_schedules(next_run_at) WHERE enabled AND last_status<>'running';`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_schedules_family ON fused_unified_app_schedules(account_id,app_family_id);`,
-		// Payload-free delivery fences outlive result bodies and survive app promotion or worker restart.
-		`CREATE TABLE IF NOT EXISTS fused_unified_app_webhook_deliveries (
-			account_id uuid NOT NULL,
-			app_family_id uuid NOT NULL,
-			event_id text NOT NULL CHECK (octet_length(event_id) BETWEEN 1 AND 256),
-			execution_id uuid NOT NULL,
-			expires_at timestamptz NOT NULL,
-			PRIMARY KEY (app_family_id,event_id)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_webhook_deliveries_expiry
-			ON fused_unified_app_webhook_deliveries(expires_at);`,
-		// A deployed app has one authored execute contract, so this pre-release column must not split its result identity.
-		`ALTER TABLE fused_unified_app_results DROP COLUMN IF EXISTS capability;`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_results_scope
-			ON fused_unified_app_results(account_id, app_id, created_at DESC, id DESC);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_results_status
-			ON fused_unified_app_results(account_id, app_id, status, created_at DESC);`,
-		// Private message bodies never enter execution-event payloads.
-		// Webhook evidence can arrive before its asynchronous canonical receipt, so reads enforce the receipt join instead of a foreign key.
+		// Private webhook ingress diagnostic evidence stays encrypted and separate from execution receipts.
 		`CREATE TABLE IF NOT EXISTS fused_webhook_diagnostics (
 			event_id uuid PRIMARY KEY,
 			account_id uuid NOT NULL,
@@ -1735,135 +1478,6 @@ func engineSchemaQueries() []string {
 			expires_at timestamptz NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_webhook_diagnostics_expiry ON fused_webhook_diagnostics(expires_at);`,
-		// Per-consumer webhook receipts record which SDK, MCP, Unified App, or relay consumed an event and when.
-		// Consumers may acknowledge before the asynchronous ingress receipt is flushed, so reads join without a foreign key.
-		`CREATE TABLE IF NOT EXISTS fused_webhook_consumptions (
-			event_id uuid NOT NULL,
-			account_id uuid NOT NULL,
-			consumer_kind text NOT NULL CHECK (consumer_kind IN ('sdk', 'mcp', 'unified_app', 'relay')),
-			consumer_key text NOT NULL CHECK (octet_length(consumer_key) BETWEEN 1 AND 512),
-			app_family_id uuid,
-			app_id uuid,
-			app_version text NOT NULL DEFAULT '',
-			consumer_name text NOT NULL DEFAULT '',
-			receiver_name text NOT NULL DEFAULT '',
-			consumed_at timestamptz NOT NULL DEFAULT NOW(),
-			PRIMARY KEY (event_id, consumer_kind, consumer_key)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_webhook_consumptions_account_event
-			ON fused_webhook_consumptions(account_id, event_id, consumed_at ASC);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_webhook_consumptions_consumed_at
-			ON fused_webhook_consumptions(consumed_at);`,
-		// Unified App diagnostics share the parent result retention.
-		`ALTER TABLE fused_unified_app_results ADD COLUMN IF NOT EXISTS diagnostic_dek text, ADD COLUMN IF NOT EXISTS diagnostic_payload text;`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_results_expiry
-			ON fused_unified_app_results(expires_at) WHERE expires_at IS NOT NULL;`,
-		// Stale recovery finds only pending rows by their last state transition without scanning retained history.
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_results_pending_age
-			ON fused_unified_app_results(updated_at, id) WHERE status IN ('queued','running');`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_results_data
-			ON fused_unified_app_results USING GIN (data jsonb_path_ops);`,
-		// One token's repeated rerun submission returns the first execution instead of dispatching twice.
-		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_unified_app_results_rerun
-			ON fused_unified_app_results(account_id, app_id, app_token_id, source_execution_id, idempotency_key_hash)
-			WHERE mode = 'rerun';`,
-		// Recovery metadata belongs to retained attempts; only one attempt may own each logical run.
-		`CREATE TABLE IF NOT EXISTS fused_unified_app_recovery (
-			execution_id uuid PRIMARY KEY REFERENCES fused_unified_app_results(id) ON DELETE CASCADE,
-			run_id uuid NOT NULL, account_id uuid NOT NULL, app_id uuid NOT NULL,
-			attempt integer NOT NULL CHECK (attempt BETWEEN 1 AND 10),
-			current boolean NOT NULL DEFAULT true, ready boolean NOT NULL DEFAULT false,
-			mode text NOT NULL CHECK (mode IN ('manual','automatic')),
-			max_attempts integer NOT NULL CHECK (max_attempts BETWEEN 1 AND 10),
-			backoff_seconds integer NOT NULL CHECK (backoff_seconds BETWEEN 1 AND 300),
-			lease_until timestamptz NOT NULL DEFAULT (clock_timestamp()+INTERVAL '2 minutes'),
-			revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
-			encrypted_dek text, encrypted_snapshot text,
-			request_key text, request_source uuid, request_token uuid,
-			UNIQUE(run_id,attempt),
-			CHECK ((encrypted_dek IS NULL) = (encrypted_snapshot IS NULL))
-		);`,
-		`ALTER TABLE fused_unified_app_recovery ADD COLUMN IF NOT EXISTS ready boolean NOT NULL DEFAULT false;`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_unified_app_current_attempt ON fused_unified_app_recovery(run_id) WHERE current;`,
-		// Explicit manual requests must remain discoverable without scanning inactive attempt history.
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_recovery_ready ON fused_unified_app_recovery(lease_until) WHERE current AND ready;`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_recovery_due ON fused_unified_app_recovery(lease_until) WHERE current AND mode='automatic';`,
-		// Replay evidence is encrypted independently of queryable result data and expires with its terminal execution.
-		`CREATE TABLE IF NOT EXISTS fused_unified_app_replay_evidence (
-			execution_id uuid PRIMARY KEY REFERENCES fused_unified_app_results(id) ON DELETE CASCADE,
-			account_id uuid NOT NULL,
-			app_id uuid NOT NULL,
-			encrypted_dek text NOT NULL,
-			encrypted_history text NOT NULL,
-			created_at timestamptz NOT NULL DEFAULT NOW(),
-			expires_at timestamptz NOT NULL,
-			CHECK (octet_length(encrypted_history) <= 1572864)
-		);`,
-		// Indefinite operator retention uses NULL consistently for results and their evidence.
-		`ALTER TABLE fused_unified_app_replay_evidence ALTER COLUMN expires_at DROP NOT NULL;`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_unified_app_replay_expiry
-			ON fused_unified_app_replay_evidence(expires_at);`,
-		// Existing Engines gain one stable MCP pointer in place. The initialization
-		// marker lets startup choose one initial target without later undoing an
-		// intentional deactivation that cleared the pointer. One table lock closes
-		// the race between backfill and constraint creation.
-		`DO $$
-		BEGIN
-			LOCK TABLE fused_app_families IN SHARE ROW EXCLUSIVE MODE;
-			LOCK TABLE fused_apps IN SHARE ROW EXCLUSIVE MODE;
-			ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS mcp_stable_app_id uuid;
-			ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS mcp_stable_route_initialized boolean NOT NULL DEFAULT false;
-			UPDATE fused_app_families family
-			SET mcp_stable_app_id = (
-				SELECT app.app_id
-				FROM fused_apps app
-				WHERE app.app_family_id = family.app_family_id
-				  AND app.status IN ('active', 'deprecated')
-				ORDER BY app.activated_at DESC NULLS LAST, app.created_at DESC, app.app_id DESC
-				LIMIT 1
-			),
-			    mcp_stable_route_initialized = true
-			WHERE family.kind = 'mcp'
-			  AND NOT family.mcp_stable_route_initialized;
-			IF NOT EXISTS (
-				SELECT 1 FROM pg_constraint
-				WHERE conname = 'chk_fused_app_families_stable_mcp'
-				  AND conrelid = 'fused_app_families'::regclass
-			) THEN
-				ALTER TABLE fused_app_families
-				ADD CONSTRAINT chk_fused_app_families_stable_mcp
-				CHECK (
-					mcp_stable_app_id IS NULL OR mcp_stable_route_initialized
-				);
-			END IF;
-			-- Existing Engines replace the old SDK exclusion once; later startups keep the canonical constraint untouched.
-			IF EXISTS (
-				SELECT 1 FROM pg_constraint
-				WHERE conname = 'chk_fused_app_families_stable_mcp'
-				  AND conrelid = 'fused_app_families'::regclass
-				  AND pg_get_constraintdef(oid) LIKE '%kind%'
-			) THEN
-				ALTER TABLE fused_app_families DROP CONSTRAINT chk_fused_app_families_stable_mcp;
-				ALTER TABLE fused_app_families ADD CONSTRAINT chk_fused_app_families_stable_mcp
-					CHECK (mcp_stable_app_id IS NULL OR mcp_stable_route_initialized);
-			END IF;
-			IF NOT EXISTS (
-				SELECT 1 FROM pg_constraint
-				WHERE conname = 'fk_fused_app_families_stable_mcp'
-				  AND conrelid = 'fused_app_families'::regclass
-			) THEN
-				ALTER TABLE fused_app_families
-				ADD CONSTRAINT fk_fused_app_families_stable_mcp
-				FOREIGN KEY (mcp_stable_app_id, app_family_id)
-				REFERENCES fused_apps(app_id, app_family_id)
-				ON DELETE SET NULL (mcp_stable_app_id);
-			END IF;
-		END $$;`,
-		// Package retention walks only runnable SDK versions by app_id. This
-		// partial index keeps each keyset page bounded as version history grows.
-		`CREATE INDEX IF NOT EXISTS idx_fused_apps_package_lease
-			ON fused_apps(app_id, app_family_id)
-			WHERE status IN ('active', 'deprecated');`,
 		`CREATE TABLE IF NOT EXISTS fused_app_capabilities (
 			app_id          uuid NOT NULL REFERENCES fused_apps(app_id) ON DELETE CASCADE,
 			capability_key  text NOT NULL CHECK (capability_key <> ''),
@@ -1872,9 +1486,7 @@ func engineSchemaQueries() []string {
 		`CREATE INDEX IF NOT EXISTS idx_fused_app_capabilities_key
 			ON fused_app_capabilities(capability_key, app_id);`,
 
-		// Tombstones prevent a deactivated (family, version) pair from being
-		// reused. They contain only identity fields — no selections,
-		// credentials, or runtime configuration.
+		// Tombstones prevent a deactivated (family, version) pair from being reused.
 		`CREATE TABLE IF NOT EXISTS fused_app_tombstones (
 			app_id             uuid PRIMARY KEY,
 			app_family_id      uuid NOT NULL,
@@ -1888,211 +1500,27 @@ func engineSchemaQueries() []string {
 				REFERENCES fused_app_families(app_family_id, account_id)
 				ON DELETE RESTRICT
 		);`,
-
-		// All versions in a family resolve through the same connection
-		// profile/credential bucket by default. An optional service_id lets
-		// one service within the family override that default so an app can
-		// route different services' credentials through different buckets;
-		// the service_id IS NULL row is always the family default.
-		// Reconfiguration changes a mapping in place without cloning version
-		// scopes.
-		`CREATE TABLE IF NOT EXISTS fused_app_family_buckets (
-			id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-			app_family_id uuid NOT NULL
-			              REFERENCES fused_app_families(app_family_id)
-			              ON DELETE CASCADE,
-			service_id    uuid REFERENCES fused_workspace_services(service_id) ON DELETE RESTRICT,
-			bucket_id     uuid NOT NULL REFERENCES fused_buckets(id) ON DELETE RESTRICT,
-			created_at    timestamptz NOT NULL DEFAULT NOW(),
-			updated_at    timestamptz NOT NULL DEFAULT NOW(),
-			UNIQUE (app_family_id, service_id)
-		);`,
-		// Postgres treats every NULL as distinct under a plain UNIQUE
-		// constraint, so "exactly one default (service_id IS NULL) row per
-		// family" requires a partial unique index instead of relying on the
-		// UNIQUE(app_family_id, service_id) constraint above.
-		// Engines created before per-service bucket overrides existed have
-		// app_family_id as the sole primary key and no service_id column;
-		// migrate them in place to the shape declared above without losing
-		// their existing default-bucket rows. This must run before the
-		// partial index below so the service_id column that index filters on
-		// exists on pre-override tables.
-		`DO $$
-		BEGIN
-			-- The lock makes the primary-key replacement safe across concurrent Engine startups.
-			LOCK TABLE fused_app_family_buckets IN SHARE ROW EXCLUSIVE MODE;
-			ALTER TABLE fused_app_family_buckets ADD COLUMN IF NOT EXISTS id uuid DEFAULT gen_random_uuid();
-			ALTER TABLE fused_app_family_buckets ADD COLUMN IF NOT EXISTS service_id uuid REFERENCES fused_workspace_services(service_id) ON DELETE RESTRICT;
-			UPDATE fused_app_family_buckets SET id = gen_random_uuid() WHERE id IS NULL;
-			ALTER TABLE fused_app_family_buckets ALTER COLUMN id SET NOT NULL;
-			IF EXISTS (
-				SELECT 1 FROM pg_constraint
-				WHERE conrelid = 'fused_app_family_buckets'::regclass
-				  AND contype = 'p'
-				  AND conname = 'fused_app_family_buckets_pkey'
-				  AND conkey = ARRAY[(
-				      SELECT attnum FROM pg_attribute
-				      WHERE attrelid = 'fused_app_family_buckets'::regclass AND attname = 'app_family_id'
-				  )]
-			) THEN
-				ALTER TABLE fused_app_family_buckets DROP CONSTRAINT fused_app_family_buckets_pkey;
-				ALTER TABLE fused_app_family_buckets ADD CONSTRAINT fused_app_family_buckets_pkey PRIMARY KEY (id);
-			END IF;
-			ALTER TABLE fused_app_family_buckets DROP CONSTRAINT IF EXISTS uq_fused_app_family_buckets_family_service;
-			ALTER TABLE fused_app_family_buckets ADD CONSTRAINT uq_fused_app_family_buckets_family_service UNIQUE (app_family_id, service_id);
-		END $$;`,
-		// Postgres treats every NULL as distinct under a plain UNIQUE
-		// constraint, so "exactly one default (service_id IS NULL) row per
-		// family" requires a partial unique index instead of relying on the
-		// UNIQUE(app_family_id, service_id) constraint above. It runs after
-		// the ALTER migration so pre-override Engines already have service_id.
-		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_app_family_buckets_default
-			ON fused_app_family_buckets(app_family_id)
-			WHERE service_id IS NULL;`,
-
-		// Token history is credential-free and outlives the active hash. Activity
-		// can therefore explain who issued an expired token without retaining a
-		// credential that could ever become executable again.
-		`CREATE TABLE IF NOT EXISTS fused_app_token_history (
-			id                    uuid PRIMARY KEY,
-			app_family_id         uuid NOT NULL
-			                      REFERENCES fused_app_families(app_family_id)
-			                      ON DELETE CASCADE,
-			name                  text NOT NULL,
-			allow_all             boolean NOT NULL DEFAULT true,
-			allowed_operations    text[] NOT NULL DEFAULT '{}',
-			binding_mode          text NOT NULL DEFAULT 'dynamic',
-			expires_at            timestamptz,
-			issued_by_subject_id  uuid,
-			issued_by_credential_id uuid,
-			status                text NOT NULL DEFAULT 'active',
-			terminated_at         timestamptz,
-			termination_reason     text,
-			terminated_by_subject_id uuid,
-			terminated_by_credential_id uuid,
-			created_at            timestamptz NOT NULL DEFAULT NOW(),
-			CONSTRAINT chk_fused_app_token_history_allow CHECK (
-				(allow_all AND cardinality(allowed_operations) = 0)
-				OR (NOT allow_all AND cardinality(allowed_operations) > 0 AND NOT ('*' = ANY(allowed_operations)))
-			),
-			CONSTRAINT chk_fused_app_token_history_binding_mode
-				CHECK (binding_mode IN ('dynamic', 'fixed')),
-			CONSTRAINT chk_fused_app_token_history_status
-				CHECK (status IN ('active', 'expired', 'revoked')),
-			CONSTRAINT chk_fused_app_token_history_terminal CHECK (
-				(status = 'active' AND terminated_at IS NULL)
-				OR (status <> 'active' AND terminated_at IS NOT NULL)
-			),
-			CONSTRAINT chk_fused_app_token_history_reason CHECK (
-				(status = 'active' AND termination_reason IS NULL)
-				OR (status = 'expired' AND termination_reason = 'expired')
-				OR (status = 'revoked' AND termination_reason = 'revoked')
-			)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_app_token_history_family
-			ON fused_app_token_history(app_family_id, created_at DESC);`,
-
-		// Family-level execution tokens authorize all active and deprecated
-		// versions without duplicating credentials for each immutable app. The
-		// active row is disposable: plaintext is one-time output and only the
-		// hash remains until expiry or revocation removes it.
-		`CREATE TABLE IF NOT EXISTS fused_app_tokens (
-			id              uuid PRIMARY KEY,
-			app_family_id   uuid NOT NULL
-			                REFERENCES fused_app_families(app_family_id)
-			                ON DELETE CASCADE,
-			token_hash      text NOT NULL UNIQUE,
-			name            text NOT NULL,
-			allow_all       boolean NOT NULL DEFAULT true,
-			allowed_operations text[] NOT NULL DEFAULT '{}',
-			binding_mode    text NOT NULL DEFAULT 'dynamic',
-			expires_at      timestamptz,
-			last_used_at    timestamptz,
-			created_at      timestamptz NOT NULL DEFAULT NOW(),
-			CONSTRAINT chk_fused_app_tokens_allow CHECK (
-				(allow_all AND cardinality(allowed_operations) = 0)
-				OR (NOT allow_all AND cardinality(allowed_operations) > 0 AND NOT ('*' = ANY(allowed_operations)))
-			),
-			CONSTRAINT chk_fused_app_tokens_binding_mode
-				CHECK (binding_mode IN ('dynamic', 'fixed')),
-			CONSTRAINT fk_fused_app_tokens_history
-				FOREIGN KEY (id) REFERENCES fused_app_token_history(id) ON DELETE RESTRICT,
-			UNIQUE (app_family_id, name)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_app_tokens_expiry
-			ON fused_app_tokens(expires_at, id) WHERE expires_at IS NOT NULL;`,
-		// Fixed bindings resolve user-authored selectors once at issue time. The
-		// runtime receives only Engine-owned connection identities and deletion
-		// of the active token removes the complete executable binding set.
-		`CREATE TABLE IF NOT EXISTS fused_app_token_bindings (
-			token_id           uuid NOT NULL REFERENCES fused_app_tokens(id) ON DELETE CASCADE,
-			service_id         uuid NOT NULL,
-			auth_name          text NOT NULL DEFAULT '',
-			auth_connection_id uuid NOT NULL REFERENCES fused_auth_connections(id) ON DELETE CASCADE,
-			resource_id        uuid REFERENCES fused_connection_resources(id) ON DELETE CASCADE,
-			created_at         timestamptz NOT NULL DEFAULT NOW(),
-			PRIMARY KEY (token_id, service_id, auth_name)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_app_token_bindings_connection
-			ON fused_app_token_bindings(auth_connection_id);`,
-		// Idempotency rows bind directly to one immutable app version and never preserve removed artifact identity.
-		`CREATE TABLE IF NOT EXISTS fused_engine_idempotency_keys (
-			id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-			app_id uuid NOT NULL REFERENCES fused_apps(app_id) ON DELETE CASCADE,
-			idempotency_key_hash text NOT NULL,
-			request_body_hash text,
-			environment text,
-			response_body bytea,
-			response_status integer NOT NULL DEFAULT 200,
-			response_media_family text NOT NULL DEFAULT 'unknown',
-			created_at timestamptz NOT NULL DEFAULT NOW(),
-			expires_at timestamptz NOT NULL,
-			CONSTRAINT chk_fused_engine_idempotency_response_media_family CHECK (response_media_family IN ('sse', 'json', 'binary', 'xml', 'text', 'other', 'unknown')),
-			UNIQUE(app_id, idempotency_key_hash)
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_engine_idempotency_keys_expires
-			ON fused_engine_idempotency_keys(expires_at);`,
-		// Existing response rows are complete; new reservations share the same unique key and retention path.
-		`ALTER TABLE fused_engine_idempotency_keys ADD COLUMN IF NOT EXISTS pending boolean NOT NULL DEFAULT false;`,
-		`ALTER TABLE fused_engine_idempotency_keys ADD COLUMN IF NOT EXISTS run_id uuid;`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_engine_idempotency_run ON fused_engine_idempotency_keys(run_id) WHERE run_id IS NOT NULL;`,
-		// Shared authored keys retain one response while each dependent logical run remains available.
-		`CREATE TABLE IF NOT EXISTS fused_engine_idempotency_runs (
-          idempotency_id uuid NOT NULL REFERENCES fused_engine_idempotency_keys(id) ON DELETE CASCADE,
-          run_id uuid NOT NULL,
-          PRIMARY KEY (idempotency_id,run_id)
-        );`,
-		// MCP sessions are declared after app/token identity so both foreign keys are direct clean-schema constraints.
-		`CREATE TABLE IF NOT EXISTS fused_mcp_sessions (
-			id uuid PRIMARY KEY,
-			app_id uuid NOT NULL REFERENCES fused_apps(app_id) ON DELETE CASCADE,
-			app_token_id uuid REFERENCES fused_app_token_history(id) ON DELETE SET NULL,
-			session_id text,
-			protocol_version text NOT NULL DEFAULT '2024-11-05',
-			started_at timestamp with time zone DEFAULT NOW(),
-			ended_at timestamp with time zone,
-			last_activity_at timestamp with time zone DEFAULT NOW(),
-			end_reason text,
-			client_name text NOT NULL DEFAULT '' CHECK (octet_length(client_name) <= 128),
-			client_version text NOT NULL DEFAULT '' CHECK (octet_length(client_version) <= 128),
-			initial_client_ip inet,
-			` + mcpSessionEndReasonConstraint + `
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_mcp_sessions_app_started
-			ON fused_mcp_sessions(app_id, started_at DESC);`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_mcp_sessions_token_started
-			ON fused_mcp_sessions(app_token_id, started_at DESC) WHERE app_token_id IS NOT NULL;`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_mcp_sessions_cursor
-			ON fused_mcp_sessions(app_id, started_at DESC, id DESC);`,
 	}
 	// Existing credentials remain private until an administrator explicitly opts in.
 	queries = append(queries, `ALTER TABLE fused_workspace_secrets ADD COLUMN IF NOT EXISTS exportable boolean NOT NULL DEFAULT false;`)
+	// Fine-grained per-operation authorization grants extend core RBAC and team tables.
+	queries = append(queries, operationGrantsSchemaQueries()...)
+	// Durable encrypted service-level operation response cache and per-scope invalidation generations.
+	queries = append(queries, operationCacheSchemaQueries()...)
 	queries = append(queries, oauthProviderSchemaQueries()...)
+	// Workspace execution tokens, policies, and depth-1 delegation share the Engine database lifecycle.
+	queries = append(queries, executionTokenSchemaQueries()...)
+	// Team-owned service approval gates depend on fused_workspace_services, fused_teams, and fused_execution_tokens.
+	queries = append(queries, serviceApprovalSchemaQueries()...)
+	// Bucket-owned named webhooks and decoupled triggers must precede managed webhook lifecycle and relay FKs.
+	queries = append(queries, bucketWebhookSchemaQueries()...)
 	queries = append(queries, managedAuthBrokerSchemaQueries()...)
 	// Bridge durability shares the Engine schema lifecycle and backup boundary.
 	queries = append(queries, bridgeSchemaQueries()...)
-	// Agent registry state shares Engine durability without sharing app credentials.
-	queries = append(queries, agentSchemaQueries()...)
+	// Durable execution requests and trigger delivery deduplication fences depend on fused_triggers in the Engine lifecycle.
+	queries = append(queries, executionRequestSchemaQueries()...)
+	// Engine signing keys, OIDC providers, Execution Grants, team approvals, and revoked JTI denylist depend on teams, buckets, services, connections, tokens, triggers, and execution requests.
+	queries = append(queries, executionGrantSchemaQueries()...)
 	return queries
 }
 
@@ -2172,19 +1600,6 @@ func oauthProviderSchemaQueries() []string {
 			revoked_at            timestamptz,
 			created_at            timestamptz NOT NULL DEFAULT NOW()
 		);`,
-		// Compiler manifests remain byte-exact and runtime codes pin one immutable API app.
-		`ALTER TABLE fused_oauth_clients ADD COLUMN IF NOT EXISTS runtime_manifest bytea;`,
-		`ALTER TABLE fused_oauth_authorization_codes ADD COLUMN IF NOT EXISTS runtime_grant jsonb;`,
-		// Deployment management retains its immutable family ceiling across token rotation.
-		`ALTER TABLE fused_oauth_tokens ADD COLUMN IF NOT EXISTS runtime_grant jsonb;`,
-		`ALTER TABLE fused_app_tokens ADD COLUMN IF NOT EXISTS runtime_app_id uuid REFERENCES fused_apps(app_id) ON DELETE CASCADE;`,
-		`ALTER TABLE fused_app_tokens ADD COLUMN IF NOT EXISTS runtime_client_id uuid REFERENCES fused_oauth_clients(id) ON DELETE CASCADE;`,
-		`ALTER TABLE fused_app_tokens ADD COLUMN IF NOT EXISTS runtime_default_bucket_id uuid REFERENCES fused_buckets(id) ON DELETE CASCADE;`,
-		// Consent metadata survives rotation without expanding the approved operation set.
-		`ALTER TABLE fused_oauth_authorization_codes ADD COLUMN IF NOT EXISTS mcp_grant jsonb;`,
-		`ALTER TABLE fused_oauth_tokens ADD COLUMN IF NOT EXISTS mcp_grant jsonb;`,
-		// OAuth cleanup must remove the executable projection rather than turn it into a manual token.
-		`ALTER TABLE fused_app_tokens ADD COLUMN IF NOT EXISTS oauth_token_id uuid REFERENCES fused_oauth_tokens(id) ON DELETE CASCADE;`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_oauth_tokens_access_hash ON fused_oauth_tokens(access_token_hash);`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_oauth_tokens_refresh_hash ON fused_oauth_tokens(refresh_token_hash);`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_oauth_tokens_family ON fused_oauth_tokens(token_family_id);`,
@@ -2263,18 +1678,11 @@ func managedAuthBrokerSchemaQueries() []string {
             updated_at timestamptz NOT NULL DEFAULT NOW()
         );`,
 
-		// Relay state stores only provider proof hashes and receiver authorization; event payloads remain in WEBHOOKS.
-		`ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS relay_config jsonb;`,
-		// Managed webhook lifecycle policy, non-secret resolved config, and immutable bucket binding
-		// are denormalized onto fused_workspace_webhooks so ingress and workers never resolve by mutable bucket name.
-		`ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS lifecycle_policy jsonb;`,
-		`ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS managed_config jsonb;`,
-		`ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS managed_bucket_id uuid REFERENCES fused_buckets(id) ON DELETE RESTRICT;`,
-		// Managed remote webhook subscriptions track per-workspace or per-connection provider registrations,
+		// Managed remote webhook subscriptions track per-bucket or per-connection provider registrations,
 		// encrypted verification tokens or signing secrets, CAS leases, rotation grace windows, and hydration cursors.
 		`CREATE TABLE IF NOT EXISTS fused_webhook_lifecycle_subscriptions (
 			id                       uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-			webhook_id               uuid REFERENCES fused_workspace_webhooks(id) ON DELETE SET NULL,
+			webhook_id               uuid REFERENCES fused_bucket_webhooks(id) ON DELETE SET NULL,
 			service_id               uuid NOT NULL,
 			service_version_id       uuid NOT NULL,
 			bucket_id                uuid NOT NULL REFERENCES fused_buckets(id) ON DELETE RESTRICT,
@@ -2316,7 +1724,7 @@ func managedAuthBrokerSchemaQueries() []string {
 		// Existing databases created before hydrate_lease_owner was added gain the isolated hydration lease column.
 		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS hydrate_lease_owner text NOT NULL DEFAULT '';`,
 		// Existing databases gain teardown snapshot columns and switch webhook_id to nullable ON DELETE SET NULL
-		// so pruning a parent workspace webhook never cascade-deletes active remote subscriptions before unregister.
+		// targeting fused_bucket_webhooks so deleting a bucket webhook never drops active remote subscriptions before unregister.
 		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS teardown_lifecycle_policy jsonb;`,
 		`ALTER TABLE fused_webhook_lifecycle_subscriptions ADD COLUMN IF NOT EXISTS teardown_managed_config jsonb;`,
 		`ALTER TABLE fused_webhook_lifecycle_subscriptions ALTER COLUMN webhook_id DROP NOT NULL;`,
@@ -2327,12 +1735,13 @@ func managedAuthBrokerSchemaQueries() []string {
 				FROM pg_constraint c
 				WHERE c.conname = 'fused_webhook_lifecycle_subscriptions_webhook_id_fkey'
 				  AND c.conrelid = 'fused_webhook_lifecycle_subscriptions'::regclass
-				  AND pg_get_constraintdef(c.oid) NOT LIKE '%ON DELETE SET NULL%'
+				  AND (pg_get_constraintdef(c.oid) NOT LIKE '%ON DELETE SET NULL%'
+				       OR pg_get_constraintdef(c.oid) NOT LIKE '%fused_bucket_webhooks%')
 			) THEN
 				ALTER TABLE fused_webhook_lifecycle_subscriptions DROP CONSTRAINT fused_webhook_lifecycle_subscriptions_webhook_id_fkey;
 				ALTER TABLE fused_webhook_lifecycle_subscriptions
 					ADD CONSTRAINT fused_webhook_lifecycle_subscriptions_webhook_id_fkey
-					FOREIGN KEY (webhook_id) REFERENCES fused_workspace_webhooks(id) ON DELETE SET NULL;
+					FOREIGN KEY (webhook_id) REFERENCES fused_bucket_webhooks(id) ON DELETE SET NULL;
 			END IF;
 		END $$;`,
 		// At most one primary (non-draining, non-stopped) subscription per (webhook_id, auth_connection_id).
@@ -2356,7 +1765,7 @@ func managedAuthBrokerSchemaQueries() []string {
 		`CREATE TABLE IF NOT EXISTS fused_webhook_grants (
           id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
           installation_id uuid NOT NULL REFERENCES fused_managed_auth_installations(id) ON DELETE CASCADE,
-          registration_id uuid NOT NULL REFERENCES fused_workspace_webhooks(id) ON DELETE CASCADE,
+          registration_id uuid NOT NULL REFERENCES fused_bucket_webhooks(id) ON DELETE CASCADE,
           token_hash text NOT NULL, refresh_hash text NOT NULL, resource_id text NOT NULL, provider_app_id text NOT NULL,
           policy_hash text NOT NULL, created_at timestamptz NOT NULL DEFAULT NOW(),
           UNIQUE(installation_id,registration_id,token_hash)
@@ -2369,14 +1778,14 @@ func managedAuthBrokerSchemaQueries() []string {
         );`,
 		// Local receiver tombstones survive config/connection removal until remote cleanup succeeds.
 		`CREATE TABLE IF NOT EXISTS fused_webhook_receivers (
-          id uuid PRIMARY KEY, registration_id uuid UNIQUE REFERENCES fused_workspace_webhooks(id) ON DELETE SET NULL,
+          id uuid PRIMARY KEY, registration_id uuid UNIQUE REFERENCES fused_bucket_webhooks(id) ON DELETE SET NULL,
           connection_id uuid REFERENCES fused_auth_connections(id) ON DELETE SET NULL,
           config_hash text NOT NULL, token_hash text NOT NULL,
           subscription_id uuid NOT NULL, broker_url text NOT NULL,
           updated_at timestamptz NOT NULL DEFAULT NOW()
         );`,
 		`CREATE TABLE IF NOT EXISTS fused_webhook_relay_receipts (
-          registration_id uuid NOT NULL REFERENCES fused_workspace_webhooks(id) ON DELETE CASCADE,
+          registration_id uuid NOT NULL REFERENCES fused_bucket_webhooks(id) ON DELETE CASCADE,
           event_id text NOT NULL, published_at timestamptz NOT NULL DEFAULT NOW(),
           PRIMARY KEY(registration_id,event_id)
         );`,
@@ -2393,5 +1802,91 @@ func managedAuthBrokerSchemaQueries() []string {
  created_at timestamptz NOT NULL DEFAULT NOW(),
  PRIMARY KEY(service_id,auth_name)
  );`,
+	}
+}
+
+// operationGrantsSchemaQueries declares fine-grained per-operation authorization grants
+// alongside core workspace RBAC and team tables.
+func operationGrantsSchemaQueries() []string {
+	return []string{
+		// Operation grants allow fine-grained per-operation authorization on a service
+		// without granting wildcard service.consume access to the entire service.
+		`CREATE TABLE IF NOT EXISTS fused_operation_grants (
+			grant_id              uuid PRIMARY KEY,
+			account_id            uuid NOT NULL,
+			team_id               uuid NULL REFERENCES fused_teams(id),
+			subject_id            uuid NULL,
+			service_id            uuid NOT NULL,
+			stable_operation_key  text NOT NULL CHECK (btrim(stable_operation_key) <> ''),
+			service_version_id    uuid NULL,
+			created_revision      bigint NOT NULL CHECK (created_revision > 0),
+			revoked_revision      bigint NULL CHECK (revoked_revision IS NULL OR revoked_revision >= created_revision),
+			created_by_subject_id uuid NOT NULL,
+			revoked_by_subject_id uuid NULL,
+			created_at            timestamptz NOT NULL DEFAULT NOW(),
+			revoked_at            timestamptz NULL,
+			CONSTRAINT chk_fused_operation_grants_principal
+				CHECK ((team_id IS NOT NULL) <> (subject_id IS NOT NULL)),
+			CONSTRAINT chk_fused_operation_grants_revocation_pair
+				CHECK ((revoked_at IS NULL) = (revoked_revision IS NULL))
+		);`,
+		// Partial unique indexes prevent duplicate active grants per principal and exact tuple while preserving revoked history.
+		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_operation_grants_active_team
+		ON fused_operation_grants (account_id, team_id, service_id, stable_operation_key, COALESCE(service_version_id, '00000000-0000-0000-0000-000000000000'::uuid))
+		WHERE team_id IS NOT NULL AND revoked_at IS NULL;`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_operation_grants_active_subject
+		ON fused_operation_grants (account_id, subject_id, service_id, stable_operation_key, COALESCE(service_version_id, '00000000-0000-0000-0000-000000000000'::uuid))
+		WHERE subject_id IS NOT NULL AND revoked_at IS NULL;`,
+		// Reverse-lookup index accelerates service/operation impact previews and grant checks.
+		`CREATE INDEX IF NOT EXISTS idx_fused_operation_grants_service_op
+		ON fused_operation_grants (account_id, service_id, stable_operation_key)
+		WHERE revoked_at IS NULL;`,
+	}
+}
+
+// operationCacheSchemaQueries declares the service-level encrypted cross-replica operation cache
+// and its authoritative monotonic generation table for clearedBy write invalidation.
+func operationCacheSchemaQueries() []string {
+	return []string{
+		// Encrypted cache entries hold finite read responses keyed by a SHA-256 digest of
+		// the full tenant, connection scope, service, endpoint, contract, policy, and input tuple.
+		`CREATE TABLE IF NOT EXISTS fused_operation_cache (
+			cache_key_digest     text PRIMARY KEY,
+			account_id           uuid NOT NULL,
+			service_id           uuid NOT NULL,
+			endpoint_id          uuid NOT NULL,
+			connection_scope_key text NOT NULL,
+			policy_digest        text NOT NULL,
+			generation           bigint NOT NULL,
+			response_status      integer NOT NULL,
+			response_media_type  text NOT NULL DEFAULT 'json',
+			encrypted_dek        text NOT NULL,
+			encrypted_response   text NOT NULL,
+			byte_count           integer NOT NULL,
+			fresh_until          timestamptz NOT NULL,
+			stale_until          timestamptz NOT NULL,
+			refresh_lease_owner  text,
+			refresh_lease_until  timestamptz,
+			created_at           timestamptz NOT NULL DEFAULT NOW(),
+			updated_at           timestamptz NOT NULL DEFAULT NOW(),
+			CONSTRAINT chk_fused_operation_cache_window CHECK (stale_until >= fresh_until),
+			CONSTRAINT chk_fused_operation_cache_lease CHECK ((refresh_lease_owner IS NULL) = (refresh_lease_until IS NULL))
+		);`,
+		// Cleanup scans stale_until ordered by (stale_until, cache_key_digest) to expire obsolete rows in bounded batches.
+		`CREATE INDEX IF NOT EXISTS idx_fused_operation_cache_stale_until
+			ON fused_operation_cache(stale_until, cache_key_digest);`,
+		// Scope index supports targeted inspection and maintenance per connection identity.
+		`CREATE INDEX IF NOT EXISTS idx_fused_operation_cache_conn_scope
+			ON fused_operation_cache(connection_scope_key);`,
+
+		// Authoritative per-(connection_scope_key, operation_key) generation counter prevents
+		// concurrent stale repopulation after a clearedBy write advances the generation.
+		`CREATE TABLE IF NOT EXISTS fused_operation_cache_generations (
+			connection_scope_key text NOT NULL,
+			operation_key        text NOT NULL,
+			generation           bigint NOT NULL DEFAULT 1,
+			updated_at           timestamptz NOT NULL DEFAULT NOW(),
+			PRIMARY KEY (connection_scope_key, operation_key)
+		);`,
 	}
 }

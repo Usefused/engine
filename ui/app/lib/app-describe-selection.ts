@@ -8,10 +8,13 @@ export interface DescribedServiceData {
   serviceVersions: ServiceVersion[];
 }
 
-/** Hydrates exact pins into the existing picker's row IDs without activating workspace dependencies. */
-export async function loadDescribedSelection(services: Record<string, AppServicePin>) {
-  const entries = await Promise.all(Object.entries(services).map(async ([key, pin]) => {
-    const result = await api.graphql<{ service: Service | null; serviceVersions: ServiceVersion[]; serviceOperations: Array<IntegrationObject & { resource_name?: string }> }>(`query DescribeSelectionContract($id: String!, $version: String!) {
+/** Loads one Registry service version's operations, webhooks, and version metadata using the shared selection query. */
+export async function fetchServiceVersionContract(serviceId: string, version: string) {
+  return api.graphql<{
+    service: Service | null;
+    serviceVersions: ServiceVersion[];
+    serviceOperations: Array<IntegrationObject & { resource_name?: string }>;
+  }>(`query DescribeSelectionContract($id: String!, $version: String!) {
       service(id: $id, version: $version) {
         id name slug canonical_ref provider { name handle } description current_service_version base_url
         servers { url description environment is_default }
@@ -21,7 +24,13 @@ export async function loadDescribedSelection(services: Record<string, AppService
       }
       serviceVersions(serviceId: $id) { id name header_value status }
       serviceOperations(serviceId: $id, version: $version) { id service_id name description method path resource_name }
-    }`, { id: pin.service_id, version: pin.version });
+    }`, { id: serviceId, version });
+}
+
+/** Hydrates exact pins into the existing picker's row IDs without activating workspace dependencies. */
+export async function loadDescribedSelection(services: Record<string, AppServicePin>) {
+  const entries = await Promise.all(Object.entries(services).map(async ([key, pin]) => {
+    const result = await fetchServiceVersionContract(pin.service_id, pin.version);
     const version = result.serviceVersions.find((candidate) => candidate.id === pin.service_version_id && candidate.name === pin.version);
     // A vanished or retired snapshot must not be substituted by the current version.
     if (!result.service || !version || version.status === "deprecated") throw new Error(`The selected version of ${key} is unavailable.`);

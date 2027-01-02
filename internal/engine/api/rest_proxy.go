@@ -28,7 +28,6 @@ import (
 var RESTProxyMountPaths = []string{
 	"/integrations",
 	"/account",
-	"/sdks",
 	"/leads",
 	"/credits",
 }
@@ -66,14 +65,6 @@ func RESTProxyHandlerWithRuntimeContracts(proxy Forwarder, s store.Store, contra
 
 		if isIntegrationDeletePath(r.Method, r.URL.Path) {
 			forwardIntegrationDeleteWithWorkspaceCleanup(proxy, s, w, r, accountID)
-			return
-		}
-
-		if isSDKGeneratePath(r.Method, r.URL.Path) {
-			// The one REST-proxied request that needs a workspace check
-			// BEFORE forwarding -- see sdk_generate_intercept.go
-			// (Task 6, engine_workspace_registration_plan.md).
-			forwardSDKGenerateWithWorkspaceGate(proxy, s, w, r, accountID)
 			return
 		}
 

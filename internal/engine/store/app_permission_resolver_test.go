@@ -21,28 +21,15 @@ func TestTypedAppOAuthScopePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	families := make(map[string]uuid.UUID)
-	for _, appType := range []string{"sdk", "api", "mcp", "unified_app"} {
-		id := uuid.New()
-		kind, mode, language := "sdk", any(appType), any("typescript")
-		// MCP has a different persisted adapter; API remains SDK plus delivery mode.
-		if appType == "mcp" {
-			kind, mode, language = "mcp", nil, nil
-		}
-		// Execution keeps its own persisted kind and has no SDK delivery submode.
-		if appType == "unified_app" {
-			kind, mode, language = "unified_app", nil, "typescript"
-		}
-		_, err := pool.Exec(ctx, `INSERT INTO fused_app_families
-			(app_family_id,account_id,kind,delivery_mode,target_language,canonical_name,display_name,owner_subject_id)
-			VALUES ($1,$2,$3,$4,$5,$6,$6,$7)`, id, principal.AccountID, kind, mode, language, "typed-"+appType, owner.SubjectID)
-		// Each row has distinct durable type evidence before authorization is evaluated.
-		if err != nil {
-			t.Fatal(err)
-		}
-		families[appType] = id
+	familyID := uuid.New()
+	_, err = pool.Exec(ctx, `INSERT INTO fused_app_families
+		(app_family_id,account_id,kind,target_language,canonical_name,display_name,owner_subject_id)
+		VALUES ($1,$2,'unified_app','typescript','typed-unified-app','typed-unified-app',$3)`, familyID, principal.AccountID, owner.SubjectID)
+	// Seed one Capability App family owned by the workspace owner.
+	if err != nil {
+		t.Fatal(err)
 	}
-	client, _ := oauthTestClient(t, ctx, repository, mutationActor, "https://app.example.com/callback", []string{"app.mcp.read", "app.mcp.create", "app.mcp.manage", "app.mcp.tokens.manage"})
+	client, _ := oauthTestClient(t, ctx, repository, mutationActor, "https://app.example.com/callback", []string{"app.unified_app.read", "app.unified_app.create", "app.unified_app.manage"})
 	now := time.Now().UTC()
 	code, verifier := oauthTestCode(t, ctx, repository, client, owner.SubjectID, client.RedirectURIs[0], client.AllowedScopes, now.Add(time.Minute))
 	issue, narrowCredential, _ := oauthTestTokenIssue(now)
@@ -72,33 +59,28 @@ func TestTypedAppOAuthScopePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	authorizer := accesscontrol.SnapshotAuthorizer{}
-	for appType, id := range families {
-		for _, action := range []accesscontrol.Permission{accesscontrol.PermissionAppRead, accesscontrol.PermissionAppManage, accesscontrol.PermissionAppTokensManage} {
-			err := authorizer.CheckAll(ctx, actor, accesscontrol.Requirement{Permission: action, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: id}})
-			// Generic internal detail routes must resolve the stored type before checking consent.
-			if (err == nil) != (appType == "mcp") {
-				t.Errorf("%s %s: %v", action, appType, err)
-			}
+	for _, action := range []accesscontrol.Permission{accesscontrol.PermissionAppRead, accesscontrol.PermissionAppManage} {
+		err := authorizer.CheckAll(ctx, actor, accesscontrol.Requirement{Permission: action, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceApp, ID: familyID}})
+		// Generic internal detail routes must resolve the stored Capability App type before checking consent.
+		if err != nil {
+			t.Errorf("%s unified_app: %v", action, err)
 		}
 	}
-	for _, appType := range []string{"sdk", "api", "mcp", "unified_app", "webhook"} {
-		err := authorizer.CheckAll(ctx, actor, accesscontrol.Requirement{Permission: accesscontrol.AppPermission(appType, accesscontrol.PermissionAppCreate), Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}})
-		// Full Owner authority at consent time must not widen the requested creation type.
-		if (err == nil) != (appType == "mcp") {
-			t.Errorf("create %s: %v", appType, err)
-		}
+	// Creation permission checks must admit Capability App creation for the consented token.
+	if err := authorizer.CheckAll(ctx, actor, accesscontrol.Requirement{Permission: accesscontrol.AppPermission("unified_app", accesscontrol.PermissionAppCreate), Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}}); err != nil {
+		t.Errorf("create unified_app: %v", err)
 	}
 	scope, err := authorizer.Scope(ctx, actor, accesscontrol.PermissionAppRead, accesscontrol.ResourceApp)
-	// Mixed listings must pass exact IDs to both pagination and counting.
-	if err != nil || scope.All || len(scope.IDs) != 1 || scope.IDs[0] != families["mcp"] {
+	// Listings must pass exact family IDs to both pagination and counting.
+	if err != nil || scope.All || len(scope.IDs) != 1 || scope.IDs[0] != familyID {
 		t.Fatalf("scope=%#v error=%v", scope, err)
 	}
 	items, total, err := repository.ListAuthorizedAppFamilies(ctx, principal.AccountID, scope, "", "", false, 20, 0)
 	// Row totals must use the same permission filter as the returned page.
-	if err != nil || total != 1 || len(items) != 1 || items[0].AppFamilyID != families["mcp"] {
+	if err != nil || total != 1 || len(items) != 1 || items[0].AppFamilyID != familyID {
 		t.Fatalf("catalogue items=%#v total=%d error=%v", items, total, err)
 	}
-	_, err = repository.ResolveAppPermission(ctx, uuid.New(), families["mcp"], accesscontrol.PermissionAppRead)
+	_, err = repository.ResolveAppPermission(ctx, uuid.New(), familyID, accesscontrol.PermissionAppRead)
 	// A known family UUID cannot cross account boundaries.
 	if !errors.Is(err, accesscontrol.ErrPolicyDenied) {
 		t.Fatalf("foreign account error=%v", err)

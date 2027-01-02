@@ -9,31 +9,17 @@ function source(relativePath) {
 }
 
 const history = source("../components/apps/AppVersionHistory.tsx");
-const sdkDetails = source("../routes/integrations.sdks.$id.tsx");
-const mcpDetails = source("../routes/integrations.mcp_.$id.tsx");
+const unifiedDetails = source("../routes/integrations.unified-apps.$id.tsx");
 
-test("SDK and REST Changes use the shared exact-version delete control", () => {
-  assert.match(sdkDetails, /tabs\.push\(\{ value: "changes", label: "Changes" \}\)/);
-  assert.match(sdkDetails, /<AppChangesBody/);
-  assert.match(sdkDetails, /sdk\.delivery_mode === "api" \? "REST API" : "SDK"/);
-  assert.match(sdkDetails, /api\.sdks\.deactivate\(version\.id\)/);
-  assert.ok(sdkDetails.includes('hasResourcePermission(access, `app.${sdk.delivery_mode === "api" ? "api" : "sdk"}.manage`, "APP", sdk.app_family_id)'));
-  assert.match(sdkDetails, /remaining\[0\]\.id\}\?tab=changes/);
+// Unified App version controls require exact family management and use the shared deactivation route.
+test("Unified App details expose Changes and delete one immutable family version", () => {
+  assert.match(unifiedDetails, /api\.sdks\.deactivate\(version\.id\)/);
+  assert.match(unifiedDetails, /hasResourcePermission\(access, "app\.unified_app\.manage", "APP", app\.app_family_id\)/);
+  assert.match(unifiedDetails, /<AppVersionSelect/);
+  assert.match(unifiedDetails, /canDelete=\{canManage\}/);
 });
 
-test("MCP details expose Changes and delete one immutable family version", () => {
-  assert.match(mcpDetails, /type McpDetailTab = "overview" \| "activity" \| "changes"/);
-  assert.match(mcpDetails, /tabs\.push\(\{ value: "changes", label: "Changes" \}\)/);
-  assert.match(mcpDetails, /<AppDetailTabs/);
-  assert.match(mcpDetails, /<AppChangesBody/);
-  assert.match(mcpDetails, /renderDetails=\{\(version\) => \(/);
-  assert.match(mcpDetails, /version\.transport_urls/);
-  assert.match(mcpDetails, /onSelect=\{\(appId\) => onNavigate\(`\/integrations\/mcp\/\$\{appId\}`\)\}/);
-  assert.doesNotMatch(mcpDetails, /onSelect=\{\(appId\) => onNavigate\(`\/integrations\/mcp\/\$\{appId\}\?tab=changes`\)\}/);
-  assert.match(mcpDetails, /api\.sdks\.deactivate\(version\.id\)/);
-  assert.match(mcpDetails, /remaining\[0\]\.id\}\?tab=changes/);
-});
-
+// Version history never renders destructive controls without an explicit manage grant.
 test("version history hides destructive controls without family management", () => {
   assert.match(history, /\{canDelete \? \(/);
   assert.match(history, /disabled=\{Boolean\(deletingVersionId\)\}/);

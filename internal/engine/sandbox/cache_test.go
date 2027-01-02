@@ -43,10 +43,6 @@ type mockCacheDB struct {
 	contractBatchCalls int
 }
 
-func (m *mockCacheDB) GetSDKAccountID(ctx context.Context, appID uuid.UUID) (uuid.UUID, error) {
-	return uuid.Nil, nil
-}
-
 func (m *mockCacheDB) GetAccountByAPIKey(ctx context.Context, apiKey string) (uuid.UUID, error) {
 	return uuid.Nil, nil
 }
@@ -102,18 +98,6 @@ func (m *mockCacheDB) RemoveWorkspaceService(ctx context.Context, serviceID uuid
 
 func (m *mockCacheDB) IsWorkspaceServiceEnabled(ctx context.Context, serviceID uuid.UUID) (bool, error) {
 	return false, nil
-}
-
-func (m *mockCacheDB) GetWorkspaceWebhookBySlug(ctx context.Context, slug string) (*store.WorkspaceWebhook, error) {
-	return nil, store.ErrWorkspaceWebhookNotFound
-}
-
-func (m *mockCacheDB) GetWorkspaceWebhookByServiceAndLabel(ctx context.Context, serviceSlug, label string) (*store.WorkspaceWebhook, error) {
-	return nil, store.ErrWorkspaceWebhookNotFound
-}
-
-func (m *mockCacheDB) ListWorkspaceWebhooks(ctx context.Context, serviceID uuid.UUID) ([]store.WorkspaceWebhook, error) {
-	return nil, nil
 }
 
 func (m *mockCacheDB) GetLatestWorkspaceServiceVersion(ctx context.Context, accountID uuid.UUID, serviceID uuid.UUID) (string, error) {

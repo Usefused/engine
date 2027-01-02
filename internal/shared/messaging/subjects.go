@@ -13,11 +13,17 @@ const (
 	// latest value is the live quota authority; PostgreSQL consumes revisions
 	// only as an eventual projection.
 	ProviderRateLimitBucket = "FUSED_PROVIDER_RATE_LIMITS"
+	// TokenQuotaBucket is a compacted JetStream KV stream coordinating execution token,
+	// parent token, and Grant RPM + concurrency limits across Engine replicas.
+	TokenQuotaBucket = "FUSED_TOKEN_QUOTAS"
 
-	FusedEngineSessionWildcard   = "fused_engine.session.>"
-	EngineExecutionEventsSubject = "engine.execution.events.v1"
-	EngineAuthEventsSubject      = "engine.auth.events.v1"
-	AppTokenInvalidatedSubject   = "engine.app_token.invalidated.v1"
+	FusedEngineSessionWildcard       = "fused_engine.session.>"
+	EngineExecutionEventsSubject     = "engine.execution.events.v1"
+	EngineAuthEventsSubject          = "engine.auth.events.v1"
+	ExecutionTokenInvalidatedSubject = "engine.execution_token.invalidated.v1"
+	ExecutionGrantInvalidatedSubject = "engine.execution_grant.invalidated.v1"
+	SigningKeyUpdatedSubject         = "engine.signing_key.updated.v1"
+	OIDCProviderInvalidatedSubject   = "engine.oidc_provider.invalidated.v1"
 	// AuthWebhookSubjectMarker reserves a non-UUID service segment for
 	// Engine-owned events so user-created provider webhook labels cannot collide.
 	AuthWebhookSubjectMarker = "fused-auth"
@@ -39,13 +45,21 @@ func ProviderRateLimitKVSubject() string {
 	return "$KV." + ProviderRateLimitBucket + ".>"
 }
 
+// TokenQuotaKVStream returns the underlying JetStream stream name backing TokenQuotaBucket.
+func TokenQuotaKVStream() string {
+	return "KV_" + TokenQuotaBucket
+}
+
 // FusedEngineStreamSubjects returns every subject retained by the shared internal Engine stream.
 func FusedEngineStreamSubjects() []string {
 	return []string{
 		FusedEngineSessionWildcard,
 		EngineExecutionEventsSubject,
 		EngineAuthEventsSubject,
-		AppTokenInvalidatedSubject,
+		ExecutionTokenInvalidatedSubject,
+		ExecutionGrantInvalidatedSubject,
+		SigningKeyUpdatedSubject,
+		OIDCProviderInvalidatedSubject,
 	}
 }
 

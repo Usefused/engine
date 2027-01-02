@@ -40,7 +40,7 @@ func anonymousAuthRequirement() authrouting.Requirements {
 
 func TestSecretResolverResolveExecutionCredentials(t *testing.T) {
 	ctx := context.Background()
-	appID := uuid.New()
+	bucketID := uuid.New()
 	serviceID := uuid.New()
 
 	masterKey := []byte("12345678901234567890123456789012") // 32 bytes
@@ -96,7 +96,7 @@ func TestSecretResolverResolveExecutionCredentials(t *testing.T) {
 	}
 
 	creds, _, err := resolver.ResolveExecutionCredentials(ctx, CredentialRequest{
-		AppID: appID, ServiceID: serviceID,
+		BucketID: bucketID, ServiceID: serviceID,
 		AuthType: "api_key",
 		Auths: fusedobject.AuthConfigs{{
 			Name:     "API_KEY",
@@ -129,77 +129,13 @@ func TestSecretResolverResolveExecutionCredentials(t *testing.T) {
 	}
 }
 
-// TestSecretResolverResolveExecutionCredentialsUsesPerServiceBucketOverride
-// exercises the two-service, two-bucket scenario called for by the
-// per-service bucket plan: serviceA has no override and resolves through the
-// family default bucket, while serviceB has its own override bucket. Each
-// service must resolve ONLY its own bucket's secret -- a same-named secret
-// seeded in the other bucket must never leak across, proving
-// ResolveExecutionCredentials threads the per-service resolved bucket (not
-// always the family default) into the secret lookup.
-func TestSecretResolverResolveExecutionCredentialsUsesPerServiceBucketOverride(t *testing.T) {
-	ctx := context.Background()
-	appID := uuid.New()
-	serviceA, serviceB := uuid.New(), uuid.New()
-	defaultBucketID, overrideBucketID := uuid.New(), uuid.New()
-	masterKey := []byte("12345678901234567890123456789012")
-
-	wrappedDEK, dek, _ := store.WrapDEK(masterKey)
-	encA, _ := store.EncryptWithDEK(dek, "value-in-default-bucket")
-	encB, _ := store.EncryptWithDEK(dek, "value-in-override-bucket")
-
-	mockStore := &resolverMockStore{
-		appRuntime:             &store.AppRuntime{BucketID: defaultBucketID},
-		serviceBucketOverrides: map[uuid.UUID]uuid.UUID{serviceB: overrideBucketID},
-		secrets: []store.WorkspaceSecret{
-			// serviceA's secret lives only in the family default bucket.
-			{
-				WorkspaceSecretMeta: store.WorkspaceSecretMeta{ServiceID: serviceA, BucketID: defaultBucketID, KeyName: "API_KEY", CredentialType: "string"},
-				EncryptedDEK: wrappedDEK, EncryptedValue: encA,
-			},
-			// serviceB's secret, same key name, lives only in its override
-			// bucket -- if resolution used the family default for serviceB
-			// too, this would never be found and the test would fail closed
-			// rather than silently reading the wrong bucket's value.
-			{
-				WorkspaceSecretMeta: store.WorkspaceSecretMeta{ServiceID: serviceB, BucketID: overrideBucketID, KeyName: "API_KEY", CredentialType: "string"},
-				EncryptedDEK: wrappedDEK, EncryptedValue: encB,
-			},
-		},
-	}
-	resolver := NewSecretResolver(mockStore, masterKey)
-
-	auths := fusedobject.AuthConfigs{{Name: "API_KEY", Type: "apiKey", Location: "header", KeyName: "X-API-Key"}}
-	requirements := singleAuthRequirement("API_KEY")
-
-	credsA, _, err := resolver.ResolveExecutionCredentials(ctx, CredentialRequest{
-		AppID: appID, ServiceID: serviceA, AuthType: "api_key", Auths: auths, Requirements: requirements,
-	})
-	if err != nil {
-		t.Fatalf("resolve serviceA credentials: %v", err)
-	}
-	if credsA["API_KEY"] != "value-in-default-bucket" {
-		t.Fatalf("serviceA API_KEY = %v, want the default-bucket secret", credsA["API_KEY"])
-	}
-
-	credsB, _, err := resolver.ResolveExecutionCredentials(ctx, CredentialRequest{
-		AppID: appID, ServiceID: serviceB, AuthType: "api_key", Auths: auths, Requirements: requirements,
-	})
-	if err != nil {
-		t.Fatalf("resolve serviceB credentials: %v", err)
-	}
-	if credsB["API_KEY"] != "value-in-override-bucket" {
-		t.Fatalf("serviceB API_KEY = %v, want the override-bucket secret", credsB["API_KEY"])
-	}
-}
-
 // TestSecretResolverReturnsActionableMissingStaticCredential proves an
-// unconfigured published app stops before dispatch with one safe setup command.
+// unconfigured bucket stops before dispatch with one safe setup command.
 func TestSecretResolverReturnsActionableMissingStaticCredential(t *testing.T) {
-	bucketID, appID, serviceID := uuid.New(), uuid.New(), uuid.New()
-	resolver := NewSecretResolver(&resolverMockStore{appRuntime: &store.AppRuntime{BucketID: bucketID}}, []byte("12345678901234567890123456789012"))
+	bucketID, serviceID := uuid.New(), uuid.New()
+	resolver := NewSecretResolver(&resolverMockStore{}, []byte("12345678901234567890123456789012"))
 	_, _, err := resolver.ResolveExecutionCredentials(context.Background(), CredentialRequest{
-		AppID: appID, ServiceID: serviceID, AuthType: "api_key",
+		BucketID: bucketID, ServiceID: serviceID, AuthType: "api_key",
 		Auths:        fusedobject.AuthConfigs{{Name: "providerKey", Type: "apiKey"}},
 		Requirements: singleAuthRequirement("providerKey"),
 	})
@@ -216,22 +152,12 @@ func TestSecretResolverReturnsActionableMissingStaticCredential(t *testing.T) {
 }
 
 // TestSecretResolverReturnsActionableMissingOAuthApplicationCredentials proves
-// a credential-deferred OAuth app fails before provider dispatch with the exact secure setup target.
+// a credential-deferred OAuth call fails before provider dispatch with the exact secure setup target.
 func TestSecretResolverReturnsActionableMissingOAuthApplicationCredentials(t *testing.T) {
-	bucketID, appID, serviceID := uuid.New(), uuid.New(), uuid.New()
-	selections, err := json.Marshal([]models.SDKSelection{{
-		ServiceID: serviceID, ServiceVersionID: uuid.New(), SchemaVersion: models.AppSelectionSchemaVersion,
-		AuthType: "oauth", AuthName: "oauth2",
-	}})
-	// A malformed fixture would invalidate the runtime-scope premise of this test.
-	if err != nil {
-		t.Fatal(err)
-	}
-	resolver := NewSecretResolver(&resolverMockStore{appRuntime: &store.AppRuntime{
-		BucketID: bucketID, ScopeSchemaVersion: models.AppScopeSchemaVersion, Selections: selections,
-	}}, []byte("12345678901234567890123456789012"))
-	_, _, err = resolver.ResolveExecutionCredentials(context.Background(), CredentialRequest{
-		AppID: appID, ServiceID: serviceID, AuthType: "oauth",
+	bucketID, serviceID := uuid.New(), uuid.New()
+	resolver := NewSecretResolver(&resolverMockStore{}, []byte("12345678901234567890123456789012"))
+	_, _, err := resolver.ResolveExecutionCredentials(context.Background(), CredentialRequest{
+		BucketID: bucketID, ServiceID: serviceID, AuthType: "oauth",
 		Auths:        fusedobject.AuthConfigs{{Name: "oauth2", Type: "oauth2"}},
 		Requirements: singleAuthRequirement("oauth2"),
 		Passthrough:  map[string]any{"fused_auth_type": "oauth", "fused_auth_name": "oauth2"},
@@ -246,14 +172,13 @@ func TestSecretResolverReturnsActionableMissingOAuthApplicationCredentials(t *te
 // TestSecretResolverRequiresConnectionAfterOAuthApplicationCredentials proves
 // a complete client pair advances to connected-user guidance without dispatching credential-less.
 func TestSecretResolverRequiresConnectionAfterOAuthApplicationCredentials(t *testing.T) {
-	bucketID, appID, serviceID := uuid.New(), uuid.New(), uuid.New()
+	bucketID, serviceID := uuid.New(), uuid.New()
 	masterKey := []byte("12345678901234567890123456789012")
 	resolver := NewSecretResolver(&resolverMockStore{
-		appRuntime: &store.AppRuntime{BucketID: bucketID},
-		secrets:    encryptedResolverApplicationSecrets(t, masterKey, bucketID, serviceID),
+		secrets: encryptedResolverApplicationSecrets(t, masterKey, bucketID, serviceID),
 	}, masterKey)
 	_, _, err := resolver.ResolveExecutionCredentials(context.Background(), CredentialRequest{
-		AppID: appID, ServiceID: serviceID, AuthType: "oauth",
+		BucketID: bucketID, ServiceID: serviceID, AuthType: "oauth",
 		Auths:        fusedobject.AuthConfigs{{Name: "bearerAuth", Type: "oauth2"}},
 		Requirements: singleAuthRequirement("bearerAuth"),
 		Passthrough:  map[string]any{"fused_auth_type": "oauth", "fused_auth_name": "bearerAuth"},
@@ -262,35 +187,6 @@ func TestSecretResolverRequiresConnectionAfterOAuthApplicationCredentials(t *tes
 	// Application credentials authorize consent but never substitute for a user's provider grant.
 	if !errors.As(err, &connection) || connection.BucketID != bucketID.String() || connection.ServiceID != serviceID.String() || connection.EndUserRef != "" {
 		t.Fatalf("connection requirement = %#v / %v", connection, err)
-	}
-}
-
-// TestSecretResolverMissingReferencedOAuthCredentialsTargetsSource proves the
-// setup command follows the reviewed same-bucket credential reference rather than the consuming service.
-func TestSecretResolverMissingReferencedOAuthCredentialsTargetsSource(t *testing.T) {
-	bucketID, appID, targetServiceID, sourceServiceID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	selections, err := json.Marshal([]models.SDKSelection{{
-		ServiceID: targetServiceID, ServiceVersionID: uuid.New(), SchemaVersion: models.AppSelectionSchemaVersion,
-		AuthType: "oauth", AuthName: "targetOAuth", CredentialSourceServiceID: sourceServiceID,
-		CredentialSourceAuthType: "oauth", CredentialSourceAuthName: "sourceOAuth",
-	}})
-	// A malformed fixture would invalidate the credential-reference premise of this test.
-	if err != nil {
-		t.Fatal(err)
-	}
-	resolver := NewSecretResolver(&resolverMockStore{appRuntime: &store.AppRuntime{
-		BucketID: bucketID, ScopeSchemaVersion: models.AppScopeSchemaVersion, Selections: selections,
-	}}, []byte("12345678901234567890123456789012"))
-	_, _, err = resolver.ResolveExecutionCredentials(context.Background(), CredentialRequest{
-		AppID: appID, ServiceID: targetServiceID, AuthType: "oauth",
-		Auths:        fusedobject.AuthConfigs{{Name: "targetOAuth", Type: "oauth2"}},
-		Requirements: singleAuthRequirement("targetOAuth"),
-		Passthrough:  map[string]any{"fused_auth_type": "oauth", "fused_auth_name": "targetOAuth"},
-	})
-	var missing *CredentialMaterialMissingError
-	// Remediation must mutate only the source family selected by the immutable app scope.
-	if !errors.As(err, &missing) || missing.ServiceID != sourceServiceID || missing.AuthType != "oauth" || missing.AuthName != "sourceOAuth" {
-		t.Fatalf("referenced OAuth credential error = %#v / %v", missing, err)
 	}
 }
 
@@ -563,7 +459,6 @@ func TestSecretResolverResolveExecutionCredentialsUsesTargetedBindings(t *testin
 	versionID := uuid.New()
 	literal := "eu"
 	mockStore := &resolverMockStore{
-		appRuntime: &store.AppRuntime{BucketID: bucketID},
 		bindings: []store.WorkspaceConnectionBinding{{
 			SourceKind: "literal", LiteralValue: &literal,
 			TargetLocation: "header", TargetName: "X-Region", Mode: "force",
@@ -571,7 +466,7 @@ func TestSecretResolverResolveExecutionCredentialsUsesTargetedBindings(t *testin
 	}
 	resolver := NewSecretResolver(mockStore, []byte("12345678901234567890123456789012")).(*secretResolver)
 	_, values, err := resolver.ResolveExecutionCredentials(context.Background(), CredentialRequest{
-		AppID: uuid.New(), ServiceID: serviceID, ServiceVersionID: versionID,
+		BucketID: bucketID, ServiceID: serviceID, ServiceVersionID: versionID,
 		OperationID: "listAccounts", AuthType: "oauth",
 		Requirements: anonymousAuthRequirement(),
 	})
@@ -590,20 +485,18 @@ func TestSecretResolverResolveExecutionCredentialsUsesTargetedBindings(t *testin
 // bucket-linked user credential path without involving dispatcher HTTP calls.
 func TestSecretResolverResolveExecutionCredentialsInjectsConnectedAuth(t *testing.T) {
 	ctx := context.Background()
-	appID := uuid.New()
 	bucketID := uuid.New()
 	serviceID := uuid.New()
 	masterKey := []byte("12345678901234567890123456789012")
 	conn := encryptedAuthConnection(t, masterKey, bucketID, serviceID, "user_123", "connected-token", "", time.Time{})
 	mockStore := &resolverMockStore{
-		appRuntime:       &store.AppRuntime{AppID: appID, BucketID: bucketID},
 		authConnection:   &conn,
 		authConnectionID: conn.ID,
 	}
 
 	resolver := NewSecretResolver(mockStore, masterKey)
 	creds, _, err := resolver.ResolveExecutionCredentials(ctx, CredentialRequest{
-		AppID: appID, ServiceID: serviceID, AuthType: "oauth",
+		BucketID: bucketID, ServiceID: serviceID, AuthType: "oauth",
 		Auths:        fusedobject.AuthConfigs{{Name: "bearerAuth", Type: "oauth2"}},
 		Requirements: singleAuthRequirement("bearerAuth"),
 		Passthrough: map[string]any{
@@ -628,20 +521,18 @@ func TestSecretResolverResolveExecutionCredentialsInjectsConnectedAuth(t *testin
 
 func TestSecretResolverResolveExecutionCredentialsRejectsBlankOAuthAuthName(t *testing.T) {
 	ctx := context.Background()
-	appID := uuid.New()
 	bucketID := uuid.New()
 	serviceID := uuid.New()
 	masterKey := []byte("12345678901234567890123456789012")
 	conn := encryptedAuthConnection(t, masterKey, bucketID, serviceID, "user_123", "connected-token", "", time.Time{})
 	mockStore := &resolverMockStore{
-		appRuntime:       &store.AppRuntime{AppID: appID, BucketID: bucketID},
 		authConnection:   &conn,
 		authConnectionID: conn.ID,
 	}
 
 	resolver := NewSecretResolver(mockStore, masterKey)
 	creds, _, err := resolver.ResolveExecutionCredentials(ctx, CredentialRequest{
-		AppID: appID, ServiceID: serviceID, AuthType: "oauth",
+		BucketID: bucketID, ServiceID: serviceID, AuthType: "oauth",
 		Auths:        fusedobject.AuthConfigs{{Type: "oauth2"}},
 		Requirements: singleAuthRequirement(""),
 		Passthrough: map[string]any{
@@ -655,15 +546,13 @@ func TestSecretResolverResolveExecutionCredentialsRejectsBlankOAuthAuthName(t *t
 }
 
 // TestSecretResolverResolveExecutionCredentialsInjectsConnectionResource verifies the
-// selected resource URL remains Engine-internal while the SDK uses an opaque ID.
+// selected resource URL remains Engine-internal while callers use an opaque ID.
 func TestSecretResolverResolveExecutionCredentialsInjectsConnectionResource(t *testing.T) {
 	masterKey := []byte("12345678901234567890123456789012")
 	bucketID, serviceID, connectionID, resourceID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	wrapper, dek, _ := store.WrapDEK(masterKey)
 	access, _ := store.EncryptWithDEK(dek, "access-token")
 	mockStore := &resolverMockStore{
-
-		appRuntime: &store.AppRuntime{AppID: uuid.New(), BucketID: bucketID},
 		authConnection: &store.AuthConnection{
 			ID: connectionID, BucketID: bucketID, ServiceID: serviceID, ServiceVersionID: uuid.New(), EndUserRef: "user_123",
 			AuthName: "oauth", EncryptedDEK: wrapper, EncryptedAccessToken: access,
@@ -676,7 +565,7 @@ func TestSecretResolverResolveExecutionCredentialsInjectsConnectionResource(t *t
 	}
 	resolver := NewSecretResolver(mockStore, masterKey)
 	credentials, _, err := resolver.ResolveExecutionCredentials(context.Background(), CredentialRequest{
-		AppID: mockStore.appRuntime.AppID, ServiceID: serviceID, AuthType: "oauth",
+		BucketID: bucketID, ServiceID: serviceID, AuthType: "oauth",
 		Auths:        fusedobject.AuthConfigs{{Name: "oauth", Type: "oauth2"}},
 		Requirements: singleAuthRequirement("oauth"),
 		Passthrough: map[string]any{
@@ -699,14 +588,12 @@ func TestSecretResolverResolveExecutionCredentialsRequiresResourceChoice(t *test
 	wrapper, dek, _ := store.WrapDEK(masterKey)
 	access, _ := store.EncryptWithDEK(dek, "access-token")
 	mockStore := &resolverMockStore{
-
-		appRuntime:              &store.AppRuntime{AppID: uuid.New(), BucketID: bucketID},
 		authConnection:          &store.AuthConnection{ID: uuid.New(), BucketID: bucketID, ServiceID: serviceID, ServiceVersionID: uuid.New(), EndUserRef: "user_123", AuthName: "oauth", EncryptedDEK: wrapper, EncryptedAccessToken: access},
 		connectionResourceCount: 2,
 	}
 	resolver := NewSecretResolver(mockStore, masterKey)
 	_, _, err := resolver.ResolveExecutionCredentials(context.Background(), CredentialRequest{
-		AppID: mockStore.appRuntime.AppID, ServiceID: serviceID, AuthType: "oauth",
+		BucketID: bucketID, ServiceID: serviceID, AuthType: "oauth",
 		Auths:        fusedobject.AuthConfigs{{Name: "oauth", Type: "oauth2"}},
 		Requirements: singleAuthRequirement("oauth"),
 		Passthrough: map[string]any{
@@ -718,24 +605,22 @@ func TestSecretResolverResolveExecutionCredentialsRequiresResourceChoice(t *test
 	}
 }
 
-// TestSecretResolverResolveExecutionCredentialsSelectsConnectedAuthType proves SDKs can
+// TestSecretResolverResolveExecutionCredentialsSelectsConnectedAuthType proves callers can
 // choose OAuth/OIDC by family instead of leaking provider security-scheme names.
 func TestSecretResolverResolveExecutionCredentialsSelectsConnectedAuthType(t *testing.T) {
 	ctx := context.Background()
-	appID := uuid.New()
 	bucketID := uuid.New()
 	serviceID := uuid.New()
 	masterKey := []byte("12345678901234567890123456789012")
 	conn := encryptedAuthConnection(t, masterKey, bucketID, serviceID, "user_123", "connected-token", "", time.Time{})
 	mockStore := &resolverMockStore{
-		appRuntime:       &store.AppRuntime{AppID: appID, BucketID: bucketID},
 		authConnection:   &conn,
 		authConnectionID: conn.ID,
 	}
 
 	resolver := NewSecretResolver(mockStore, masterKey)
 	creds, _, err := resolver.ResolveExecutionCredentials(ctx, CredentialRequest{
-		AppID: appID, ServiceID: serviceID, AuthType: "oauth",
+		BucketID: bucketID, ServiceID: serviceID, AuthType: "oauth",
 		Auths: fusedobject.AuthConfigs{{
 			Name: "bearerAuth",
 			Type: "oauth2",
@@ -762,10 +647,9 @@ func TestSecretResolverResolveExecutionCredentialsSelectsConnectedAuthType(t *te
 }
 
 // TestSecretResolverResolveExecutionCredentialsSkipsConnectedLookupForBasic keeps
-// static bucket auth usable even when app code carries an end-user reference.
+// static bucket auth usable even when caller input carries an end-user reference.
 func TestSecretResolverResolveExecutionCredentialsSkipsConnectedLookupForBasic(t *testing.T) {
 	ctx := context.Background()
-	appID := uuid.New()
 	bucketID := uuid.New()
 	serviceID := uuid.New()
 	masterKey := []byte("12345678901234567890123456789012")
@@ -782,7 +666,6 @@ func TestSecretResolverResolveExecutionCredentialsSkipsConnectedLookupForBasic(t
 		t.Fatalf("encrypt password: %v", err)
 	}
 	mockStore := &resolverMockStore{
-		appRuntime: &store.AppRuntime{AppID: appID, BucketID: bucketID},
 		secrets: []store.WorkspaceSecret{
 			{
 				WorkspaceSecretMeta: store.WorkspaceSecretMeta{
@@ -811,7 +694,7 @@ func TestSecretResolverResolveExecutionCredentialsSkipsConnectedLookupForBasic(t
 
 	resolver := NewSecretResolver(mockStore, masterKey)
 	creds, _, err := resolver.ResolveExecutionCredentials(ctx, CredentialRequest{
-		AppID: appID, ServiceID: serviceID, AuthType: "basic",
+		BucketID: bucketID, ServiceID: serviceID, AuthType: "basic",
 		Auths: fusedobject.AuthConfigs{{
 			Name:              "basicAuth",
 			Type:              "http",
@@ -849,7 +732,6 @@ func TestSecretResolverResolveExecutionCredentialsSkipsConnectedLookupForBasic(t
 // dispatch refreshes bucket-owned user tokens before injecting provider auth.
 func TestSecretResolverResolveExecutionCredentialsRefreshesExpiringConnectedAuth(t *testing.T) {
 	ctx := context.Background()
-	appID := uuid.New()
 	bucketID := uuid.New()
 	serviceID := uuid.New()
 	serviceVersionID := uuid.New()
@@ -862,7 +744,6 @@ func TestSecretResolverResolveExecutionCredentialsRefreshesExpiringConnectedAuth
 	conn.LastFailureCode, conn.LastFailureAt, conn.LastFailureTraceID = "provider_unauthorized", &failedAt, "old-trace"
 	applicationSecrets := encryptedResolverApplicationSecrets(t, masterKey, bucketID, serviceID)
 	mockStore := &resolverMockStore{
-		appRuntime:      &store.AppRuntime{AppID: appID, BucketID: bucketID},
 		authConnection:  &conn,
 		secrets:         applicationSecrets,
 		serviceMetadata: refreshServiceMetadata("bearerAuth"),
@@ -870,7 +751,7 @@ func TestSecretResolverResolveExecutionCredentialsRefreshesExpiringConnectedAuth
 
 	resolver := newRefreshTestSecretResolver(mockStore, masterKey, refreshRoundTripper(t))
 	creds, _, err := resolver.ResolveExecutionCredentials(ctx, CredentialRequest{
-		AppID: appID, ServiceID: serviceID, ServiceVersionID: serviceVersionID, AuthType: "oauth",
+		BucketID: bucketID, ServiceID: serviceID, ServiceVersionID: serviceVersionID, AuthType: "oauth",
 		Auths: fusedobject.AuthConfigs{{
 			Name:                    "bearerAuth",
 			Type:                    "oauth2",
@@ -902,17 +783,18 @@ func TestSecretResolverResolveExecutionCredentialsRefreshesExpiringConnectedAuth
 }
 
 // TestSecretResolver_InvalidGrantRequiresReconnect verifies a permanent grant
-// failure becomes durable state and a typed SDK-facing execution decision.
+// failure becomes durable state and a typed caller-facing execution decision.
 func TestSecretResolver_InvalidGrantRequiresReconnect(t *testing.T) {
 	ctx := context.Background()
-	bucketID, serviceID, serviceVersionID, appID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	bucketID, serviceID, serviceVersionID := uuid.New(), uuid.New(), uuid.New()
 	masterKey := []byte("12345678901234567890123456789012")
 	conn := encryptedAuthConnection(t, masterKey, bucketID, serviceID, "user_123", "old-access", "old-refresh", time.Now().UTC().Add(time.Minute))
 	conn.ServiceVersionID = serviceVersionID
 	applicationSecrets := encryptedResolverApplicationSecrets(t, masterKey, bucketID, serviceID)
 	mockStore := &resolverMockStore{
-		appRuntime: &store.AppRuntime{AppID: appID, BucketID: bucketID}, authConnection: &conn,
-		secrets: applicationSecrets, serviceMetadata: refreshServiceMetadata("bearerAuth"),
+		authConnection:  &conn,
+		secrets:         applicationSecrets,
+		serviceMetadata: refreshServiceMetadata("bearerAuth"),
 	}
 	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return &http.Response{
@@ -924,7 +806,7 @@ func TestSecretResolver_InvalidGrantRequiresReconnect(t *testing.T) {
 
 	resolver := newRefreshTestSecretResolver(mockStore, masterKey, transport)
 	_, _, err := resolver.ResolveExecutionCredentials(ctx, CredentialRequest{
-		AccountID: uuid.New(), AppID: appID, ServiceID: serviceID, ServiceVersionID: serviceVersionID, AuthType: "oauth",
+		AccountID: uuid.New(), BucketID: bucketID, ServiceID: serviceID, ServiceVersionID: serviceVersionID, AuthType: "oauth",
 		Auths: fusedobject.AuthConfigs{{
 			Name: "bearerAuth", Type: "oauth2", OAuth2Flows: refreshOAuth2Flows(),
 			TokenEndpointAuthMethod: fusedobject.TokenEndpointAuthMethodClientSecretPost,
@@ -951,18 +833,18 @@ func TestSecretResolver_InvalidGrantRequiresReconnect(t *testing.T) {
 // providers that issue access-only grants where another consent is the repair.
 func TestSecretResolver_ExpiredAccessWithoutRefreshRequiresReconnect(t *testing.T) {
 	ctx := context.Background()
-	bucketID, serviceID, serviceVersionID, appID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	bucketID, serviceID, serviceVersionID := uuid.New(), uuid.New(), uuid.New()
 	masterKey := []byte("12345678901234567890123456789012")
 	conn := encryptedAuthConnection(t, masterKey, bucketID, serviceID, "user_456", "expired-access", "", time.Now().UTC().Add(-time.Minute))
 	conn.ServiceVersionID = serviceVersionID
 	mockStore := &resolverMockStore{
-		appRuntime: &store.AppRuntime{AppID: appID, BucketID: bucketID}, authConnection: &conn,
+		authConnection:  &conn,
 		serviceMetadata: refreshServiceMetadata("bearerAuth"),
 	}
 
 	resolver := NewSecretResolver(mockStore, masterKey)
 	_, _, err := resolver.ResolveExecutionCredentials(ctx, CredentialRequest{
-		AccountID: uuid.New(), AppID: appID, ServiceID: serviceID, ServiceVersionID: serviceVersionID, AuthType: "oauth",
+		AccountID: uuid.New(), BucketID: bucketID, ServiceID: serviceID, ServiceVersionID: serviceVersionID, AuthType: "oauth",
 		Auths:        fusedobject.AuthConfigs{{Name: "bearerAuth", Type: "oauth2", OAuth2Flows: refreshOAuth2Flows()}},
 		Requirements: singleAuthRequirement("bearerAuth"),
 		Passthrough:  map[string]any{"fused_end_user_ref": "user_456", "fused_auth_name": "bearerAuth"},
@@ -1070,32 +952,7 @@ func (m *resolverMockStore) GetAppRuntime(ctx context.Context, appID uuid.UUID) 
 	selections, _ := json.Marshal([]models.SDKSelection{{
 		ServiceID: uuid.New(), ServiceVersionID: uuid.New(), SchemaVersion: models.AppSelectionSchemaVersion,
 	}})
-	return &store.AppRuntime{BucketID: m.resolvedDefaultBucketID(), ScopeSchemaVersion: models.AppScopeSchemaVersion, Selections: selections}, nil
-}
-
-// resolvedDefaultBucketID returns the same bucket GetAppRuntime resolves for
-// this mock (the seeded appRuntime.BucketID, or a stable random default
-// lazily generated on first use) so GetAppRuntime and
-// ResolveAppFamilyServiceBucket never disagree within one test.
-func (m *resolverMockStore) resolvedDefaultBucketID() uuid.UUID {
-	if m.appRuntime != nil {
-		return m.appRuntime.BucketID
-	}
-	if m.cachedDefaultBucketID == uuid.Nil {
-		m.cachedDefaultBucketID = uuid.New()
-	}
-	return m.cachedDefaultBucketID
-}
-
-// ResolveAppFamilyServiceBucket mirrors the real override-else-default
-// fallback: a seeded per-service override wins, otherwise every service
-// shares the same default bucket GetAppRuntime resolves.
-func (m *resolverMockStore) ResolveAppFamilyServiceBucket(ctx context.Context, appFamilyID, serviceID uuid.UUID) (*store.AppFamilyBucket, error) {
-	bucketID := m.resolvedDefaultBucketID()
-	if override, ok := m.serviceBucketOverrides[serviceID]; ok {
-		bucketID = override
-	}
-	return &store.AppFamilyBucket{AppFamilyID: appFamilyID, BucketID: bucketID}, nil
+	return &store.AppRuntime{ScopeSchemaVersion: models.AppScopeSchemaVersion, Selections: selections}, nil
 }
 
 func (m *resolverMockStore) ListSecretsForBucket(ctx context.Context, bucketID, serviceID uuid.UUID) ([]store.WorkspaceSecret, error) {

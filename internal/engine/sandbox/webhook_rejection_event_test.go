@@ -33,7 +33,7 @@ func TestWebhookRejectionAllowlistEventExtraction(t *testing.T) {
 		policy.Rules[0].Verification.Signature.SecretRef = "${bucket.default.secret.test-label}"
 		const slug = "rej-allow-structured"
 		seedConfig(slug, &webhookConfig{SignaturePolicy: &policy, EventExtractionPath: "body.type"}, "stripe-secret")
-		ww, err := testWebhookConfigStore.GetWorkspaceWebhookBySlug(context.Background(), slug)
+		ww, err := testWebhookConfigStore.GetBucketWebhookBySlug(context.Background(), slug)
 		require.NoError(t, err)
 		testWebhookConfigStore.setKnownEvents(ww.ServiceID, ww.ServiceVersionID, "invoice.paid", "checkout.session.completed")
 
@@ -61,7 +61,7 @@ func TestWebhookRejectionAllowlistEventExtraction(t *testing.T) {
 	t.Run("unknown or spoofed event falls back to UNKNOWN", func(t *testing.T) {
 		const slug = "rej-allow-spoofed"
 		seedConfig(slug, &webhookConfig{AuthType: "hmac_signature", SignatureHeader: "X-Signature", EventExtractionPath: "body.type"}, "hmac-secret")
-		ww, err := testWebhookConfigStore.GetWorkspaceWebhookBySlug(context.Background(), slug)
+		ww, err := testWebhookConfigStore.GetBucketWebhookBySlug(context.Background(), slug)
 		require.NoError(t, err)
 		testWebhookConfigStore.setKnownEvents(ww.ServiceID, ww.ServiceVersionID, "invoice.paid")
 
@@ -84,7 +84,7 @@ func TestWebhookRejectionAllowlistEventExtraction(t *testing.T) {
 	t.Run("form-encoded rejection extracts allowlisted event from normalized body", func(t *testing.T) {
 		const slug = "rej-allow-form"
 		seedConfig(slug, &webhookConfig{AuthType: "hmac_signature", SignatureHeader: "X-Signature", EventExtractionPath: "body.MessageStatus"}, "hmac-secret")
-		ww, err := testWebhookConfigStore.GetWorkspaceWebhookBySlug(context.Background(), slug)
+		ww, err := testWebhookConfigStore.GetBucketWebhookBySlug(context.Background(), slug)
 		require.NoError(t, err)
 		testWebhookConfigStore.setKnownEvents(ww.ServiceID, ww.ServiceVersionID, "delivered")
 
@@ -109,7 +109,7 @@ func TestWebhookRejectionAllowlistEventExtraction(t *testing.T) {
 	t.Run("oversized names skip lookup and catalog errors fail closed", func(t *testing.T) {
 		const slug = "rej-allow-guards"
 		seedConfig(slug, &webhookConfig{AuthType: "hmac_signature", SignatureHeader: "X-Signature", EventExtractionPath: "body.type"}, "hmac-secret")
-		ww, err := testWebhookConfigStore.GetWorkspaceWebhookBySlug(context.Background(), slug)
+		ww, err := testWebhookConfigStore.GetBucketWebhookBySlug(context.Background(), slug)
 		require.NoError(t, err)
 		testWebhookConfigStore.setKnownEvents(ww.ServiceID, ww.ServiceVersionID, "invoice.paid")
 

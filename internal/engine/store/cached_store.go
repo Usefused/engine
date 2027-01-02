@@ -8,7 +8,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/shared/cache"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/messaging"
@@ -28,8 +27,14 @@ type cachedStore struct {
 }
 
 var _ AuthConnectionRefreshStore = (*cachedStore)(nil)
-var _ SDKGenerationBuildStore = (*cachedStore)(nil)
 var _ WebhookSubscriptionStore = (*cachedStore)(nil)
+var _ ExecutionTokenStore = (*cachedStore)(nil)
+var _ WorkspaceServiceOwnerStore = (*cachedStore)(nil)
+var _ AppFamilyOwnerStore = (*cachedStore)(nil)
+var _ BucketWebhookStore = (*cachedStore)(nil)
+var _ TriggerStore = (*cachedStore)(nil)
+var _ ExecutionRequestStore = (*cachedStore)(nil)
+var _ OperationCacheStore = (*cachedStore)(nil)
 
 // AppRuntimeInvalidator terminates volatile consumers holding one exact immutable app authorization.
 type AppRuntimeInvalidator interface {
@@ -96,74 +101,6 @@ func (s *cachedStore) CountProjectedActiveServices(ctx context.Context, desiredI
 		return 0, 0, errors.New("store does not support workspace service capacity")
 	}
 	return counter.CountProjectedActiveServices(ctx, desiredIDs, removableIDs)
-}
-
-func (s *cachedStore) ListSDKPackageLeaseRenewals(ctx context.Context, after uuid.UUID, limit int) ([]models.SDKPackageLeaseRenewal, error) {
-	repository, ok := s.Store.(SDKPackageLeaseStore)
-	if !ok {
-		return nil, errors.New("store does not support SDK package lease renewal")
-	}
-	return repository.ListSDKPackageLeaseRenewals(ctx, after, limit)
-}
-
-func (s *cachedStore) GetSDKPackageBuildRequest(ctx context.Context, accountID, appID uuid.UUID) (*models.SDKGenerationRequest, error) {
-	repository, ok := s.Store.(SDKPackageBuildStore)
-	if !ok {
-		return nil, errors.New("store does not support SDK package build recovery")
-	}
-	return repository.GetSDKPackageBuildRequest(ctx, accountID, appID)
-}
-
-// sdkGenerationBuildDelegate exposes durable generation recovery without
-// caching building state that changes independently in a background worker.
-func (s *cachedStore) sdkGenerationBuildDelegate() (SDKGenerationBuildStore, error) {
-	repository, ok := s.Store.(SDKGenerationBuildStore)
-	// Recovery must fail closed when a storage implementation cannot own the activation CAS.
-	if !ok {
-		return nil, errors.New("store does not support SDK generation recovery")
-	}
-	return repository, nil
-}
-
-// GetSDKGenerationBuild forwards exact retained request recovery to durable storage.
-func (s *cachedStore) GetSDKGenerationBuild(ctx context.Context, accountID, appID uuid.UUID) (*SDKGenerationBuild, error) {
-	repository, err := s.sdkGenerationBuildDelegate()
-	// Capability errors remain distinct from an absent app build.
-	if err != nil {
-		return nil, err
-	}
-	return repository.GetSDKGenerationBuild(ctx, accountID, appID)
-}
-
-// ListPendingSDKGenerationBuilds forwards bounded keyset discovery without
-// retaining independently changing job status in memory.
-func (s *cachedStore) ListPendingSDKGenerationBuilds(ctx context.Context, after uuid.UUID, limit int) ([]SDKGenerationBuild, error) {
-	repository, err := s.sdkGenerationBuildDelegate()
-	// Capability errors stop the pass before any incomplete page is interpreted.
-	if err != nil {
-		return nil, err
-	}
-	return repository.ListPendingSDKGenerationBuilds(ctx, after, limit)
-}
-
-// CompleteSDKGeneration forwards the job-bound activation CAS to durable storage.
-func (s *cachedStore) CompleteSDKGeneration(ctx context.Context, appID uuid.UUID, jobID, idempotencyKey string) (bool, error) {
-	repository, err := s.sdkGenerationBuildDelegate()
-	// A missing durable transition owner cannot be replaced by a cache mutation.
-	if err != nil {
-		return false, err
-	}
-	return repository.CompleteSDKGeneration(ctx, appID, jobID, idempotencyKey)
-}
-
-// FailSDKGeneration forwards confirmed terminal failure without caching it as runtime state.
-func (s *cachedStore) FailSDKGeneration(ctx context.Context, appID uuid.UUID, jobID, idempotencyKey string) (bool, error) {
-	repository, err := s.sdkGenerationBuildDelegate()
-	// A missing durable transition owner leaves the job pending for later recovery.
-	if err != nil {
-		return false, err
-	}
-	return repository.FailSDKGeneration(ctx, appID, jobID, idempotencyKey)
 }
 
 func (s *cachedStore) ListEngineExecutionEventsByApp(ctx context.Context, filter EngineExecutionFilter) ([]models.EngineExecutionEvent, int64, error) {
@@ -339,18 +276,6 @@ func (s *cachedStore) ListWorkspaceServiceVersionsMissingContractSnapshots(ctx c
 		return nil, errors.New("workspace service version contract backfill store is unavailable")
 	}
 	return delegate.ListWorkspaceServiceVersionsMissingContractSnapshots(ctx, limit)
-}
-
-// ResolveAuthorizedAppScaffoldSelections forwards the bounded read because
-// mutable authoring keys must always be resolved against current SQL state.
-func (s *cachedStore) ResolveAuthorizedAppScaffoldSelections(ctx context.Context, scope accesscontrol.AuthorizedScope, refs []AppScaffoldSelectionRef) ([]AppScaffoldResolvedSelection, error) {
-	delegate, ok := s.Store.(AppScaffoldSelectionStore)
-	// A scalar or cached fallback would either create N+1 reads or retain stale
-	// workspace authorization, so this capability fails closed when unavailable.
-	if !ok {
-		return nil, errors.New("app scaffold selection store is unavailable")
-	}
-	return delegate.ResolveAuthorizedAppScaffoldSelections(ctx, scope, refs)
 }
 
 func (s *cachedStore) DeleteSecret(ctx context.Context, bucketID uuid.UUID, serviceID uuid.UUID, keyName string) error {
@@ -687,6 +612,16 @@ func (s *cachedStore) GetServiceContractEndpointByName(ctx context.Context, serv
 	return delegate.GetServiceContractEndpointByName(ctx, serviceID, serviceVersionID, endpointName)
 }
 
+// GetServiceContractEndpointBySurfaceAndName delegates surface-scoped endpoint lookups through the shared store helper.
+func (s *cachedStore) GetServiceContractEndpointBySurfaceAndName(ctx context.Context, serviceID, serviceVersionID uuid.UUID, surface, endpointName string) (*fusedobject.Endpoint, error) {
+	delegate, err := s.serviceContractSnapshotStore()
+	// Fail closed if the underlying store lacks contract snapshot support altogether.
+	if err != nil {
+		return nil, err
+	}
+	return LookupServiceContractEndpointBySurface(ctx, delegate, serviceID, serviceVersionID, surface, endpointName)
+}
+
 func (s *cachedStore) ListServiceContractEndpointsByNames(ctx context.Context, serviceID, serviceVersionID uuid.UUID, endpointNames []string) ([]fusedobject.Endpoint, error) {
 	delegate, err := s.serviceContractSnapshotStore()
 	if err != nil {
@@ -725,16 +660,6 @@ func (s *cachedStore) ListServiceContractOperations(ctx context.Context, service
 		return nil, err
 	}
 	return delegate.ListServiceContractOperations(ctx, serviceID, serviceVersionID)
-}
-
-// BuildInlineSDKServiceContracts delegates inline snapshot export to the backing PostgreSQL store.
-func (s *cachedStore) BuildInlineSDKServiceContracts(ctx context.Context, refs []ServiceContractMetadataRef) ([]models.InlineSDKServiceContract, error) {
-	delegate, ok := s.Store.(InlineSDKContractStore)
-	// Stores without snapshot export fail closed rather than omitting Cloud-pinned services from a mixed SDK.
-	if !ok {
-		return nil, errors.New("inline SDK contract store is unavailable")
-	}
-	return delegate.BuildInlineSDKServiceContracts(ctx, refs)
 }
 
 // workspaceConnectSyncStore unwraps effective profile export from the delegate.
@@ -862,8 +787,8 @@ func (s *cachedStore) BackfillConnectionWebhookSubscriptions(ctx context.Context
 	return delegate.BackfillConnectionWebhookSubscriptions(ctx, webhookID, serviceID, serviceVersionID, bucketID)
 }
 
-// ListManagedConnectionWebhooks forwards managed connection-scoped webhook lookup directly to Postgres.
-func (s *cachedStore) ListManagedConnectionWebhooks(ctx context.Context, bucketID, serviceID uuid.UUID) ([]WorkspaceWebhook, error) {
+// ListManagedConnectionWebhooks forwards managed connection-scoped bucket webhook lookup directly to Postgres.
+func (s *cachedStore) ListManagedConnectionWebhooks(ctx context.Context, bucketID, serviceID uuid.UUID) ([]BucketWebhook, error) {
 	delegate, err := s.webhookSubscriptionDelegate()
 	if err != nil {
 		return nil, err
@@ -1013,4 +938,466 @@ func (s *cachedStore) ListWebhookSubscriptionSummaries(ctx context.Context, webh
 		return nil, err
 	}
 	return delegate.ListWebhookSubscriptionSummaries(ctx, webhookIDs)
+}
+
+// ExecutionTokens forwards execution-token persistence directly to the backing store
+// without caching because token authorization owns its own digest-keyed invalidation cache.
+func (s *cachedStore) ExecutionTokens() ExecutionTokenRepository {
+	repository, ok := s.Store.(ExecutionTokenStore)
+	// Fail closed when a minimal test store does not implement execution tokens.
+	if !ok {
+		return nil
+	}
+	return repository.ExecutionTokens()
+}
+
+// BucketWebhooks forwards bucket-owned webhook persistence directly to the backing store
+// without caching so per-row owning_config_key guards and ingress lookups stay authoritative.
+func (s *cachedStore) BucketWebhooks() BucketWebhookRepository {
+	repository, ok := s.Store.(BucketWebhookStore)
+	// Fail closed when a minimal test store does not implement bucket-owned webhooks.
+	if !ok {
+		return nil
+	}
+	return repository.BucketWebhooks()
+}
+
+// Triggers forwards decoupled trigger persistence directly to the backing store
+// without caching so execution-token authorization and active trigger routing stay authoritative.
+func (s *cachedStore) Triggers() TriggerRepository {
+	repository, ok := s.Store.(TriggerStore)
+	// Fail closed when a minimal test store does not implement decoupled triggers.
+	if !ok {
+		return nil
+	}
+	return repository.Triggers()
+}
+
+// ExecutionRequests forwards durable execution-request and trigger-delivery persistence directly
+// to PostgreSQL without caching so cross-replica idempotency fences remain strictly authoritative.
+func (s *cachedStore) ExecutionRequests() ExecutionRequestRepository {
+	repository, ok := s.Store.(ExecutionRequestStore)
+	// Fail closed when a minimal test store does not implement durable execution requests.
+	if !ok {
+		return nil
+	}
+	return repository.ExecutionRequests()
+}
+
+// workspaceServiceOwnerDelegate unwraps workspace service ownership persistence from the backing store without caching.
+func (s *cachedStore) workspaceServiceOwnerDelegate() (WorkspaceServiceOwnerStore, error) {
+	delegate, ok := s.Store.(WorkspaceServiceOwnerStore)
+	// Fail closed when a minimal test store does not implement service ownership locks.
+	if !ok {
+		return nil, errors.New("workspace service owner store is unavailable")
+	}
+	return delegate, nil
+}
+
+// ResolveWorkspaceServiceByRef forwards service reference resolution directly to PostgreSQL.
+func (s *cachedStore) ResolveWorkspaceServiceByRef(ctx context.Context, ref string) (*WorkspaceService, error) {
+	delegate, err := s.workspaceServiceOwnerDelegate()
+	// Fail closed if the underlying store does not support service ownership resolution.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ResolveWorkspaceServiceByRef(ctx, ref)
+}
+
+// GetWorkspaceServiceOwner forwards single-service ownership reads directly to PostgreSQL without caching.
+func (s *cachedStore) GetWorkspaceServiceOwner(ctx context.Context, serviceID uuid.UUID) (*WorkspaceServiceOwner, error) {
+	delegate, err := s.workspaceServiceOwnerDelegate()
+	// Fail closed if service ownership storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.GetWorkspaceServiceOwner(ctx, serviceID)
+}
+
+// SetWorkspaceServiceOwner forwards atomic team ownership updates directly to PostgreSQL without caching.
+func (s *cachedStore) SetWorkspaceServiceOwner(ctx context.Context, serviceID uuid.UUID, teamRef *string) (*WorkspaceServiceOwner, error) {
+	delegate, err := s.workspaceServiceOwnerDelegate()
+	// Fail closed if service ownership storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.SetWorkspaceServiceOwner(ctx, serviceID, teamRef)
+}
+
+// GetWorkspaceServiceOwners forwards batched service ownership lookups directly to PostgreSQL without caching.
+func (s *cachedStore) GetWorkspaceServiceOwners(ctx context.Context, serviceIDs []uuid.UUID) (map[uuid.UUID]WorkspaceServiceOwner, error) {
+	delegate, err := s.workspaceServiceOwnerDelegate()
+	// Fail closed if service ownership storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.GetWorkspaceServiceOwners(ctx, serviceIDs)
+}
+
+// ListActiveTeamIDsForSubject forwards active team membership reads directly to PostgreSQL without caching.
+func (s *cachedStore) ListActiveTeamIDsForSubject(ctx context.Context, subjectID uuid.UUID) ([]uuid.UUID, error) {
+	delegate, err := s.workspaceServiceOwnerDelegate()
+	// Fail closed if team membership lookup storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ListActiveTeamIDsForSubject(ctx, subjectID)
+}
+
+// appFamilyOwnerDelegate unwraps Capability App family ownership lookups from the backing store without caching.
+func (s *cachedStore) appFamilyOwnerDelegate() (AppFamilyOwnerStore, error) {
+	delegate, ok := s.Store.(AppFamilyOwnerStore)
+	// Fail closed when a minimal test store does not implement Capability App family ownership queries.
+	if !ok {
+		return nil, errors.New("capability app family owner store is unavailable")
+	}
+	return delegate, nil
+}
+
+// ResolveAppFamilyByRef forwards active Capability App family resolution directly to PostgreSQL without caching.
+func (s *cachedStore) ResolveAppFamilyByRef(ctx context.Context, ref string) (*AppFamilyOwner, error) {
+	delegate, err := s.appFamilyOwnerDelegate()
+	// Fail closed if Capability App ownership storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ResolveAppFamilyByRef(ctx, ref)
+}
+
+// GetAppFamilyOwners forwards batched Capability App family ownership lookups directly to PostgreSQL without caching.
+func (s *cachedStore) GetAppFamilyOwners(ctx context.Context, appFamilyIDs []uuid.UUID) (map[uuid.UUID]AppFamilyOwner, error) {
+	delegate, err := s.appFamilyOwnerDelegate()
+	// Fail closed if Capability App ownership storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.GetAppFamilyOwners(ctx, appFamilyIDs)
+}
+
+var _ SigningKeyStore = (*cachedStore)(nil)
+var _ OIDCProviderStore = (*cachedStore)(nil)
+var _ ExecutionGrantStore = (*cachedStore)(nil)
+
+// signingKeyDelegate unwraps Engine signing-key persistence from the backing store without caching.
+func (s *cachedStore) signingKeyDelegate() (SigningKeyStore, error) {
+	delegate, ok := s.Store.(SigningKeyStore)
+	// Fail closed when a minimal test store does not implement SigningKeyStore.
+	if !ok {
+		return nil, errors.New("signing key store is unavailable")
+	}
+	return delegate, nil
+}
+
+// EnsureActiveSigningKey forwards multi-replica signing-key bootstrap directly to PostgreSQL.
+func (s *cachedStore) EnsureActiveSigningKey(ctx context.Context) (*SigningKey, error) {
+	delegate, err := s.signingKeyDelegate()
+	// Fail closed when signing-key storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.EnsureActiveSigningKey(ctx)
+}
+
+// ListSigningKeys forwards signing-key metadata listing directly to PostgreSQL without caching.
+func (s *cachedStore) ListSigningKeys(ctx context.Context) ([]SigningKey, error) {
+	delegate, err := s.signingKeyDelegate()
+	// Fail closed when signing-key storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ListSigningKeys(ctx)
+}
+
+// LoadVerificationSigningKeys forwards live signing-key ring loading directly to PostgreSQL without caching.
+func (s *cachedStore) LoadVerificationSigningKeys(ctx context.Context) (*LoadedSigningKeyRing, error) {
+	delegate, err := s.signingKeyDelegate()
+	// Fail closed when signing-key storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.LoadVerificationSigningKeys(ctx)
+}
+
+// RotateSigningKey forwards atomic signing-key rotation directly to PostgreSQL.
+func (s *cachedStore) RotateSigningKey(ctx context.Context, retireDuration time.Duration) (*SigningKey, error) {
+	delegate, err := s.signingKeyDelegate()
+	// Fail closed when signing-key storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.RotateSigningKey(ctx, retireDuration)
+}
+
+// RevokeSigningKey forwards emergency signing-key revocation directly to PostgreSQL.
+func (s *cachedStore) RevokeSigningKey(ctx context.Context, kid string) (*SigningKey, error) {
+	delegate, err := s.signingKeyDelegate()
+	// Fail closed when signing-key storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.RevokeSigningKey(ctx, kid)
+}
+
+// oidcProviderDelegate unwraps OIDC provider persistence from the backing store without caching.
+func (s *cachedStore) oidcProviderDelegate() (OIDCProviderStore, error) {
+	delegate, ok := s.Store.(OIDCProviderStore)
+	// Fail closed when a minimal test store does not implement OIDCProviderStore.
+	if !ok {
+		return nil, errors.New("OIDC provider store is unavailable")
+	}
+	return delegate, nil
+}
+
+// CreateOIDCProvider forwards OIDC provider creation directly to PostgreSQL.
+func (s *cachedStore) CreateOIDCProvider(ctx context.Context, provider OIDCProvider) (*OIDCProvider, error) {
+	delegate, err := s.oidcProviderDelegate()
+	// Fail closed when OIDC provider storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.CreateOIDCProvider(ctx, provider)
+}
+
+// GetOIDCProvider forwards OIDC provider lookups directly to PostgreSQL without caching.
+func (s *cachedStore) GetOIDCProvider(ctx context.Context, ref string) (*OIDCProvider, error) {
+	delegate, err := s.oidcProviderDelegate()
+	// Fail closed when OIDC provider storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.GetOIDCProvider(ctx, ref)
+}
+
+// ListOIDCProviders forwards OIDC provider listing directly to PostgreSQL without caching.
+func (s *cachedStore) ListOIDCProviders(ctx context.Context) ([]OIDCProvider, error) {
+	delegate, err := s.oidcProviderDelegate()
+	// Fail closed when OIDC provider storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ListOIDCProviders(ctx)
+}
+
+// UpdateOIDCProvider forwards OIDC provider updates directly to PostgreSQL.
+func (s *cachedStore) UpdateOIDCProvider(ctx context.Context, provider OIDCProvider) (*OIDCProvider, error) {
+	delegate, err := s.oidcProviderDelegate()
+	// Fail closed when OIDC provider storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.UpdateOIDCProvider(ctx, provider)
+}
+
+// DeleteOIDCProvider forwards OIDC provider deletion directly to PostgreSQL.
+func (s *cachedStore) DeleteOIDCProvider(ctx context.Context, providerID uuid.UUID) error {
+	delegate, err := s.oidcProviderDelegate()
+	// Fail closed when OIDC provider storage is unavailable.
+	if err != nil {
+		return err
+	}
+	return delegate.DeleteOIDCProvider(ctx, providerID)
+}
+
+// executionGrantDelegate unwraps Execution Grant persistence from the backing store without caching.
+func (s *cachedStore) executionGrantDelegate() (ExecutionGrantStore, error) {
+	delegate, ok := s.Store.(ExecutionGrantStore)
+	// Fail closed when a minimal test store does not implement ExecutionGrantStore.
+	if !ok {
+		return nil, errors.New("execution grant store is unavailable")
+	}
+	return delegate, nil
+}
+
+// CreateExecutionGrant forwards atomic Execution Grant creation directly to PostgreSQL.
+func (s *cachedStore) CreateExecutionGrant(ctx context.Context, params CreateExecutionGrantParams) (*ExecutionGrant, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.CreateExecutionGrant(ctx, params)
+}
+
+// GetExecutionGrant forwards Execution Grant reads directly to PostgreSQL without caching.
+func (s *cachedStore) GetExecutionGrant(ctx context.Context, ref string) (*ExecutionGrant, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.GetExecutionGrant(ctx, ref)
+}
+
+// GetExecutionGrantByID forwards UUID Execution Grant reads directly to PostgreSQL without caching.
+func (s *cachedStore) GetExecutionGrantByID(ctx context.Context, grantID uuid.UUID) (*ExecutionGrant, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.GetExecutionGrantByID(ctx, grantID)
+}
+
+// ListExecutionGrants forwards scoped Execution Grant queries directly to PostgreSQL without caching.
+func (s *cachedStore) ListExecutionGrants(ctx context.Context, filter ExecutionGrantListFilter) ([]ExecutionGrant, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ListExecutionGrants(ctx, filter)
+}
+
+// ApplyExecutionGrantNarrowing forwards immediate Grant tightening directly to PostgreSQL.
+func (s *cachedStore) ApplyExecutionGrantNarrowing(ctx context.Context, params ApplyExecutionGrantNarrowingParams) (*ExecutionGrant, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ApplyExecutionGrantNarrowing(ctx, params)
+}
+
+// StageExecutionGrantChange forwards zero-downtime Grant widening staging directly to PostgreSQL.
+func (s *cachedStore) StageExecutionGrantChange(ctx context.Context, params StageExecutionGrantChangeParams) (*GrantChangeRequest, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.StageExecutionGrantChange(ctx, params)
+}
+
+// DeleteExecutionGrant forwards Execution Grant deletion directly to PostgreSQL.
+func (s *cachedStore) DeleteExecutionGrant(ctx context.Context, grantID uuid.UUID) (int64, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return 0, err
+	}
+	return delegate.DeleteExecutionGrant(ctx, grantID)
+}
+
+// RevokeExecutionGrant forwards terminal Execution Grant revocation directly to PostgreSQL.
+func (s *cachedStore) RevokeExecutionGrant(ctx context.Context, grantID uuid.UUID, actorSubjectID *uuid.UUID) (*ExecutionGrant, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.RevokeExecutionGrant(ctx, grantID, actorSubjectID)
+}
+
+// AddGrantOIDCBinding forwards Grant OIDC binding insertion directly to PostgreSQL.
+func (s *cachedStore) AddGrantOIDCBinding(ctx context.Context, grantID uuid.UUID, binding CreateGrantOIDCBindingParams, newScopeDigest string, resetPendingApprovals bool) (*GrantOIDCBinding, *ExecutionGrant, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, nil, err
+	}
+	return delegate.AddGrantOIDCBinding(ctx, grantID, binding, newScopeDigest, resetPendingApprovals)
+}
+
+// DeleteGrantOIDCBinding forwards Grant OIDC binding deletion directly to PostgreSQL.
+func (s *cachedStore) DeleteGrantOIDCBinding(ctx context.Context, grantID, bindingID uuid.UUID, newScopeDigest string) (int64, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return 0, err
+	}
+	return delegate.DeleteGrantOIDCBinding(ctx, grantID, bindingID, newScopeDigest)
+}
+
+// ListGrantApprovals forwards Grant service approval inspection directly to PostgreSQL without caching.
+func (s *cachedStore) ListGrantApprovals(ctx context.Context, grantID uuid.UUID) ([]GrantServiceApproval, *GrantChangeRequest, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, nil, err
+	}
+	return delegate.ListGrantApprovals(ctx, grantID)
+}
+
+// DecideGrantServiceApproval forwards transactional service approval decisions directly to PostgreSQL.
+func (s *cachedStore) DecideGrantServiceApproval(ctx context.Context, params DecideGrantServiceApprovalParams) (*ExecutionGrant, *GrantChangeRequest, bool, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return delegate.DecideGrantServiceApproval(ctx, params)
+}
+
+// RevokeGrantServiceApproval forwards transactional team approval withdrawal directly to PostgreSQL.
+func (s *cachedStore) RevokeGrantServiceApproval(
+	ctx context.Context,
+	params RevokeGrantApprovalParams,
+) (*ExecutionGrant, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.RevokeGrantServiceApproval(ctx, params)
+}
+
+// VerifyGrantDirectBinding forwards direct fixed-binding bucket verification directly to PostgreSQL without caching.
+func (s *cachedStore) VerifyGrantDirectBinding(
+	ctx context.Context,
+	defaultBucketID *uuid.UUID,
+	serviceBuckets map[string]uuid.UUID,
+	binding ExecutionTokenBinding,
+) (*ExecutionTokenBinding, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.VerifyGrantDirectBinding(ctx, defaultBucketID, serviceBuckets, binding)
+}
+
+// ResolveActorFixedBindingsForTargets forwards verified actor OAuth connection lookup directly to PostgreSQL without caching.
+func (s *cachedStore) ResolveActorFixedBindingsForTargets(
+	ctx context.Context,
+	defaultBucketID *uuid.UUID,
+	serviceBuckets map[string]uuid.UUID,
+	targetRefs []string,
+	verifiedEndUserRef string,
+) ([]ExecutionTokenBinding, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.ResolveActorFixedBindingsForTargets(ctx, defaultBucketID, serviceBuckets, targetRefs, verifiedEndUserRef)
+}
+
+// RevokeMintedJTI forwards short-lived minted JTI denylist persistence directly to PostgreSQL.
+func (s *cachedStore) RevokeMintedJTI(ctx context.Context, jti, grantID uuid.UUID, parentTokenID, actorSubjectID *uuid.UUID, expiresAt time.Time) error {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return err
+	}
+	return delegate.RevokeMintedJTI(ctx, jti, grantID, parentTokenID, actorSubjectID, expiresAt)
+}
+
+// IsMintedJTIRevoked forwards minted JTI denylist queries directly to PostgreSQL without caching.
+func (s *cachedStore) IsMintedJTIRevoked(ctx context.Context, jti uuid.UUID) (bool, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return false, err
+	}
+	return delegate.IsMintedJTIRevoked(ctx, jti)
+}
+
+// LoadActiveRevokedJTIs forwards active revoked JTI hydration directly to PostgreSQL without caching.
+func (s *cachedStore) LoadActiveRevokedJTIs(ctx context.Context) ([]RevokedMintedToken, error) {
+	delegate, err := s.executionGrantDelegate()
+	// Fail closed when Execution Grant storage is unavailable.
+	if err != nil {
+		return nil, err
+	}
+	return delegate.LoadActiveRevokedJTIs(ctx)
 }

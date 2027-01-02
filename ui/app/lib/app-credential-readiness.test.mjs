@@ -22,8 +22,8 @@ function load(relative, dependencies) {
 }
 
 /** Creates distinguishable receipts so a readiness recheck cannot accidentally apply the first plan. */
-function plan(id, credentials = missing) {
-  return { plan_id: id, source_hash: `sha256:${id}`, owner_type: "subject", config_key: "app:checkout", summary: {}, credential_readiness: credentials };
+function plan(id, credentials = missing, revision = 1) {
+  return { plan_id: id, plan_revision: revision, source_hash: `sha256:${id}`, config_key: "unified_app:checkout:1.0.0", credential_readiness: credentials };
 }
 
 /** Records only plan and apply boundaries; tests must never retrieve or write credential values. */
@@ -38,74 +38,50 @@ function client(plans) {
   return { calls, ...load("./app-builder.ts", { "./api": { api }, "./app-builder-contract": contract }) };
 }
 
-// Both hosted MCP and packaged/direct SDK modes must stop before apply until the user resolves the warning.
-test("SDK and MCP publication waits for credential review", async () => {
-  for (const kind of ["sdk", "mcp"]) {
-    const receipt = plan("reviewed"), app = client([receipt]);
-    let release, entered;
-    const waiting = new Promise((resolve) => { entered = resolve; });
-    const result = app.planAndApplyApp(kind, "team", { name: "checkout", version: "1.0.0" }, (value) => {
-      assert.equal(value, receipt); entered();
-      return new Promise((resolve) => { release = resolve; });
-    });
-    await waiting;
-    assert.equal(app.calls.filter((call) => call.action === "apply").length, 0);
-    release(receipt);
-    assert.deepEqual(await result, { app_id: "created" });
-    assert.deepEqual(app.calls.at(-1), { action: "apply", kind, input: { plan_id: "reviewed", source_hash: "sha256:reviewed" } });
-  }
+// Fused App publication must stop before apply until the user resolves any readiness warning.
+test("Fused App publication waits for credential review", async () => {
+  const receipt = plan("reviewed", missing, 2), app = client([receipt]);
+  let release, entered;
+  const waiting = new Promise((resolve) => { entered = resolve; });
+  const result = app.planAndApplyApp("unified-app", "team", { name: "checkout", version: "1.0.0", source: 'export default app("checkout", { version: "1.0.0" }, () => ({}));' }, (value) => {
+    assert.equal(value, receipt); entered();
+    return new Promise((resolve) => { release = resolve; });
+  });
+  await waiting;
+  assert.equal(app.calls.filter((call) => call.action === "apply").length, 0);
+  release(receipt);
+  assert.deepEqual(await result, { app_id: "created" });
+  assert.deepEqual(app.calls.at(-1), { action: "apply", kind: "unified-app", input: { plan_id: "reviewed", plan_revision: 2, source_hash: "sha256:reviewed" } });
 });
 
 // Cancelling or visiting bucket setup must leave the app unpublished and the form available for edits.
 test("cancelling credential review never applies a plan", async () => {
   const app = client([plan("cancelled")]);
-  assert.equal(await app.planAndApplyApp("sdk", "", { name: "checkout", version: "1.0.0" }, async () => null), null);
+  assert.equal(await app.planAndApplyApp("unified-app", "", { name: "checkout", version: "1.0.0", source: 'export default app("checkout", { version: "1.0.0" }, () => ({}));' }, async () => null), null);
   assert.deepEqual(app.calls.map((call) => call.action), ["plan"]);
 });
 
-// Rechecking after bucket setup must publish the new receipt, preserving owner and config intent.
+// Rechecking after bucket setup must publish the new receipt, preserving owner and strict v1 config intent.
 test("rechecking applies only the fresh credential-reviewed receipt", async () => {
-  const app = client([plan("before"), plan("after", null)]);
-  await app.planAndApplyApp("mcp", "team", { name: "checkout", version: "1.0.0" }, async (_, recheck) => recheck());
+  const app = client([plan("before", missing, 1), plan("after", null, 2)]);
+  await app.planAndApplyApp("unified-app", "team", { name: "checkout", version: "1.0.0", source: 'export default app("checkout", { version: "1.0.0" }, () => ({}));' }, async (_, recheck) => recheck());
   assert.deepEqual(app.calls.map((call) => call.action), ["plan", "plan", "apply"]);
   assert.deepEqual(app.calls[0].input, app.calls[1].input);
-  assert.deepEqual(app.calls[2].input, { plan_id: "after", source_hash: "sha256:after" });
+  assert.equal(app.calls[0].input.config.owner_team, "team");
+  assert.deepEqual(app.calls[2].input, { plan_id: "after", plan_revision: 2, source_hash: "sha256:after" });
 });
 
-// Rechecking credentials must not reset the user's independent token-issuance choice.
-test("token opt-out survives credential rechecking without entering immutable config", async () => {
-  for (const kind of ["sdk", "mcp"]) {
-    const app = client([plan("before"), plan("after", null)]);
-    await app.planAndApplyApp(kind, "", { name: "checkout", version: "1.0.0" }, async (_, recheck) => recheck(), false);
-    assert.deepEqual(app.calls.at(-1).input, { plan_id: "after", source_hash: "sha256:after", skip_token: true });
-    assert.equal("skip_token" in app.calls[0].input.config, false);
-  }
-});
-
-// Unified App deployment uses the same reviewed apply request and initial-token preference.
-test("Unified App apply supports token generation and opt-out", async () => {
-  const app = client([]), receipt = plan("compiled", null);
-  await app.applyApp("unified-app", receipt, false);
-  assert.deepEqual(app.calls.at(-1), { action: "apply", kind: "unified-app", input: { plan_id: "compiled", source_hash: "sha256:compiled", skip_token: true } });
-  await app.applyApp("unified-app", receipt, true);
-  assert.deepEqual(app.calls.at(-1).input, { plan_id: "compiled", source_hash: "sha256:compiled" });
-});
-
-// The shared checkbox exposes an accessible opt-in state without controlling immutable app content.
-test("execution token option reflects the selected issuance preference", () => {
-  const { ExecutionTokenOption } = load("../components/apps/ExecutionTokenOption.tsx", {});
-  const enabled = renderToStaticMarkup(createElement(ExecutionTokenOption, { checked: true, onChange: () => {} }));
-  const disabled = renderToStaticMarkup(createElement(ExecutionTokenOption, { checked: false, disabled: true, onChange: () => {} }));
-  assert.match(enabled, /Generate execution token/);
-  assert.match(enabled, /checked=""/);
-  assert.doesNotMatch(disabled, /checked=/);
-  assert.match(disabled, /disabled=""/);
+// Unified App apply submits only the exact reviewed plan receipt without retired token flags.
+test("Unified App apply submits strict plan_id, plan_revision, and source_hash", async () => {
+  const app = client([]), receipt = plan("compiled", null, 4);
+  await app.applyApp("unified-app", receipt);
+  assert.deepEqual(app.calls.at(-1), { action: "apply", kind: "unified-app", input: { plan_id: "compiled", plan_revision: 4, source_hash: "sha256:compiled" } });
 });
 
 // A readiness lookup failure is not consent to publish with unknown credentials.
 test("failed readiness review does not apply", async () => {
   const app = client([plan("before")]);
-  await assert.rejects(app.planAndApplyApp("sdk", "", { name: "checkout", version: "1.0.0" }, async () => { throw new Error("check unavailable"); }), /check unavailable/);
+  await assert.rejects(app.planAndApplyApp("unified-app", "", { name: "checkout", version: "1.0.0", source: 'export default app("checkout", { version: "1.0.0" }, () => ({}));' }, async () => { throw new Error("check unavailable"); }), /check unavailable/);
   assert.equal(app.calls.some((call) => call.action === "apply"), false);
 });
 

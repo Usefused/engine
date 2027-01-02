@@ -1,43 +1,48 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { unifiedAppDraftFromSource } from "./unified-app-source-draft.ts";
+
 const pin = { service_id: "crm", service_version_id: "crm-v1", version: "v1", operations: ["getCustomer"] };
-const draft = { name: "customer", description: "Before", source: "before", services: { crm: pin } };
-const metadata = { name: "customer", version: "1.0.2", bucket: "default", description: "After", runtime_buckets: ["default", "deployment"], webhook_attachment: "customer-events", services: { crm: { version: "v1", operations: [], webhooks: ["customer.created"], auth: { type: "bearer", name: "token" } } } };
-const buckets = [{ display_name: "default", resource_id: "bucket-default" }, { display_name: "deployment", resource_id: "bucket-deployment" }];
-/** Unchanged provider identities must never require a network call merely because metadata was edited. */
-async function unexpectedResolution() { throw new Error("Unexpected provider lookup"); }
+const draft = { name: "customer-ops", description: "Existing description", source: "before", services: { crm: pin } };
 
-/** Source-authored scope and credentials must reach the same draft fields used by every form control. */
-test("source edits hydrate configuration and preserve exact service identity", async () => {
-  const result = await unifiedAppDraftFromSource(draft, "authored source", metadata, buckets, unexpectedResolution);
-  assert.equal(result.bucket, "bucket-default");
+/** Source edits hydrate v1 name, version, and optional ownerTeam while preserving description and picker selections. */
+test("source edits hydrate Fused v1 identity without expecting retired bucket or services fields", () => {
+  const result = unifiedAppDraftFromSource(
+    draft,
+    'export default app("customer-ops", { version: "1.0.2", ownerTeam: "growth" }, () => ({}));',
+    { name: "customer-ops", version: "1.0.2", ownerTeam: "growth" },
+  );
+  assert.equal(result.name, "customer-ops");
   assert.equal(result.version, "1.0.2");
-  assert.equal(result.draft.description, "After");
-  assert.equal(result.draft.webhookAttachment, "customer-events");
-  assert.deepEqual(result.draft.configSettings.runtime_buckets, ["default", "deployment"]);
-  assert.deepEqual(result.draft.services.crm, { ...pin, operations: [], webhooks: ["customer.created"] });
-  assert.deepEqual(result.draft.serviceSettings.crm.config.auth, { type: "bearer", name: "token" });
-  assert.equal(result.draft.source, "authored source");
+  assert.equal(result.ownerTeam, "growth");
+  assert.equal(result.draft.ownerTeam, "growth");
+  assert.equal(result.draft.description, "Existing description");
+  assert.deepEqual(result.draft.services, { crm: pin });
   assert.equal(draft.source, "before");
+
+  // Omitting ownerTeam clears prior team ownership cleanly.
+  const cleared = unifiedAppDraftFromSource(result.draft, "updated source", { name: "customer-ops", version: "1.0.3" });
+  assert.equal(cleared.ownerTeam, "");
+  assert.equal(cleared.draft.ownerTeam, undefined);
+  assert.equal(cleared.version, "1.0.3");
 });
 
-/** New versions must resolve exact immutable IDs while removal must clear prior settings and capabilities. */
-test("source edits resolve changed service versions and remove old selections", async () => {
-  const calls = [];
-  const changed = { ...metadata, bucket: "deployment", runtime_buckets: [], services: { billing: { version: "v2", operations: ["getInvoice"] } } };
-  const result = await unifiedAppDraftFromSource(draft, "source", changed, buckets, /** Record the precise authored service and version without choosing a fallback. */ async (key, version) => { calls.push([key, version]); return { ...pin, service_id: "billing", service_version_id: "billing-v2", version }; });
-  assert.deepEqual(calls, [["billing", "v2"]]);
-  assert.equal(result.bucket, "bucket-deployment");
-  assert.deepEqual(Object.keys(result.draft.services), ["billing"]);
-  assert.deepEqual(Object.keys(result.draft.serviceSettings), ["billing"]);
-});
-
-/** Invalid source must not relax immutable identity or silently choose broader buckets and service scope. */
-test("invalid metadata leaves the valid draft untouched", async () => {
-  for (const changed of [{ name: "another" }, { bucket: "deployment" }, { source: "recursive" }, { kind: "sdk" }, { runtime_buckets: ["deployment"] }, { services: {crm: {version:"v1", operations:["*"]}} }]) {
-    await assert.rejects(unifiedAppDraftFromSource(draft, "invalid source", { ...metadata, ...changed }, buckets, unexpectedResolution, {name:"customer",bucket:"default"}));
+/** Locked family identity and retired v0 keys fail closed without mutating the current valid draft. */
+test("invalid or retired metadata leaves the valid draft untouched", () => {
+  const invalidCases = [
+    { name: "renamed-app", version: "1.0.1", ownerTeam: "growth" },
+    { name: "customer-ops", version: "1.0.1", ownerTeam: "other-team" },
+    { name: "customer-ops", version: "1.0.1", ownerTeam: "" },
+    { name: "customer-ops", version: "1.0.1", bucket: "default" },
+    { name: "customer-ops", version: "1.0.1", services: { crm: { version: "v1" } } },
+    { name: "customer-ops", version: "1.0.1", source: "recursive" },
+    { name: "customer-ops", version: "1.0.1", kind: "sdk" },
+  ];
+  for (const metadata of invalidCases) {
+    assert.throws(() =>
+      unifiedAppDraftFromSource(draft, "invalid source", metadata, { name: "customer-ops", ownerTeam: "growth" }),
+    );
   }
-  assert.equal(draft.name, "customer");
+  assert.equal(draft.name, "customer-ops");
   assert.equal(draft.source, "before");
 });

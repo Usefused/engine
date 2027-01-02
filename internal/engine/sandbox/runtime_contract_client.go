@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Usefused/engine/internal/engine"
@@ -268,6 +269,7 @@ const runtimeContractServiceFields = `
 		verification_headers
 		lifecycle
 	}
+	mcp_catalog
 	documentation
 `
 
@@ -625,11 +627,20 @@ type runtimeContractService struct {
 	ConnectConfig         *fusedobject.ServiceConnectConfig  `json:"connect_config"`
 	EventExtractionPath   string                             `json:"event_extraction_path"`
 	IncomingWebhookConfig *fusedobject.IncomingWebhookConfig `json:"incoming_webhook_config"`
-	Documentation         *fusedobject.ServiceDocumentation  `json:"documentation"`
+	MCPCatalog            *struct {
+		URL             string `json:"url"`
+		ProtocolVersion string `json:"protocol_version"`
+	} `json:"mcp_catalog"`
+	Documentation *fusedobject.ServiceDocumentation `json:"documentation"`
 }
 
 // runtimeContractSnapshot projects one Registry version without discarding its credential-free provider identity.
 func runtimeContractSnapshot(envelope fusedobject.ExecutionContractEnvelope, serviceID, serviceVersionID uuid.UUID, version string, service *runtimeContractService, operations []fusedobject.Endpoint, webhooks []fusedobject.Webhook) *store.ServiceContractSnapshot {
+	var deferredMCPURL string
+	// Retain endpoint-only ("deferred") MCP server URLs so pre-sync OAuth invocations can resolve and trigger connect links.
+	if service.MCPCatalog != nil && service.MCPCatalog.ProtocolVersion == "deferred" {
+		deferredMCPURL = strings.TrimSpace(service.MCPCatalog.URL)
+	}
 	metadata := fusedobject.ServiceMetadata{
 		ExecutionContractEnvelope: envelope,
 		ID:                        service.ID,
@@ -638,6 +649,7 @@ func runtimeContractSnapshot(envelope fusedobject.ExecutionContractEnvelope, ser
 		Description:               service.Description,
 		Provider:                  service.Provider,
 		BaseURL:                   service.BaseURL,
+		DeferredMCPURL:            deferredMCPURL,
 		Servers:                   service.Servers,
 		AuthConfigs:               service.AuthConfigs,
 		RateLimit:                 service.RateLimit,

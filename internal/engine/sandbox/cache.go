@@ -606,8 +606,8 @@ func (c *LocalObjectCache) applyExecutionPolicyOverride(ctx context.Context, ser
 // mergeExecutionPolicyOverride copies immutable metadata only when a workspace
 // row has fields to overlay, keeping the canonical snapshot unmodified.
 func mergeExecutionPolicyOverride(metadata *fusedobject.ServiceMetadata, override *store.WorkspaceExecutionPolicyOverride) *fusedobject.ServiceMetadata {
-	// An absent workspace row leaves the immutable contract pointer unchanged.
-	if override == nil {
+	// An absent metadata or workspace row leaves the immutable contract pointer unchanged.
+	if metadata == nil || override == nil {
 		return metadata
 	}
 	overridden := *metadata
@@ -652,6 +652,10 @@ func mergeExecutionPolicyOverride(metadata *fusedobject.ServiceMetadata, overrid
 	// Incoming webhook settings can be overridden without changing dispatch.
 	if override.IncomingWebhookConfig != nil {
 		overridden.IncomingWebhookConfig = override.IncomingWebhookConfig
+	}
+	// Workspace-local post-call PII hooks are deep-cloned so callers cannot mutate cached override slices or maps.
+	if len(override.AfterHooks) > 0 {
+		overridden.AfterHooks = fusedobject.CloneAfterHookPolicies(override.AfterHooks)
 	}
 	return &overridden
 }

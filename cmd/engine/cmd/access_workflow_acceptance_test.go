@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,11 +23,11 @@ import (
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
 	"github.com/Usefused/engine/internal/engine/api"
+	"github.com/Usefused/engine/internal/engine/entitlement"
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/db"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
-	"github.com/Usefused/engine/internal/shared/models"
 )
 
 const (
@@ -62,8 +63,9 @@ type accessWorkflowUser struct {
 }
 
 type accessWorkflowPlan struct {
-	ID         uuid.UUID
-	SourceHash string
+	ID           uuid.UUID
+	PlanRevision int
+	SourceHash   string
 }
 
 // TestAccessWorkflowPostgresAcceptance follows the public control-plane
@@ -76,14 +78,22 @@ func TestAccessWorkflowPostgresAcceptance(t *testing.T) {
 	fixture.assertPersonalCredential(t, user)
 	fixture.assertTeamSelectors(t, user.key, teams)
 
-	fixture.planAndApplyArtifact(t, user.key, teams.allowed, "sdk", "acceptance-sdk")
-	fixture.planAndApplyArtifact(t, user.key, teams.allowed, "mcp", "acceptance-mcp")
-	fixture.assertForgedBuildsHaveNoSideEffects(t, user.key, teams)
+	fixture.planAndApplyCapabilityApp(t, user.key, "allowed-builders", "acceptance-capability")
+	fixture.assertForgedBuildsHaveNoSideEffects(t, user.key)
 	fixture.registry.assertHealthy(t)
 }
 
+// newAccessWorkflowFixture bootstraps an isolated PostgreSQL schema, owner identity,
+// SSO entitlement for team RBAC mutations, and mounted control-plane HTTP router.
 func newAccessWorkflowFixture(t *testing.T) *accessWorkflowFixture {
 	t.Helper()
+	// Enable SSO entitlement so GraphQL team creation and membership mutations are admitted during this workflow.
+	prevEntitlement := entitlement.LiveEntitlement.Load()
+	enabledEntitlement := prevEntitlement
+	enabledEntitlement.SSOEnabled = true
+	entitlement.LiveEntitlement.Store(enabledEntitlement)
+	t.Cleanup(func() { entitlement.LiveEntitlement.Store(prevEntitlement) })
+
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	t.Cleanup(cancel)
 	pool := isolatedAcceptancePool(t, ctx)
@@ -183,6 +193,7 @@ func dropAcceptanceSchema(t *testing.T, admin *pgxpool.Pool, schema, identifier 
 	}
 }
 
+// accessWorkflowRouter mounts the v1 Engine control-plane routes and GraphQL API with RBAC enforcement.
 func accessWorkflowRouter(t *testing.T, engineStore store.Store, configStore store.ConfigRepository, registry *accessWorkflowRegistry, authenticator *accesscontrol.Authenticator) http.Handler {
 	t.Helper()
 	t.Setenv("FUSED_ENV", "development")
@@ -194,7 +205,7 @@ func accessWorkflowRouter(t *testing.T, engineStore store.Store, configStore sto
 	router.Use(controlActorMiddlewareWithAudit(authenticator, auditRecorder))
 	router.Use(controlGraphQLAuditMiddleware(auditRecorder))
 	router.Use(controlAuthorizationMiddlewareWithAudit(accesscontrol.SnapshotAuthorizer{}, newControlRequirementResolver(engineStore, configStore), auditRecorder))
-	api.MountConfigRoutes(router, configStore, engineStore, registryClient, registryProxy, registryClient, nil, "")
+	api.MountConfigRoutes(router, configStore, engineStore, registryClient, registryProxy, nil)
 	if err := api.MountMCPGraphQLRoute(router, configStore, engineStore, registryClient, registryClient, nil, "", nil, nil, authenticator); err != nil {
 		t.Fatalf("mount Engine GraphQL: %v", err)
 	}
@@ -315,6 +326,7 @@ func (f *accessWorkflowFixture) assertPersonalCredential(t *testing.T, user acce
 	}
 }
 
+// assertTeamSelectors proves allowed teams surface granted resources while forged teams reveal neither resources nor team existence.
 func (f *accessWorkflowFixture) assertTeamSelectors(t *testing.T, key string, teams accessWorkflowTeams) {
 	t.Helper()
 	query := `query Selectors($team:ID!){
@@ -323,8 +335,8 @@ services:appBuildSelectors(owner_team_id:$team,resource_type:SERVICE,limit:20){t
 	buckets:appBuildSelectors(owner_team_id:$team,resource_type:BUCKET,limit:20){total items{resource_id}}}`
 	allowed := f.selectorQuery(t, key, query, teams.allowed)
 	f.assertAllowedSelectors(t, allowed, teams.allowed)
-	forged := f.selectorQuery(t, key, query, teams.forged)
-	f.assertForgedSelectors(t, forged, teams.forged)
+	forged, forgedErrors := f.selectorQueryWithErrors(t, key, query, teams.forged)
+	f.assertForgedSelectors(t, forged, forgedErrors, teams.forged)
 }
 
 func (f *accessWorkflowFixture) assertAllowedSelectors(t *testing.T, allowed accessWorkflowSelectorResult, allowedTeamID uuid.UUID) {
@@ -336,8 +348,20 @@ func (f *accessWorkflowFixture) assertAllowedSelectors(t *testing.T, allowed acc
 	}
 }
 
-func (f *accessWorkflowFixture) assertForgedSelectors(t *testing.T, forged accessWorkflowSelectorResult, forgedTeamID uuid.UUID) {
+// assertForgedSelectors verifies ineligible owner_team selectors fail closed as not-found without exposing resources or team ownership.
+func (f *accessWorkflowFixture) assertForgedSelectors(t *testing.T, forged accessWorkflowSelectorResult, errs []string, forgedTeamID uuid.UUID) {
 	t.Helper()
+	// Both service and bucket build-selector lookups must reject the forged team as not-found to prevent team enumeration.
+	if len(errs) != 2 {
+		t.Fatalf("forged owner-team selector errors = %#v, want 2 not-found denials", errs)
+	}
+	for _, msg := range errs {
+		// Error text must stay indistinguishable from an unknown reference.
+		if !strings.Contains(msg, "resource was not found") {
+			t.Fatalf("forged owner-team selector error = %q, want not-found", msg)
+		}
+	}
+	// Neither selector totals nor owning-team listings may expose the forged team.
 	if forged.Services.Total != 0 || forged.Buckets.Total != 0 || selectorHasID(forged.Owning.Items, forgedTeamID) {
 		t.Fatal("forged owner-team selector exposed resources or ownership")
 	}
@@ -363,11 +387,37 @@ type accessWorkflowSelectorItem struct {
 	ResourceID string `json:"resource_id"`
 }
 
+// selectorQuery executes a GraphQL build-selector query requiring zero GraphQL errors.
 func (f *accessWorkflowFixture) selectorQuery(t *testing.T, key, query string, teamID uuid.UUID) accessWorkflowSelectorResult {
 	t.Helper()
 	var result accessWorkflowSelectorResult
 	f.graphQL(t, key, query, map[string]any{"team": teamID.String()}, &result)
 	return result
+}
+
+// selectorQueryWithErrors executes a GraphQL build-selector query and returns both partial data and error messages.
+func (f *accessWorkflowFixture) selectorQueryWithErrors(t *testing.T, key, query string, teamID uuid.UUID) (accessWorkflowSelectorResult, []string) {
+	t.Helper()
+	payload := map[string]any{"query": query, "variables": map[string]any{"team": teamID.String()}}
+	var envelope struct {
+		Data   json.RawMessage `json:"data"`
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	f.restJSON(t, key, http.MethodPost, "/engine/graphql", payload, http.StatusOK, &envelope)
+	var result accessWorkflowSelectorResult
+	// Decode the partial GraphQL data payload so callers can still inspect appOwningTeams alongside field denials.
+	if len(envelope.Data) > 0 && !bytes.Equal(bytes.TrimSpace(envelope.Data), []byte("null")) {
+		if err := json.Unmarshal(envelope.Data, &result); err != nil {
+			t.Fatalf("decode Engine GraphQL partial data: %v", err)
+		}
+	}
+	messages := make([]string, 0, len(envelope.Errors))
+	for _, item := range envelope.Errors {
+		messages = append(messages, item.Message)
+	}
+	return result, messages
 }
 
 func selectorHasID(items []accessWorkflowSelectorItem, expected uuid.UUID) bool {
@@ -379,84 +429,86 @@ func selectorHasID(items []accessWorkflowSelectorItem, expected uuid.UUID) bool 
 	return false
 }
 
-func (f *accessWorkflowFixture) planAndApplyArtifact(t *testing.T, key string, ownerTeamID uuid.UUID, kind, name string) {
+// planAndApplyCapabilityApp drives the v1 Capability App plan and apply routes for an allowed team.
+func (f *accessWorkflowFixture) planAndApplyCapabilityApp(t *testing.T, key, ownerTeamSlug, name string) {
 	t.Helper()
-	plan := f.planArtifact(t, key, ownerTeamID, kind, name, http.StatusOK)
-	path := "/" + kind + "-config/apply"
-	payload := map[string]any{"plan_id": plan.ID.String(), "source_hash": plan.SourceHash}
+	plan := f.planCapabilityApp(t, key, ownerTeamSlug, name, http.StatusOK)
+	payload := map[string]any{"plan_id": plan.ID.String(), "plan_revision": plan.PlanRevision, "source_hash": plan.SourceHash}
 	var applied struct {
-		Status     string `json:"status"`
-		ArtifactID string `json:"artifact_id"`
+		Status string `json:"status"`
+		AppID  string `json:"app_id"`
 	}
-	f.restJSON(t, key, http.MethodPost, path, payload, http.StatusOK, &applied)
-	if applied.Status != "applied" || requiredAcceptanceUUID(t, applied.ArtifactID, true, kind+" artifact") == uuid.Nil {
-		t.Fatalf("%s apply response was incomplete", kind)
+	f.restJSON(t, key, http.MethodPost, "/unified-app-config/apply", payload, http.StatusOK, &applied)
+	// Successful Capability App publication must return an immutable version ID.
+	if applied.Status != "applied" || requiredAcceptanceUUID(t, applied.AppID, true, "capability app") == uuid.Nil {
+		t.Fatalf("capability app apply response was incomplete")
 	}
 }
 
-func (f *accessWorkflowFixture) planArtifact(t *testing.T, key string, ownerTeamID uuid.UUID, kind, name string, wantStatus int) accessWorkflowPlan {
-	return f.planArtifactWithResources(t, key, ownerTeamID, kind, name, acceptanceServiceName, "default", wantStatus)
-}
-
-func (f *accessWorkflowFixture) planArtifactWithResources(t *testing.T, key string, ownerTeamID uuid.UUID, kind, name, serviceName, bucketName string, wantStatus int) accessWorkflowPlan {
+// planCapabilityApp submits a v1 Capability App plan request and validates the expected HTTP status.
+func (f *accessWorkflowFixture) planCapabilityApp(t *testing.T, key, ownerTeamSlug, name string, wantStatus int) accessWorkflowPlan {
 	t.Helper()
-	sourceHash := "sha256:" + kind + ":" + uuid.NewString()
+	source := fmt.Sprintf(`import * as z from "zod/mini";
+import { app, useFunction } from "@fused/unified-app";
+
+export default app(%q, { version: "1.0.0" }, () => {
+  const ping = useFunction({
+    description: "Acceptance test entry",
+    input: z.object({}),
+    output: z.object({ ok: z.boolean() }),
+    idempotency: "off",
+    async execute() { return { ok: true }; },
+  });
+  return { ping };
+});`, name)
 	config := map[string]any{
-		"apiVersion": "fused/v1", "kind": kind, "name": name, "version": "1.0.0", "bucket": bucketName,
-		"services": map[string]any{serviceName: map[string]any{"version": acceptanceServiceVersion, "operations": []string{acceptanceOperation}}},
+		"apiVersion": "fused/v1",
+		"kind":       "unified_app",
+		"name":       name,
+		"version":    "1.0.0",
+		"owner_team": ownerTeamSlug,
+		"source":     source,
 	}
-	if kind == "sdk" {
-		config["language"] = "go"
-	}
-	payload := map[string]any{
-		"owner_team_id": ownerTeamID.String(), "config_key": kind + ":" + name + ":1.0.0",
-		"source_hash": sourceHash, "config": config,
-	}
+	payload := map[string]any{"config": config}
 	var response struct {
-		PlanID string `json:"plan_id"`
+		PlanID       string `json:"plan_id"`
+		PlanRevision int    `json:"plan_revision"`
+		SourceHash   string `json:"source_hash"`
 	}
-	f.restJSON(t, key, http.MethodPost, "/"+kind+"-config/plan", payload, wantStatus, &response)
+	f.restJSON(t, key, http.MethodPost, "/unified-app-config/plan", payload, wantStatus, &response)
+	// Denied plans do not persist or return a plan record.
 	if wantStatus != http.StatusOK {
 		return accessWorkflowPlan{}
 	}
-	return accessWorkflowPlan{ID: requiredAcceptanceUUID(t, response.PlanID, true, kind+" plan"), SourceHash: sourceHash}
+	return accessWorkflowPlan{
+		ID:           requiredAcceptanceUUID(t, response.PlanID, true, "capability app plan"),
+		PlanRevision: response.PlanRevision,
+		SourceHash:   response.SourceHash,
+	}
 }
 
-func (f *accessWorkflowFixture) assertForgedBuildsHaveNoSideEffects(t *testing.T, key string, teams accessWorkflowTeams) {
+// assertForgedBuildsHaveNoSideEffects proves a forged owner team cannot mutate Capability App state.
+func (f *accessWorkflowFixture) assertForgedBuildsHaveNoSideEffects(t *testing.T, key string) {
 	t.Helper()
 	before := f.appMutationSnapshot(t)
-	generationCalls := f.registry.generationCount()
-	f.planArtifact(t, key, teams.forged, "sdk", "forged-sdk", http.StatusForbidden)
-	f.planArtifact(t, key, teams.forged, "mcp", "forged-mcp", http.StatusForbidden)
-	after := f.appMutationSnapshot(t)
-	if before != after {
-		t.Fatal("denied forged-team builds mutated plan, config, runtime, or token state")
-	}
-	if f.registry.generationCount() != generationCalls {
-		t.Fatal("denied forged-team builds reached Registry generation")
-	}
-	f.assertUngrantedResourceBuildsDenied(t, key, teams.allowed, before)
-}
-
-func (f *accessWorkflowFixture) assertUngrantedResourceBuildsDenied(t *testing.T, key string, allowedTeamID uuid.UUID, before string) {
-	t.Helper()
 	registryCalls := f.registry.callCount()
-	for _, kind := range []string{"sdk", "mcp"} {
-		f.planArtifactWithResources(t, key, allowedTeamID, kind, "ungranted-service-"+kind, "ungranted-service", "default", http.StatusForbidden)
-		f.planArtifactWithResources(t, key, allowedTeamID, kind, "ungranted-bucket-"+kind, acceptanceServiceName, "ungranted", http.StatusForbidden)
+	f.planCapabilityApp(t, key, "forged-builders", "forged-capability", http.StatusForbidden)
+	after := f.appMutationSnapshot(t)
+	// Denied plans must leave every persisted Engine table unchanged.
+	if before != after {
+		t.Fatal("denied forged-team plan mutated plan, config, or app state")
 	}
-	if f.appMutationSnapshot(t) != before {
-		t.Fatal("denied ungranted-resource builds mutated plan, config, runtime, or token state")
-	}
+	// Denied plans must never make outbound Registry calls.
 	if f.registry.callCount() != registryCalls {
-		t.Fatal("denied ungranted-resource builds crossed the Registry boundary")
+		t.Fatal("denied forged-team plan crossed the Registry boundary")
 	}
 }
 
+// appMutationSnapshot hashes Engine-owned plan and Capability App tables to prove denied plans have zero side effects.
 func (f *accessWorkflowFixture) appMutationSnapshot(t *testing.T) string {
 	t.Helper()
 	// Denied plans must leave every Engine-owned app relationship unchanged;
-	// checking the canonical tables prevents a partial family or token write
+	// checking the canonical tables prevents a partial family or bundle write
 	// from being hidden behind the config-plan response.
 	const query = `SELECT md5(
 		COALESCE((SELECT jsonb_agg(to_jsonb(row_data) ORDER BY row_data.id)::text FROM fused_config_plans row_data), '[]') ||
@@ -464,10 +516,7 @@ func (f *accessWorkflowFixture) appMutationSnapshot(t *testing.T) string {
 		COALESCE((SELECT jsonb_agg(to_jsonb(row_data) ORDER BY row_data.app_family_id)::text FROM fused_app_families row_data), '[]') ||
 		COALESCE((SELECT jsonb_agg(to_jsonb(row_data) ORDER BY row_data.app_id)::text FROM fused_apps row_data), '[]') ||
 		COALESCE((SELECT jsonb_agg(to_jsonb(row_data) ORDER BY row_data.app_id, row_data.capability_key)::text FROM fused_app_capabilities row_data), '[]') ||
-		COALESCE((SELECT jsonb_agg(to_jsonb(row_data) ORDER BY row_data.id)::text FROM fused_app_token_history row_data), '[]') ||
-		COALESCE((SELECT jsonb_agg(to_jsonb(row_data) ORDER BY row_data.id)::text FROM fused_app_tokens row_data), '[]') ||
-		COALESCE((SELECT jsonb_agg(to_jsonb(row_data) ORDER BY row_data.token_id, row_data.service_id, row_data.auth_name)::text FROM fused_app_token_bindings row_data), '[]') ||
-		COALESCE((SELECT jsonb_agg(to_jsonb(row_data) ORDER BY row_data.app_family_id)::text FROM fused_app_family_buckets row_data), '[]'))`
+		COALESCE((SELECT jsonb_agg(to_jsonb(row_data) ORDER BY row_data.app_id)::text FROM fused_unified_app_bundles row_data), '[]'))`
 	var snapshot string
 	if err := f.pool.QueryRow(f.ctx, query).Scan(&snapshot); err != nil {
 		t.Fatalf("capture app mutation snapshot: %v", err)
@@ -555,6 +604,7 @@ func newAccessWorkflowRegistry(t *testing.T, accountID, serviceID, serviceVersio
 	return registry
 }
 
+// serveHTTP handles bounded mock Registry requests for the PostgreSQL acceptance test.
 func (r *accessWorkflowRegistry) serveHTTP(w http.ResponseWriter, request *http.Request) {
 	if !r.beginRequest(request) {
 		http.Error(w, "registry request rejected", http.StatusBadGateway)
@@ -565,8 +615,6 @@ func (r *accessWorkflowRegistry) serveHTTP(w http.ResponseWriter, request *http.
 		r.serveRevisions(w, request)
 	case request.Method == http.MethodPost && request.URL.Path == "/graphql":
 		r.serveGraphQL(w, request)
-	case request.Method == http.MethodPost && request.URL.Path == "/sdks/generate":
-		r.serveGeneration(w, request)
 	default:
 		r.recordUnexpected(request.Method + " " + request.URL.Path)
 		http.Error(w, "unexpected registry request", http.StatusNotFound)
@@ -625,28 +673,7 @@ func (r *accessWorkflowRegistry) serveGraphQL(w http.ResponseWriter, request *ht
 	}
 }
 
-func (r *accessWorkflowRegistry) serveGeneration(w http.ResponseWriter, request *http.Request) {
-	var payload models.SDKGenerationRequest
-	if json.NewDecoder(request.Body).Decode(&payload) != nil || payload.AppFamilyID == uuid.Nil || payload.AppID == uuid.Nil || len(payload.Selections) != 1 {
-		r.recordUnexpected("invalid generation request")
-		http.Error(w, "invalid generation request", http.StatusBadRequest)
-		return
-	}
-	r.mu.Lock()
-	r.generationCalls++
-	r.mu.Unlock()
-	// Registry generation resolves requested operation names into the concrete
-	// endpoint IDs persisted in the runtime scope.
-	generatedSelections := append(models.SDKSelections(nil), payload.Selections...)
-	generatedSelections[0].OperationNames = nil
-	generatedSelections[0].EndpointIDs = []uuid.UUID{r.endpointID}
-	writeAcceptanceRegistryJSON(w, models.SDKGenerationResult{
-		AppFamilyID: payload.AppFamilyID, AppID: payload.AppID,
-		AccountID: r.accountID, JobID: "acceptance-job", Status: models.SDKGenerationStatusComplete,
-		ScopeSchemaVersion: models.AppScopeSchemaVersion, Selections: generatedSelections,
-	})
-}
-
+// writeAcceptanceRegistryJSON writes a JSON response from the mock Registry server.
 func writeAcceptanceRegistryJSON(w http.ResponseWriter, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(payload)
@@ -658,23 +685,19 @@ func (r *accessWorkflowRegistry) recordUnexpected(value string) {
 	r.unexpected = append(r.unexpected, value)
 }
 
-func (r *accessWorkflowRegistry) generationCount() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.generationCalls
-}
-
 func (r *accessWorkflowRegistry) callCount() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.calls
 }
 
+// assertHealthy verifies the mock Registry observed valid credentials and no unexpected requests.
 func (r *accessWorkflowRegistry) assertHealthy(t *testing.T) {
 	t.Helper()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.invalidIdentity || len(r.unexpected) != 0 || r.calls > 24 || r.generationCalls != 1 {
-		t.Fatalf("bounded Registry contract failed: invalid_identity=%v unexpected=%d calls=%d generation_calls=%d", r.invalidIdentity, len(r.unexpected), r.calls, r.generationCalls)
+	// Any invalid identity, unexpected path, or excessive traffic indicates a boundary regression.
+	if r.invalidIdentity || len(r.unexpected) != 0 || r.calls > 24 {
+		t.Fatalf("bounded Registry contract failed: invalid_identity=%v unexpected=%d calls=%d", r.invalidIdentity, len(r.unexpected), r.calls)
 	}
 }

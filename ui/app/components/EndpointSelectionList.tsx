@@ -1,10 +1,23 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Search, X, Loader2 } from "lucide-react";
 import { type IntegrationObject } from "~/lib/api";
 import { stripLinks } from "~/lib/format";
 import { SelectionCheckboxRow } from "~/components/SelectionCheckboxRow";
 import { ObserverTarget } from "~/components/ObserverTarget";
 
+/** Derive a readable resource group heading from an endpoint's explicit resource label or first static path segment. */
+function deriveResourceLabel(resource: string | undefined, path: string | undefined): string {
+  const trimmed = resource?.trim();
+  // Prefer the Registry resource group name whenever present.
+  if (trimmed) return trimmed;
+  const segments = (path || "").split("/").filter(Boolean);
+  const candidate = segments.find((segment) => !segment.startsWith("{") && !segment.startsWith(":")) || segments[0];
+  // Fall back to a stable group heading for root or pathless operations.
+  if (!candidate) return "Default";
+  return candidate.replace(/[-_]/g, " ");
+}
+
+/** Check whether an endpoint matches the active case-insensitive search query across path, name, description, method, or resource. */
 function matchesSearchTerm(ep: IntegrationObject, term: string): boolean {
   return Boolean(
     ep.path?.toLowerCase().includes(term) ||
@@ -13,6 +26,18 @@ function matchesSearchTerm(ep: IntegrationObject, term: string): boolean {
     ep.method?.toLowerCase().includes(term) ||
     ep.resource?.toLowerCase().includes(term)
   );
+}
+
+/** Count how many loaded endpoints in a resource group are currently selected. */
+function countSelectedInGroup(eps: IntegrationObject[], selectedIds: Set<string>, isSelectAll: boolean, getId: (ep: IntegrationObject) => string): number {
+  // Whole-service select-all treats every loaded endpoint in the group as selected.
+  if (isSelectAll) return eps.length;
+  let count = 0;
+  for (const ep of eps) {
+    // Count only endpoints belonging to this resource group.
+    if (selectedIds.has(getId(ep))) count += 1;
+  }
+  return count;
 }
 
 const METHOD_BADGE_COLORS: Record<string, string> = {
@@ -56,7 +81,7 @@ interface EndpointSelectionRowProps {
 
 /** Keep exact operation identity and metadata within the shared capability checkbox row. */
 function EndpointSelectionRow({ ep, id, isSelected, disabled, onToggle }: EndpointSelectionRowProps) {
-  return <SelectionCheckboxRow checked={isSelected} disabled={disabled} onChange={/** Forward the reviewed operation ID without changing its version pin. */ selected => onToggle(id, selected)}>
+  return <SelectionCheckboxRow label={ep.name} checked={isSelected} disabled={disabled} onChange={/** Forward the reviewed operation ID without changing its version pin. */ selected => onToggle(id, selected)}>
         <div className="flex items-center gap-2 mb-1 font-sans">
           {/* Unknown methods keep a neutral badge without changing their selectable identity. */}
           <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded shadow-sm ${ep.method ? (METHOD_BADGE_COLORS[ep.method] ?? "bg-slate-100 text-slate-700 border border-slate-200") : "bg-slate-100 text-slate-700 border border-slate-200"}`}>
@@ -84,11 +109,13 @@ function EndpointSelectionRow({ ep, id, isSelected, disabled, onToggle }: Endpoi
 interface ResourceGroupSectionProps {
   resource: string;
   eps: IntegrationObject[];
+  selectedCount: number;
   isCollapsed: boolean;
   isLoading: boolean;
   isStub: boolean;
   hasMore: boolean;
   onHeaderClick: () => void;
+  onLoadStub?: () => void;
   onLoadMore?: () => void;
   isSelectAll: boolean;
   selectedIds: Set<string>;
@@ -97,14 +124,93 @@ interface ResourceGroupSectionProps {
   onToggle: (id: string, selected: boolean) => void;
 }
 
+/** Check whether a resource-keyed boolean map is enabled by either its display name or stable Registry ID. */
+function isResourceFlagged(flags: Record<string, boolean>, resourceName: string, resourceId?: string): boolean {
+  // Support callers keyed by Registry resource ID alongside callers keyed by display name.
+  if (flags[resourceName]) return true;
+  return Boolean(resourceId && flags[resourceId]);
+}
+
+/** Group endpoints into ordered buckets keyed by their derived resource label. */
+function groupEndpointsByResource(endpoints: IntegrationObject[]): Record<string, IntegrationObject[]> {
+  const grouped: Record<string, IntegrationObject[]> = {};
+  for (const ep of endpoints) {
+    const label = deriveResourceLabel(ep.resource, ep.path);
+    // Initialize the group bucket on first occurrence to preserve provider order.
+    if (!grouped[label]) grouped[label] = [];
+    grouped[label].push(ep);
+  }
+  return grouped;
+}
+
+/** Render the expanded body of one resource group: loading state, unloaded stub action, or operation rows with paging. */
+function ResourceGroupBody({
+  resource,
+  eps,
+  isLoading,
+  isStub,
+  hasMore,
+  onLoadStub,
+  onLoadMore,
+  isSelectAll,
+  selectedIds,
+  disabled,
+  getId,
+  onToggle,
+}: Omit<ResourceGroupSectionProps, "selectedCount" | "isCollapsed" | "onHeaderClick">) {
+  // Show a spinner while the first page of operations for this resource is in flight.
+  if (isLoading) {
+    return (
+      <div className="flex items-center justify-center gap-2 py-4 text-slate-400">
+        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+        <span className="text-xs">Loading...</span>
+      </div>
+    );
+  }
+  // Unloaded resources exposed via search offer an explicit one-click fetch action.
+  if (isStub) {
+    return (
+      <div className="px-4 py-3 text-xs text-slate-400">
+        {onLoadStub ? (
+          <button type="button" onClick={onLoadStub} className="font-medium text-[var(--brand-violet)] hover:underline">
+            Load {resource} operations
+          </button>
+        ) : "Expand to load endpoints"}
+      </div>
+    );
+  }
+  return (
+    <>
+      {eps.map((ep, idx) => {
+        const id = getId(ep);
+        return (
+          <EndpointSelectionRow
+            key={`${id}-${idx}`}
+            ep={ep}
+            id={id}
+            isSelected={isSelectAll || selectedIds.has(id)}
+            disabled={disabled || isSelectAll}
+            onToggle={onToggle}
+          />
+        );
+      })}
+      {/* Infinite-scroll trigger loads subsequent pages strictly within this resource. */}
+      {hasMore && onLoadMore && <ObserverTarget disabled={false} onIntersect={onLoadMore} />}
+    </>
+  );
+}
+
+/** Render one collapsible resource group header with lazy-loaded operations and infinite-scroll paging. */
 function ResourceGroupSection({
   resource,
   eps,
+  selectedCount,
   isCollapsed,
   isLoading,
   isStub,
   hasMore,
   onHeaderClick,
+  onLoadStub,
   onLoadMore,
   isSelectAll,
   selectedIds,
@@ -114,49 +220,47 @@ function ResourceGroupSection({
 }: ResourceGroupSectionProps) {
   return (
     <div className="bg-white">
-      <div
-        className="px-3 py-2 bg-slate-100 border-y border-slate-200 first:border-t-0 flex items-center justify-between sticky top-0 cursor-pointer hover:bg-slate-200/70 transition-colors select-none z-10"
+      <button
+        type="button"
+        aria-expanded={!isCollapsed}
+        className="w-full px-3 py-2 bg-slate-100 border-y border-slate-200 first:border-t-0 flex items-center justify-between sticky top-0 cursor-pointer hover:bg-slate-200/70 transition-colors select-none z-10 text-left"
         onClick={onHeaderClick}
       >
-        <div className="flex items-center gap-1.5">
-          {isCollapsed ? <ChevronRight className="w-3.5 h-3.5 text-slate-400" /> : <ChevronDown className="w-3.5 h-3.5 text-slate-400" />}
-          <span className="text-xs font-bold text-slate-600 uppercase tracking-wider">{resource}</span>
+        <div className="flex items-center gap-1.5 min-w-0">
+          {isCollapsed ? <ChevronRight className="w-3.5 h-3.5 shrink-0 text-slate-400" /> : <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-400" />}
+          <span className="text-xs font-bold text-slate-600 uppercase tracking-wider truncate">{resource}</span>
+          {/* Surface active selections on the resource header even when the group is collapsed. */}
+          {selectedCount > 0 && (
+            <span className="shrink-0 rounded-full bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700">
+              {selectedCount} selected
+            </span>
+          )}
         </div>
-        {isLoading && <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />}
-      </div>
+        {isLoading && <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-slate-400" />}
+      </button>
       {!isCollapsed && (
         <div className="divide-y divide-slate-100">
-          {isLoading ? (
-            <div className="flex items-center justify-center gap-2 py-4 text-slate-400">
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              <span className="text-xs">Loading...</span>
-            </div>
-          ) : isStub ? (
-            <div className="px-4 py-3 text-xs text-slate-400">Expand to load endpoints</div>
-          ) : (
-            eps.map((ep, idx) => {
-              const id = getId(ep);
-              const isSelected = isSelectAll || selectedIds.has(id);
-              return (
-                <EndpointSelectionRow
-                  key={`${id}-${idx}`}
-                  ep={ep}
-                  id={id}
-                  isSelected={isSelected}
-                  disabled={disabled || isSelectAll}
-                  onToggle={onToggle}
-                />
-              );
-            })
-          )}
-          {!isLoading && !isStub && hasMore && onLoadMore && (
-            <ObserverTarget disabled={false} onIntersect={onLoadMore} />
-          )}
+          <ResourceGroupBody
+            resource={resource}
+            eps={eps}
+            isLoading={isLoading}
+            isStub={isStub}
+            hasMore={hasMore}
+            onLoadStub={onLoadStub}
+            onLoadMore={onLoadMore}
+            isSelectAll={isSelectAll}
+            selectedIds={selectedIds}
+            disabled={disabled}
+            getId={getId}
+            onToggle={onToggle}
+          />
         </div>
       )}
     </div>
   );
 }
+
+type ResourceMetadata = { id: string; name: string };
 
 export interface EndpointSelectionListProps {
   endpoints: IntegrationObject[];
@@ -169,11 +273,56 @@ export interface EndpointSelectionListProps {
   hasMoreResources?: Record<string, boolean>;
   onLoadMoreResource?: (resourceName: string) => void;
   // For lazy loading: resource stubs to show before any endpoints are loaded
-  resourceMetadata?: Array<{ id: string; name: string }>;
+  resourceMetadata?: ResourceMetadata[];
   loadingResources?: Record<string, boolean>;
   onResourceExpand?: (resourceId: string, resourceName: string) => void;
 }
 
+/** Build initial expanded map opening resource groups that already contain selected or preloaded endpoints. */
+function initialExpandedResources(endpoints: IntegrationObject[], selectedIds: Set<string>, getId: (ep: IntegrationObject) => string): Record<string, boolean> {
+  const expanded: Record<string, boolean> = {};
+  for (const ep of endpoints) {
+    // Open resource groups holding active selections immediately so checked operations are visible without extra clicks.
+    if (selectedIds.has(getId(ep))) {
+      expanded[deriveResourceLabel(ep.resource, ep.path)] = true;
+    }
+  }
+  // When no endpoints are selected yet but only one resource group is loaded, open it by default for quick picking.
+  if (Object.keys(expanded).length === 0 && endpoints.length > 0) {
+    const groups = new Set(endpoints.map((ep) => deriveResourceLabel(ep.resource, ep.path)));
+    if (groups.size === 1) {
+      expanded[[...groups][0]] = true;
+    }
+  }
+  return expanded;
+}
+
+/** Filter endpoints by query, group them by resource, and preserve Registry resource ordering. */
+function buildResourceGroups(
+  endpoints: IntegrationObject[],
+  resourceMetadata: ResourceMetadata[],
+  trimmedQuery: string,
+): {
+  grouped: Record<string, IntegrationObject[]>;
+  metaByName: Map<string, ResourceMetadata>;
+  resourceNames: string[];
+} {
+  // Filter loaded operations only when the user entered a non-blank search query.
+  const filtered = trimmedQuery ? endpoints.filter((ep) => matchesSearchTerm(ep, trimmedQuery)) : endpoints;
+  const grouped = groupEndpointsByResource(filtered);
+  const metaByName = new Map(resourceMetadata.map((meta) => [meta.name, meta]));
+  const baseOrder = Array.from(new Set([
+    ...resourceMetadata.map((r) => r.name),
+    ...Object.keys(grouped),
+  ]));
+  // During search, keep resources with matching loaded operations or whose resource name matches the query.
+  const resourceNames = trimmedQuery
+    ? baseOrder.filter((resource) => Boolean(grouped[resource]?.length) || resource.toLowerCase().includes(trimmedQuery))
+    : baseOrder;
+  return { grouped, metaByName, resourceNames };
+}
+
+/** Group loaded and lazy-loaded service operations into collapsible resource sections with search and paging. */
 export default function EndpointSelectionList({
   endpoints,
   selectedIds,
@@ -188,52 +337,79 @@ export default function EndpointSelectionList({
   loadingResources = {},
   onResourceExpand,
 }: EndpointSelectionListProps) {
-  const [expandedResources, setExpandedResources] = useState<Record<string, boolean>>({});
+  const [expandedResources, setExpandedResources] = useState<Record<string, boolean>>(() => initialExpandedResources(endpoints, selectedIds, getId));
   const [searchTerm, setSearchTerm] = useState("");
 
-  const deriveResourceLabel = (resource: string | undefined, path: string | undefined) => {
-    const trimmed = resource?.trim();
-    if (trimmed) return trimmed;
+  // Auto-open newly hydrated resource groups containing selected endpoints without collapsing manual expansions.
+  useEffect(() => {
+    setExpandedResources((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const ep of endpoints) {
+        if (!selectedIds.has(getId(ep))) continue;
+        const label = deriveResourceLabel(ep.resource, ep.path);
+        // Only open groups not yet explicitly toggled by the user.
+        if (next[label] === undefined) {
+          next[label] = true;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [endpoints, selectedIds, getId]);
 
-    const segments = (path || "").split("/").filter(Boolean);
-    const candidate = segments.find((segment) => !segment.startsWith("{") && !segment.startsWith(":")) || segments[0];
-    if (!candidate) return "Default";
+  const trimmedQuery = searchTerm.trim().toLowerCase();
+  const { grouped, metaByName, resourceNames: allResourceNames } = buildResourceGroups(endpoints, resourceMetadata, trimmedQuery);
 
-    return candidate.replace(/[-_]/g, " ");
+  /** Trigger lazy contract loading for an unloaded resource group when expanded or explicitly requested. */
+  const requestResourceLoad = (resourceName: string) => {
+    // Only lazy-load when the parent provides a resource contract loader.
+    if (!onResourceExpand) return;
+    const meta = metaByName.get(resourceName);
+    if (meta) onResourceExpand(meta.id, meta.name);
   };
 
-  const filtered = endpoints.filter(ep => {
-    if (!searchTerm.trim()) return true;
-    return matchesSearchTerm(ep, searchTerm.toLowerCase());
-  });
-
-  const grouped = filtered.reduce((acc, ep) => {
-    const res = deriveResourceLabel(ep.resource, ep.path);
-    if (!acc[res]) acc[res] = [];
-    acc[res].push(ep);
-    return acc;
-  }, {} as Record<string, IntegrationObject[]>);
-
-  const baseOrder = Array.from(new Set([
-    ...resourceMetadata.map(r => r.name),
-    ...Object.keys(grouped)
-  ]));
-
-  const allResourceNames = baseOrder.filter(resource => {
-    if (!searchTerm.trim()) return true;
-    const term = searchTerm.toLowerCase();
-    const hasMatchingEndpoints = grouped[resource] && grouped[resource].length > 0;
-    const nameMatches = resource.toLowerCase().includes(term);
-    return hasMatchingEndpoints || nameMatches;
-  });
-
+  /** Toggle a resource group's collapse state and trigger lazy endpoint fetching on first expansion. */
   const handleResourceClick = (resourceName: string) => {
     const willExpand = !expandedResources[resourceName];
-    setExpandedResources(prev => ({ ...prev, [resourceName]: willExpand }));
-    if (willExpand && !grouped[resourceName] && onResourceExpand) {
-      const meta = resourceMetadata.find(r => r.name === resourceName);
-      if (meta) onResourceExpand(meta.id, meta.name);
+    setExpandedResources((prev) => ({ ...prev, [resourceName]: willExpand }));
+    // Fetch operations on demand only when expanding a resource group that has not loaded any rows yet.
+    if (willExpand && !grouped[resourceName]) {
+      requestResourceLoad(resourceName);
     }
+  };
+
+  /** Render one visible resource group with normalized loading/pagination lookups. */
+  const renderResourceGroup = (resource: string) => {
+    const eps = grouped[resource] || [];
+    const meta = metaByName.get(resource);
+    const isCollapsed = trimmedQuery ? false : !expandedResources[resource];
+    const isLoading = isResourceFlagged(loadingResources, resource, meta?.id);
+    const isStub = eps.length === 0 && !isLoading;
+    const hasMore = isResourceFlagged(hasMoreResources, resource, meta?.id);
+    const onLoadStub = meta && onResourceExpand ? () => requestResourceLoad(resource) : undefined;
+    const onLoadMore = onLoadMoreResource ? () => onLoadMoreResource(resource) : undefined;
+
+    return (
+      <ResourceGroupSection
+        key={resource}
+        resource={resource}
+        eps={eps}
+        selectedCount={countSelectedInGroup(eps, selectedIds, isSelectAll, getId)}
+        isCollapsed={isCollapsed}
+        isLoading={isLoading}
+        isStub={isStub}
+        hasMore={hasMore}
+        onHeaderClick={() => handleResourceClick(resource)}
+        onLoadStub={onLoadStub}
+        onLoadMore={onLoadMore}
+        isSelectAll={isSelectAll}
+        selectedIds={selectedIds}
+        disabled={disabled}
+        getId={getId}
+        onToggle={onToggle}
+      />
+    );
   };
 
   return (
@@ -267,31 +443,7 @@ export default function EndpointSelectionList({
             No matching endpoints found
           </div>
         ) : (
-          allResourceNames.map((resource) => {
-            const eps = grouped[resource] || [];
-            const isCollapsed = searchTerm ? false : !expandedResources[resource];
-            const isLoading = loadingResources[resource];
-            const isStub = eps.length === 0 && !isLoading;
-
-            return (
-              <ResourceGroupSection
-                key={resource}
-                resource={resource}
-                eps={eps}
-                isCollapsed={isCollapsed}
-                isLoading={Boolean(isLoading)}
-                isStub={isStub}
-                hasMore={Boolean(hasMoreResources[resource])}
-                onHeaderClick={() => handleResourceClick(resource)}
-                onLoadMore={onLoadMoreResource ? () => onLoadMoreResource(resource) : undefined}
-                isSelectAll={isSelectAll}
-                selectedIds={selectedIds}
-                disabled={disabled}
-                getId={getId}
-                onToggle={onToggle}
-              />
-            );
-          })
+          allResourceNames.map(renderResourceGroup)
         )}
       </div>
     </div>

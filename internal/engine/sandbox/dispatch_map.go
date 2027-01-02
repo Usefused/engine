@@ -1,8 +1,12 @@
 package sandbox
 
 import (
+	"strings"
+
+	"github.com/Usefused/engine/internal/shared/authrouting"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/models"
+	"github.com/Usefused/engine/internal/shared/paginationpolicy"
 	"github.com/Usefused/engine/internal/shared/retrypolicy"
 )
 
@@ -80,10 +84,24 @@ func fusedToIntegrationObject(o *fusedobject.ServiceMetadata, ep fusedobject.End
 		GraphQLQuery:         ep.GraphQLQuery,
 		ProviderProtocol:     ep.ProviderProtocol,
 		OperationKind:        ep.OperationKind,
-		Pagination:           resolvePagination(ep.Pagination, o.Pagination),
-		SecurityRequirements: ep.SecurityRequirements,
+		Pagination:           resolvePaginationForEndpoint(ep, o.Pagination),
+		SecurityRequirements: effectiveEndpointSecurityRequirements(o, ep),
 		Documentation:        mapOperationDocumentation(ep.Documentation),
 	}
+}
+
+// effectiveEndpointSecurityRequirements preserves explicit security requirements while normalizing
+// unauthenticated standalone MCP/A2A operations with omitted requirements into an explicit anonymous alternative.
+func effectiveEndpointSecurityRequirements(o *fusedobject.ServiceMetadata, ep fusedobject.Endpoint) authrouting.Requirements {
+	// Always preserve authored requirements or fail-closed empty requirements on REST, GraphQL, or auth-bearing services.
+	if len(ep.SecurityRequirements) > 0 || (o != nil && len(o.AuthConfigs) > 0) {
+		return ep.SecurityRequirements
+	}
+	// Synthesized standalone MCP/A2A endpoints without auth schemes execute anonymously unless a bucket fallback applies.
+	if ep.ProviderProtocol == models.ProviderProtocolMCP || ep.ProviderProtocol == models.ProviderProtocolA2A {
+		return authrouting.Requirements{{Schemes: []authrouting.Requirement{}}}
+	}
+	return ep.SecurityRequirements
 }
 
 func mapRequestContent(content *fusedobject.RequestContent) *models.RequestContent {
@@ -445,14 +463,126 @@ func mapServer(server *fusedobject.Server) *models.Server {
 	return &mapped[0]
 }
 
-// resolvePagination applies the endpoint-wins-over-service fallback rule
-// described on fusedToIntegrationObject, then maps whichever value won to
-// the models type the dispatcher reads.
-func resolvePagination(endpoint, service *fusedobject.PaginationConfig) *models.PaginationConfig {
-	if endpoint != nil {
-		return mapPagination(endpoint)
+// resolvePaginationForEndpoint applies the endpoint-wins-over-service fallback rule while only
+// inheriting a service-level pagination default on endpoints whose contract matches the default's
+// request targets (or read/collection shape for zero-request URL/Link strategies).
+func resolvePaginationForEndpoint(ep fusedobject.Endpoint, service *fusedobject.PaginationConfig) *models.PaginationConfig {
+	// Explicit per-endpoint pagination always wins unconditionally so misconfigured endpoint specs still fail closed.
+	if ep.Pagination != nil {
+		return mapPagination(ep.Pagination)
+	}
+	// Apply service-level pagination defaults only to endpoints eligible for that strategy so single-resource reads and writes keep working.
+	if !servicePaginationAppliesToEndpoint(ep, service) {
+		return nil
 	}
 	return mapPagination(service)
+}
+
+// servicePaginationAppliesToEndpoint reports whether a service-level pagination policy should attach to ep.
+func servicePaginationAppliesToEndpoint(ep fusedobject.Endpoint, policy *fusedobject.PaginationConfig) bool {
+	if policy == nil {
+		return false
+	}
+	// GraphQL pagination policies only apply to GraphQL operations.
+	if policy.GraphQL != nil && !strings.EqualFold(ep.ProviderProtocol, "graphql") {
+		return false
+	}
+	// Request-driven policies (cursor, offset, page, GraphQL variables) attach only when ep declares every target name/location;
+	// type mismatches remain attached so ValidatePaginationV3Targets still rejects incompatible parameter types fail-closed.
+	if len(policy.Request) > 0 {
+		for _, step := range policy.Request {
+			if !endpointDeclaresPaginationTarget(ep, step.Target) {
+				return false
+			}
+		}
+		return true
+	}
+	// Zero-request policies (RFC Link header, next_url) never attach to non-GET mutations.
+	if ep.Method != "" && !strings.EqualFold(ep.Method, "GET") {
+		return false
+	}
+	if ep.OperationKind != "" && ep.OperationKind != "read" && ep.OperationKind != "query" {
+		return false
+	}
+	// When the endpoint publishes a 2xx response schema and the policy declares a direct items path, require schema compatibility.
+	if policy.Response.Items.Path != "" {
+		if schema := endpointSuccessResponseSchema(ep.Responses); schema != nil {
+			return schemaMatchesPaginationItemsPath(schema, policy.Response.Items.Path)
+		}
+	}
+	return true
+}
+
+// endpointDeclaresPaginationTarget checks whether ep declares a parameter or JSON request-body property matching target's location and name.
+func endpointDeclaresPaginationTarget(ep fusedobject.Endpoint, target paginationpolicy.RequestTarget) bool {
+	switch target.Location {
+	case paginationpolicy.RequestGraphQLVariable:
+		return strings.EqualFold(ep.ProviderProtocol, "graphql")
+	case paginationpolicy.RequestQuery, paginationpolicy.RequestHeader:
+		for _, param := range ep.Parameters {
+			if param.Name == target.Name && strings.EqualFold(param.In, string(target.Location)) {
+				return true
+			}
+		}
+		return false
+	case paginationpolicy.RequestBody:
+		if ep.RequestContent == nil {
+			return false
+		}
+		for _, rep := range ep.RequestContent.Representations {
+			if rep.Schema != nil && rep.Schema.Projection.Properties != nil {
+				if _, exists := rep.Schema.Projection.Properties[target.Name]; exists {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// endpointSuccessResponseSchema returns the first 2xx JSON response projection schema declared on responses, if any.
+func endpointSuccessResponseSchema(responses fusedobject.Responses) *fusedobject.Schema {
+	for status, resp := range responses {
+		// Consider standard 2xx response buckets (`200`, `201`, `2XX`, etc.).
+		if len(status) == 0 || status[0] != '2' {
+			continue
+		}
+		for _, rep := range resp.Representations {
+			if rep.Schema != nil {
+				return &rep.Schema.Projection
+			}
+		}
+	}
+	return nil
+}
+
+// schemaMatchesPaginationItemsPath verifies that a declared response schema is structurally compatible with itemsPath (`$` or `$.a.b`).
+func schemaMatchesPaginationItemsPath(schema *fusedobject.Schema, itemsPath string) bool {
+	if schema == nil {
+		return true
+	}
+	// Root array collection (`$`) requires an array (or untyped) root schema.
+	if itemsPath == "$" {
+		return schema.Type == "" || schema.Type == "array"
+	}
+	if !strings.HasPrefix(itemsPath, "$.") {
+		return true
+	}
+	cur := schema
+	for _, seg := range strings.Split(itemsPath[2:], ".") {
+		// If intermediate schema has no property map declared, do not reject conservatively.
+		if cur.Properties == nil {
+			return cur.Type == "" || cur.Type == "object"
+		}
+		next, exists := cur.Properties[seg]
+		if !exists {
+			return false
+		}
+		cur = &next
+	}
+	return cur.Type == "" || cur.Type == "array"
 }
 
 // mapPagination converts the wire pagination config back to the models type the

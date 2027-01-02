@@ -262,8 +262,8 @@ WITH requested AS (
 		JOIN fused_role_bindings binding ON binding.subject_type = 'team' AND binding.subject_id = shared_team.id
 			AND binding.resource_type = 'app' AND binding.resource_id = family.app_family_id
 		JOIN fused_roles role ON role.id = binding.role_id AND role.scope_type = 'app'
-		-- A manager share must match persisted delivery type, including package-free APIs.
-		JOIN fused_role_permissions permission ON permission.role_id = role.id AND permission.permission = 'app.' || CASE WHEN family.kind = 'sdk' AND family.delivery_mode = 'api' THEN 'api' ELSE family.kind END || '.manage'
+		-- A manager share must match the persisted Capability App family kind.
+		JOIN fused_role_permissions permission ON permission.role_id = role.id AND permission.permission = 'app.' || family.kind || '.manage'
 		WHERE actor.active AND $6::uuid IS NOT NULL
 	) AS allowed
 )

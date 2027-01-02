@@ -1,7 +1,7 @@
 import { FieldLabel } from "~/components/forms/FieldLabel";
 import { Select } from "../components/forms/Select.ts";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent } from "react";
-import { Link, type MetaFunction } from "@remix-run/react";
+import { type MetaFunction } from "@remix-run/react";
 import { KeyRound, Plus, Ban, X, Search, ChevronLeft, ChevronRight } from "lucide-react";
 import { useToast } from "~/components/Toast";
 import { WorkspacePermissionGate, useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
@@ -20,12 +20,11 @@ import {
 /** Identify the advanced registration page independently of personal authorizations. */
 export const meta: MetaFunction = () => [{ title: "OAuth Clients - Fused" }];
 
-/** Keep client registration inside the advanced settings shell and its existing permission boundary. */
+/** Keeps OAuth client registration directly under the shared Settings tab bar. */
 export default function OAuthClientsPage() {
   const { access } = useCurrentActorAccess();
   return (
-    <SettingsLayout activeSection="advanced">
-      <Link to="/integrations/settings/advanced" className="mb-5 inline-flex min-h-11 items-center text-sm font-medium text-slate-600 hover:text-slate-900">← Advanced settings</Link>
+    <SettingsLayout activeSection="oauth-clients">
       <WorkspacePermissionGate permission="access.read" area="OAuth client registrations">
         <OAuthClientsManager canManage={hasWorkspacePermission(access, "access.manage")} />
       </WorkspacePermissionGate>

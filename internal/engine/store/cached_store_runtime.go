@@ -128,17 +128,6 @@ func (s *cachedStore) DeactivateAppVersion(ctx context.Context, appID, deactivat
 	return err
 }
 
-// SetAppFamilyServiceBucket broadly invalidates runtime rows because a
-// per-service override changes credential resolution for every immutable
-// version in the family, not just the version that happened to trigger it.
-func (s *cachedStore) SetAppFamilyServiceBucket(ctx context.Context, appFamilyID, serviceID, bucketID uuid.UUID) error {
-	err := s.Store.SetAppFamilyServiceBucket(ctx, appFamilyID, serviceID, bucketID)
-	if err == nil {
-		s.invalidateRuntimeConfiguration(ctx)
-	}
-	return err
-}
-
 // runtimeBindingsKey includes every SQL predicate; length-prefixing authType
 // prevents a delimiter in an operation name from creating an aliasing key.
 func runtimeBindingsKey(bucketID, serviceID, serviceVersionID uuid.UUID, authType, operationID string) string {

@@ -1,77 +1,21 @@
+import { useState, useEffect, useRef, type FormEvent } from "react";
+import { useSearchParams } from "@remix-run/react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import { CompactServiceCapabilities } from "./CompactServiceCapabilities";
-import { AgentPicker } from "./AgentPicker";
-import { AppIntegrationPicker } from "./AppIntegrationPicker";
-import { AppSelectionCard, AppSelectionHeader, AppSelectionSearch } from "./AppSelection";
-import type { AgentSelection } from "~/lib/api";
-import { isSDKLanguage, sdkLanguageOrDefault, type SDKLanguage } from "~/lib/sdk-languages";
-import { ImportedMcpPicker, importedMcpCount, type ImportedMcpSelection } from "./ImportedMcpPicker";
-import { AppServiceAuthFields, type AppAuthService } from "~/components/apps/AppServiceAuthFields";
-import { useAppCredentialReview } from "~/components/apps/useAppCredentialReview";
-import { applyAppAuthEdits, type AppAuthEdits } from "~/lib/app-service-auth";
-import { FieldLabel } from "~/components/forms/FieldLabel";
-import type { ChooseDescribeService, DescribeProgress } from "~/lib/app-describe-contract";
+import { AppSelectionSearch } from "./AppSelection";
 import { Select } from "../forms/Select.ts";
-import { CataloguePageHeader } from "~/components/layout/CataloguePageHeader";
-import { PageBackLink } from "~/components/layout/PageBackLink";
-import { AppCreationFlow } from "./AppCreationFlow";
-import { describeApp } from "~/lib/app-describe-api";
 import { loadDescribedSelection } from "~/lib/app-describe-selection";
 import { describeSelectionKey, type AppServicePin } from "~/lib/app-describe-contract";
-import { composeUnifiedAppConsumer, unifiedAppAlias, type HostedAppReference } from "~/lib/unified-app-consumer";
 import { findServiceAppSource } from "~/lib/service-app-launch";
-import type { WebhookFocusService } from "~/lib/unified-app-webhook-coverage";
-import { hasWorkspacePermission } from "~/lib/current-actor-access";
-import { hasAnyAppPermission } from "~/lib/current-actor-access";
-import { useState, useEffect, useRef, type FormEvent, type ReactNode } from "react";
-import { useSearchParams, useNavigation } from "@remix-run/react";
-
-
-import { api, handleCredentialedResponse, type Service, type IntegrationObject, type WebhookObject, type ServiceVersion, BASE } from "~/lib/api";
-import {
-  listAppBuildSelectors,
-  listAppOwningTeams,
-  planAndApplyApp,
-} from "~/lib/app-builder";
-import {
-  preferredAppBucket,
-  appCreationModeFromSearch,
-  unactivatedBuilderServices,
-  appKindForCreationMode,
-  effectiveAppBuilderServiceURL,
-  type AppBuildSelector,
-  type AppCreationMode,
-  type AppOwningTeam,
-  type AppPlanReviewer,
-} from "~/lib/app-builder-contract";
-import { useCredentialSetCreation } from "~/components/buckets/useCredentialSetCreation";
+import { api, type Service, type IntegrationObject, type WebhookObject, type ServiceVersion } from "~/lib/api";
+import { listAppBuildSelectors } from "~/lib/app-builder";
+import { effectiveAppBuilderServiceURL } from "~/lib/app-builder-contract";
 import { useToast } from "~/components/Toast";
-import { fetchEventSource } from "@microsoft/fetch-event-source";
-import { Code2, Globe2, Layers3, TerminalSquare, CheckSquare, Square, ChevronDown, ChevronRight, Loader2, Plus, ChevronLeft } from "lucide-react";
-import EndpointSelectionList from "~/components/EndpointSelectionList";
-import WebhookSelectionList from "~/components/WebhookSelectionList";
-import {
-  ConsumerGenerationPanel,
-  type ConsumerGenerationPanelProps,
-} from "~/components/consumer/ConsumerGenerationPanel";
-import type { McpTransportEndpointData } from "~/components/mcp/McpTransportEndpoints";
-import { WorkspacePermissionGate, useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
-import { apiErrorMessage } from "~/lib/authorization-error";
+import { useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
 import { hasAnyPermission } from "~/lib/current-actor-access";
-import { WorkflowAppDestination } from "~/components/workflows/WorkflowAppDestination";
 
-export type Workflow = { id: string };
-export type WorkflowBuilderPin = { key: string; service_id: string; service_version_id?: string };
-export type WorkflowAppConfig = Record<string, unknown> & {
-  agents?: Record<string, AgentSelection>;
-  kind: "sdk" | "mcp"; name: string; version: string; bucket?: string;
-  language?: string; description?: string; generate?: boolean;
-  mcp?: { description: string; "fused-intelligent-classifier"?: boolean };
-  services: Record<string, { version: string; operations?: string[]; select_all?: boolean; auth?: AppAuthService["auth"] }>;
-};
-
-// The service-versions query below fetches header_value (the value clients
-// send in the version-pinning header), which the shared ServiceVersion type
-// doesn't declare since most callers don't need it.
+// The service-versions query fetches header_value (the value clients send in
+// the version-pinning header), which the shared ServiceVersion type omits.
 type SdkServiceVersion = ServiceVersion & { header_value?: string };
 
 type ServiceData = {
@@ -82,7 +26,6 @@ type ServiceData = {
 };
 
 type AppSelection = {
-  mcp?: ImportedMcpSelection;
   service_id: string;
   service_name?: string;
   service_slug?: string;
@@ -92,430 +35,15 @@ type AppSelection = {
   service_version_id?: string;
 };
 
-type GenerationMode = AppCreationMode;
-
 type SelectionMaps = {
-  mcpSelections?: Record<string, ImportedMcpSelection | undefined>;
   selections: Record<string, Set<string>>;
   selectAllServices: Set<string>;
   webhookSelections: Record<string, Set<string>>;
   versionSelections: Record<string, string>;
 };
 
-type GenerationInput = {
-  selections: AppSelection[];
-  workflowCount: number;
-  source?: WorkflowAppConfig;
-  data: ServiceData[];
-  sdkName: string;
-  generationMode: GenerationMode;
-  availableBuckets: AppBuildSelector[];
-  bucketId: string;
-  ownerTeamId: string;
-  webhookAttachment: string;
-};
-
-type GenerationValidation =
-  | { ok: false; severity: "error" | "warning"; message: string }
-  | { ok: true; bucket?: AppBuildSelector; hasWebhookSelections: boolean };
-
-type GenerationStreamEvent =
-  | { type: "thinking"; message?: string }
-  | { type: "complete"; integration_id: string }
-  | { type: "error"; message?: string };
-
-type SDKStreamContext = {
-  controller: AbortController;
-  appId: string;
-  jobId: string;
-  sdkName: string;
-  appVersion: string;
-  executionToken: string;
-  setStatus: (status: string) => void;
-  setDeployment: (deployment: { id: string; name: string; version: string; token: string }) => void;
-};
-
-type BuilderCreationContext = {
-  generateExecutionToken: boolean;
-  mode: GenerationMode;
-  ownerTeamSlug: string;
-  config: Record<string, unknown>;
-  reviewPlan: AppPlanReviewer;
-  selections: AppSelection[];
-  name: string;
-  version: string;
-  syncWorkspacePins: (selections: AppSelection[]) => Promise<void>;
-  setStatus: (status: string) => void;
-  setSdkDeployment: SDKStreamContext["setDeployment"];
-  setMcpDeployment: (deployment: ({ id: string; token: string } & McpTransportEndpointData)) => void;
-};
-
-// hasServiceSelection keeps every selection gate aligned with the generated payload.
-function hasServiceSelection(serviceId: string, maps: SelectionMaps): boolean {
-  return maps.selectAllServices.has(serviceId) ||
-    (maps.selections[serviceId]?.size || 0) > 0 ||
-    (maps.webhookSelections[serviceId]?.size || 0) > 0 || importedMcpCount(maps.mcpSelections?.[serviceId]) > 0;
-}
-
-// buildAppSelection creates one exact-version service selection for plan/apply.
-function buildAppSelection(
-  serviceId: string,
-  data: ServiceData[],
-  maps: SelectionMaps
-): AppSelection {
-  const serviceData = data.find((candidate) => candidate.service.id === serviceId);
-  const serviceVersionId = selectedBuilderVersion(maps, serviceId, serviceData);
-  const endpointIds = maps.selectAllServices.has(serviceId)
-    ? []
-    : Array.from(maps.selections[serviceId] || new Set<string>());
-  // Provider-qualified identity keeps two publishers with the same slug from overwriting each other's grants.
-  const serviceKey = serviceData ? serviceReference(serviceData.service) : undefined;
-  return {
-    mcp: selectedImportedMcp(maps, serviceId),
-    service_id: serviceId,
-    service_name: serviceData?.service.name,
-    service_slug: serviceKey || serviceData?.service.slug,
-    select_all: maps.selectAllServices.has(serviceId),
-    endpoint_ids: endpointIds,
-    webhook_ids: Array.from(maps.webhookSelections[serviceId] || new Set<string>()),
-    service_version_id: serviceVersionId,
-  };
-}
-
-// buildAppSelections includes every service with at least one selected capability.
-function buildAppSelections(data: ServiceData[], maps: SelectionMaps): AppSelection[] {
-  const serviceIds = new Set([
-    ...Object.keys(maps.selections),
-    ...maps.selectAllServices,
-    ...Object.keys(maps.webhookSelections),
-    ...Object.keys(maps.mcpSelections ?? {}),
-  ]);
-  return Array.from(serviceIds)
-    .filter((serviceId) => hasServiceSelection(serviceId, maps))
-    .map((serviceId) => buildAppSelection(serviceId, data, maps));
-}
-
-// webhookConfigurationError explains the first selected webhook contract that cannot execute.
-function webhookConfigurationError(selections: AppSelection[], data: ServiceData[]): string {
-  for (const selection of selections) {
-    if (selection.webhook_ids.length === 0) continue;
-    const serviceData = data.find((candidate) => candidate.service.id === selection.service_id);
-    if (serviceData && (!serviceData.service.event_extraction_path || !serviceData.service.incoming_webhook_config)) {
-      return `Service '${serviceData.service.name}' has webhooks selected but is missing proper webhook configuration. Please configure Webhook Setup in the service settings and ensure an event extraction path is set before generating an SDK.`;
-    }
-  }
-  return "";
-}
-
-// baseURLConfigurationError explains the first selected operation contract that cannot execute.
-function baseURLConfigurationError(selections: AppSelection[], data: ServiceData[]): string {
-  for (const selection of selections) {
-    if (selection.endpoint_ids.length === 0 && !selection.select_all) continue;
-    const serviceData = data.find((candidate) => candidate.service.id === selection.service_id);
-    if (serviceData && !effectiveAppBuilderServiceURL(serviceData.service)) {
-      return `Service '${serviceData.service.name}' is missing an API URL. Please configure the API Base URL in the service settings before generating an SDK.`;
-    }
-  }
-  return "";
-}
-
-// generationArtifactName returns the user-facing artifact name for validation copy.
-function generationArtifactName(mode: GenerationMode): string {
-  // Validation copy names the concrete delivery adapter the user chose.
-  if (mode === "app") return "App";
-  if (mode === "mcp") return "MCP server";
-  if (mode === "api") return "REST API";
-  return "SDK";
-}
-
-// generationActionName keeps builder prerequisites phrased for the selected delivery adapter.
-function generationActionName(mode: GenerationMode): string {
-  // MCP is deployed, REST is published, and only generated SDKs produce a package.
-  if (mode === "app") return "create an App";
-  if (mode === "mcp") return "deploy an MCP server";
-  if (mode === "api") return "publish a REST API";
-  return "generate an SDK";
-}
-
-/** Resolves eligible new-app credentials or preserves an existing family's immutable binding. */
-function generationBucket(input: GenerationInput): AppBuildSelector | undefined {
-  // Engine revalidates existing-family credential use during ordinary plan/apply.
-  if (input.source?.bucket) return { resource_type: "BUCKET", resource_id: input.source.bucket, display_name: input.source.bucket };
-  // A service-free source cannot acquire a binding from an earlier draft.
-  if (input.source) return undefined;
-  return input.availableBuckets.find((candidate) => candidate.resource_id === input.bucketId);
-}
-
-// validateGenerationInput resolves all local prerequisites before starting plan/apply.
-function validateGenerationInput(input: GenerationInput): GenerationValidation {
-  // Unified workflow definitions are executable choices even without manually selected physical operations.
-  if (input.selections.length + input.workflowCount === 0) {
-    return { ok: false, severity: "warning", message: `Select an agent, service operation, webhook, or workflow to ${generationActionName(input.generationMode)}.` };
-  }
-  if (input.selections.some((selection) => !selection.service_version_id)) {
-    return { ok: false, severity: "error", message: `Each selected service needs a service version before you ${generationActionName(input.generationMode)}.` };
-  }
-  const serviceError = webhookConfigurationError(input.selections, input.data) ||
-    baseURLConfigurationError(input.selections, input.data);
-  if (serviceError) return { ok: false, severity: "error", message: serviceError };
-  if (!input.sdkName.trim()) {
-    return { ok: false, severity: "warning", message: `${generationArtifactName(input.generationMode)} name is required.` };
-  }
-  // A service-free draft must drop even a previously selected bucket before plan creation.
-  const needsBucket = input.source ? Object.keys(input.source.services ?? {}).length > 0 : input.selections.length > 0;
-  const bucket = needsBucket ? generationBucket(input) : undefined;
-  // Preserve actor and owner validation for every selected service, including mixed drafts.
-  if (needsBucket && !bucket) {
-    const message = input.ownerTeamId
-      ? "Choose a bucket available to both you and the owning team."
-      : "Choose a bucket you can use.";
-    return { ok: false, severity: "warning", message };
-  }
-  const hasWebhookSelections = input.selections.some((selection) => selection.webhook_ids.length > 0);
-  if (hasWebhookSelections && !input.webhookAttachment.trim()) {
-    return { ok: false, severity: "warning", message: "Enter the webhook bundle that supplies the selected events." };
-  }
-  return { ok: true, bucket, hasWebhookSelections };
-}
-
-// reportGenerationValidation shows a validation result at its intended severity.
-function reportGenerationValidation(
-  toast: ReturnType<typeof useToast>,
-  validation: Extract<GenerationValidation, { ok: false }>
-) {
-  if (validation.severity === "error") toast.error(validation.message);
-  else toast.warning(validation.message);
-}
-
-// confirmDuplicateGeneration protects an existing immutable SDK version from accidental replacement.
-async function confirmDuplicateGeneration(input: {
-  toast: ReturnType<typeof useToast>;
-  mode: GenerationMode;
-  duplicate: boolean;
-  name: string;
-  version: string;
-}): Promise<boolean> {
-  if ((input.mode !== "sdk" && input.mode !== "app") || !input.duplicate) return true;
-  return input.toast.confirm(
-    `An SDK with name "${input.name.trim()}" and version "${input.version.trim()}" already exists. Generating it again will overwrite the existing package file. Are you sure you want to continue?`
-  );
-}
-
-// generationFailureMessage keeps mode-specific failure copy consistent.
-function generationFailureMessage(mode: GenerationMode, cause: unknown): string {
-  // Failure copy distinguishes package generation from Engine-local publication and hosted deployment.
-  const prefix = mode === "mcp"
-    ? "Failed to deploy MCP server"
-    : mode === "api"
-      ? "Failed to publish REST API"
-      : mode === "app" ? "Failed to create App" : "Failed to generate SDK";
-  const detail = cause instanceof Error ? cause.message : "Unknown error";
-  return `${prefix}: ${detail}`;
-}
-
-// buildGenerationConfig serializes the validated builder form into the shared app contract.
-function buildGenerationConfig(input: {
-  mcpDescription: string;
-  intelligentSearch: boolean;
-  mode: GenerationMode;
-  name: string;
-  version: string;
-  bucket?: string;
-  selections: AppSelection[];
-  data: ServiceData[];
-  language: SDKLanguage;
-  webhookAttachment: string;
-  hasWebhookSelections: boolean;
-}): Record<string, unknown> {
-  const config: Record<string, unknown> = {
-    apiVersion: "fused/v1",
-    kind: appKindForCreationMode(input.mode),
-    name: input.name.trim(),
-    version: input.version.trim(),
-    // Omit the field entirely when all selected targets manage their own credentials.
-    ...(input.bucket ? { bucket: input.bucket } : {}),
-    services: appServicesConfig(input.selections, input.data),
-  };
-  // MCP metadata and classifier consent belong to the immutable creation document.
-  if (input.mode === "mcp") {
-    config.description = input.mcpDescription.trim();
-    // Omission preserves local search as the default.
-    if (input.intelligentSearch) config["fused-intelligent-classifier"] = true;
-  }
-  // Hosted MCP metadata lives inside an SDK-kind document so all methods share one immutable version.
-  if (input.mode === "app") {
-    config.mcp = {
-      description: input.mcpDescription.trim(),
-      ...(input.intelligentSearch ? { "fused-intelligent-classifier": true } : {}),
-    };
-  }
-  // SDK-kind validation still requires a maintained target language even when REST delivery skips packaging.
-  if (input.mode !== "mcp") config.language = input.language;
-  // An explicit false is the immutable direct-REST delivery selector understood by Engine plan/apply.
-  if (input.mode === "api") config.generate = false;
-  if (input.hasWebhookSelections) config.webhook_attachment = input.webhookAttachment.trim();
-  return config;
-}
-
-// processGenerationStreamEvent applies progress or completion from one SDK stream event.
-function processGenerationStreamEvent(
-  context: SDKStreamContext,
-  event: GenerationStreamEvent,
-  resolve: () => void,
-  reject: (reason?: unknown) => void
-) {
-  if (event.type === "thinking") {
-    context.setStatus(event.message || "Generating...");
-    return;
-  }
-  if (event.type === "complete") {
-    context.controller.abort();
-    context.setStatus("Downloading...");
-    // Registry completion can precede Engine's activation poll, so download after the version becomes visible.
-    downloadSDKWhenReady(context.appId, context.sdkName, context.appVersion).then(() => {
-      context.setDeployment({
-        id: context.appId,
-        name: context.sdkName.trim(),
-        version: context.appVersion.trim(),
-        token: context.executionToken,
-      });
-      context.setStatus("App ready");
-      resolve();
-    }).catch(reject);
-    return;
-  }
-  if (event.type === "error") {
-    context.controller.abort();
-    reject(new Error(event.message || "Unknown generation error"));
-  }
-}
-
-/** Waits for Engine to activate a completed package before starting the browser download. */
-async function downloadSDKWhenReady(appId: string, name: string, version: string): Promise<void> {
-  for (let attempt = 0; attempt < 15; attempt += 1) {
-    try {
-      await api.sdks.download(appId, name, version);
-      return;
-    } catch (error) {
-      // Only a temporary not-found/building response is eligible for an activation retry.
-      if (!(error instanceof Error) || (error.message !== "HTTP 404" && error.message !== "HTTP 409")) throw error;
-      // A bounded wait gives the user a useful failure if activation never completes.
-      if (attempt === 14) throw new Error("App created, but its SDK package did not become ready for download");
-      await new Promise(resolve => setTimeout(resolve, 2000));
-    }
-  }
-}
-
-// waitForSDKGeneration follows the Engine job stream through download completion.
-async function waitForSDKGeneration(context: SDKStreamContext): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    fetchEventSource(`${BASE}/sdks/job/${context.jobId}/stream`, {
-      credentials: "include",
-      signal: context.controller.signal,
-      async onopen(response) {
-        handleCredentialedResponse(response);
-        if (response.status === 401) context.controller.abort();
-        if (!response.ok) throw new Error(`Failed to connect to generation stream: ${response.status}`);
-      },
-      onmessage(message) {
-        try {
-          processGenerationStreamEvent(context, JSON.parse(message.data), resolve, reject);
-        } catch {
-          console.error("Failed to parse SSE event", message.data);
-        }
-      },
-      onerror(cause) {
-        if (context.controller.signal.aborted) throw cause;
-        context.controller.abort();
-        reject(new Error("Connection to server lost during generation"));
-        // Throwing prevents the SSE client from retrying a failed generation.
-        throw cause;
-      },
-      onclose() {
-        // A close before completion is an incomplete generation, not success.
-        throw new Error("Server closed connection gracefully");
-      },
-    });
-  });
-}
-
-/** Deploys one MCP app and projects its Engine-owned transport endpoints. */
-async function deployMCPApp(context: BuilderCreationContext): Promise<void> {
-  context.setStatus("Deploying MCP server...");
-  const result = await planAndApplyApp<{ app_id: string; default_transport: string; stable: boolean; stable_version_id: string; transport_urls: McpTransportEndpointData["transport_urls"]; execution_token?: string }>("mcp", context.ownerTeamSlug, context.config, context.reviewPlan, context.generateExecutionToken);
-  // Cancelling credential review must not report a deployment or synchronize workspace pins.
-  if (!result) return;
-  await context.syncWorkspacePins(context.selections);
-  context.setMcpDeployment({
-    id: result.app_id,
-    default_transport: result.default_transport,
-    stable: result.stable,
-    stable_version_id: result.stable_version_id,
-    transport_urls: result.transport_urls,
-    token: result.execution_token || "",
-  });
-  context.setStatus("MCP server deployed");
-}
-
-/** Publishes one package-free SDK-kind app as an Engine REST API. */
-async function publishRESTApp(context: BuilderCreationContext): Promise<void> {
-  context.setStatus("Publishing REST API...");
-  const result = await planAndApplyApp<{ app_id: string; generation_status: string; execution_token?: string }>(
-    appKindForCreationMode(context.mode),
-    context.ownerTeamSlug,
-    context.config,
-    context.reviewPlan,
-    context.generateExecutionToken,
-  );
-  // Credential setup cancellation leaves the REST app unpublished.
-  if (!result) return;
-  // A direct REST apply must terminate as a package-free publication, never as an unexpected Registry job.
-  if (result.generation_status !== "skipped") {
-    throw new Error("Fused returned an unexpected REST publication state");
-  }
-  await context.syncWorkspacePins(context.selections);
-  context.setSdkDeployment({
-    id: result.app_id,
-    name: context.name.trim(),
-    version: context.version.trim(),
-    token: result.execution_token || "",
-  });
-  context.setStatus("REST API ready");
-}
-
-/** Generates and downloads one typed SDK package before reporting success. */
-async function generateSDKApp(context: BuilderCreationContext): Promise<void> {
-  context.setStatus("Planning and generating SDK...");
-  const result = await planAndApplyApp<{ app_id: string; job_id: string; execution_token?: string; hosted_mcp?: boolean; mcp_transport_urls?: McpTransportEndpointData["transport_urls"] }>("sdk", context.ownerTeamSlug, context.config, context.reviewPlan, context.generateExecutionToken);
-  // A deferred setup choice must not start a package stream or download.
-  if (!result) return;
-  await waitForSDKGeneration({
-    controller: new AbortController(),
-    appId: result.app_id,
-    jobId: result.job_id,
-    sdkName: context.name,
-    appVersion: context.version,
-    executionToken: result.execution_token || "",
-    setStatus: context.setStatus,
-    setDeployment: context.setSdkDeployment,
-  });
-  // The package stream completed before exposing the hosted MCP endpoint, which uses the same identity and token.
-  if (context.mode === "app") {
-    // Combined delivery requires usable MCP endpoints before reporting success.
-    if (!result.hosted_mcp || !result.mcp_transport_urls) throw new Error("Fused did not return hosted MCP delivery");
-    context.setMcpDeployment({ id: result.app_id, token: "", default_transport: "streamable_http", stable: true, stable_version_id: result.app_id, transport_urls: result.mcp_transport_urls });
-  }
-  await context.syncWorkspacePins(context.selections);
-}
-
-/** Selects the adapter-specific completion path after one shared plan input is built. */
-async function completeBuilderCreation(context: BuilderCreationContext): Promise<void> {
-  // MCP owns hosted transport projection and never enters SDK-kind publication.
-  if (context.mode === "mcp") return deployMCPApp(context);
-  // REST publishes locally and must not enter the Registry package stream.
-  if (context.mode === "api") return publishRESTApp(context);
-  return generateSDKApp(context);
-}
+// Keep service browsing crisp and predictable at 10 services per selector page.
+const BUILDER_SERVICES_PAGE_SIZE = 10;
 
 const BUILDER_RESOURCE_GQL = `
   query($resourceId: String!, $serviceId: String!, $serviceVersionId: String!, $limit: Int, $offset: Int) {
@@ -548,16 +76,87 @@ type BuilderServiceBootstrap = {
   serviceVersions: SdkServiceVersion[];
 };
 
-// canLoadBuilderService prevents duplicate service-contract requests.
+/** Checks whether a service has any explicitly selected operation or event capability. */
+function hasServiceSelection(serviceId: string, maps: SelectionMaps): boolean {
+  return maps.selectAllServices.has(serviceId) ||
+    (maps.selections[serviceId]?.size || 0) > 0 ||
+    (maps.webhookSelections[serviceId]?.size || 0) > 0;
+}
+
+/** Resolves the explicit version pin before falling back to the service's first loaded version. */
+function selectedBuilderVersion(maps: SelectionMaps, serviceId: string, data?: ServiceData): string | undefined {
+  return maps.versionSelections[serviceId] || data?.serviceVersions[0]?.id;
+}
+
+/** Builds one exact-version service selection from current picker state. */
+function buildAppSelection(
+  serviceId: string,
+  data: ServiceData[],
+  maps: SelectionMaps,
+): AppSelection {
+  const serviceData = data.find((candidate) => candidate.service.id === serviceId);
+  const serviceVersionId = selectedBuilderVersion(maps, serviceId, serviceData);
+  // Wildcard selections omit individual endpoint IDs; exact selections convert their Set once.
+  const endpointIds = maps.selectAllServices.has(serviceId)
+    ? []
+    : Array.from(maps.selections[serviceId] || new Set<string>());
+  // Provider-qualified identity keeps two publishers with the same slug from colliding.
+  const serviceKey = serviceData ? serviceReference(serviceData.service) : undefined;
+  return {
+    service_id: serviceId,
+    service_name: serviceData?.service.name,
+    service_slug: serviceKey || serviceData?.service.slug,
+    select_all: maps.selectAllServices.has(serviceId),
+    endpoint_ids: endpointIds,
+    webhook_ids: Array.from(maps.webhookSelections[serviceId] || new Set<string>()),
+    service_version_id: serviceVersionId,
+  };
+}
+
+/** Collects every service with at least one selected capability. */
+function buildAppSelections(data: ServiceData[], maps: SelectionMaps): AppSelection[] {
+  const serviceIds = new Set([
+    ...Object.keys(maps.selections),
+    ...maps.selectAllServices,
+    ...Object.keys(maps.webhookSelections),
+  ]);
+  return Array.from(serviceIds)
+    .filter((serviceId) => hasServiceSelection(serviceId, maps))
+    .map((serviceId) => buildAppSelection(serviceId, data, maps));
+}
+
+/** Maps selected endpoint IDs back to exact operation names. */
+function appOperations(selection: AppSelection, service?: ServiceData): string[] {
+  // Select-all rows carry no enumerated operation names.
+  if (selection.select_all) return [];
+  const selected = new Set(selection.endpoint_ids);
+  return (service?.integrations || []).filter((endpoint) => selected.has(endpoint.id)).map((endpoint) => endpoint.name);
+}
+
+/** Maps selected webhook IDs back to exact event names. */
+function appWebhooks(selection: AppSelection, service?: ServiceData): string[] {
+  const selected = new Set(selection.webhook_ids);
+  return (service?.webhooks || []).filter((webhook) => selected.has(webhook.id)).map((webhook) => webhook.name);
+}
+
+/** Renders the stable canonical or provider-scoped identity for one service. */
+function serviceReference(service: Service): string {
+  // Prefer canonical_ref returned by Registry; fall back to provider handle and slug.
+  if (service.canonical_ref) return service.canonical_ref;
+  if (service.provider) return `@${service.provider.handle}/${service.slug}`;
+  return "";
+}
+
+/** Prevents duplicate service-contract requests for an already loaded or loading row. */
 function canLoadBuilderService(
   service: ServiceData | undefined,
   loaded: boolean,
-  loading: boolean
+  loading: boolean,
 ): boolean {
   return Boolean(service) && !loaded && !loading;
 }
 
-// builderBootstrapRows normalizes nullable GraphQL lists for builder state.
+/** Normalizes nullable GraphQL lists returned during service bootstrap. */
 function builderBootstrapRows(response: BuilderServiceBootstrap) {
   return {
     service: response.service,
@@ -566,8 +165,12 @@ function builderBootstrapRows(response: BuilderServiceBootstrap) {
   };
 }
 
-// mergeBuilderServiceBootstrap replaces only the expanded service with its lazily loaded contract metadata.
-function mergeBuilderServiceBootstrap(candidate: ServiceData, serviceId: string, bootstrap: ReturnType<typeof builderBootstrapRows>): ServiceData {
+/** Replaces only the expanded service row with its lazily loaded contract metadata. */
+function mergeBuilderServiceBootstrap(
+  candidate: ServiceData,
+  serviceId: string,
+  bootstrap: ReturnType<typeof builderBootstrapRows>,
+): ServiceData {
   // Sibling services retain their existing selection and pagination state.
   if (candidate.service.id !== serviceId) return candidate;
   const {
@@ -580,37 +183,37 @@ function mergeBuilderServiceBootstrap(candidate: ServiceData, serviceId: string,
     event_extraction_path,
     incoming_webhook_config,
   } = bootstrap.service ?? {};
+  const mergedService: Service = {
+    ...candidate.service,
+    current_service_version,
+    base_url: effectiveAppBuilderServiceURL({ base_url, servers }) || base_url,
+    servers,
+    resources,
+    endpoint_count,
+    webhook_count,
+    event_extraction_path,
+    incoming_webhook_config,
+  };
   return {
     ...candidate,
-    service: {
-      ...candidate.service,
-      current_service_version,
-      base_url,
-      servers,
-      resources,
-      endpoint_count,
-      webhook_count,
-      event_extraction_path,
-      incoming_webhook_config,
-    },
+    service: mergedService,
     webhooks: bootstrap.webhooks,
     serviceVersions: bootstrap.versions,
   };
 }
 
-// effectiveBuilderVersion selects the version that produced the bootstrap service.
+/** Selects the version matching the bootstrap service contract before falling back to the latest version. */
 function effectiveBuilderVersion(
   versions: SdkServiceVersion[],
-  currentVersion?: string
+  currentVersion?: string,
 ): SdkServiceVersion | undefined {
   return versions.find((candidate) => candidate.name === currentVersion) || versions[0];
 }
 
-// loadBuilderVersionContract returns resources and webhooks from one immutable
-// service version after the user changes the builder pin.
+/** Loads resources and webhooks for one immutable service version after a pin change. */
 async function loadBuilderVersionContract(
   serviceId: string,
-  version: string
+  version: string,
 ): Promise<BuilderVersionService> {
   const response = await api.graphql<BuilderVersionContract>(`
     query($id: String!, $version: String!) {
@@ -623,53 +226,14 @@ async function loadBuilderVersionContract(
       }
     }
   `, { id: serviceId, version });
+  // Reject absent version snapshots rather than clearing an existing contract silently.
   if (!response.service) throw new Error("Selected service version was not found");
   return response.service;
 }
 
-// appServicesConfig keys selected service contracts by their stable SDK identity.
-function appServicesConfig(selections: AppSelection[], services: ServiceData[]): Record<string, unknown> {
-  return Object.fromEntries(selections.map((selection) => appServiceEntry(selection, services)));
-}
-
-// appServiceEntry serializes one selected service into declarative config.
-function appServiceEntry(selection: AppSelection, services: ServiceData[]): [string, Record<string, unknown>] {
-  const service = services.find((item) => item.service.id === selection.service_id);
-  return [appSelectionKey(selection), {
-    version: service?.serviceVersions.find((version) => version.id === selection.service_version_id)?.name,
-    operations: appOperations(selection, service),
-    webhooks: appWebhooks(selection, service),
-    select_all: selection.select_all,
-    mcp: selection.mcp,
-  }];
-}
-
-// appSelectionKey prefers portable service identities over Registry row IDs.
-function appSelectionKey(selection: AppSelection): string {
-  return selection.service_slug || selection.service_name || selection.service_id;
-}
-
-// appOperations maps selected endpoint IDs back to operation names.
-function appOperations(selection: AppSelection, service?: ServiceData): string[] {
-  if (selection.select_all) return [];
-  const selected = new Set(selection.endpoint_ids);
-  return (service?.integrations || []).filter((endpoint) => selected.has(endpoint.id)).map((endpoint) => endpoint.name);
-}
-
-// appWebhooks maps selected webhook IDs back to event names.
-function appWebhooks(selection: AppSelection, service?: ServiceData): string[] {
-  const selected = new Set(selection.webhook_ids);
-  return (service?.webhooks || []).filter((webhook) => selected.has(webhook.id)).map((webhook) => webhook.name);
-}
-
-// capitalizeFirstLetter formats service names without changing their stored identity.
-const capitalizeFirstLetter = (value?: string | null) => {
-  if (!value) return "";
-  return value.charAt(0).toUpperCase() + value.slice(1);
-};
-
-// loadRegistryServicesByIDs hydrates authorized selector results from the Registry.
+/** Hydrates authorized Engine selector IDs with Registry metadata. */
 async function loadRegistryServicesByIDs(serviceIds: string[]): Promise<Service[]> {
+  // Skip Registry calls when no selector IDs were returned for the current page.
   if (serviceIds.length === 0) return [];
   const response = await api.graphql<{ servicesByIds: Service[] }>(`
     query AppBuilderServices($serviceIds: [String!]!) {
@@ -682,428 +246,11 @@ async function loadRegistryServicesByIDs(serviceIds: string[]): Promise<Service[
   return response.servicesByIds || [];
 }
 
-/** Presents dependency activation as a secondary action and updates the shared creation gate after success. */
-function AddSelectedServiceToWorkspaceButton({
-  serviceId,
-  serviceName,
-  versionTag,
-  serviceVersionId,
-  onAdded,
-}: {
-  serviceId: string;
-  serviceName: string;
-  versionTag?: string;
-  serviceVersionId?: string;
-  onAdded: (serviceId: string) => void;
-}) {
-  const [adding, setAdding] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const hasExactVersion = Boolean(versionTag && serviceVersionId);
-
-  // handleAdd activates the exact selected version in the current workspace.
-  const handleAdd = async () => {
-    // Prevent duplicate activation and require the exact version reviewed in the picker.
-    if (adding || !hasExactVersion) return;
-    setAdding(true);
-    setError(null);
-    try {
-      await api.workspace.addService(serviceId, serviceName, versionTag!, serviceVersionId!);
-      onAdded(serviceId);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to add service");
-    } finally {
-      setAdding(false);
-    }
-  };
-
-  return (
-    <div className="space-y-2">
-    {/* Missing version guidance stays available before activation can be enabled. */}
-    <button
-      type="button"
-      onClick={handleAdd}
-      disabled={adding || !hasExactVersion}
-      className="inline-flex min-h-9 items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition-colors hover:border-slate-400 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-950 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
-      data-track="sdk_builder_add_to_workspace"
-      title={hasExactVersion ? `Add ${serviceName} to your workspace` : "Select a service version first"}
-    >
-      {/* Progress replaces the decorative icon without changing the action's dimensions. */}
-      {adding ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : <Plus aria-hidden="true" className="h-4 w-4" />}
-      {adding ? "Adding…" : `Add ${serviceName}`}
-    </button>
-    {/* Activation failures remain readable outside the interactive control. */}
-    {error && <p role="alert" className="text-xs leading-relaxed text-red-700">{error}</p>}
-    </div>
-  );
-}
-
-type BuilderServiceInteractions = {
-  mcpSelections: Record<string, ImportedMcpSelection | undefined>;
-  updateMcpSelection: (serviceID: string, value?: ImportedMcpSelection) => void;
-  specificOperationsOnly?: boolean;
-  allowWebhooks?: boolean;
-  expanded: Record<string, boolean>;
-  loadedServices: Record<string, boolean>;
-  selections: Record<string, Set<string>>;
-  webhookSelections: Record<string, Set<string>>;
-  selectAllServices: Set<string>;
-  loadingService: Record<string, boolean>;
-  expandedSections: Record<string, { endpoints: boolean; webhooks: boolean }>;
-  versionSelections: Record<string, string>;
-  hasMoreResources: Record<string, boolean>;
-  loadingResourceByName: Record<string, boolean>;
-  toggleExpand: (serviceId: string) => void;
-  toggleSection: (serviceId: string, section: "endpoints" | "webhooks") => void;
-  toggleEndpoint: (serviceId: string, endpointId: string) => void;
-  toggleWebhook: (serviceId: string, webhookId: string) => void;
-  toggleSelectAllEndpoints: (serviceId: string) => void;
-  toggleSelectAllWebhooks: (serviceId: string, webhooks: WebhookObject[]) => void;
-  handleVersionSelection: (serviceId: string, serviceVersionId: string) => void;
-  loadMoreResource: (serviceId: string, resourceName: string) => void;
-  loadResourceEndpoints: (serviceId: string, resourceId: string, resourceName: string) => void;
-};
-
-type BuilderSelectionPaneProps = BuilderServiceInteractions & {
-  browsingServices: boolean;
-  setBrowsingServices: (value: boolean) => void;
-  workflows: Workflow[];
-  setWorkflows: (items: Workflow[]) => void;
-  generating: boolean;
-  existingConfig?: WorkflowAppConfig;
-  data: ServiceData[];
-  generationMode: GenerationMode;
-  query: string;
-  setQuery: (query: string) => void;
-  searching: boolean;
-  handleSearch: (event: FormEvent) => void;
-  handleClear: () => void;
-  workspaceServicesLoaded: boolean;
-  workspaceServiceCount: number;
-  ownerTeamId: string;
-  loading: boolean;
-  page: number;
-  totalPages: number;
-  totalItems: number;
-  setPage: (page: number | ((previous: number) => number)) => void;
-};
-
-type BuilderPageProps = {
-  creation?: { onDescribe: (goal: string, progress: DescribeProgress, chooseService: ChooseDescribeService) => Promise<void>; onBusyChange: (busy: boolean) => void; initiallyDescribing: boolean };
-  destination?: ReactNode;
-  agents?: ReactNode;
-  generationMode: GenerationMode;
-  error: string;
-  selection: BuilderSelectionPaneProps;
-  generation: ConsumerGenerationPanelProps;
-};
-
-type ServiceCardView = {
-  expanded: boolean;
-  loaded: boolean;
-  selectedEndpoints: Set<string>;
-  selectedWebhooks: Set<string>;
-  selectAll: boolean;
-  endpointCount: number;
-  webhookCount: number;
-  totalSelected: number;
-};
-
-// reportedCapabilityCount prefers Registry totals while retaining loaded-row fallback.
-function reportedCapabilityCount(reported: number | undefined, loaded: number): number {
-  if (reported) return reported;
-  return loaded;
-}
-
-// serviceCardView derives display-only counts and selection state for one service.
-function serviceCardView(item: ServiceData, state: BuilderServiceInteractions): ServiceCardView {
-  const serviceId = item.service.id;
-  const selectedEndpoints = state.selections[serviceId] || new Set<string>();
-  const selectedWebhooks = state.webhookSelections[serviceId] || new Set<string>();
-  const selectAll = state.selectAllServices.has(serviceId);
-  const endpointCount = reportedCapabilityCount(item.service.endpoint_count, item.integrations.length);
-  const webhookCount = reportedCapabilityCount(item.service.webhook_count, item.webhooks.length);
-  const selectedEndpointCount = selectAll ? endpointCount : selectedEndpoints.size;
-  return {
-    expanded: Boolean(state.expanded[serviceId]),
-    loaded: Boolean(state.loadedServices[serviceId]),
-    selectedEndpoints,
-    selectedWebhooks,
-    selectAll,
-    endpointCount,
-    webhookCount,
-    totalSelected: selectedEndpointCount + selectedWebhooks.size + importedMcpCount(state.mcpSelections[serviceId]),
-  };
-}
-
-// serviceReference renders the stable canonical or provider-scoped identity.
-function serviceReference(service: Service): string {
-  if (service.canonical_ref) return service.canonical_ref;
-  if (service.provider) return `@${service.provider.handle}/${service.slug}`;
-  return "";
-}
-
-// BuilderVersionPicker pins all subsequent resource loads to one immutable version.
-function BuilderVersionPicker({
-  serviceId,
-  versions,
-  selectedVersionId,
-  generationMode,
-  onSelect,
-}: {
-  serviceId: string;
-  versions: SdkServiceVersion[];
-  selectedVersionId: string;
-  generationMode: GenerationMode;
-  onSelect: (serviceId: string, versionId: string) => void;
-}) {
-  if (versions.length === 0) return null;
-  const selectedVersion = versions.find((version) => version.id === selectedVersionId) || versions[0];
-  const title = selectedVersion?.header_value || selectedVersion?.name || "";
-  return (
-    <div className="flex min-w-0 flex-col gap-3 border-b border-slate-100 bg-slate-50 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
-      <div className="flex min-w-0 flex-col">
-        <span className="text-sm font-semibold text-slate-800">Service Version</span>
-        <span className="text-xs text-slate-500">
-          Select the version this {generationArtifactName(generationMode).toLowerCase()} will use
-        </span>
-      </div>
-      <Select
-        value={selectedVersionId}
-        onChange={(event) => onSelect(serviceId, event.target.value)}
-        title={title}
-        className="block w-full min-w-0 truncate rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm shadow-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500 sm:w-[min(55%,22rem)]"
-      >
-        {versions.map((version) => (
-          <option key={version.id} value={version.id}>{version.header_value || version.name}</option>
-        ))}
-      </Select>
-    </div>
-  );
-}
-
-// EndpointSelectAllButton toggles the compact all-operations representation.
-function EndpointSelectAllButton({
-  serviceId,
-  view,
-  onToggle,
-}: {
-  serviceId: string;
-  view: ServiceCardView;
-  onToggle: (serviceId: string) => void;
-}) {
-  if (view.endpointCount === 0) return null;
-  return (
-    <button
-      type="button"
-      onClick={(event) => {
-        event.stopPropagation();
-        onToggle(serviceId);
-      }}
-      className="text-[10px] font-medium px-2 py-1 rounded text-slate-500 hover:text-slate-700 hover:bg-slate-200 transition-colors flex items-center gap-1.5"
-    >
-      {view.selectAll ? (
-        <><CheckSquare className="w-3.5 h-3.5 text-slate-950" />Deselect All</>
-      ) : (
-        <>
-          {view.selectedEndpoints.size > 0
-            ? <Square className="w-3.5 h-3.5 text-slate-400 fill-slate-200" />
-            : <Square className="w-3.5 h-3.5 text-slate-400" />}
-          Select All ({view.endpointCount})
-        </>
-      )}
-    </button>
-  );
-}
-
-// BuilderEndpointsSection renders exact-version operation resources and paging.
-function BuilderEndpointsSection({
-  item,
-  view,
-  sections,
-  state,
-}: {
-  item: ServiceData;
-  view: ServiceCardView;
-  sections: { endpoints: boolean; webhooks: boolean };
-  state: BuilderServiceInteractions;
-}) {
-  const serviceId = item.service.id;
-  return (
-    <>
-      <div
-        onClick={() => state.toggleSection(serviceId, "endpoints")}
-        className="w-full flex items-center justify-between px-3 py-2 hover:bg-slate-100 transition-colors cursor-pointer group"
-      >
-        <div className="flex items-center gap-2">
-          {sections.endpoints
-            ? <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-            : <ChevronRight className="w-3.5 h-3.5 text-slate-400" />}
-          <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-            Endpoints {view.endpointCount > 0 ? `(${view.endpointCount})` : ""}
-          </span>
-        </div>
-        {/* Hosted source requires explicit operations rather than an unbounded grant. */}
-        {!state.specificOperationsOnly && <EndpointSelectAllButton serviceId={serviceId} view={view} onToggle={state.toggleSelectAllEndpoints} />}
-      </div>
-      {sections.endpoints && (
-        <div className="px-2 pb-2">
-          <EndpointSelectionList
-            endpoints={item.integrations}
-            selectedIds={view.selectedEndpoints}
-            isSelectAll={view.selectAll}
-            onToggle={(endpointId) => state.toggleEndpoint(serviceId, endpointId)}
-            getId={(endpoint) => endpoint.id}
-            maxHeightClass=""
-            hasMoreResources={state.hasMoreResources}
-            onLoadMoreResource={(resourceName) => state.loadMoreResource(serviceId, resourceName)}
-            resourceMetadata={item.service.resources || []}
-            loadingResources={state.loadingResourceByName}
-            onResourceExpand={(resourceId, resourceName) => state.loadResourceEndpoints(serviceId, resourceId, resourceName)}
-          />
-        </div>
-      )}
-    </>
-  );
-}
-
-// WebhookSelectAllButton toggles every currently loaded webhook for a service.
-function WebhookSelectAllButton({
-  item,
-  view,
-  onToggle,
-}: {
-  item: ServiceData;
-  view: ServiceCardView;
-  onToggle: (serviceId: string, webhooks: WebhookObject[]) => void;
-}) {
-  if (view.webhookCount === 0 || !view.loaded) return null;
-  const allSelected = view.selectedWebhooks.size === item.webhooks.length;
-  return (
-    <button
-      type="button"
-      onClick={(event) => {
-        event.stopPropagation();
-        onToggle(item.service.id, item.webhooks);
-      }}
-      className="text-[10px] font-medium px-2 py-1 rounded text-slate-500 hover:text-slate-700 hover:bg-slate-200 transition-colors flex items-center gap-1.5"
-    >
-      {allSelected ? (
-        <><CheckSquare className="w-3.5 h-3.5 text-slate-950" />Deselect All</>
-      ) : (
-        <>
-          {view.selectedWebhooks.size > 0
-            ? <Square className="w-3.5 h-3.5 text-slate-400 fill-slate-200" />
-            : <Square className="w-3.5 h-3.5 text-slate-400" />}
-          Select All ({view.webhookCount})
-        </>
-      )}
-    </button>
-  );
-}
-
-// BuilderWebhooksSection renders webhook choices shared by SDK and MCP plans.
-function BuilderWebhooksSection({
-  item,
-  view,
-  sections,
-  state,
-}: {
-  item: ServiceData;
-  view: ServiceCardView;
-  sections: { endpoints: boolean; webhooks: boolean };
-  state: BuilderServiceInteractions;
-}) {
-  const hasWebhooks = view.webhookCount > 0;
-  const headerClass = hasWebhooks
-    ? "hover:bg-slate-100 cursor-pointer"
-    : "cursor-default opacity-40";
-  return (
-    <>
-      <div
-        onClick={() => {
-          if (hasWebhooks) state.toggleSection(item.service.id, "webhooks");
-        }}
-        className={`w-full flex items-center justify-between px-3 py-2 transition-colors border-t border-slate-100 group ${headerClass}`}
-      >
-        <div className="flex items-center gap-2">
-          {sections.webhooks
-            ? <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-            : <ChevronRight className="w-3.5 h-3.5 text-slate-400" />}
-          <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
-            Webhooks {view.webhookCount > 0 ? `(${view.webhookCount})` : ""}
-          </span>
-          {!hasWebhooks && (
-            <span className="ml-2 text-[10px] text-slate-400 font-normal normal-case tracking-normal">Not configured</span>
-          )}
-        </div>
-        <WebhookSelectAllButton item={item} view={view} onToggle={state.toggleSelectAllWebhooks} />
-      </div>
-      {sections.webhooks && hasWebhooks && (
-        <div className="px-2 pb-2">
-          <WebhookSelectionList
-            webhooks={item.webhooks}
-            selectedIds={view.selectedWebhooks}
-            onToggle={(webhookId) => state.toggleWebhook(item.service.id, webhookId)}
-            getId={(webhook) => webhook.id}
-            maxHeightClass=""
-          />
-        </div>
-      )}
-    </>
-  );
-}
-
-// BuilderExpandedService composes version, operation, and webhook selectors.
-function BuilderExpandedService({
-  item,
-  view,
-  generationMode,
-  state,
-}: {
-  item: ServiceData;
-  view: ServiceCardView;
-  generationMode: GenerationMode;
-  state: BuilderServiceInteractions;
-}) {
-  const serviceId = item.service.id;
-  const sections = state.expandedSections[serviceId] || { endpoints: true, webhooks: true };
-  const selectedVersionId = state.versionSelections[serviceId] || item.serviceVersions[0]?.id || "";
-  return (
-    <div>
-      <BuilderVersionPicker
-        serviceId={serviceId}
-        versions={item.serviceVersions}
-        selectedVersionId={selectedVersionId}
-        generationMode={generationMode}
-        onSelect={state.handleVersionSelection}
-      />
-      <BuilderEndpointsSection item={item} view={view} sections={sections} state={state} />
-      {/* Native capabilities are currently supported by standalone hosted MCP apps. */}
-      {generationMode === "mcp" && <ImportedMcpPicker key={selectedVersionId} serviceID={serviceId} versionID={selectedVersionId} value={state.mcpSelections[serviceId]} onChange={state.updateMcpSelection} />}
-      {/* Hosted source keeps exact operation pins while using the shared event picker. */}
-      {state.allowWebhooks && <BuilderWebhooksSection item={item} view={view} sections={sections} state={state} />}
-    </div>
-  );
-}
-
-// BuilderServiceCard preserves exact-version service controls inside the shared integration selection card.
-function BuilderServiceCard({ item, generationMode, state }: {
-  item: ServiceData;
-  generationMode: GenerationMode;
-  state: BuilderServiceInteractions;
-}) {
-  const view = serviceCardView(item, state);
-  return <AppSelectionCard name={capitalizeFirstLetter(item.service.name)} reference={serviceReference(item.service)} iconURL={item.service.icon_url} selectedCount={view.totalSelected} expanded={view.expanded} loading={state.loadingService[item.service.id]} onExpand={/** Load the selected service contract through the existing version-aware disclosure. */ () => state.toggleExpand(item.service.id)}>
-    <BuilderExpandedService item={item} view={view} generationMode={generationMode} state={state} />
-  </AppSelectionCard>;
-}
-
-// emptyServiceCopy selects the most useful recovery guidance for an empty catalog.
+/** Selects recovery guidance tailored to the active search or workspace membership state. */
 function emptyServiceCopy(input: {
   query: string;
   workspaceServicesLoaded: boolean;
   workspaceServiceCount: number;
-  ownerTeamId: string;
 }): { title: string; detail: string } {
   // A filtered catalogue needs different recovery guidance from missing workspace access.
   if (input.query) {
@@ -1112,31 +259,25 @@ function emptyServiceCopy(input: {
       detail: "Try another service name or activate one from the service catalog.",
     };
   }
-  // Services are optional for agent-only apps; explain how to populate this catalogue.
+  // Empty workspaces guide operators to activate services first.
   if (input.workspaceServicesLoaded && input.workspaceServiceCount === 0) {
     return {
       title: "No services added yet.",
       detail: "Add a service from the catalogue to select its operations.",
     };
   }
-  // Team-owned builds require access shared by the caller and destination team.
-  if (input.ownerTeamId) {
-    return {
-      title: "No shared services are available.",
-      detail: "Ask an access administrator to give both you and the team access.",
-    };
-  }
   return {
     title: "No services are available with your access.",
-    detail: "Ask a workspace administrator for access to the services and buckets you need.",
+    detail: "Ask a workspace administrator for access to the services you need.",
   };
 }
 
-// BuilderEmptyServices renders access-aware guidance when no services are available.
-function BuilderEmptyServices(props: Pick<
-  BuilderSelectionPaneProps,
-  "query" | "workspaceServicesLoaded" | "workspaceServiceCount" | "ownerTeamId"
->) {
+/** Renders access-aware guidance when no selectable services are available. */
+function BuilderEmptyServices(props: {
+  query: string;
+  workspaceServicesLoaded: boolean;
+  workspaceServiceCount: number;
+}) {
   const copy = emptyServiceCopy(props);
   return (
     <div className="px-4 py-10 text-center text-sm text-slate-500">
@@ -1146,37 +287,53 @@ function BuilderEmptyServices(props: Pick<
   );
 }
 
-// BuilderSearchForm retains server-backed service search within the shared picker control.
-function BuilderSearchForm({ query, setQuery, searching, handleSearch, handleClear }: Pick<BuilderSelectionPaneProps, "query" | "setQuery" | "searching" | "handleSearch" | "handleClear">) {
-  return <AppSelectionSearch query={query} onChange={setQuery} searching={searching} onSearch={handleSearch} onClear={handleClear} label="Search services" placeholder="Search services" trackingName="search_services" clearTrackingName="clear_service_search" toolName="search_services_sdk" toolDescription="Search for services or endpoints to include in the app." />;
-}
-
-// BuilderServiceList delegates each service to a bounded-complexity card.
-function BuilderServiceList(props: BuilderSelectionPaneProps) {
-  // An unfinished lookup cannot establish an empty catalogue or an access problem.
-  if (props.loading && props.data.length === 0) return <p role="status" className="p-6 text-center text-sm text-slate-500">Loading services…</p>;
-  // Only a completed empty result can offer recovery guidance.
-  if (props.data.length === 0) return <BuilderEmptyServices {...props} />;
+/** Retains server-backed service search inside the embedded picker. */
+function BuilderSearchForm({
+  query,
+  setQuery,
+  searching,
+  handleSearch,
+  handleClear,
+}: {
+  query: string;
+  setQuery: (query: string) => void;
+  searching: boolean;
+  handleSearch: (event: FormEvent) => void;
+  handleClear: () => void;
+}) {
   return (
-    <>
-      {props.data.map((item) => (
-        <BuilderServiceCard key={item.service.id} item={item} generationMode={props.generationMode} state={props} />
-      ))}
-    </>
+    <AppSelectionSearch
+      query={query}
+      onChange={setQuery}
+      searching={searching}
+      onSearch={handleSearch}
+      onClear={handleClear}
+      label="Search services"
+      placeholder="Search services"
+      trackingName="search_services"
+      clearTrackingName="clear_service_search"
+      toolName="search_services_app"
+      toolDescription="Search for services or endpoints to include in the app."
+    />
   );
 }
 
-// BuilderPagination renders server-backed pages only for unfiltered catalogs.
-function BuilderPagination(props: Pick<
-  BuilderSelectionPaneProps,
-  "loading" | "query" | "page" | "totalPages" | "totalItems" | "setPage"
->) {
-  if (props.loading || props.query || props.totalPages <= 1) return null;
-  const start = props.totalItems === 0 ? 0 : (props.page - 1) * 20 + 1;
+/** Renders server-backed page controls whenever the active selector list spans multiple pages. */
+function BuilderPagination(props: {
+  loading: boolean;
+  page: number;
+  totalPages: number;
+  totalItems: number;
+  setPage: (page: number | ((previous: number) => number)) => void;
+}) {
+  // Hide pagination while the current slice is loading or when all matching services fit on one page.
+  if (props.loading || props.totalPages <= 1) return null;
+  // Guard empty totals while computing the 1-indexed start offset from the shared page size.
+  const start = props.totalItems === 0 ? 0 : (props.page - 1) * BUILDER_SERVICES_PAGE_SIZE + 1;
   return (
     <div className="flex items-center justify-between gap-3 border border-slate-200 px-4 py-3 bg-white rounded-xl shadow-sm mt-4">
       <p className="text-xs text-slate-500">
-        {start}-{Math.min(props.totalItems, props.page * 20)} of {props.totalItems}
+        {start}-{Math.min(props.totalItems, props.page * BUILDER_SERVICES_PAGE_SIZE)} of {props.totalItems}
       </p>
       <div className="flex items-center gap-1">
         <button
@@ -1192,7 +349,8 @@ function BuilderPagination(props: Pick<
         </button>
         <span className="text-xs text-slate-500 pl-2">Page</span>
         <Select
-          density="compact" className="mx-1"
+          density="compact"
+          className="mx-1"
           value={props.page}
           onChange={(event) => props.setPage(parseInt(event.target.value, 10))}
         >
@@ -1217,59 +375,6 @@ function BuilderPagination(props: Pick<
   );
 }
 
-// BuilderSelectionPane distinguishes available service discovery from review of selected services.
-function BuilderSelectionPane(props: BuilderSelectionPaneProps) {
-  const selected = props.data.filter((row) => hasServiceSelection(row.service.id, props));
-  const { browsingServices: browsing, setBrowsingServices } = props;
-  useEffect(/** Reopen the full catalogue after removing the last operation from the Selected filter. */ () => {
-    // Return the parent to discovery too, so server-backed search and pagination resume.
-    if (!browsing && selected.length === 0 && !props.existingConfig) setBrowsingServices(true);
-  }, [browsing, selected.length, props.existingConfig, setBrowsingServices]);
-  return (
-    <div className="flex-1 flex flex-col min-h-0 min-w-0">
-      <div>
-        {/* Existing app scope and private routing are preserved; this flow only adds workflow definitions. */}
-        {props.existingConfig ? <div className="p-4 text-sm text-slate-600">
-          <p className="mb-3">Existing service operations and credentials are preserved.</p>
-          <ul className="space-y-2">{Object.entries(props.existingConfig.services).map(([name, config]) => <li key={name} className="flex flex-wrap items-center gap-2"><span>{name}</span><span className="rounded bg-slate-100 px-2 py-0.5 text-xs">{config.version}</span></li>)}</ul>
-        </div> : <>
-        {/* Services and agents share the same discovery/review control without changing their scope models. */}
-        <AppSelectionHeader kind="services" selectedCount={selected.length} browsing={browsing} onBrowse={setBrowsingServices} disabled={props.generating}>
-          <BuilderSearchForm {...props} />
-        </AppSelectionHeader>
-        <div className="min-w-0 divide-y divide-slate-100">
-          <BuilderServiceList {...props} data={browsing ? props.data : selected} />
-          {browsing && <BuilderPagination {...props} />}
-        </div>
-        </>}
-      </div>
-    </div>
-  );
-}
-
-/** Places newly focused webhook services first so their Events tab appears immediately after choosing a webhook. */
-function orderCompactSelectedRows(selected: ServiceData[], focused?: Set<string>, preferredEventTabVersion?: number): ServiceData[] {
-  // Preserve normal service order during ordinary edits when no webhook was just focused.
-  if (!preferredEventTabVersion || !focused?.size) return selected;
-  return [...selected.filter((row) => focused.has(row.service.id)), ...selected.filter((row) => !focused.has(row.service.id))];
-}
-
-/** Resolves a focused webhook service through Engine selectors, falling back to an unfiltered scan if names differ. */
-async function resolveAuthorizedWebhookService(ownerTeamId: string, item: WebhookFocusService) {
-  /** Scans the owner-scoped service selector list with an optional display-name filter. */
-  const findBySearch = (search: string) => findServiceAppSource(item.serviceId, (pageLimit, offset) => listAppBuildSelectors(ownerTeamId, "SERVICE", search, pageLimit, offset));
-  // Narrow pagination with the workspace service name first, then fall back to an unfiltered scan if names differ.
-  if (item.serviceName) return findBySearch(item.serviceName).catch(() => findBySearch(""));
-  return findBySearch("");
-}
-
-/** Appends newly loaded webhook service rows without overwriting already-hydrated service entries. */
-function mergeNewServiceRows(previous: ServiceData[], additions: ServiceData[]): ServiceData[] {
-  const existingIDs = new Set(previous.map((row) => row.service.id));
-  const fresh = additions.filter((row) => !existingIDs.has(row.service.id));
-  return fresh.length ? [...previous, ...fresh] : previous;
-}
-
 /** Chooses the single expanded service row, respecting explicit collapse while defaulting to the first reviewed row. */
 function resolveExpandedCompactService(
   activeServiceId: string | null | undefined,
@@ -1284,533 +389,261 @@ function resolveExpandedCompactService(
   return browsing ? null : (rows[0]?.service.id ?? null);
 }
 
-/** Embeds flat capabilities while preserving the shared catalogue, exact version pins and selection callbacks. */
-function BuilderCompactSelectionPane(props: BuilderSelectionPaneProps & {
-  onLoadService: (id: string) => void;
-  focusedWebhookServiceIds?: Set<string>;
-  preferredEventTabVersion?: number;
-  eventCoverageNotice?: (serviceId: string, serviceName: string) => string;
-}) {
-  const [activeServiceId, setActiveServiceId] = useState<string | null | undefined>(undefined);
-  const focused = props.focusedWebhookServiceIds;
-  const selected = props.data.filter(
-    /** Review includes services with selected capabilities plus services covered by the chosen webhook registration. */
-    (row) => hasServiceSelection(row.service.id, props) || Boolean(focused?.has(row.service.id))
-  );
-  const orderedSelected = orderCompactSelectedRows(selected, focused, props.preferredEventTabVersion);
-  // Clearing the last capability must keep discovery reachable.
-  const browsing = props.browsingServices || orderedSelected.length === 0;
-  const rows = browsing ? props.data : orderedSelected;
-  // Re-focusing a webhook registration expands its service at the top and collapses sibling services.
-  useEffect(() => {
-    if (props.preferredEventTabVersion) setActiveServiceId(undefined);
-  }, [props.preferredEventTabVersion]);
-  const expandedServiceId = resolveExpandedCompactService(activeServiceId, rows, browsing);
-  /** Keeps at most one service expanded at a time and loads unloaded catalogue rows on expand. */
-  function toggleCompactService(serviceId: string) {
-    const next = expandedServiceId === serviceId ? null : serviceId;
-    setActiveServiceId(next);
-    // Expanding an unloaded service fetches its exact versions and capabilities immediately.
-    if (next && !props.loadedServices[serviceId] && !props.loadingService[serviceId]) props.onLoadService(serviceId);
-  }
-  return <div className="min-w-0 space-y-3">
-    {/* Catalogue browsing is explicit, without nesting a second selected-services header inside the form section. */}
-    {orderedSelected.length > 0 && <div className="flex justify-end"><button type="button" onClick={/** Switching catalogue visibility leaves all reviewed selections intact. */ () => props.setBrowsingServices(!browsing)} className="text-xs font-medium text-[var(--brand-violet)]">{browsing ? "Done selecting" : "Add services"}</button></div>}
-    {browsing && <BuilderSearchForm {...props} />}
-    {/* Empty catalogue results retain the existing permission-aware recovery guidance. */}
-    {rows.length === 0 && <BuilderEmptyServices {...props} />}
-    {rows.map(/** Every service remains a collapsible block with direct capability tabs and an inline version selector. */ (item) => <CompactServiceCapabilities key={item.service.id} item={item}
-      selectedOperations={props.selections[item.service.id] ?? new Set<string>()} selectedEvents={props.webhookSelections[item.service.id] ?? new Set<string>()}
-      version={props.versionSelections[item.service.id] ?? item.serviceVersions[0]?.id ?? ""} loaded={Boolean(props.loadedServices[item.service.id])} loading={Boolean(props.loadingService[item.service.id])} allowEvents={props.allowWebhooks}
-      expanded={expandedServiceId === item.service.id}
-      onToggleExpanded={/** Keep only one service expanded at a time while preserving selections in collapsed rows. */ () => toggleCompactService(item.service.id)}
-      preferEventsVersion={focused?.has(item.service.id) ? props.preferredEventTabVersion : 0}
-      eventNotice={props.eventCoverageNotice?.(item.service.id, item.service.name)}
-      onLoad={/** Existing bootstrap owns authorization and remains directly retryable after a failed contract read. */ () => props.onLoadService(item.service.id)}
-      onVersion={/** Changing the version invalidates stale operation/resource identities through the shared builder. */ (version) => props.handleVersionSelection(item.service.id, version)}
-      onOperation={/** Toggle only the exact operation represented by this row. */ (id) => props.toggleEndpoint(item.service.id, id)}
-      onEvent={/** Provider events remain a separate, explicit ingress scope. */ (id) => props.toggleWebhook(item.service.id, id)}
-      onResource={/** Resource loading is presentation-only and never activates a provider service. */ (id, name) => props.loadResourceEndpoints(item.service.id, id, name)}
-      onMore={/** Paging retains the selected service and version rather than resolving a newer contract. */ (name) => props.loadMoreResource(item.service.id, name)} resourceLoading={props.loadingResourceByName} resourceMore={props.hasMoreResources} />)}
-    {browsing && <BuilderPagination {...props} />}
-  </div>;
-}
-
-// Match the catalogue's titles and delivery icons while making the available choices explicit.
-const builderHeaders = {
-  app: { title: "Create App", icon: Layers3, description: "Choose what your app can use across SDK, MCP, and REST." },
-  sdk: { title: "Create SDK", icon: Code2, description: "Choose the agents and service operations to include in your SDK." },
-  mcp: { title: "Create MCP server", icon: TerminalSquare, description: "Choose the agents and service operations your MCP server exposes." },
-  api: { title: "Create REST API", icon: Globe2, description: "Choose the operations to expose through your REST API." },
-};
-
-/** Keep the builder aligned with the app catalogue, including its parent navigation and header actions. */
-function BuilderPage({ destination, agents, generationMode, error, selection, generation, creation }: BuilderPageProps) {
-  // Combined delivery has no dedicated catalogue tab.
-  const backTo = generationMode === "app" ? "/integrations/sdks" : `/integrations/sdks?type=${generationMode}`;
-  /** Place optional drafting beside the title so the catalogue is immediately accessible. */
-  function renderHeader(action?: ReactNode) {
-    return <CataloguePageHeader {...builderHeaders[generationMode]} actions={action} />;
-  }
-  const review = <div className="@container space-y-4">
-    {/* Reserve disruptive alerts for failures. Pending catalogue reads stay in their own panel. */}
-    {error && <p role="alert" className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">{error}</p>}
-    {/* Use the available workspace width so the sidebar cannot squeeze the setup controls off screen. */}
-    <div className="grid min-w-0 grid-cols-1 items-start gap-5 @min-[42rem]:grid-cols-[minmax(0,1fr)_minmax(20rem,0.92fr)] @min-[65rem]:gap-6">
-      <AppIntegrationPicker services={<BuilderSelectionPane {...selection} />} agents={agents} serviceCount={generation.totalSelectedServices} agentCount={generation.agentCount} />
-      <ConsumerGenerationPanel {...generation} />
-    </div>
-  </div>;
-  return <div className="min-w-0 space-y-5">
-    <PageBackLink to={backTo}>Back to apps</PageBackLink>
-    {/* Existing-family and attachment flows already have a destination and a defined source. */}
-    {creation ? <AppCreationFlow {...creation} renderHeader={renderHeader} disabled={generation.generating}>{destination}{review}</AppCreationFlow>
-      : <>{renderHeader()}{destination}{review}</>}
-  </div>;
-}
-
-// initialBuilderServiceId carries exact deep links into the authorized selector load, never private source edits.
-function initialBuilderServiceId(searchParams: URLSearchParams, services: Service[]): string | undefined {
+/** Carries exact deep-linked service IDs into the authorized selector load, never overriding existing edits. */
+function initialPickerServiceId(searchParams: URLSearchParams): string | undefined {
   // Existing app and template baselines take precedence over unrelated service parameters.
-  if (searchParams.has("app") || searchParams.has("edit") || searchParams.has("template") || searchParams.has("unifiedApp")) return undefined;
-  const exactID = searchParams.get("serviceId");
-  // Exact IDs still require Engine selector authorization before any metadata is loaded.
-  if (exactID) return exactID;
-  const selected = searchParams.get("serviceId") || searchParams.get("service") || searchParams.get("slug");
-  // Legacy slug links are safe only when the loader has already resolved a single service.
-  if (!selected || services.length !== 1) return undefined;
-  return services[0]?.id;
+  if (searchParams.has("app") || searchParams.has("edit") || searchParams.has("template")) return undefined;
+  return searchParams.get("serviceId") || undefined;
 }
 
-/** Reports only the physical service scope used by the builder. */
-function workflowBuilderSummary(_workflows: Workflow[], source: BuilderSource) {
-  return { serviceIDs: [] as string[], operations: 0, serviceCount: Object.keys(source?.config.services ?? {}).length, error: "" };
+/** Parses a positive 1-indexed selector page number from route search parameters. */
+function parseBuilderPageParam(pageParam: string | null): number {
+  const parsed = pageParam ? Number.parseInt(pageParam, 10) : 1;
+  // Normalize missing or non-positive page parameters to page 1.
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
 }
 
-/** Keeps document metadata in sync with route changes, including destinations sharing a delivery type. */
-export function builderPageTitle(mode: GenerationMode | null): string {
-  // A generic title belongs only to the delivery-choice screen.
-  if (!mode) return "Create App - Fused";
-  const labels = { app: "App", sdk: "SDK", mcp: "MCP server", api: "REST API" };
-  return `Create ${labels[mode]} - Fused`;
+/** Fetches either one deep-linked authorized selector or one paginated catalogue slice from Engine. */
+async function fetchBuilderSelectorSlice(params: {
+  focusedID?: string;
+  serviceNameHint: string;
+  search: string;
+  pageNum: number;
+  limit: number;
+}) {
+  // A deep link resolves one exact authorized service instead of paginating the full catalogue.
+  if (params.focusedID) {
+    return {
+      items: [
+        await findServiceAppSource(params.focusedID, (pageLimit, offset) =>
+          listAppBuildSelectors("", "SERVICE", params.serviceNameHint, pageLimit, offset)
+        ),
+      ],
+      total: 1,
+    };
+  }
+  return listAppBuildSelectors("", "SERVICE", params.search, params.limit, (params.pageNum - 1) * params.limit);
 }
 
-type BuilderSource = { appID: string; owner_team: string; config: WorkflowAppConfig; service_pins: WorkflowBuilderPin[] } | null;
-
-/** Projects optional private source metadata once so the builder's form state stays independent of nullable transport fields. */
-function builderWorkflowContext(source: BuilderSource, params: URLSearchParams) {
-  // New apps retain explicit delivery selection and ordinary owner/credential controls.
-  if (!source) return { appID: "", config: undefined, identity: undefined, bucket: "", mode: appCreationModeFromSearch(params) };
-  return {
-    // Older service versions retain their binding while agent-only sources can omit one.
-    appID: source.appID, config: source.config, bucket: source.config.bucket ?? "",
-    identity: { name: source.config.name, bucket: source.config.bucket, owner: source.owner_team },
-    mode: existingBuilderMode(source.config),
-  };
+/** Resolves strictly the active page's ordered rows while preserving off-page selections in data. */
+function resolveBrowsePageRows(data: ServiceData[], pageServiceIds: string[]): ServiceData[] {
+  const dataById = new Map(data.map((row) => [row.service.id, row]));
+  return pageServiceIds
+    .map((id) => dataById.get(id))
+    .filter((row): row is ServiceData => Boolean(row));
 }
 
-/** Existing app delivery cannot be changed through builder query parameters. */
-export function existingBuilderMode(config: WorkflowAppConfig): GenerationMode {
-  // Hosted MCP and package-free REST remain distinct completion adapters.
-  if (config.kind === "mcp") return "mcp";
-  // The persisted nested MCP delivery retains the combined builder mode for successors.
-  if (config.mcp) return "app";
-  return config.generate === false ? "api" : "sdk";
+/** Computes the deep-linked service ID only for unfocused, unfiltered catalogue loads. */
+function resolveFocusedSelectorID(
+  focusService: boolean,
+  search: string,
+  initialSelectedServiceId?: string,
+): string | undefined {
+  // Explicit search queries or pagination transitions supersede initial deep-link focus.
+  return focusService && !search ? initialSelectedServiceId : undefined;
 }
 
-/** Existing-family creation uses manage authority established by the source endpoint; new apps require create authority. */
-function builderCanSubmit(source: BuilderSource, allowed: GenerationMode[], mode: GenerationMode) { return Boolean(source) || allowed.includes(mode); }
-
-/** Private source scope takes precedence over any manual choices left in the form. */
-function builderPhysicalCount(source: BuilderSource, count: number) { return source ? 0 : count; }
-
-/** Physical service selection is additive only for a new app in this workflow extension flow. */
-function builderPhysicalSelections(source: BuilderSource, data: ServiceData[], maps: SelectionMaps) { return source ? [] : buildAppSelections(data, maps); }
-
-/** Workflow extension retains the family's owner rather than reading a new-app selector. */
-function builderOwner(source: BuilderSource, teams: AppOwningTeam[], teamID: string) {
-  return source?.owner_team ?? (teams.find((team) => team.id === teamID)?.slug || "");
+/** Normalizes unknown selector-load errors into a readable operator message. */
+function builderLoadErrorMessage(err: unknown): string {
+  // Preserve explicit Error messages while falling back for non-Error rejections.
+  return err instanceof Error ? err.message : "Failed to load services";
 }
 
-/** Counts the complete composed service set, including the preserved scope of an existing app. */
-function builderServiceCount(source: BuilderSource, summary: ReturnType<typeof workflowBuilderSummary>, data: ServiceData[], maps: SelectionMaps) {
-  // Existing config may contain services not present in the current workflow selection.
-  if (source) return summary.serviceCount;
-  return new Set([...summary.serviceIDs, ...data.filter(({ service }) => hasServiceSelection(service.id, maps)).map(({ service }) => service.id)]).size;
+/** Computes a bounded page count of at least 1 for selector pagination controls. */
+function builderPageCount(total: number, limit: number): number {
+  return Math.max(1, Math.ceil(total / limit));
 }
 
-/** Destination discovery is only relevant to workflow additions, not ordinary service-only builds. */
-function BuilderDestinationControl({ count, appID, onSelect, disabled }: { count: number; appID: string; onSelect: (id: string) => void; disabled: boolean }) {
-  // Hide optional extension discovery until there is something to add or an existing target.
-  if (!count && !appID) return null;
-  return <WorkflowAppDestination appID={appID} onSelect={onSelect} disabled={disabled} />;
+/** Renders the browse/review mode toggle button with the live selected-service count. */
+function BuilderBrowseToggle(props: {
+  selectedCount: number;
+  browsing: boolean;
+  onToggle: () => void;
+}) {
+  // Hide the review toggle when no capabilities have been selected yet.
+  if (props.selectedCount === 0) return null;
+  return (
+    <div className="flex justify-end">
+      <button
+        type="button"
+        onClick={props.onToggle}
+        className="text-xs font-medium text-[var(--brand-violet)]"
+      >
+        {/* Show selected count while paging so off-page selections remain visible. */}
+        {props.browsing ? `Done selecting (${props.selectedCount})` : "Add services"}
+      </button>
+    </div>
+  );
 }
 
-/** Keeps the existing create-permission gate while respecting exact-source manage authorization for extensions. */
-function BuilderCreationAccess({ existing, mode, children }: { existing: boolean; mode: GenerationMode; children: ReactNode }) {
-  // Source loading already enforced app.manage; plan/apply checks it again at mutation time.
-  if (existing) return <>{children}</>;
-  // Combined creation needs both entitlements even when a user deep links directly to the builder.
-  if (mode === "app") return <WorkspacePermissionGate permission="app.sdk.create" area="these app creation controls"><WorkspacePermissionGate permission="app.mcp.create" area="these app creation controls">{children}</WorkspacePermissionGate></WorkspacePermissionGate>;
-  return <WorkspacePermissionGate permission={`app.${mode}.create`} area="these app creation controls">{children}</WorkspacePermissionGate>;
+/** Renders either the browse loading indicator or permission-aware empty catalogue guidance. */
+function BuilderRowsEmptyState(props: {
+  browsing: boolean;
+  loading: boolean;
+  rowCount: number;
+  query: string;
+  workspaceServicesLoaded: boolean;
+  workspaceServiceCount: number;
+}) {
+  // Non-empty lists render service cards directly without empty or loading placeholders.
+  if (props.rowCount > 0) return null;
+  // Show a neutral loading status while fetching the active browse page instead of flashing empty copy.
+  if (props.browsing && props.loading) {
+    return <p role="status" className="px-4 py-10 text-center text-sm text-slate-500">Loading services…</p>;
+  }
+  return (
+    <BuilderEmptyServices
+      query={props.query}
+      workspaceServicesLoaded={props.workspaceServicesLoaded}
+      workspaceServiceCount={props.workspaceServiceCount}
+    />
+  );
 }
 
-interface BuilderData {
-  services: Service[]; total: number; isAuth: boolean; workflows: Workflow[];
-  source: BuilderSource; attachment: HostedAppReference | null;
-}
-interface PickerOptions {
+export interface PickerOptions {
   seed: Record<string, AppServicePin>;
   onChange: (services: Record<string, AppServicePin>) => void;
   onPendingChange: (pending: boolean) => void;
   allowWebhooks?: boolean;
-  webhookFocusServices?: WebhookFocusService[];
-  webhookFocusVersion?: number;
-  eventCoverageNotice?: (serviceId: string, serviceName: string) => string;
-}
-const pickerLoader: BuilderData = { services: [], total: 0, isAuth: true, workflows: [], source: null, attachment: null };
-
-/** Keeps inbound event visibility independent of the hosted operation select-all restriction. */
-function pickerAllowsWebhooks(picker?: PickerOptions): boolean {
-  // SDK and MCP builders retain event selection when no embedded picker is present.
-  return picker ? Boolean(picker.allowWebhooks) : true;
 }
 
-/** Embeds exact operation and event selection in Unified App authoring without SDK mutation controls. */
-export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebhooks, webhookFocusServices, webhookFocusVersion, eventCoverageNotice }: PickerOptions) {
-  return <AppServiceBuilder loaderData={pickerLoader} picker={{ seed, onChange, onPendingChange, allowWebhooks, webhookFocusServices, webhookFocusVersion, eventCoverageNotice }} />;
-}
-
-/** Shares exact selection state while giving embedded Unified App authoring a flat capability presentation. */
-export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderData; picker?: PickerOptions }) {
+/** Embeds exact operation and event selection for Fused App authoring. */
+export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebhooks }: PickerOptions) {
   const { access } = useCurrentActorAccess();
-  const credentialReview = useAppCredentialReview();
-  const canReadApps = hasAnyAppPermission(access, "read");
   const canReadServices = hasAnyPermission(access, "service.read");
   const toast = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
-  const isAuth = loaderData.isAuth;
-  const navigation = useNavigation();
-  const workflows = loaderData.workflows;
-  const source = loaderData.source;
-  const [agentSelections, setAgentSelections] = useState<Record<string, AgentSelection>>(/** New app drafts start empty, existing apps retain their exact aliases. */ () => source?.config.agents ?? {});
-  // Changing the immutable source must not carry another app's draft agent selections across identities.
-  useEffect(/** Only the new source can supply the initial agent scope. */ () => {
-    // A new app has no inherited agent selections.
-    setAgentSelections(source?.config.agents ?? {});
-  }, [source?.appID]);
-  const attachment = loaderData.attachment;
-  const [authEdits, setAuthEdits] = useState<AppAuthEdits>({});
-  const [generateExecutionToken, setGenerateExecutionToken] = useState(true);
-  // Navigating to another immutable source must not carry unsaved auth overrides into it.
-  useEffect(() => { setAuthEdits({}); }, [source?.appID]);
-  const [attachmentAlias, setAttachmentAlias] = useState(() => unifiedAppAlias(attachment?.name ?? ""));
-  // Navigating to another hosted app replaces only the pending attachment alias.
-  useEffect(() => { setAttachmentAlias(unifiedAppAlias(attachment?.name ?? "")); }, [attachment?.app_id, attachment?.name]);
-  // Workflow selection is URL-backed, so bookmarks and mode changes retain exact release identities.
-  function setWorkflows(items: Workflow[]) {
-    setSearchParams((previous) => {
-      const next = new URLSearchParams(previous);
-      next.delete("workflow");
-      for (const item of items) next.append("workflow", item.id);
-      return next;
-    }, { replace: true });
-  }
-  const workflowContext = builderWorkflowContext(source, searchParams);
-  const workflowSelection = workflowBuilderSummary(workflows, source);
-  const initialSelectedServiceId = initialBuilderServiceId(searchParams, loaderData.services);
+  const initialSelectedServiceId = initialPickerServiceId(searchParams);
 
   const [data, setData] = useState<ServiceData[]>([]);
-  // Only proposals and an explicit Selected filter start a review.
-  const [browsingServices, setBrowsingServices] = useState(!picker || Object.keys(picker.seed).length === 0);
+  const [pageServiceIds, setPageServiceIds] = useState<string[]>([]);
+  // Only non-empty proposals start in review mode; empty drafts start in service discovery.
+  const [browsingServices, setBrowsingServices] = useState(Object.keys(seed).length === 0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-
   const [query, setQuery] = useState(searchParams.get("q") ?? "");
-  const [expanded, setExpanded] = useState<Record<string, boolean>>(() =>
-    initialSelectedServiceId ? { [initialSelectedServiceId]: true } : {}
-  );
+  const [searching, setSearching] = useState(false);
+  const [activeServiceId, setActiveServiceId] = useState<string | null | undefined>(undefined);
   const [resourceOffsets, setResourceOffsets] = useState<Record<string, number>>({});
   const [hasMoreResources, setHasMoreResources] = useState<Record<string, boolean>>({});
   const [loadingResource, setLoadingResource] = useState<Record<string, boolean>>({});
-  // Per-resource loading state keyed by resource name (for EndpointSelectionList)
   const [loadingResourceByName, setLoadingResourceByName] = useState<Record<string, boolean>>({});
-  // Tracks which service IDs have had their integrations fetched
   const [loadedServices, setLoadedServices] = useState<Record<string, boolean>>({});
   const [loadingService, setLoadingService] = useState<Record<string, boolean>>({});
-  const focusedServiceAttempt = useRef("");
-  const [focusedServiceAdmission, setFocusedServiceAdmission] = useState("");
-  const catalogueRequest = useRef(0);
-  // Per-service sub-section expand state
-  const [expandedSections, setExpandedSections] = useState<Record<string, { endpoints: boolean; webhooks: boolean }>>({});
-  // toggleSection expands one capability group without affecting sibling services.
-  const toggleSection = (serviceId: string, section: "endpoints" | "webhooks") => {
-    setExpandedSections(prev => {
-      const current = prev[serviceId] ?? { endpoints: true, webhooks: true };
-      return { ...prev, [serviceId]: { ...current, [section]: !current[section] } };
-    });
-  };
-
-  // Selection state: Map of Service ID -> Set of Endpoint IDs (only used when NOT select-all)
   const [selections, setSelections] = useState<Record<string, Set<string>>>({});
-  // Services where ALL endpoints are selected — no need to enumerate IDs
   const [selectAllServices, setSelectAllServices] = useState<Set<string>>(new Set());
-  // Webhook selection state: Map of Service ID -> Set of Webhook IDs
-  const [mcpSelections, setMcpSelections] = useState<Record<string, ImportedMcpSelection | undefined>>({});
-  // Exact catalog selections share the form's immutable service-version lifetime.
-  const updateMcpSelection = (serviceID: string, value?: ImportedMcpSelection) => setMcpSelections((previous) => ({ ...previous, [serviceID]: value }));
   const [webhookSelections, setWebhookSelections] = useState<Record<string, Set<string>>>({});
-  // Service version selection state: Map of Service ID -> Service Version ID
   const [versionSelections, setVersionSelections] = useState<Record<string, string>>({});
-  // Map of Service ID -> the version tag this workspace is currently pinned
-  // to (Engine's fused_activations), for services already added to the
-  // workspace. Used only to decide which services get their pin synced
-  // after a successful generate -- see syncWorkspacePinsAfterGenerate.
   const [workspaceServiceIds, setWorkspaceServiceIds] = useState<Set<string>>(new Set());
   const [workspaceServicesLoaded, setWorkspaceServicesLoaded] = useState(false);
-
-  const [sdkName, setSdkName] = useState("");
-  const [mcpDescription, setMcpDescription] = useState("");
-  const [intelligentSearch, setIntelligentSearch] = useState(false);
-  const [appVersion, setAppVersion] = useState("1.0.0");
-  const [ownerTeams, setOwnerTeams] = useState<AppOwningTeam[]>([]);
-  const [ownerTeamId, setOwnerTeamId] = useState("");
-  const [availableBuckets, setAvailableBuckets] = useState<AppBuildSelector[]>([]);
-  const [bucketId, setBucketId] = useState("");
-  // Keep the user's service selections intact while adding the authorized credential choice.
-  const credentialCreation = useCredentialSetCreation(ownerTeamId, (item) => {
-    setAvailableBuckets((current) => [...current.filter((bucket) => bucket.resource_id !== item.resource_id), item]);
-    setBucketId(item.resource_id);
-  });
-  const [webhookAttachment, setWebhookAttachment] = useState("");
-  const [generating, setGenerating] = useState(false);
-  const [generateStatus, setGenerateStatus] = useState("");
-  const [sdkDeployment, setSdkDeployment] = useState<{ id: string; name: string; version: string; token: string } | null>(null);
-  const [sdkTokenCopied, setSdkTokenCopied] = useState(false);
-  const [mcpDeployment, setMcpDeployment] = useState<({ id: string; token: string } & McpTransportEndpointData) | null>(null);
-  const [mcpTokenCopied, setMcpTokenCopied] = useState(false);
-  const [isDuplicate, setIsDuplicate] = useState(false);
-  const [checkingDuplicate, setCheckingDuplicate] = useState(false);
-  const requestedGenerationMode = workflowContext.mode;
-  // An untyped builder URL now resolves directly to the combined App mode.
-  const generationMode: GenerationMode = requestedGenerationMode;
-  // Creation choices reflect explicit workspace grants for each delivery type.
-  const allowedModes = (["app", "sdk", "mcp", "api"] as GenerationMode[]).filter((mode) => mode === "app"
-    ? hasWorkspacePermission(access, "app.sdk.create") && hasWorkspacePermission(access, "app.mcp.create")
-    : hasWorkspacePermission(access, `app.${mode}.create`));
-  const [language, setLanguage] = useState<SDKLanguage>("typescript");
-  const [describing, setDescribing] = useState(false);
   const [seedBusy, setSeedBusy] = useState(false);
-  const [webhookFocusLoading, setWebhookFocusLoading] = useState(false);
-  const dataRef = useRef(data);
-  dataRef.current = data;
+  const [totalPages, setTotalPages] = useState(1);
+  const [totalItems, setTotalItems] = useState(0);
+  const [focusedServiceAdmission, setFocusedServiceAdmission] = useState("");
+
+  const focusedServiceAttempt = useRef("");
+  const catalogueRequest = useRef(0);
   const selectionRef = useRef(new Set<string>());
-  selectionRef.current = new Set([...Object.keys(selections).filter((id) => selections[id].size), ...selectAllServices, ...Object.keys(webhookSelections).filter((id) => webhookSelections[id].size), ...Object.keys(mcpSelections).filter((id) => importedMcpCount(mcpSelections[id]) > 0)]);
-  const focusedWebhookServiceIds = new Set((picker?.webhookFocusServices ?? []).map((item) => item.serviceId).filter(Boolean));
-  const focusedWebhookServiceRef = useRef(focusedWebhookServiceIds);
-  focusedWebhookServiceRef.current = focusedWebhookServiceIds;
-  const webhookFocusKey = (picker?.webhookFocusServices ?? []).map((item) => `${item.serviceId}:${item.serviceName ?? ""}`).join("|");
-  const webhookFocusAttempted = useRef(new Set<string>());
-  const webhookBootstrapAttempted = useRef(new Set<string>());
-  const pickerChange = useRef(picker?.onChange);
-  pickerChange.current = picker?.onChange;
+  selectionRef.current = new Set([
+    ...Object.keys(selections).filter((id) => selections[id].size),
+    ...selectAllServices,
+    ...Object.keys(webhookSelections).filter((id) => webhookSelections[id].size),
+  ]);
+  const loadedServicesRef = useRef<Record<string, boolean>>({});
+  loadedServicesRef.current = loadedServices;
+  const pickerChange = useRef(onChange);
+  pickerChange.current = onChange;
   const emittedSelection = useRef("");
   const hydratedSeed = useRef<Record<string, AppServicePin> | null>(null);
 
-  /** Commits exact proposal pins and focuses review without discarding catalogue rows needed for later additions. */
+  const page = parseBuilderPageParam(searchParams.get("page"));
+
+  /** Persists the active selector page in route query parameters without pushing browser history. */
+  const writePageParam = (targetPage: number) => {
+    setSearchParams((prev) => {
+      const next = new URLSearchParams(prev);
+      next.set("page", targetPage.toString());
+      return next;
+    }, { replace: true });
+  };
+
+  /** Navigates to any requested selector page (including returning to page 1) and loads that slice. */
+  const handlePageChange = (next: number | ((prev: number) => number)) => {
+    const resolved = typeof next === "function" ? next(page) : next;
+    // Clamp page requests to valid server bounds before updating URL state or querying Engine.
+    const targetPage = Math.max(1, Math.min(totalPages, resolved));
+    // Skip redundant selector requests when selecting the already-active page.
+    if (targetPage === page) return;
+    writePageParam(targetPage);
+    void loadData(targetPage, query.trim(), false);
+  };
+
+  /** Commits hydrated seed pins and focuses review without discarding catalogue rows needed for later additions. */
   function acceptSelection(proposal: Awaited<ReturnType<typeof loadDescribedSelection>>) {
     // Empty seed hydration must leave manual service discovery reachable.
     setBrowsingServices(proposal.data.length === 0);
     selectionRef.current = new Set(proposal.data.map((row) => row.service.id));
-    setData((previous) => [...proposal.data, ...previous.filter((row) => !proposal.loadedServices[row.service.id])]); setSelections(proposal.selections); setWebhookSelections(proposal.webhookSelections);
-    setSelectAllServices(proposal.selectAllServices); setVersionSelections(proposal.versionSelections);
-    setLoadedServices(proposal.loadedServices); setExpanded(proposal.loadedServices); setError("");
+    setData((previous) => [...proposal.data, ...previous.filter((row) => !proposal.loadedServices[row.service.id])]);
+    setSelections(proposal.selections);
+    setWebhookSelections(proposal.webhookSelections);
+    setSelectAllServices(proposal.selectAllServices);
+    setVersionSelections(proposal.versionSelections);
+    setLoadedServices(proposal.loadedServices);
+    setError("");
   }
 
-  /** Uses the selected delivery type as the CLI's explicit kind override, then enters the existing review form. */
-  async function describe(goal: string, progress: DescribeProgress, chooseService: ChooseDescribeService) {
-    const proposal = await describeApp(goal, generationMode, progress, chooseService);
-    progress("Preparing your selection for review…", "review");
-    const hydrated = await loadDescribedSelection(proposal.services);
-    acceptSelection(hydrated); setSdkName(proposal.name); setMcpDescription(proposal.description);
-    // An omitted emitter preserves the user's current language choice.
-    if (isSDKLanguage(proposal.language)) setLanguage(proposal.language);
-    setSdkDeployment(null); setMcpDeployment(null); setIsDuplicate(false);
-  }
-
-  // Unified templates and described proposals initialize the very same picker; stale requests cannot replace newer seeds.
+  // Templates and saved edits initialize the picker; stale requests cannot replace newer seeds.
   useEffect(() => {
-    if (!picker) return;
     let current = true;
-    // A new seed replaces loaded row state, so its service shortcuts must be eligible to reopen afterwards.
     focusedServiceAttempt.current = "";
-    webhookFocusAttempted.current.clear();
-    webhookBootstrapAttempted.current.clear();
     setSeedBusy(true);
-    loadDescribedSelection(picker.seed).then((proposal) => {
-      // Navigation or a newer description supersedes pending hydration.
+    loadDescribedSelection(seed).then((proposal) => {
+      // Navigation or a newer seed supersedes pending hydration.
       if (!current) return;
-      hydratedSeed.current = picker.seed;
-      emittedSelection.current = describeSelectionKey(picker.seed);
+      hydratedSeed.current = seed;
+      emittedSelection.current = describeSelectionKey(seed);
       acceptSelection(proposal);
-    }).catch((cause) => { if (current) setError(String(cause)); }).finally(() => { if (current) setSeedBusy(false); });
-    return () => { current = false; };
-  }, [picker?.seed]);
-
-  // Surface services registered by the chosen webhook through authorized selectors so their Events tab opens directly.
-  useEffect(() => {
-    // Wait until seed hydration finishes so focused webhook services append cleanly onto the saved app's rows.
-    if (!picker || seedBusy || hydratedSeed.current !== picker.seed) return;
-    const requested = picker.webhookFocusServices ?? [];
-    const missing = requested.filter((item) => {
-      const attemptKey = `${ownerTeamId}:${item.serviceId}`;
-      // Skip services already present in the picker or previously attempted for this owner scope.
-      return Boolean(item.serviceId) && !dataRef.current.some((row) => row.service.id === item.serviceId) && !webhookFocusAttempted.current.has(attemptKey);
+    }).catch((cause) => {
+      // Surface hydration errors only while this seed still owns the picker.
+      if (current) setError(String(cause));
+    }).finally(() => {
+      // Only the current seed request owns the loading indicator.
+      if (current) setSeedBusy(false);
     });
-    if (missing.length === 0) return;
-    let current = true;
-    let finished = false;
-    const attemptKeys = missing.map((item) => `${ownerTeamId}:${item.serviceId}`);
-    for (const key of attemptKeys) webhookFocusAttempted.current.add(key);
-    setWebhookFocusLoading(true);
-    /** Resolves each webhook service through Engine selectors before reading Registry metadata. */
-    async function loadWebhookServices() {
-      const resolvedIds: string[] = [];
-      for (const item of missing) {
-        try {
-          const selector = await resolveAuthorizedWebhookService(ownerTeamId, item);
-          resolvedIds.push(selector.resource_id);
-        } catch (cause) {
-          // Surface missing selector access without discarding the app's already-loaded services.
-          if (current) setError(cause instanceof Error ? cause.message : String(cause));
-        }
-      }
-      if (!current || resolvedIds.length === 0) return;
-      const servicesData = await loadRegistryServicesByIDs(resolvedIds);
-      // Navigation or a newer seed supersedes this focused webhook lookup.
-      if (!current) return;
-      const additions: ServiceData[] = servicesData.map((service) => ({
-        service,
-        integrations: [],
-        webhooks: service.webhooks || [],
-        serviceVersions: [],
-      }));
-      setData((previous) => mergeNewServiceRows(previous, additions));
-      setSelections((previous) => {
-        const next = { ...previous };
-        for (const row of additions) if (!next[row.service.id]) next[row.service.id] = new Set();
-        return next;
-      });
-      setWebhookSelections((previous) => {
-        const next = { ...previous };
-        for (const row of additions) if (!next[row.service.id]) next[row.service.id] = new Set();
-        return next;
-      });
-    }
-    void loadWebhookServices()
-      .catch((cause) => { if (current) setError(cause instanceof Error ? cause.message : String(cause)); })
-      .finally(() => {
-        finished = true;
-        if (current) setWebhookFocusLoading(false);
-      });
-    return () => {
-      current = false;
-      // Allow a superseded or unmounted attempt to retry if the same webhook service is requested again.
-      if (!finished) {
-        for (const key of attemptKeys) webhookFocusAttempted.current.delete(key);
-      }
-    };
-  }, [picker?.seed, seedBusy, webhookFocusKey, ownerTeamId]);
-
-  // Bootstrap exact versions and webhook events for focused webhook services once their rows enter the picker.
-  useEffect(() => {
-    if (!picker || seedBusy || hydratedSeed.current !== picker.seed) return;
-    for (const item of picker.webhookFocusServices ?? []) {
-      // Only bootstrap unloaded services that are present in data and have not already started loading.
-      if (!data.some((row) => row.service.id === item.serviceId) || loadedServices[item.serviceId] || loadingService[item.serviceId] || webhookBootstrapAttempted.current.has(item.serviceId)) continue;
-      webhookBootstrapAttempted.current.add(item.serviceId);
-      void loadServiceIntegrations(item.serviceId);
-    }
-  }, [picker?.seed, seedBusy, webhookFocusKey, data, loadedServices, loadingService]);
+    return () => { current = false; };
+  }, [seed]);
 
   // Publish only complete manual selections; loading a template must never briefly clear its dependencies.
   useEffect(() => {
     // In-flight version changes cannot publish old row IDs under a new version pin.
-    if (!picker || hydratedSeed.current !== picker.seed || seedBusy || Object.values(loadingService).some(Boolean)) return;
+    if (hydratedSeed.current !== seed || seedBusy || Object.values(loadingService).some(Boolean)) return;
     const pins: Record<string, AppServicePin> = {};
-    for (const selection of buildAppSelections(data, { selections, selectAllServices, webhookSelections, mcpSelections, versionSelections })) {
+    for (const selection of buildAppSelections(data, { selections, selectAllServices, webhookSelections, versionSelections })) {
       const row = data.find((item) => item.service.id === selection.service_id);
       const version = row?.serviceVersions.find((item) => item.id === selection.service_version_id);
-      // A loading or unpinned row cannot become a valid hosted capability.
+      // A loading or unpinned row cannot become a valid capability pin.
       if (!row || !version) return;
       const operations = appOperations(selection, row);
       // Selected row IDs must all have loaded exact names before source compilation can see them.
       if (operations.length !== selection.endpoint_ids.length) return;
-      // The hosted worker needs exact event names from the same immutable version as the selected operations.
-      pins[serviceReference(row.service)] = { service_id: selection.service_id, service_version_id: version.id, version: version.name, operations, webhooks: appWebhooks(selection, row) };
+      pins[serviceReference(row.service)] = {
+        service_id: selection.service_id,
+        service_version_id: version.id,
+        version: version.name,
+        operations,
+        webhooks: appWebhooks(selection, row),
+      };
     }
     const serialized = describeSelectionKey(pins);
     // Referentially new callbacks and catalogue refreshes do not count as user edits.
     if (serialized === emittedSelection.current) return;
     emittedSelection.current = serialized;
-    pickerChange.current?.(pins);
-  }, [picker?.seed, seedBusy, loadingService, data, selections, selectAllServices, webhookSelections, mcpSelections, versionSelections]);
+    pickerChange.current(pins);
+  }, [seed, seedBusy, loadingService, data, selections, selectAllServices, webhookSelections, versionSelections]);
 
-
-  const selectionPending = seedBusy || Boolean(picker && hydratedSeed.current !== picker.seed) || Object.values(loadingService).some(Boolean);
+  const selectionPending = seedBusy || hydratedSeed.current !== seed || Object.values(loadingService).some(Boolean);
   // Compilation must wait until version changes and exact seed hydration have finished.
-  useEffect(() => { picker?.onPendingChange(selectionPending); }, [selectionPending, picker?.onPendingChange]);
-
-  // Loading another existing app initializes its successor while later workflow toggles preserve user edits.
-  useEffect(() => {
-    // Returning to new-app creation removes the old family's locked identity.
-    if (!source) { setSdkName(""); setAppVersion("1.0.0"); return; }
-    setSdkName(source.config.name);
-    const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(source.config.version);
-    // Non-semver labels require an explicit successor instead of guessing identity.
-    setAppVersion(match ? `${match[1]}.${Number(match[2]) + 1}.0` : "");
-    // Combined successors preserve their authored MCP description inside the nested delivery config.
-    setMcpDescription(source.config.mcp?.description ?? source.config.description ?? "");
-    // Preserve the family emitter when preparing a new immutable version.
-    setLanguage(sdkLanguageOrDefault(source.config.language));
-  }, [workflowContext.appID]);
-
-  const workflowSelectionKey = workflows.map((workflow) => workflow.id).join(",");
-  // A completed app belongs to one configuration; changing its destination or workflow set invalidates that preview.
-  useEffect(() => {
-    setSdkDeployment(null);
-    setMcpDeployment(null);
-    setSdkTokenCopied(false);
-    setMcpTokenCopied(false);
-    setIsDuplicate(false);
-    setError("");
-  }, [workflowContext.appID, workflowSelectionKey]);
-
-  // Destination changes preserve selected workflows but clear a stale explicit delivery choice.
-  function selectDestination(appID: string) {
-    setSearchParams((previous) => {
-      const next = new URLSearchParams(previous);
-      next.delete("tab");
-      // Empty destination means the ordinary new-app builder.
-      if (appID) next.set("app", appID); else next.delete("app");
-      return next;
-    });
-  }
-
-  const [searching, setSearching] = useState(false);
-  const pageParam = searchParams.get("page");
-  const page = pageParam ? parseInt(pageParam, 10) : 1;
-  // setPage keeps server-backed pagination reflected in the route URL.
-  const setPage = (p: number | ((prev: number) => number)) => {
-    const newPage = typeof p === 'function' ? p(page) : p;
-    setSearchParams(prev => {
-      const newParams = new URLSearchParams(prev);
-      newParams.set("page", newPage.toString());
-      return newParams;
-    }, { replace: true });
-  };
-  const [totalPages, setTotalPages] = useState(1);
-  const [totalItems, setTotalItems] = useState(0);
+  useEffect(() => { onPendingChange(selectionPending); }, [selectionPending, onPendingChange]);
 
   type RawServiceWithExtras = Omit<Service, "resources"> & {
     resources?: (NonNullable<Service["resources"]>[number] & {
@@ -1819,20 +652,24 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
     serviceVersions?: SdkServiceVersion[];
   };
 
-  // processResponse normalizes authorized service rows into builder state.
+  /** Normalizes authorized service rows into picker state while retaining selected services. */
   const processResponse = (servicesData: RawServiceWithExtras[], total: number) => {
-    const validResults: ServiceData[] = servicesData.map(s => {
+    const validResults: ServiceData[] = servicesData.map((s) => {
       const integrations: IntegrationObject[] = [];
+      // Flatten preloaded resource endpoints into a single list when returned inline.
       if (s.resources) {
-        s.resources.forEach(res => {
+        s.resources.forEach((res) => {
+          // Only preloaded resources carry inline operations; unloaded resources fetch lazily on expansion.
           if (res.integrations) {
+            // A full 50-item page signals additional operations may exist on subsequent offsets.
             if (res.integrations.length === 50) {
-              setHasMoreResources(prev => ({ ...prev, [res.id]: true }));
-              setResourceOffsets(prev => ({ ...prev, [res.id]: 50 }));
+              setHasMoreResources((prev) => ({ ...prev, [res.id]: true }));
+              setResourceOffsets((prev) => ({ ...prev, [res.id]: 50 }));
             } else {
-              setHasMoreResources(prev => ({ ...prev, [res.id]: false }));
+              // Fewer than 50 operations means the inline response already contains the complete resource.
+              setHasMoreResources((prev) => ({ ...prev, [res.id]: false }));
             }
-            res.integrations.forEach(intg => {
+            res.integrations.forEach((intg) => {
               integrations.push({ ...intg, resource: res.name, resource_id: res.id });
             });
           }
@@ -1841,75 +678,77 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
       return { service: s, integrations, webhooks: s.webhooks || [], serviceVersions: s.serviceVersions || [] };
     });
 
-    // Browsing cannot discard rows backing selected operations or focused webhook services.
+    // Track strictly the active page's ordered service IDs so browse mode renders only this page while keeping off-page selections hydrated.
+    setPageServiceIds(validResults.map((row) => row.service.id));
+    // Browsing cannot discard rows backing already-selected or already-bootstrapped services.
     setData((previous) => {
-      const retained = previous.filter((row) => selectionRef.current.has(row.service.id) || focusedWebhookServiceRef.current.has(row.service.id));
+      const retained = previous.filter(
+        (row) => selectionRef.current.has(row.service.id) || loadedServicesRef.current[row.service.id],
+      );
       const retainedIDs = new Set(retained.map((row) => row.service.id));
       return [...retained, ...validResults.filter((row) => !retainedIDs.has(row.service.id))];
     });
     setTotalItems(total);
-
-    // Make sure we have selection sets initialized for all newly loaded services
-    setSelections(prev => {
+    setSelections((prev) => {
       const next = { ...prev };
-      validResults.forEach(r => {
+      validResults.forEach((r) => {
+        // Initialize an empty selection set for each newly visible service row.
         if (!next[r.service.id]) next[r.service.id] = new Set();
       });
       return next;
     });
-    setWebhookSelections(prev => {
+    setWebhookSelections((prev) => {
       const next = { ...prev };
-      validResults.forEach(r => {
+      validResults.forEach((r) => {
+        // Initialize an empty webhook set for each newly visible service row.
         if (!next[r.service.id]) next[r.service.id] = new Set();
       });
       return next;
     });
   };
 
-  // loadData resolves service shortcuts through the same owner-aware selectors as ordinary discovery.
+  /** Loads authorized service selectors from Engine and hydrates their Registry metadata. */
   async function loadData(pageNum: number, search = "", focusService = true) {
-    // Existing app scope is already authorized by app.manage and needs no create-only selector.
-    if (source || !browsingServices) return;
+    // Only browse mode queries paginated selectors.
+    if (!browsingServices) return;
     const request = ++catalogueRequest.current;
     setFocusedServiceAdmission("");
     setLoading(true);
     setError("");
     try {
-      const limit = 20;
-      // A deep link is an identity request, never permission to bypass the Engine's usable-service scope.
-      const focusedID = focusService && !search ? initialSelectedServiceId : undefined;
-      const selectors = focusedID
-        ? { items: [await findServiceAppSource(focusedID, (pageLimit, offset) => {
-            // A display name narrows pagination; the helper still requires the exact service ID.
-            return listAppBuildSelectors(ownerTeamId, "SERVICE", searchParams.get("serviceName") || "", pageLimit, offset);
-          })], total: 1 }
-        : await listAppBuildSelectors(ownerTeamId, "SERVICE", search, limit, (pageNum - 1) * limit);
+      const limit = BUILDER_SERVICES_PAGE_SIZE;
+      // A deep link is an identity request, never permission to bypass Engine's usable-service scope.
+      const focusedID = resolveFocusedSelectorID(focusService, search, initialSelectedServiceId);
+      const selectors = await fetchBuilderSelectorSlice({
+        focusedID,
+        serviceNameHint: searchParams.get("serviceName") || "",
+        search,
+        pageNum,
+        limit,
+      });
       const servicesData = await loadRegistryServicesByIDs(selectors.items.map((item) => item.resource_id));
-      // A late owner or search response must not replace a newer authorized catalogue.
+      // A late search response must not replace a newer authorized catalogue page.
       if (request !== catalogueRequest.current) return;
-      const total = selectors.total;
-      processResponse(servicesData, total);
+      processResponse(servicesData, selectors.total);
       // Only this completed selector lookup admits a route-selected service for automatic expansion.
-      if (focusedID) setFocusedServiceAdmission(`${ownerTeamId}:${focusedID}`);
-      setTotalPages(Math.ceil(total / limit) || 1);
+      if (focusedID) setFocusedServiceAdmission(focusedID);
+      setTotalPages(builderPageCount(selectors.total, limit));
     } catch (err) {
-      // Stale request errors cannot obscure the active owner's result.
-      if (request === catalogueRequest.current) setError(err instanceof Error ? err.message : "Failed to load services");
+      // Stale request errors cannot obscure the active catalogue result.
+      if (request === catalogueRequest.current) setError(builderLoadErrorMessage(err));
     } finally {
       // The newest request alone owns the catalogue loading indicator.
       if (request === catalogueRequest.current) setLoading(false);
     }
   }
 
-  // runSearch resets pagination and performs a server-backed service search.
+  /** Resets pagination and performs a server-backed service search. */
   async function runSearch(q: string) {
-    setSearchParams(prev => {
+    setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.set("q", q);
       next.set("page", "1");
       next.delete("serviceId");
-      next.delete("service");
-      next.delete("slug");
       return next;
     }, { replace: true });
     setSearching(true);
@@ -1923,8 +762,9 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
     }
   }
 
-  // Debounced search on type, matching the services page behavior.
+  // Debounce live search inputs to avoid per-keystroke selector queries.
   useEffect(() => {
+    // Clearing the query resets searching state immediately without waiting for a debounce timer.
     if (!query.trim()) {
       setSearching(false);
       return;
@@ -1935,179 +775,55 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
     return () => clearTimeout(id);
   }, [query]);
 
-  // handleSearch submits the current service query without navigation.
+  /** Submits the active service search query without full page navigation. */
   async function handleSearch(e: FormEvent) {
     e.preventDefault();
     runSearch(query);
   }
 
-  // handleClear restores the unfiltered first selector page.
+  /** Clears search filters and reloads the unfiltered first selector page. */
   async function handleClear() {
     setQuery("");
-    setSearchParams(prev => {
+    setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
       next.delete("q");
       next.delete("serviceId");
-      next.delete("service");
-      next.delete("slug");
       next.set("page", "1");
       return next;
     }, { replace: true });
     loadData(1, "", false);
   }
 
-  // Load only teams the actor may choose as an owner. This query intentionally
-  // exposes no bindings or roles, so builders do not need access.read.
+  // Reopening discovery fetches authorized services; review mode never broad-loads the catalogue.
   useEffect(() => {
-    // Existing ownership is immutable and must not require workspace create permissions.
-    if (source || picker) return;
-    listAppOwningTeams()
-      .then((page) => {
-        setOwnerTeams(page.items);
-      })
-      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "Could not load owning teams."));
-  }, [workflowContext.appID]);
-
-  const totalSelectedServices = builderServiceCount(source, workflowSelection, data, { selections, selectAllServices, webhookSelections, mcpSelections, versionSelections });
-  // Only new service-bearing apps need to discover credentials shared with their owner.
-  const loadBuckets = !source && !picker && totalSelectedServices > 0;
-  const [bucketError, setBucketError] = useState("");
-  useEffect(/** Keep stale owner requests and removed services from repopulating the selector. */ () => {
-    // Discard old choices before fetching a new owner's authorized list.
-    setAvailableBuckets([]);
-    setBucketError("");
-    // Agent-only drafts stay independent of bucket permissions and catalogue availability.
-    if (!loadBuckets) return;
-    let active = true;
-    listAppBuildSelectors(ownerTeamId, "BUCKET", "", 100, 0).then(/** Only this owner's authorized choices may become defaults. */ page => {
-      // Owner or scope changes invalidate an in-flight request.
-      if (!active) return;
-      setAvailableBuckets(page.items);
-      setBucketId(/** Preserve a previous selection only if the new catalogue still allows it. */ current => preferredAppBucket(page.items, current));
-    }).catch(/** Report credential lookup failures only while the form needs the selector. */ (cause: unknown) => {
-      // An obsolete failure must not obstruct a new owner or agent-only draft.
-      if (active) setBucketError(cause instanceof Error ? cause.message : "Could not load available buckets.");
-    });
-    return /** Ignore late responses once the draft changes. */ () => { active = false; };
-  }, [ownerTeamId, loadBuckets]);
-
-  // Reopening discovery fetches current authorized services; review never broad-loads the catalogue.
-  useEffect(() => {
+    // Review mode renders selected rows without issuing a catalogue selector request.
     if (!browsingServices) return;
-    setPage(1);
+    // Reset the route page parameter when entering discovery so browsing always starts at page 1.
+    if (page !== 1) writePageParam(1);
     void loadData(1, query.trim());
-  }, [ownerTeamId, workflowContext.appID, browsingServices, initialSelectedServiceId]);
+  }, [browsingServices, initialSelectedServiceId]);
 
-  // Re-fetch authorized services when page changes for both personal and team ownership.
+  // Track workspace services best-effort so empty-state copy distinguishes empty workspaces from access restrictions.
   useEffect(() => {
-    if (page > 1) {
-      loadData(page, query.trim());
-    }
-  }, [page, ownerTeamId]);
-
-  // Which services are already tracked in this account's workspace --
-  // loaded once, best-effort. The Engine (not the Registry) owns this, so a
-  // failure here just means pin-syncing after generate is skipped for this
-  // session; it must never block SDK generation itself.
-  useEffect(() => {
-    if (!isAuth || !canReadServices) {
-      // Builder-only actors rely on plan/apply for authoritative workspace
-      // validation instead of issuing a service.read query they cannot use.
+    // Actors without service.read skip workspace enumeration rather than triggering a forbidden read.
+    if (!canReadServices) {
       setWorkspaceServicesLoaded(false);
       return;
     }
     api.workspace.getServices()
-      .then(services => setWorkspaceServiceIds(new Set(services.map(s => s.service_id))))
+      .then((services) => setWorkspaceServiceIds(new Set(services.map((s) => s.service_id))))
       .catch(() => {})
       .finally(() => setWorkspaceServicesLoaded(true));
-  }, [canReadServices, isAuth]);
+  }, [canReadServices]);
 
-  // After a successful generate, keep the workspace's pinned version in
-  // sync with whatever was just generated -- otherwise a workspace could
-  // silently drift from "what SDK code its consumers actually run" (the
-  // exact gap the reconciled Service Versions plan's Phase 5 flagged).
-  // Scoped to services already in the workspace: generating an SDK for a
-  // service that was never added doesn't add it as a side effect -- that
-  // stays an explicit action via the existing Add-to-Workspace button.
-  // Best-effort and silent: a sync failure shouldn't turn a successful
-  // generate into an error the user has to react to.
-  const syncWorkspacePinsAfterGenerate = async (
-    selectionPayload: { service_id: string; service_version_id?: string }[],
-  ) => {
-    const tracked = selectionPayload.filter(sel => workspaceServiceIds.has(sel.service_id));
-    await Promise.all(tracked.map(async sel => {
-      const svcData = data.find(d => d.service.id === sel.service_id);
-      if (!svcData) return;
-      const selectedVersion = sel.service_version_id
-        ? svcData.serviceVersions.find((v) => v.id === sel.service_version_id)
-        : undefined;
-      // Generated SDK scopes are exact-version only; if a service_version_id
-      // is absent, keep the existing workspace pin untouched.
-      const versionTag = selectedVersion?.name || "";
-      if (!sel.service_version_id || !versionTag) return;
-      try {
-        await api.workspace.addService(sel.service_id, svcData.service.name, versionTag, sel.service_version_id);
-      } catch {
-        // Silent: see function comment.
-      }
-    }));
-  };
-
-  // loadMoreResource appends operations without crossing the selected version.
-  const loadMoreResource = async (serviceId: string, resourceName: string) => {
-    // Find the resourceId based on the first endpoint's resource_id in this service
-    const serviceData = data.find(s => s.service.id === serviceId);
-    if (!serviceData) return;
-    const sample = serviceData.integrations.find(ep => ep.resource === resourceName);
-    if (!sample || !sample.resource_id) return;
-
-    const resourceId = sample.resource_id;
-    const serviceVersionId = versionSelections[serviceId];
-    // Exact SDK scopes must never load an unversioned union of operations.
-    if (!serviceVersionId) return;
-    if (loadingResource[resourceId] || !hasMoreResources[resourceId]) return;
-
-    setLoadingResource(prev => ({ ...prev, [resourceId]: true }));
-    try {
-      const currentOffset = resourceOffsets[resourceId] || 0;
-      const response = await api.graphql<{ resourceIntegrations: IntegrationObject[] }>(BUILDER_RESOURCE_GQL, {
-        resourceId,
-        serviceId,
-        serviceVersionId,
-        limit: 50,
-        offset: currentOffset,
-      });
-      const enriched = response.resourceIntegrations.map(ep => ({ ...ep, resource: resourceName, resource_id: resourceId }));
-
-      setData(prev => {
-        return prev.map(s => {
-          if (s.service.id === serviceId) {
-            return {
-              ...s,
-              integrations: [...s.integrations, ...enriched]
-            };
-          }
-          return s;
-        });
-      });
-
-      setResourceOffsets(prev => ({ ...prev, [resourceId]: currentOffset + 50 }));
-      setHasMoreResources(prev => ({ ...prev, [resourceId]: response.resourceIntegrations.length === 50 }));
-    } catch (err) {
-      toast.error("Failed to load more endpoints: " + (err instanceof Error ? err.message : String(err)));
-    } finally {
-      setLoadingResource(prev => ({ ...prev, [resourceId]: false }));
-    }
-  };
-
-  // loadServiceIntegrations loads versions plus the effective version contract.
+  /** Loads service versions and contract metadata lazily on first expansion. */
   const loadServiceIntegrations = async (serviceId: string) => {
-    const serviceData = data.find(s => s.service.id === serviceId);
+    const serviceData = data.find((s) => s.service.id === serviceId);
+    // Avoid redundant bootstrap requests when the service is already loaded or in flight.
     if (!canLoadBuilderService(serviceData, loadedServices[serviceId], loadingService[serviceId])) return;
 
-    setLoadingService(prev => ({ ...prev, [serviceId]: true }));
+    setLoadingService((prev) => ({ ...prev, [serviceId]: true }));
     try {
-      // Only fetch webhooks and service versions on expand — endpoints load lazily per resource
       const webhookRes = await api.graphql<BuilderServiceBootstrap>(`
         query($id: String!) {
           service(id: $id) {
@@ -2127,41 +843,34 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
 
       const bootstrap = builderBootstrapRows(webhookRes);
       setData((previous) => previous.map((candidate) => mergeBuilderServiceBootstrap(candidate, serviceId, bootstrap)));
-
-      const serviceVersion = effectiveBuilderVersion(
-        bootstrap.versions,
-        bootstrap.service?.current_service_version
-      );
+      const serviceVersion = effectiveBuilderVersion(bootstrap.versions, bootstrap.service?.current_service_version);
+      // Pin the loaded service to its authoritative default version when available.
       if (serviceVersion) {
-        setVersionSelections(prev => ({ ...prev, [serviceId]: serviceVersion.id }));
+        setVersionSelections((prev) => ({ ...prev, [serviceId]: serviceVersion.id }));
       }
-
-      setLoadedServices(prev => ({ ...prev, [serviceId]: true }));
+      setLoadedServices((prev) => ({ ...prev, [serviceId]: true }));
     } catch (err) {
       toast.error("Failed to load service data: " + (err instanceof Error ? err.message : String(err)));
     } finally {
-      setLoadingService(prev => ({ ...prev, [serviceId]: false }));
+      setLoadingService((prev) => ({ ...prev, [serviceId]: false }));
     }
   };
 
-  // Open the authorized service's operation picker once; failures remain explicit and can be retried by expanding it.
+  // Expand a deep-linked service once after authorized selector admission completes.
   useEffect(() => {
-    // Seed hydration owns edit/template scope and must settle before a new-service shortcut opens a row.
-    if (!initialSelectedServiceId || (picker && (seedBusy || hydratedSeed.current !== picker.seed))) return;
-    const attempt = `${ownerTeamId}:${initialSelectedServiceId}`;
-    // Metadata can only be loaded after this owner's selector has admitted the exact requested service.
-    if (focusedServiceAdmission !== attempt || focusedServiceAttempt.current === attempt || !data.some((row) => row.service.id === initialSelectedServiceId)) return;
-    focusedServiceAttempt.current = attempt;
-    setExpanded((previous) => ({ ...previous, [initialSelectedServiceId]: true }));
+    // Seed hydration owns edit/template scope and must settle before a shortcut opens a row.
+    if (!initialSelectedServiceId || seedBusy || hydratedSeed.current !== seed) return;
+    // Load metadata only after the selector explicitly admitted the requested service.
+    if (focusedServiceAdmission !== initialSelectedServiceId || focusedServiceAttempt.current === initialSelectedServiceId || !data.some((row) => row.service.id === initialSelectedServiceId)) return;
+    focusedServiceAttempt.current = initialSelectedServiceId;
+    setActiveServiceId(initialSelectedServiceId);
     void loadServiceIntegrations(initialSelectedServiceId);
-  }, [initialSelectedServiceId, ownerTeamId, focusedServiceAdmission, data, seedBusy, picker?.seed]);
+  }, [initialSelectedServiceId, focusedServiceAdmission, data, seedBusy, seed]);
 
-  // handleVersionSelection replaces all version-bound builder rows together.
+  /** Replaces all version-bound operation and webhook rows together when changing a service pin. */
   async function handleVersionSelection(serviceId: string, serviceVersionId: string) {
     const serviceData = data.find((candidate) => candidate.service.id === serviceId);
-    const selected = serviceData?.serviceVersions.find(
-      (candidate) => candidate.id === serviceVersionId
-    );
+    const selected = serviceData?.serviceVersions.find((candidate) => candidate.id === serviceVersionId);
     // Only a loaded immutable version can replace the current pin.
     if (!serviceData || !selected) return;
 
@@ -2177,7 +886,7 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
               service: {
                 ...candidate.service,
                 current_service_version: contract.current_service_version,
-                base_url: contract.base_url || "",
+                base_url: effectiveAppBuilderServiceURL(contract) || contract.base_url || "",
                 servers: contract.servers || [],
                 resources: contract.resources || [],
               },
@@ -2186,12 +895,9 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
             }
           : candidate
       ));
-      // Explicit IDs belong to a version, so carrying them across a pin change
-      // could generate a selection the Registry correctly rejects.
+      // Explicit IDs belong to one version and must be cleared on pin changes.
       setSelections((previous) => ({ ...previous, [serviceId]: new Set() }));
       setWebhookSelections((previous) => ({ ...previous, [serviceId]: new Set() }));
-      // A different service version cannot retain the old catalog revision.
-      updateMcpSelection(serviceId, undefined);
       setSelectAllServices((previous) => {
         const next = new Set(previous);
         next.delete(serviceId);
@@ -2211,403 +917,177 @@ export function AppServiceBuilder({ loaderData, picker }: { loaderData: BuilderD
     }
   }
 
-  // loadResourceEndpoints loads the first operation page for the selected version.
+  /** Loads the first page of operations for a resource under the pinned service version. */
   const loadResourceEndpoints = async (serviceId: string, resourceId: string, resourceName: string) => {
     const serviceVersionId = versionSelections[serviceId];
-    if (!serviceVersionId) return;
-    if (loadingResourceByName[resourceName]) return;
-    setLoadingResourceByName(prev => ({ ...prev, [resourceName]: true }));
+    // Require a pinned version and deduplicate concurrent resource requests.
+    if (!serviceVersionId || loadingResourceByName[resourceName]) return;
+    setLoadingResourceByName((prev) => ({ ...prev, [resourceName]: true }));
     try {
       const response = await api.graphql<{ resourceIntegrations: IntegrationObject[] }>(
         BUILDER_RESOURCE_GQL,
-        { resourceId, serviceId, serviceVersionId, limit: 50, offset: 0 }
+        { resourceId, serviceId, serviceVersionId, limit: 50, offset: 0 },
       );
-      const enriched = response.resourceIntegrations.map(ep => ({ ...ep, resource: resourceName, resource_id: resourceId }));
-      setData(prev => prev.map(s => {
+      const enriched = response.resourceIntegrations.map((ep) => ({ ...ep, resource: resourceName, resource_id: resourceId }));
+      setData((prev) => prev.map((s) => {
+        // Leave sibling services untouched when merging freshly loaded operations for one service.
         if (s.service.id !== serviceId) return s;
-        // Append, deduplicating by id
-        const existing = new Set(s.integrations.map(e => e.id));
-        return { ...s, integrations: [...s.integrations, ...enriched.filter(e => !existing.has(e.id))] };
+        const existing = new Set(s.integrations.map((e) => e.id));
+        return { ...s, integrations: [...s.integrations, ...enriched.filter((e) => !existing.has(e.id))] };
       }));
       const hasMore = response.resourceIntegrations.length === 50;
-      setHasMoreResources(prev => ({ ...prev, [resourceId]: hasMore }));
-      setResourceOffsets(prev => ({ ...prev, [resourceId]: hasMore ? 50 : 0 }));
+      setHasMoreResources((prev) => ({ ...prev, [resourceId]: hasMore }));
+      setResourceOffsets((prev) => ({ ...prev, [resourceId]: hasMore ? 50 : 0 }));
     } catch (err) {
       toast.error("Failed to load endpoints for " + resourceName + ": " + (err instanceof Error ? err.message : String(err)));
     } finally {
-      setLoadingResourceByName(prev => ({ ...prev, [resourceName]: false }));
+      setLoadingResourceByName((prev) => ({ ...prev, [resourceName]: false }));
     }
   };
 
-  // toggleExpand lazily loads immutable service metadata on first expansion.
-  const toggleExpand = (serviceId: string) => {
-    const willExpand = !expanded[serviceId];
-    setExpanded(prev => ({ ...prev, [serviceId]: willExpand }));
-    if (willExpand) {
-      loadServiceIntegrations(serviceId);
-    }
-  };
+  /** Appends the next page of operations without crossing the pinned version boundary. */
+  const loadMoreResource = async (serviceId: string, resourceName: string) => {
+    const serviceData = data.find((s) => s.service.id === serviceId);
+    // Require a loaded service row with a sample operation to locate the resource ID.
+    if (!serviceData) return;
+    const sample = serviceData.integrations.find((ep) => ep.resource === resourceName);
+    // Pagination requires a concrete resource ID; skip when no prior endpoint established one.
+    if (!sample || !sample.resource_id) return;
 
-  // toggleEndpoint changes one explicit operation selection.
-  const toggleEndpoint = (serviceId: string, endpointId: string) => {
-    setSelections(prev => {
-      const nextSet = new Set(prev[serviceId]);
-      if (nextSet.has(endpointId)) {
-        nextSet.delete(endpointId);
-      } else {
-        nextSet.add(endpointId);
-      }
-      return { ...prev, [serviceId]: nextSet };
-    });
-  };
+    const resourceId = sample.resource_id;
+    const serviceVersionId = versionSelections[serviceId];
+    // Exact scopes must never load an unversioned union of operations.
+    if (!serviceVersionId || loadingResource[resourceId] || !hasMoreResources[resourceId]) return;
 
-  // toggleWebhook changes one explicit event selection.
-  const toggleWebhook = (serviceId: string, webhookId: string) => {
-    setWebhookSelections(prev => {
-      const nextSet = new Set(prev[serviceId]);
-      if (nextSet.has(webhookId)) {
-        nextSet.delete(webhookId);
-      } else {
-        nextSet.add(webhookId);
-      }
-      return { ...prev, [serviceId]: nextSet };
-    });
-  };
-
-  // toggleSelectAllEndpoints switches between compact all and explicit operation IDs.
-  const toggleSelectAllEndpoints = (serviceId: string) => {
-    const isSelectAll = selectAllServices.has(serviceId);
-    if (isSelectAll) {
-      setSelectAllServices(prev => { const s = new Set(prev); s.delete(serviceId); return s; });
-      setSelections(prev => ({ ...prev, [serviceId]: new Set() }));
-    } else {
-      setSelectAllServices(prev => new Set([...prev, serviceId]));
-      setSelections(prev => ({ ...prev, [serviceId]: new Set() }));
-    }
-  };
-
-  // toggleSelectAllWebhooks selects or clears every loaded webhook for a service.
-  const toggleSelectAllWebhooks = (serviceId: string, webhooks: WebhookObject[]) => {
-    if (webhooks.length === 0) return;
-    const allSelected = (webhookSelections[serviceId]?.size || 0) === webhooks.length;
-    if (allSelected) {
-      setWebhookSelections(prev => ({ ...prev, [serviceId]: new Set() }));
-    } else {
-      setWebhookSelections(prev => ({ ...prev, [serviceId]: new Set(webhooks.map((w) => w.id)) }));
-    }
-  };
-
-  const physicalSelected = data.reduce((acc, { service, integrations }) => {
-    const endpointCount = selectAllServices.has(service.id)
-      ? (service.endpoint_count || integrations.length || 0)
-      : (selections[service.id]?.size || 0);
-    return acc + endpointCount + (webhookSelections[service.id]?.size || 0) + importedMcpCount(mcpSelections[service.id]);
-  }, 0);
-  const totalSelectedWebhooks = Object.values(webhookSelections).reduce((total, selected) => total + selected.size, 0);
-  // An existing app's hidden manual choices cannot expand its immutable source.
-  // Hosted aliases count as callable capabilities even without physical selections.
-  const attachedAliases = new Set(Object.keys(source?.config.unified_apps ?? {}));
-  if (attachment) attachedAliases.add(attachmentAlias);
-  const agentCount = Object.keys(agentSelections).length;
-  const totalSelected = builderPhysicalCount(source, physicalSelected) + workflowSelection.operations + attachedAliases.size + agentCount;
-
-  // Task 7 (engine_workspace_registration_plan.md): the Registry's direct
-  // /sdks/generate is now workspace-gated server-side (Task 6), so a
-  // service that isn't activated would just fail at generate time with no
-  // warning beforehand. Surface that here instead: any currently-selected
-  // service missing from workspaceServiceIds blocks Generate and gets an
-  // inline "Add to Workspace" button, mirroring the same filter
-  // handleGenerate itself uses to decide which services are "selected".
-  const selectedServiceIdsForGate = data
-    .filter(({ service }) =>
-      selectAllServices.has(service.id) ||
-      (selections[service.id]?.size || 0) > 0 ||
-      (webhookSelections[service.id]?.size || 0) > 0 || importedMcpCount(mcpSelections[service.id]) > 0
-    )
-    .map(({ service }) => service.id);
-  const unactivatedSelectedServiceIds = unactivatedBuilderServices(Boolean(source), isAuth, canReadServices, workspaceServicesLoaded, selectedServiceIdsForGate, workspaceServiceIds);
-
-  // handleServiceAddedToWorkspace updates the local activation gate after success.
-  const handleServiceAddedToWorkspace = (serviceId: string) => {
-    setWorkspaceServiceIds(prev => new Set(prev).add(serviceId));
-  };
-
-  /** Previews duplicate versions when app-read access is available. */
-  const checkDuplicateSDK = async () => {
-    if (!sdkName.trim() || !appVersion.trim()) {
-      setIsDuplicate(false);
-      return;
-    }
-    if (!canReadApps) {
-      // Immutable-version conflicts are still rejected by plan/apply; skipping
-      // this optional preview avoids turning app.create into implicit app.read.
-      setIsDuplicate(false);
-      return;
-    }
-    setCheckingDuplicate(true);
+    setLoadingResource((prev) => ({ ...prev, [resourceId]: true }));
     try {
-      const queryStr = `query($search: String!, $version: String!) { apps(kind: "sdk", search: $search, version: $version, limit: 1, offset: 0) { items { name version } } }`;
-      const res = await api.mcpGraphql<{ apps: { items: { name: string; version: string }[] } }>(queryStr, {
-        search: sdkName.trim(),
-        version: appVersion.trim(),
+      const currentOffset = resourceOffsets[resourceId] || 0;
+      const response = await api.graphql<{ resourceIntegrations: IntegrationObject[] }>(BUILDER_RESOURCE_GQL, {
+        resourceId,
+        serviceId,
+        serviceVersionId,
+        limit: 50,
+        offset: currentOffset,
       });
-      setIsDuplicate(res.apps.items.some(item => item.name === sdkName.trim() && item.version === appVersion.trim()));
-    } catch {
-      setIsDuplicate(false);
-    } finally {
-      setCheckingDuplicate(false);
-    }
-  };
-
-  // Auth fields use exact source pins for successors and the same reviewed selections as new-app generation.
-  const authServices: AppAuthService[] = source ? source.service_pins.flatMap((pin) => {
-    const service = source.config.services[pin.key];
-    // Inbound-only selections have no provider request whose auth can be changed.
-    if (!service || (!service.operations?.length && !service.select_all)) return [];
-    return [{ key: pin.key, service_id: pin.service_id, version: service.version, auth: service.auth }];
-  }) : buildAppSelections(data, { selections, selectAllServices, webhookSelections, mcpSelections, versionSelections }).flatMap((selection) => {
-    const [key, service] = appServiceEntry(selection, data);
-    // A selected version is required before fetching its auth contract.
-    if (!service.version || (!(service.operations as string[]).length && !selection.select_all)) return [];
-    return [{ key, service_id: selection.service_id, version: String(service.version) }];
-  });
-  const authIdentities = Object.fromEntries(authServices.map((service) => [service.key, service.service_id]));
-
-  // handleGenerate validates, plans, applies, and reports one app build.
-  const handleGenerate = async (e: FormEvent) => {
-    // Direct links and stale UI state cannot select an ungranted app type.
-    if (!builderCanSubmit(source, allowedModes, generationMode)) {
-      e.preventDefault();
-      setError(apiErrorMessage(403, {
-        code: "permission_denied",
-        missing: [{ permission: generationMode === "app" ? "app.sdk.create + app.mcp.create" : `app.${generationMode}.create`, resource_type: "workspace", resource_id: access?.workspace_id ?? "" }],
-      }));
-      return;
-    }
-    e.preventDefault();
-    // Existing private service mappings are authoritative and are never reconstructed from catalogue rows.
-    const selectionPayload = builderPhysicalSelections(source, data, {
-      selections,
-      selectAllServices,
-      webhookSelections,
-      mcpSelections,
-      versionSelections,
-    });
-    const validation = validateGenerationInput({
-      selections: selectionPayload,
-      // Agent-only apps satisfy the same non-service scope check as hosted workflow attachments.
-      workflowCount: workflows.length + attachedAliases.size + agentCount,
-      source: workflowContext.config,
-      data,
-      sdkName,
-      generationMode,
-      availableBuckets,
-      bucketId,
-      ownerTeamId,
-      webhookAttachment,
-    });
-    if (!validation.ok) {
-      reportGenerationValidation(toast, validation);
-      return;
-    }
-
-    // Conflicting workflow graphs must fail before enabling any workspace dependency.
-    if (workflowSelection.error) { setError(workflowSelection.error); return; }
-    const confirmed = await confirmDuplicateGeneration({
-      toast,
-      mode: generationMode,
-      duplicate: isDuplicate,
-      name: sdkName,
-      version: appVersion,
-    });
-    if (!confirmed) return;
-
-    setGenerating(true);
-    setGenerateStatus("Starting app creation...");
-    setSdkDeployment(null);
-    setMcpDeployment(null);
-    setSdkTokenCopied(false);
-    setMcpTokenCopied(false);
-    try {
-      const ownerTeamSlug = builderOwner(source, ownerTeams, ownerTeamId);
-      const physicalConfig = buildGenerationConfig({
-        mcpDescription, intelligentSearch,
-        mode: generationMode,
-        name: sdkName,
-        version: appVersion,
-        // Attachment-only apps do not request a credential grant during publication.
-        bucket: validation.bucket?.display_name,
-        selections: selectionPayload,
-        data,
-        language,
-        webhookAttachment,
-        hasWebhookSelections: validation.hasWebhookSelections,
-      });
-
-      // Physical selections use the shared SDK and MCP completion lifecycle.
-      await completeBuilderCreation({
-        generateExecutionToken,
-        mode: generationMode,
-        ownerTeamSlug,
-        config: { ...applyAppAuthEdits(composeUnifiedAppConsumer(physicalConfig, source?.config, attachment, attachmentAlias), authEdits, authIdentities), agents: agentSelections },
-        reviewPlan: credentialReview.review,
-        selections: selectionPayload,
-        name: sdkName,
-        version: appVersion,
-        syncWorkspacePins: syncWorkspacePinsAfterGenerate,
-        setStatus: setGenerateStatus,
-        setSdkDeployment,
-        setMcpDeployment,
-      });
-
+      const enriched = response.resourceIntegrations.map((ep) => ({ ...ep, resource: resourceName, resource_id: resourceId }));
+      setData((prev) => prev.map((s) => (s.service.id === serviceId ? { ...s, integrations: [...s.integrations, ...enriched] } : s)));
+      setResourceOffsets((prev) => ({ ...prev, [resourceId]: currentOffset + 50 }));
+      setHasMoreResources((prev) => ({ ...prev, [resourceId]: response.resourceIntegrations.length === 50 }));
     } catch (err) {
-      toast.error(generationFailureMessage(generationMode, err), 0);
+      toast.error("Failed to load more endpoints: " + (err instanceof Error ? err.message : String(err)));
     } finally {
-      setGenerating(false);
-      setGenerateStatus("");
+      setLoadingResource((prev) => ({ ...prev, [resourceId]: false }));
     }
   };
 
-  const serviceInteractions: BuilderServiceInteractions = {
-    // Hosted source always needs exact operation pins even when events are selectable.
-    specificOperationsOnly: Boolean(picker),
-    allowWebhooks: pickerAllowsWebhooks(picker),
-    expanded,
-    loadedServices,
-    selections,
-    webhookSelections,
-    mcpSelections,
-    updateMcpSelection,
-    selectAllServices,
-    loadingService,
-    expandedSections,
-    versionSelections,
-    hasMoreResources,
-    loadingResourceByName,
-    toggleExpand,
-    toggleSection,
-    toggleEndpoint,
-    toggleWebhook,
-    toggleSelectAllEndpoints,
-    toggleSelectAllWebhooks,
-    handleVersionSelection,
-    loadMoreResource,
-    loadResourceEndpoints,
-  };
-  const selection: BuilderSelectionPaneProps = {
-    ...serviceInteractions,
-    browsingServices,
-    setBrowsingServices,
-    workflows,
-    existingConfig: workflowContext.config,
-    setWorkflows,
-    generating: generating || navigation.state !== "idle",
-    data,
-    generationMode,
-    query,
-    setQuery,
-    searching,
-    handleSearch,
-    handleClear,
-    workspaceServicesLoaded,
-    workspaceServiceCount: workspaceServiceIds.size,
-    ownerTeamId,
-    loading,
-    page,
-    totalPages,
-    totalItems,
-    setPage,
-  };
-  const generation: ConsumerGenerationPanelProps = {
-    generateExecutionToken, setGenerateExecutionToken,
-    serviceAuthentication: <AppServiceAuthFields disabled={generating || describing || selectionPending} services={authServices.map((service) => ({ ...service, auth: authEdits[service.key]?.service_id === service.service_id ? authEdits[service.key].auth : service.auth }))} onChange={(key, auth) => {
-      // Keep the choice bound to the provider that was visible when this control was rendered.
-      setAuthEdits((current) => ({ ...current, [key]: { service_id: authIdentities[key], auth } }));
-    }} />,
-    mcpDescription, setMcpDescription, intelligentSearch, setIntelligentSearch,
-    existingApp: workflowContext.identity,
-    selectedWorkflowCount: workflows.length,
-    selectionError: workflowSelection.error,
-    selectionPending: describing || selectionPending || navigation.state !== "idle",
-    generationMode,
-    ownerTeams,
-    ownerTeamId,
-    setOwnerTeamId,
-    availableBuckets,
-    // A retained selection must still be present in the current owner's available list.
-    bucketId: workflowContext.bucket || (availableBuckets.some(/** Match immutable bucket IDs, never display names. */ item => item.resource_id === bucketId) ? bucketId : ""),
-    setBucketId,
-    onCreateCredential: credentialCreation.create,
-    sdkName,
-    setSdkName,
-    setIsDuplicate,
-    checkDuplicateSDK,
-    totalSelectedWebhooks,
-    webhookAttachment,
-    setWebhookAttachment,
-    appVersion,
-    setAppVersion,
-    checkingDuplicate,
-    isDuplicate,
-    language,
-    setLanguage,
-    agentCount,
-    totalSelectedServices,
-    totalSelected,
-    unactivatedSelectedServiceIds,
-    data,
-    versionSelections,
-    handleServiceAddedToWorkspace,
-    handleGenerate,
-    generating,
-    generateStatus,
-    sdkDeployment,
-    sdkTokenCopied,
-    setSdkTokenCopied,
-    mcpDeployment,
-    mcpTokenCopied,
-    setMcpTokenCopied,
-    AddSelectedServiceToWorkspaceButton,
+  /** Toggles one explicit operation selection inside a service. */
+  const toggleEndpoint = (serviceId: string, endpointId: string) => {
+    setSelections((prev) => {
+      const nextSet = new Set(prev[serviceId]);
+      // Toggle membership cleanly without mutating the previous render's Set.
+      if (nextSet.has(endpointId)) nextSet.delete(endpointId);
+      else nextSet.add(endpointId);
+      return { ...prev, [serviceId]: nextSet };
+    });
   };
 
-  // Workflow extensions choose a destination within the same builder, never through a parallel installer.
-  const destination = <>
-    {/* The named hosted selection stays visible beside the existing review and generation controls. */}
-    {attachment && <section className="mb-5 rounded-xl border border-slate-200 bg-white p-5"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{attachment.name}</h2><span className="text-sm text-slate-500">Unified App · {attachment.version}</span></div><label className="mt-4 block text-sm font-medium"><FieldLabel required>Call name</FieldLabel><input required value={attachmentAlias} onChange={(event) => setAttachmentAlias(event.target.value)} className="mt-2 min-h-11 w-full rounded-lg border border-slate-300 px-3 text-sm" /></label><p className="mt-2 text-xs text-slate-500">This name identifies the app in your SDK or MCP. Existing operations and settings are preserved when creating a new version.</p></section>}
-    {/* Hosted-app destinations were chosen in the overview dropdown; do not ask again here. */}
-    {!attachment && <BuilderDestinationControl count={workflows.length} appID={workflowContext.appID} onSelect={selectDestination} disabled={generating || navigation.state !== "idle"} />}
-  </>;
+  /** Toggles one explicit inbound event selection inside a service. */
+  const toggleWebhook = (serviceId: string, webhookId: string) => {
+    setWebhookSelections((prev) => {
+      const nextSet = new Set(prev[serviceId]);
+      // Toggle membership cleanly without mutating the previous render's Set.
+      if (nextSet.has(webhookId)) nextSet.delete(webhookId);
+      else nextSet.add(webhookId);
+      return { ...prev, [serviceId]: nextSet };
+    });
+  };
 
-  // Embedded selection reuses all paging and version controls without entering a delivery-specific permission gate.
-  if (picker) return <fieldset disabled={selectionPending} className="min-w-0 space-y-4">
-    {seedBusy && <p role="status" className="text-sm text-slate-500">Loading selected operations…</p>}
-    {webhookFocusLoading && !seedBusy && <p role="status" className="text-sm text-slate-500">Loading webhook service…</p>}
-    {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-    <BuilderCompactSelectionPane
-      {...selection}
-      onLoadService={loadServiceIntegrations}
-      focusedWebhookServiceIds={focusedWebhookServiceIds}
-      preferredEventTabVersion={picker.webhookFocusVersion}
-      eventCoverageNotice={picker.eventCoverageNotice}
-    />
-  </fieldset>;
+  const selected = data.filter((row) => hasServiceSelection(row.service.id, { selections, selectAllServices, webhookSelections, versionSelections }));
+  // Clearing the last capability must keep discovery reachable.
+  const browsing = browsingServices || selected.length === 0;
+  // Browse mode renders strictly the active selector page's services while retaining off-page selections in data.
+  const pageRows = resolveBrowsePageRows(data, pageServiceIds);
+  const rows = browsing ? pageRows : selected;
+  const expandedServiceId = resolveExpandedCompactService(activeServiceId, rows, browsing);
 
-  const pageContent = <BuilderPage
-        creation={source || attachment ? undefined : { onDescribe: describe, onBusyChange: setDescribing, initiallyDescribing: searchParams.get("mode") === "describe" }}
-        destination={destination}
-        // Catalogue authorization controls visibility; draft selection never grants runtime caller access.
-        agents={hasWorkspacePermission(access, "agent.read") ? <AgentPicker value={agentSelections} onChange={setAgentSelections} disabled={generating || navigation.state !== "idle"} /> : undefined}
-        generationMode={generationMode}
-        // Credential lookup errors apply only to drafts that still contain services.
-        error={error || workflowSelection.error || (loadBuckets ? bucketError : "")}
-        selection={selection}
-        generation={generation}
-      />;
-  // Source loading requires app.manage; new-app creation remains governed by its workspace create permission.
-  return <BuilderCreationAccess existing={Boolean(source)} mode={generationMode}>{pageContent}{(sdkDeployment || mcpDeployment) && credentialReview.warning}{credentialCreation.dialog}{credentialReview.dialog}</BuilderCreationAccess>;
+  // Switch into browse mode automatically when clearing the final selection from a hydrated seed so page 1 loads.
+  useEffect(() => {
+    // Wait until seed hydration settles so initial edit/template loads never prematurely query the catalogue.
+    if (seedBusy || hydratedSeed.current !== seed || browsingServices) return;
+    // Open discovery when the operator unchecks their last selected capability.
+    if (selected.length === 0) setBrowsingServices(true);
+  }, [seedBusy, seed, browsingServices, selected.length]);
+
+  /** Keeps at most one service expanded at a time and loads unloaded catalogue rows on expand. */
+  function toggleCompactService(serviceId: string) {
+    const next = expandedServiceId === serviceId ? null : serviceId;
+    setActiveServiceId(next);
+    // Expanding an unloaded service fetches its exact versions and capabilities immediately.
+    if (next && !loadedServices[serviceId] && !loadingService[serviceId]) {
+      void loadServiceIntegrations(serviceId);
+    }
+  }
+
+  return (
+    <fieldset disabled={selectionPending} className="min-w-0 space-y-4">
+      {seedBusy && <p role="status" className="text-sm text-slate-500">Loading selected operations…</p>}
+      {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+      <div className="min-w-0 space-y-3">
+        {/* Catalogue browsing is explicit without nesting a second selected-services header. */}
+        <BuilderBrowseToggle
+          selectedCount={selected.length}
+          browsing={browsing}
+          onToggle={/** Switching catalogue visibility leaves all reviewed selections intact. */ () => setBrowsingServices(!browsing)}
+        />
+        {browsing && (
+          <BuilderSearchForm
+            query={query}
+            setQuery={setQuery}
+            searching={searching}
+            handleSearch={handleSearch}
+            handleClear={handleClear}
+          />
+        )}
+        <BuilderRowsEmptyState
+          browsing={browsing}
+          loading={loading}
+          rowCount={rows.length}
+          query={query}
+          workspaceServicesLoaded={workspaceServicesLoaded}
+          workspaceServiceCount={workspaceServiceIds.size}
+        />
+        {rows.map((item) => (
+          <CompactServiceCapabilities
+            key={item.service.id}
+            item={item}
+            selectedOperations={selections[item.service.id] ?? new Set<string>()}
+            selectedEvents={webhookSelections[item.service.id] ?? new Set<string>()}
+            version={versionSelections[item.service.id] ?? item.serviceVersions[0]?.id ?? ""}
+            loaded={Boolean(loadedServices[item.service.id])}
+            loading={Boolean(loadingService[item.service.id])}
+            allowEvents={Boolean(allowWebhooks)}
+            expanded={expandedServiceId === item.service.id}
+            onToggleExpanded={/** Keep only one service expanded at a time while preserving selections in collapsed rows. */ () => toggleCompactService(item.service.id)}
+            onLoad={/** Bootstrap remains directly retryable after a failed contract read. */ () => loadServiceIntegrations(item.service.id)}
+            onVersion={/** Changing the version invalidates stale operation and resource identities. */ (version) => handleVersionSelection(item.service.id, version)}
+            onOperation={/** Toggle only the exact operation represented by this row. */ (id) => toggleEndpoint(item.service.id, id)}
+            onEvent={/** Provider events remain a separate explicit selection. */ (id) => toggleWebhook(item.service.id, id)}
+            onResource={/** Resource loading is presentation-only and never activates a provider service. */ (id, name) => loadResourceEndpoints(item.service.id, id, name)}
+            onMore={/** Paging retains the selected service and version rather than resolving a newer contract. */ (name) => loadMoreResource(item.service.id, name)}
+            resourceLoading={loadingResourceByName}
+            resourceMore={hasMoreResources}
+          />
+        ))}
+        {browsing && (
+          <BuilderPagination
+            loading={loading}
+            page={page}
+            totalPages={totalPages}
+            totalItems={totalItems}
+            setPage={handlePageChange}
+          />
+        )}
+      </div>
+    </fieldset>
+  );
 }
-
-/** Reads an optional imported selection without mixing its revision with physical row IDs. */
-function selectedImportedMcp(maps: SelectionMaps, serviceId: string) { return maps.mcpSelections?.[serviceId]; }
-/** Uses the explicit version pin before the service's initially displayed version. */
-function selectedBuilderVersion(maps: SelectionMaps, serviceId: string, data?: ServiceData) { return maps.versionSelections[serviceId] || data?.serviceVersions[0]?.id; }

@@ -105,7 +105,8 @@ test("services render as descriptive catalogue cards", async () => {
   assert.match(listSource, /<IntegrationDescription description=\{service\.description\}/);
   assert.doesNotMatch(listSource, /line-clamp-3/);
   assert.match(listSource, /<ServiceAnalytics endpointCount=\{service\.endpoint_count\} webhookCount=\{service\.webhook_count\}/);
-  assert.match(listSource, /title=\{apiURL\} className="mt-1 break-all font-mono/);
+  assert.match(listSource, /title=\{apiURL\} className="mt-1 truncate font-mono/);
+  assert.match(listSource, /mt-3 flex flex-wrap items-center gap-1\.5 empty:hidden/);
   assert.doesNotMatch(listSource, /function DefaultAPIURL/);
   assert.match(listSource, /explicitDefault \|\| production \|\| service\.servers\[0\]/);
   assert.match(listSource, /if \(!content\) return null/);
@@ -176,19 +177,6 @@ test("public insights forwards exact version, object, and transport scopes", asy
   assert.match(section, /registry_object_id: \$registryObjectId/);
   assert.match(section, /transport: \$transport/);
   assert.match(section, /serviceVersionId: params\.serviceVersionId/);
-});
-
-test("connection profiles request v3 identity, visibility, and literal bindings", async () => {
-  const source = await readFile(apiPath, "utf8");
-  const selection = sourceSection(source, "const workspaceConnectionProfileSelection", "export interface SecretMeta");
-  const methods = sourceSection(source, "getWorkspaceConnectionProfile:", "listNotifications:");
-
-  for (const field of ["registry_profile_id", "is_public", "literal_value"]) {
-    assert.match(selection, new RegExp(`\\b${field}\\b`));
-  }
-  // Read, set, and reset must return the same effective-profile shape.
-  assert.equal(methods.match(/\$\{workspaceConnectionProfileSelection\}/g)?.length, 3);
-  assert.doesNotMatch(selection, /\blocally_overridden\b/);
 });
 
 test("specification import apply submits the reviewed artifact receipt", async () => {

@@ -102,7 +102,7 @@ func TestWebhookDiagnosticsIngressPrivacy(t *testing.T) {
 			const body = `{"private":"PRIVATE_SENTINEL"}`
 			const slug = "diagnostic-ingress"
 			seedConfig(slug, &webhookConfig{AuthType: "hmac_signature", SignatureHeader: "X-Signature"}, "synthetic-signing-key")
-			registration, err := testWebhookConfigStore.GetWorkspaceWebhookBySlug(context.Background(), slug)
+			registration, err := testWebhookConfigStore.GetBucketWebhookBySlug(context.Background(), slug)
 			require.NoError(t, err)
 			registration.ID = uuid.New()
 			repository := &webhookDiagnosticCaptureStore{fail: tc.fail}

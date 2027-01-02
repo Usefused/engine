@@ -210,3 +210,73 @@ func TestBillingRecoveryKeepsRuntimeBlocked(t *testing.T) {
 		}
 	}
 }
+
+// TestLicenseEnforcement_FusedV1RuntimeRoutesHeartbeatGate verifies that exact Fused v1 runtime
+// routes stop when the heartbeat lease expires while adjacent control routes stay accessible.
+func TestLicenseEnforcement_FusedV1RuntimeRoutesHeartbeatGate(t *testing.T) {
+	entitlement.LiveEntitlement.Reset()
+	t.Cleanup(entitlement.LiveEntitlement.Reset)
+	entitlement.EngineHeartbeatLeaseExpired.Store(true)
+
+	blocked := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/v1/execute"},
+		{http.MethodGet, "/v1/catalog"},
+		{http.MethodGet, "/v1/executions/exec-123"},
+		{http.MethodPost, "/v1/executions/exec-123/rerun"},
+		{http.MethodPost, "/v1/tokens/substitute"},
+		{http.MethodPost, "/mcp"},
+		{http.MethodDelete, "/mcp"},
+		{http.MethodGet, "/v1/events/stream"},
+	}
+	for _, tc := range blocked {
+		called := false
+		handler := LicenseEnforcement(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		// Every Fused v1 runtime endpoint must return 503 without executing downstream handlers when the lease expires.
+		if rec.Code != http.StatusServiceUnavailable || called {
+			t.Fatalf("%s %s: got status=%d called=%t, want 503/false", tc.method, tc.path, rec.Code, called)
+		}
+	}
+
+	allowed := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/v1/tokens"},
+		{http.MethodPost, "/v1/tokens"},
+		{http.MethodDelete, "/v1/tokens/tok-123"},
+		{http.MethodGet, "/v1/token-policies"},
+		{http.MethodGet, "/v1/buckets/bucket-123/webhooks"},
+		{http.MethodPost, "/v1/buckets/bucket-123/webhooks"},
+		{http.MethodGet, "/v1/triggers"},
+		{http.MethodPost, "/v1/triggers"},
+		{http.MethodGet, "/v1/execute"},
+		{http.MethodPost, "/v1/catalog"},
+		{http.MethodGet, "/v1/tokens/substitute"},
+		{http.MethodPost, "/v1/events/stream"},
+		{http.MethodGet, "/mcp"},
+		{http.MethodGet, "/v1/executions/exec-123/"},
+		{http.MethodPost, "/v1/executions//rerun"},
+		{http.MethodDelete, "/v1/executions/exec-123"},
+	}
+	for _, tc := range allowed {
+		called := false
+		handler := LicenseEnforcement(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+		// Control-plane management and non-runtime methods must not be blocked by heartbeat lease expiry.
+		if rec.Code != http.StatusOK || !called {
+			t.Fatalf("%s %s: got status=%d called=%t, want 200/true", tc.method, tc.path, rec.Code, called)
+		}
+	}
+}

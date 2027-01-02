@@ -18,6 +18,36 @@ import (
 	"github.com/Usefused/engine/internal/engine/store"
 )
 
+// init registers the Execution Grant, OIDC binding, declarative grant-config, and trigger
+// dynamic requirement families in the shared built-in role contract acceptance matrix.
+func init() {
+	acceptanceDynamicPermissions[dynamicExecutionGrantWrite] = []accesscontrol.Permission{
+		accesscontrol.PermissionTokenManage,
+		accesscontrol.PermissionBucketUse,
+		accesscontrol.PermissionBucketWebhooksSubscribe,
+	}
+	acceptanceDynamicPermissions[dynamicGrantOIDCBindingWrite] = []accesscontrol.Permission{
+		accesscontrol.PermissionTokenManage,
+		accesscontrol.PermissionBucketUse,
+		accesscontrol.PermissionBucketWebhooksSubscribe,
+	}
+	acceptanceDynamicPermissions[dynamicGrantConfigPlan] = []accesscontrol.Permission{
+		accesscontrol.PermissionTokenManage,
+		accesscontrol.PermissionBucketUse,
+		accesscontrol.PermissionBucketWebhooksSubscribe,
+	}
+	acceptanceDynamicPermissions[dynamicGrantConfigApply] = []accesscontrol.Permission{
+		accesscontrol.PermissionTokenManage,
+		accesscontrol.PermissionBucketUse,
+		accesscontrol.PermissionBucketWebhooksSubscribe,
+	}
+	acceptanceDynamicPermissions[dynamicTriggerWrite] = []accesscontrol.Permission{
+		accesscontrol.PermissionTokenManage,
+		accesscontrol.PermissionBucketUse,
+		accesscontrol.PermissionBucketWebhooksSubscribe,
+	}
+}
+
 func TestControlRESTPolicyManifestIsValid(t *testing.T) {
 	if err := validateControlRESTPolicies(); err != nil {
 		t.Fatal(err)
@@ -88,11 +118,6 @@ func TestControlRESTPolicyManifestCoversNativeRoutes(t *testing.T) {
 	err := chi.Walk(router, func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		path := sampleControlRoutePath(route)
 		request := requestWithActor(t, method, path, actor)
-		if route == workspaceAppTokensPath {
-			query := request.URL.Query()
-			query.Set("app_family_id", uuid.NewString())
-			request.URL.RawQuery = query.Encode()
-		}
 		if classifyEngineRequest(request) == requestClassRuntimeExcluded {
 			return nil
 		}
@@ -133,9 +158,8 @@ func TestControlAuthorizationDefaultDeniesUnknownControlRoutes(t *testing.T) {
 	for _, request := range []struct{ method, path string }{
 		{http.MethodGet, "/workspace/unclassified"},
 		{http.MethodGet, "/integrations/future-route"},
-		// Registry deletion must go through Engine's /sdk-config lifecycle so
-		// local config/runtime state cannot be left pointing at a retired SDK.
-		{http.MethodDelete, "/sdks/" + uuid.NewString()},
+		// Unregistered Capability App subroutes must remain fail-closed.
+		{http.MethodDelete, "/apps/" + uuid.NewString() + "/future-route"},
 	} {
 		t.Run(request.method+" "+request.path, func(t *testing.T) {
 			handler := controlAuthorizationMiddleware(accesscontrol.SnapshotAuthorizer{})(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -205,8 +229,8 @@ func TestControlAuthorizationPreservesRuntimePublicAndGraphQLBoundaries(t *testi
 	}))
 	paths := []string{
 		"/health",
-		"/mcp/server",
-		"/mcp/server/sse",
+		"/mcp",
+		"/v1/execute",
 		"/webhook/example",
 		"/workspace/connect/callback",
 		"/workspace/connect/input",
@@ -298,6 +322,12 @@ func TestControlEndpointRoleMatrix(t *testing.T) {
 		{http.MethodPost, "/account/billing/engine", map[string]bool{}},
 		{http.MethodGet, "/account", map[string]bool{accesscontrol.RoleOwner: true, accesscontrol.RoleAdmin: true, accesscontrol.RoleBuilder: true, accesscontrol.RoleViewer: true}},
 		{http.MethodGet, "/audit/export", map[string]bool{accesscontrol.RoleOwner: true, accesscontrol.RoleAdmin: true}},
+		// Workspace execution token revocation requires explicit token.manage grants held by Owner and Admin (reads live on /engine/graphql).
+		{http.MethodDelete, "/v1/tokens/" + uuid.NewString(), map[string]bool{accesscontrol.RoleOwner: true, accesscontrol.RoleAdmin: true}},
+		// Decoupled trigger reads require token.read and bucket-owned webhook reads/writes require bucket.read/bucket.manage.
+		{http.MethodGet, "/v1/triggers", map[string]bool{accesscontrol.RoleOwner: true, accesscontrol.RoleAdmin: true}},
+		{http.MethodGet, "/v1/buckets/" + uuid.NewString() + "/webhooks", map[string]bool{accesscontrol.RoleOwner: true, accesscontrol.RoleAdmin: true}},
+		{http.MethodPost, "/v1/buckets/" + uuid.NewString() + "/webhooks", map[string]bool{accesscontrol.RoleOwner: true, accesscontrol.RoleAdmin: true}},
 		{http.MethodPut, "/account", map[string]bool{accesscontrol.RoleOwner: true}},
 		{http.MethodPost, "/workspace/buckets", map[string]bool{accesscontrol.RoleOwner: true, accesscontrol.RoleAdmin: true}},
 		{http.MethodPost, "/integrations/preview_openapi", map[string]bool{accesscontrol.RoleOwner: true, accesscontrol.RoleAdmin: true}},
@@ -464,11 +494,16 @@ func TestDynamicMultiPermissionPoliciesDenyEachMissingPermissionWithoutSideEffec
 		build func(uuid.UUID) dynamicAuthorizationFixture
 	}{
 		{"workspace apply", workspaceApplyAuthorizationFixture},
-		{"desired config apply", desiredConfigApplyAuthorizationFixture},
-		{"SDK generate", sdkGenerateAuthorizationFixture},
 		{"workspace plan", workspacePlanAuthorizationFixture},
-		{"desired config plan", desiredConfigPlanAuthorizationFixture},
 		{"plan action", configPlanActionAuthorizationFixture},
+		// Grant-backed static token issuance must enforce token.manage, outbound bucket.use, and webhook-only bucket.webhooks.subscribe.
+		{"grant static token create", grantStaticTokenCreateAuthorizationFixture},
+		// Declarative grant-config plan must enforce token.manage, outbound bucket.use, and webhook-only bucket.webhooks.subscribe.
+		{"grant config plan", grantConfigPlanAuthorizationFixture},
+		// Declarative grant-config apply must enforce token.manage, outbound bucket.use, and webhook-only bucket.webhooks.subscribe.
+		{"grant config apply", grantConfigApplyAuthorizationFixture},
+		// Cross-bucket webhook trigger creation must enforce token.manage, outbound bucket.use, and webhook bucket.webhooks.subscribe.
+		{"trigger create", triggerCreateAuthorizationFixture},
 	}
 	for _, test := range fixtures {
 		t.Run(test.name, func(t *testing.T) {
@@ -541,38 +576,7 @@ func workspaceApplyAuthorizationFixture(workspaceID uuid.UUID) dynamicAuthorizat
 	}
 }
 
-func desiredConfigApplyAuthorizationFixture(workspaceID uuid.UUID) dynamicAuthorizationFixture {
-	appID, firstServiceID, secondServiceID := uuid.New(), uuid.New(), uuid.New()
-	bucketID, planID := uuid.New(), uuid.New()
-	stores := &controlRequirementStoreStub{
-		buckets: []store.Bucket{{ID: bucketID, Name: "production"}},
-		apps: map[uuid.UUID]store.App{
-			appID: {AppID: appID, AppFamilyID: appID},
-		},
-	}
-	plans := &controlConfigRepositoryStub{
-		plan: &store.ConfigPlan{
-			ID: planID, ConfigKey: "sdk:test", ConfigType: store.ConfigTypeSDK, BaseGeneration: 2,
-			ResolvedPayload: []byte(`{"bucket_id":"` + bucketID.String() + `","selections":[{"service_id":"` + firstServiceID.String() + `"},{"service_id":"` + secondServiceID.String() + `"}]}`),
-			DesiredState:    []byte(`{"bucket":"production"}`),
-		},
-		state: &store.ConfigState{LatestResourceID: &appID},
-	}
-	return dynamicAuthorizationFixture{
-		method: http.MethodPost, path: "/sdk-config/apply", body: `{"plan_id":"` + planID.String() + `"}`,
-		resolver: newControlRequirementResolver(stores, plans),
-	}
-}
-
-func sdkGenerateAuthorizationFixture(uuid.UUID) dynamicAuthorizationFixture {
-	firstServiceID, secondServiceID, bucketID := uuid.New(), uuid.New(), uuid.New()
-	body := `{"selections":[{"service_id":"` + firstServiceID.String() + `"},{"service_id":"` + secondServiceID.String() + `"}],"bucket_id":"` + bucketID.String() + `"}`
-	return dynamicAuthorizationFixture{
-		method: http.MethodPost, path: "/sdks/generate", body: body,
-		resolver: newControlRequirementResolver(&controlRequirementStoreStub{}, &controlConfigRepositoryStub{}),
-	}
-}
-
+// workspacePlanAuthorizationFixture constructs a workspace config plan fixture touching one service and one bucket.
 func workspacePlanAuthorizationFixture(uuid.UUID) dynamicAuthorizationFixture {
 	serviceID, bucketID := uuid.New(), uuid.New()
 	stores := &controlRequirementStoreStub{buckets: []store.Bucket{{ID: bucketID, Name: "production"}}}
@@ -583,16 +587,22 @@ func workspacePlanAuthorizationFixture(uuid.UUID) dynamicAuthorizationFixture {
 	}
 }
 
-// desiredConfigPlanAuthorizationFixture supplies named rows for canonical key resolution.
-func desiredConfigPlanAuthorizationFixture(uuid.UUID) dynamicAuthorizationFixture {
-	firstServiceID, secondServiceID, bucketID := uuid.New(), uuid.New(), uuid.New()
-	stores := &controlRequirementStoreStub{
-		services: []store.WorkspaceService{{ServiceID: firstServiceID, ServiceName: "payments"}, {ServiceID: secondServiceID, ServiceName: "identity"}},
-		buckets:  []store.Bucket{{ID: bucketID, Name: "production"}},
+// triggerCreateAuthorizationFixture exercises token.manage plus distinct outbound token bucket and webhook bucket grants.
+func triggerCreateAuthorizationFixture(uuid.UUID) dynamicAuthorizationFixture {
+	outboundBucketID, webhookBucketID := uuid.New(), uuid.New()
+	tokenID, webhookID := uuid.New(), uuid.New()
+	stores := &policyLookupStoreStub{
+		controlRequirementStoreStub: &controlRequirementStoreStub{},
+		tokens: map[uuid.UUID]store.ExecutionToken{
+			tokenID: {ID: tokenID, Name: "trigger-tok", DefaultBucketID: &outboundBucketID},
+		},
+		webhooks: map[uuid.UUID]store.BucketWebhook{
+			webhookID: {ID: webhookID, BucketID: webhookBucketID},
+		},
 	}
-	body := `{"config_key":"sdk:payments:1.0.0","config":{"bucket":"production","services":{"payments":{"version":"1"},"identity":{"version":"1"}}}}`
+	body := `{"name":"invoice-paid","kind":"webhook","bucket_webhook_id":"` + webhookID.String() + `","event_name":"invoice.paid","app_slug":"billing-ops","entry_name":"reconcile","execution_token_id":"` + tokenID.String() + `"}`
 	return dynamicAuthorizationFixture{
-		method: http.MethodPost, path: "/sdk-config/plan", body: body,
+		method: http.MethodPost, path: "/v1/triggers", body: body,
 		resolver: newControlRequirementResolver(stores, &controlConfigRepositoryStub{}),
 	}
 }
@@ -603,6 +613,51 @@ func configPlanActionAuthorizationFixture(uuid.UUID) dynamicAuthorizationFixture
 	body := `{"actions":[{"type":"add_service","service_id":"` + firstServiceID.String() + `"},{"type":"remove_service","service_id":"` + secondServiceID.String() + `"}]}`
 	return dynamicAuthorizationFixture{
 		method: http.MethodPatch, path: "/config/plans/" + planID.String() + "/actions", body: body,
+		resolver: newControlRequirementResolver(&controlRequirementStoreStub{}, plans),
+	}
+}
+
+// grantStaticTokenCreateAuthorizationFixture exercises token.manage plus distinct outbound and webhook-only buckets on the parent Grant.
+func grantStaticTokenCreateAuthorizationFixture(uuid.UUID) dynamicAuthorizationFixture {
+	outboundBucketID, webhookOnlyBucketID := uuid.New(), uuid.New()
+	grantID := uuid.New()
+	stores := &grantAuthzTestStore{
+		grants: map[string]*store.ExecutionGrant{
+			grantID.String(): {
+				ID:              grantID,
+				Name:            "project-a-grant",
+				DefaultBucketID: &outboundBucketID,
+				WebhookBuckets:  map[string]uuid.UUID{"github": webhookOnlyBucketID},
+			},
+		},
+	}
+	return dynamicAuthorizationFixture{
+		method: http.MethodPost, path: "/v1/grants/" + grantID.String() + "/tokens",
+		body:     `{"name":"project-a-tok"}`,
+		resolver: newControlRequirementResolver(stores, &controlConfigRepositoryStub{}),
+	}
+}
+
+// grantConfigPlanAuthorizationFixture exercises token.manage plus distinct outbound and webhook-only buckets in /grant-config/plan.
+func grantConfigPlanAuthorizationFixture(uuid.UUID) dynamicAuthorizationFixture {
+	outboundBucketID, webhookOnlyBucketID := uuid.New(), uuid.New()
+	body := `{"config":{"apiVersion":"fused/v1","kind":"grant","name":"project-a-grant","default_bucket_id":"` + outboundBucketID.String() + `","webhook_buckets":{"github":"` + webhookOnlyBucketID.String() + `"},"allow":["acme-billing:getInvoice"],"events":["github:push"]}}`
+	return dynamicAuthorizationFixture{
+		method: http.MethodPost, path: "/grant-config/plan", body: body,
+		resolver: newControlRequirementResolver(&grantAuthzTestStore{}, &controlConfigRepositoryStub{}),
+	}
+}
+
+// grantConfigApplyAuthorizationFixture exercises token.manage plus distinct outbound and webhook-only buckets persisted in a Grant ConfigPlan.
+func grantConfigApplyAuthorizationFixture(uuid.UUID) dynamicAuthorizationFixture {
+	outboundBucketID, webhookOnlyBucketID, planID := uuid.New(), uuid.New(), uuid.New()
+	plans := &controlConfigRepositoryStub{plan: &store.ConfigPlan{
+		ID: planID, ConfigType: store.ConfigTypeGrant, Revision: 1,
+		ResolvedPayload: []byte(`{"spec":{"default_bucket_id":"` + outboundBucketID.String() + `","webhook_buckets":{"github":"` + webhookOnlyBucketID.String() + `"}}}`),
+	}}
+	return dynamicAuthorizationFixture{
+		method: http.MethodPost, path: "/grant-config/apply",
+		body:     `{"plan_id":"` + planID.String() + `","plan_revision":1,"source_hash":"abc"}`,
 		resolver: newControlRequirementResolver(&controlRequirementStoreStub{}, plans),
 	}
 }
@@ -712,5 +767,66 @@ func assertControlDenial(t *testing.T, response *httptest.ResponseRecorder, stat
 	// Both the stable selector and bounded remediation detail are part of the response contract.
 	if body.Error.Code != code || missingCount != missing {
 		t.Fatalf("response error/missing = %q/%d, want %q/%d", body.Error.Code, missingCount, code, missing)
+	}
+}
+
+// TestControlAuthorizationBlocksCrossBucketWebhookTrigger proves POST /v1/triggers with kind="webhook"
+// denies an actor who holds token.manage and bucket.use on Bucket B but lacks bucket.webhooks.subscribe on Bucket A.
+func TestControlAuthorizationBlocksCrossBucketWebhookTrigger(t *testing.T) {
+	workspaceID := uuid.New()
+	bucketA, bucketB := uuid.New(), uuid.New()
+	webhookA := uuid.New()
+	tokenB := uuid.New()
+
+	stubStore := &policyLookupStoreStub{
+		controlRequirementStoreStub: &controlRequirementStoreStub{},
+		tokens: map[uuid.UUID]store.ExecutionToken{
+			tokenB: {ID: tokenB, Name: "tok-b", DefaultBucketID: &bucketB},
+		},
+		webhooks: map[uuid.UUID]store.BucketWebhook{
+			webhookA: {ID: webhookA, BucketID: bucketA},
+		},
+	}
+	resolver := newControlRequirementResolver(stubStore, nil)
+	bodyJSON := `{"name":"cross-trigger","kind":"webhook","bucket_webhook_id":"` + webhookA.String() + `","event_name":"invoice.paid","app_slug":"billing-ops","entry_name":"refundInvoice","execution_token_id":"` + tokenB.String() + `"}`
+
+	// 1. Actor holding token.manage + bucket.use(Bucket B) without bucket.webhooks.subscribe(Bucket A) is denied with 403.
+	deniedActor := actorWithGrants(t, workspaceID,
+		accesscontrol.Grant{Permission: accesscontrol.PermissionTokenManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketB}},
+	)
+	deniedCalled := false
+	mw := controlAuthorizationMiddleware(accesscontrol.SnapshotAuthorizer{}, resolver)
+	deniedHandler := mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		deniedCalled = true
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	reqDenied := httptest.NewRequest(http.MethodPost, "/v1/triggers", strings.NewReader(bodyJSON))
+	reqDenied = reqDenied.WithContext(accesscontrol.ContextWithActor(reqDenied.Context(), deniedActor))
+	recDenied := httptest.NewRecorder()
+	deniedHandler.ServeHTTP(recDenied, reqDenied)
+	// Missing bucket.webhooks.subscribe on Bucket A must block cross-bucket webhook subscription before the handler runs.
+	if recDenied.Code != http.StatusForbidden || deniedCalled {
+		t.Fatalf("cross-bucket actor status/called = %d/%v, want 403/false", recDenied.Code, deniedCalled)
+	}
+
+	// 2. Granting bucket.webhooks.subscribe on Bucket A authorizes the exact same webhook trigger request.
+	allowedActor := actorWithGrants(t, workspaceID,
+		accesscontrol.Grant{Permission: accesscontrol.PermissionTokenManage, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceWorkspace, ID: workspaceID}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketUse, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketB}},
+		accesscontrol.Grant{Permission: accesscontrol.PermissionBucketWebhooksSubscribe, Resource: accesscontrol.ResourceRef{Type: accesscontrol.ResourceBucket, ID: bucketA}},
+	)
+	allowedCalled := false
+	allowedHandler := mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		allowedCalled = true
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	reqAllowed := httptest.NewRequest(http.MethodPost, "/v1/triggers", strings.NewReader(bodyJSON))
+	reqAllowed = reqAllowed.WithContext(accesscontrol.ContextWithActor(reqAllowed.Context(), allowedActor))
+	recAllowed := httptest.NewRecorder()
+	allowedHandler.ServeHTTP(recAllowed, reqAllowed)
+	// With explicit bucket.webhooks.subscribe on Bucket A, the middleware admits the request cleanly.
+	if recAllowed.Code != http.StatusNoContent || !allowedCalled {
+		t.Fatalf("authorized actor status/called = %d/%v, want 204/true", recAllowed.Code, allowedCalled)
 	}
 }

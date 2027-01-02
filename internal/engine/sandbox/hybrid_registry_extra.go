@@ -385,25 +385,6 @@ func (c *HTTPRegistryClient) fetchHybridServiceChangelogSince(ctx context.Contex
 	return c.local.FetchServiceChangelogSince(ctx, serviceID, since, apiKey)
 }
 
-// fetchHybridSDKPackageDownloadCounts merges SDK package download counts from Local and Cloud Registries.
-func (c *HTTPRegistryClient) fetchHybridSDKPackageDownloadCounts(ctx context.Context, appIDs []uuid.UUID) (map[uuid.UUID]int64, error) {
-	if err := c.checkLocalRegistryEntitled(); err != nil {
-		return nil, err
-	}
-	counts, err := c.local.FetchSDKPackageDownloadCounts(ctx, appIDs)
-	if err != nil {
-		return nil, err
-	}
-	cloudCounts, cloudErr := c.cloudClone().FetchSDKPackageDownloadCounts(ctx, appIDs)
-	// Best-effort Cloud merge preserves Local analytics even if Cloud is temporarily unreachable.
-	if cloudErr == nil {
-		for id, count := range cloudCounts {
-			counts[id] += count
-		}
-	}
-	return counts, nil
-}
-
 // publishHybridConnectionProfile routes public connection-profile publication to the service's owning Registry.
 func (c *HTTPRegistryClient) publishHybridConnectionProfile(ctx context.Context, serviceID, serviceVersionID uuid.UUID, name string, profile connectionprofile.Profile, apiKey string) (*ConnectionProfileRevision, error) {
 	target, err := c.clientForServiceMutation(ctx, serviceID)

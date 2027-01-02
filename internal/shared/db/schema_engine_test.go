@@ -66,40 +66,16 @@ func TestEngineSchemaUsesCleanBaseline(t *testing.T) {
 	})
 }
 
-// TestEngineSchemaDefinesStableMCPFamilyRouting locks the shared App route pointer and its one-time convergence into the baseline.
-func TestEngineSchemaDefinesStableMCPFamilyRouting(t *testing.T) {
-	families := engineSchemaTable(t, "fused_app_families")
-	assertSchemaContainsAll(t, families, "stable MCP family schema missing %q", []string{
-		"mcp_stable_app_id       uuid",
-		"mcp_stable_route_initialized boolean NOT NULL DEFAULT false",
-		"chk_fused_app_families_stable_mcp",
-		"mcp_stable_app_id IS NULL OR mcp_stable_route_initialized",
-	})
-	schema := strings.Join(engineSchemaQueries(), "\n")
-	assertSchemaContainsAll(t, schema, "stable MCP convergence missing %q", []string{
-		"ADD COLUMN IF NOT EXISTS hosted_mcp boolean NOT NULL DEFAULT false",
-		"DROP CONSTRAINT chk_fused_app_families_stable_mcp",
-		"ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS mcp_stable_app_id uuid",
-		"ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS mcp_stable_route_initialized boolean NOT NULL DEFAULT false",
-		"ORDER BY app.activated_at DESC NULLS LAST, app.created_at DESC, app.app_id DESC",
-		"AND NOT family.mcp_stable_route_initialized",
-		"CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_apps_app_family_identity",
-		"FOREIGN KEY (mcp_stable_app_id, app_family_id)",
-		"ON DELETE SET NULL (mcp_stable_app_id)",
-	})
-	// Stable-route convergence validates existing data directly; it must not
-	// reintroduce the deferred constraint state removed from older migrations.
-	if strings.Contains(schema, "fk_fused_app_families_stable_mcp NOT VALID") {
-		t.Fatal("stable MCP foreign key retained a deferred validation state")
-	}
-}
-
-// TestEngineSchemaSelectsOneReadyUnifiedAppVersion protects the family traffic pointer and safe backfill.
+// TestEngineSchemaSelectsOneReadyUnifiedAppVersion protects the Capability App family traffic pointer and safe backfill.
 func TestEngineSchemaSelectsOneReadyUnifiedAppVersion(t *testing.T) {
 	families := engineSchemaTable(t, "fused_app_families")
-	assertSchemaContainsAll(t, families, "execution target schema missing %q", []string{"unified_active_app_id uuid", "unified_target_initialized boolean NOT NULL DEFAULT false"})
+	assertSchemaContainsAll(t, families, "capability app family schema missing %q", []string{
+		"kind                       text NOT NULL CHECK (kind = 'unified_app')",
+		"unified_active_app_id      uuid",
+		"unified_target_initialized boolean NOT NULL DEFAULT false",
+	})
 	schema := strings.Join(engineSchemaQueries(), "\n")
-	assertSchemaContainsAll(t, schema, "execution target migration missing %q", []string{
+	assertSchemaContainsAll(t, schema, "capability app target migration missing %q", []string{
 		"ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS unified_active_app_id uuid",
 		"ALTER TABLE fused_app_families ADD COLUMN IF NOT EXISTS unified_target_initialized boolean NOT NULL DEFAULT false",
 		"JOIN fused_unified_app_bundles bundle ON bundle.app_id = app.app_id",
@@ -154,69 +130,46 @@ func TestEngineSchemaDefinesIsolatedConnectInputSessions(t *testing.T) {
 	}
 }
 
-// TestEngineSchemaDefinesCurrentMCPAndActivityShape folds former additive columns into canonical tables.
-func TestEngineSchemaDefinesCurrentMCPAndActivityShape(t *testing.T) {
-	mcp := engineSchemaTable(t, "fused_mcp_sessions")
+// TestEngineSchemaDefinesActivityShape validates canonical execution event activity persistence without legacy MCP sessions.
+func TestEngineSchemaDefinesActivityShape(t *testing.T) {
 	events := engineSchemaTable(t, "fused_engine_execution_events")
-	assertSchemaContainsAll(t, mcp, "MCP session schema missing %q", []string{
-		"app_id uuid NOT NULL", "app_token_id uuid", "client_name text NOT NULL DEFAULT ''",
-		"client_version text NOT NULL DEFAULT ''", "initial_client_ip inet", "tool_call_timeout",
-	})
 	assertSchemaContainsAll(t, events, "execution activity schema missing %q", []string{
 		"execution_kind text NOT NULL DEFAULT 'physical'", "parent_execution_id uuid",
 		"unified_target text NOT NULL DEFAULT ''", "execution_phase text NOT NULL DEFAULT ''",
-		"unified_steps jsonb NOT NULL DEFAULT '[]'", "transport NOT IN ('sdk', 'mcp', 'rest')",
+		"unified_steps jsonb NOT NULL DEFAULT '[]'",
 	})
 	schema := strings.Join(engineSchemaQueries(), "\n")
 	assertSchemaContainsAll(t, schema, "runtime activity index missing %q", []string{
-		"idx_fused_mcp_sessions_cursor", "idx_fused_mcp_sessions_token_started",
 		"idx_fused_execution_parent", "idx_fused_engine_execution_events_token_started",
 	})
 }
 
-// TestAppSchemaUsesCompiledCapabilities keeps fresh app storage free of retired graph payloads.
+// TestAppSchemaUsesCompiledCapabilities keeps fresh app storage free of retired graph and SDK generation payloads.
 func TestAppSchemaUsesCompiledCapabilities(t *testing.T) {
 	schema := engineSchemaTable(t, "fused_apps")
-	assertSchemaContainsAll(t, schema, "App schema missing %q", []string{"bundle_digest", "selections", "capability_hash"})
-	for _, obsolete := range []string{"unified_definitions", "unified_definition_hash", "unified_definition_schema_version", "unified_codegen_descriptor_hash"} {
-		// Removed payloads must not return through fresh-schema creation or a startup backfill.
-		if strings.Contains(strings.Join(engineSchemaQueries(), "\n"), obsolete) {
+	assertSchemaContainsAll(t, schema, "App schema missing %q", []string{"bundle_digest", "selections", "capability_hash", "CHECK (status IN ('active', 'deprecated'))"})
+	full := strings.Join(engineSchemaQueries(), "\n")
+	for _, obsolete := range []string{
+		"unified_definitions", "unified_definition_hash", "unified_definition_schema_version",
+		"unified_codegen_descriptor_hash", "sdk_generation_job_id", "sdk_generation_status",
+		"hosted_mcp", "mcp_stable_app_id", "delivery_mode",
+	} {
+		// Removed legacy payloads must not return through fresh-schema creation or startup backfill.
+		if strings.Contains(full, obsolete) {
 			t.Fatalf("app schema still provisions retired field %q", obsolete)
 		}
 	}
 }
 
-// TestEngineSchemaDefinesAppTokenLifecycle keeps executable hashes separate from durable token evidence.
-func TestEngineSchemaDefinesAppTokenLifecycle(t *testing.T) {
-	history := engineSchemaTable(t, "fused_app_token_history")
-	active := engineSchemaTable(t, "fused_app_tokens")
-	bindings := engineSchemaTable(t, "fused_app_token_bindings")
-	assertSchemaContainsAll(t, history, "token history schema missing %q", []string{
-		"issued_by_subject_id", "issued_by_credential_id", "status", "terminated_at", "termination_reason", "binding_mode",
-	})
-	// Durable history must never retain an executable credential hash.
-	if strings.Contains(history, "token_hash") {
-		t.Fatal("token history must not retain an executable credential hash")
-	}
-	assertSchemaContainsAll(t, active, "active token schema missing %q", []string{
-		"token_hash", "allow_all", "allowed_operations", "binding_mode", "fk_fused_app_tokens_history",
-	})
-	assertSchemaContainsAll(t, bindings, "token binding schema missing %q", []string{
-		"auth_connection_id", "resource_id", "PRIMARY KEY (token_id, service_id, auth_name)",
-	})
-}
-
-// TestEngineSchemaDefinesCurrentProductTablesDirectly protects clean app, config, webhook, and contract ownership.
+// TestEngineSchemaDefinesCurrentProductTablesDirectly protects clean v1 tables and forbids retired draft tables.
 func TestEngineSchemaDefinesCurrentProductTablesDirectly(t *testing.T) {
 	schema := strings.Join(engineSchemaQueries(), "\n")
 	assertSchemaContainsAll(t, schema, "current Engine schema missing %q", []string{
 		"archived_at", "archived_by_subject_id", "uq_fused_app_families_active_identity",
 		"WHERE archived_at IS NULL", "UNIQUE (app_family_id, version)",
-		"sdk_generation_status = 'skipped'", "sdk_generation_job_id IS NULL", "chk_fused_apps_sdk_skipped_jobless",
-		"delivery_mode", "chk_fused_app_families_delivery_mode", "delivery_mode IN ('sdk', 'api')",
+		"CHECK (config_type IN ('workspace', 'unified_app', 'grant'))",
 		"(owner_subject_id IS NOT NULL)::int + (owner_team_id IS NOT NULL)::int = 1",
-		"required_permissions jsonb NOT NULL", "owning_config_key     text NOT NULL CHECK (owning_config_key <> '')",
-		"secret_bucket_id      uuid REFERENCES fused_buckets(id) ON DELETE RESTRICT",
+		"required_permissions jsonb NOT NULL",
 		"contract_version   integer NOT NULL", "required_capabilities text[] NOT NULL",
 		"generation_contract_hash text NOT NULL DEFAULT ''", "timeout_ms              integer",
 		"CHECK (timeout_ms IS NULL OR timeout_ms BETWEEN 1 AND 86400000)",
@@ -224,15 +177,27 @@ func TestEngineSchemaDefinesCurrentProductTablesDirectly(t *testing.T) {
 		"bucket_id        uuid NOT NULL REFERENCES fused_buckets(id) ON DELETE CASCADE",
 		"CONSTRAINT uq_workspace_secrets UNIQUE (bucket_id, service_id, key_name)",
 		"CREATE INDEX IF NOT EXISTS idx_fused_workspace_secrets_lookup",
-		"app_id uuid NOT NULL REFERENCES fused_apps(app_id) ON DELETE CASCADE",
-		"CONSTRAINT chk_fused_engine_idempotency_response_media_family",
+		"CREATE TABLE IF NOT EXISTS fused_execution_tokens",
+		"CREATE TABLE IF NOT EXISTS fused_bucket_webhooks",
+		"CREATE TABLE IF NOT EXISTS fused_triggers",
+		"CREATE TABLE IF NOT EXISTS fused_execution_requests",
+		"CREATE TABLE IF NOT EXISTS fused_trigger_deliveries",
 	})
 	for _, table := range []string{
 		"fused_artifact_scopes", "fused_artifact_tokens", "fused_artifact_buckets",
 		"fused_artifact_snapshots", "fused_app_family_migrations", "fused_bucket_bindings",
-		"fused_bucket_profile_attachments",
+		"fused_bucket_profile_attachments", "fused_workspace_webhooks",
+		"fused_app_tokens", "fused_app_token_history", "fused_app_token_bindings",
+		"fused_app_family_buckets", "fused_mcp_sessions",
+		"fused_unified_app_results", "fused_unified_app_schedules",
+		"fused_unified_app_webhook_deliveries", "fused_unified_app_recovery",
+		"fused_unified_app_replay_evidence", "fused_webhook_consumptions",
+		"fused_engine_idempotency_keys", "fused_engine_idempotency_runs",
+		"fused_registered_agents", "fused_agent_revisions", "fused_agent_tokens",
+		"fused_agent_grants", "fused_agent_objects", "fused_agent_activity",
+		"fused_connect_configs", "fused_app_entry_grants",
 	} {
-		// Retired persistence must not return through the clean baseline.
+		// Retired persistence must never return through the clean v1 baseline.
 		if strings.Contains(schema, "CREATE TABLE IF NOT EXISTS "+table) {
 			t.Fatalf("clean Engine schema creates retired table %s", table)
 		}
@@ -261,31 +226,25 @@ func TestEngineSchemaDefinesAccessAndRuntimeFoundations(t *testing.T) {
 	})
 }
 
-// TestEngineSchemaCreatesMCPAfterIdentityTargets protects direct foreign-key bootstrap ordering.
-func TestEngineSchemaCreatesMCPAfterIdentityTargets(t *testing.T) {
-	queries := engineSchemaQueries()
-	apps := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_apps")
-	tokenHistory := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_app_token_history")
-	idempotency := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_engine_idempotency_keys")
-	mcp := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_mcp_sessions")
-	// Both referenced tables must exist before PostgreSQL admits the late constraints.
-	if apps < 0 || tokenHistory < 0 || idempotency <= apps || mcp <= apps || mcp <= tokenHistory {
-		t.Fatalf("runtime identity order = apps:%d history:%d idempotency:%d sessions:%d", apps, tokenHistory, idempotency, mcp)
-	}
-	assertSchemaContainsAll(t, engineSchemaTable(t, "fused_mcp_sessions"), "MCP foreign key missing %q", []string{
-		"app_id uuid NOT NULL REFERENCES fused_apps(app_id) ON DELETE CASCADE",
-		"app_token_id uuid REFERENCES fused_app_token_history(id) ON DELETE SET NULL",
-	})
-}
-
-// TestEngineSchemaDefinesWebhookLifecycleSubscriptions verifies managed webhook columns,
-// the lifecycle subscription table, and all four CAS/ingress/hydration indexes.
+// TestEngineSchemaDefinesWebhookLifecycleSubscriptions verifies managed webhook columns on
+// fused_bucket_webhooks, FK bootstrap ordering, lifecycle subscription table, and all four indexes.
 func TestEngineSchemaDefinesWebhookLifecycleSubscriptions(t *testing.T) {
-	schema := strings.Join(engineSchemaQueries(), "\n")
+	queries := engineSchemaQueries()
+	schema := strings.Join(queries, "\n")
+	// Bucket webhooks must be created before lifecycle subscriptions and webhook relay tables reference them.
+	bucketHooksIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_bucket_webhooks")
+	lifecycleIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_webhook_lifecycle_subscriptions")
+	grantsIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_webhook_grants")
+	receiversIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_webhook_receivers")
+	receiptsIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_webhook_relay_receipts")
+	if bucketHooksIdx < 0 || lifecycleIdx <= bucketHooksIdx || grantsIdx <= bucketHooksIdx || receiversIdx <= bucketHooksIdx || receiptsIdx <= bucketHooksIdx {
+		t.Fatalf("bucket webhook FK ordering broken: bucket=%d lifecycle=%d grants=%d receivers=%d receipts=%d",
+			bucketHooksIdx, lifecycleIdx, grantsIdx, receiversIdx, receiptsIdx)
+	}
 	assertSchemaContainsAll(t, schema, "managed webhook schema missing %q", []string{
-		"ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS lifecycle_policy jsonb;",
-		"ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS managed_config jsonb;",
-		"ALTER TABLE fused_workspace_webhooks ADD COLUMN IF NOT EXISTS managed_bucket_id uuid REFERENCES fused_buckets(id) ON DELETE RESTRICT;",
+		"ALTER TABLE fused_bucket_webhooks ADD COLUMN IF NOT EXISTS relay_config jsonb;",
+		"ALTER TABLE fused_bucket_webhooks ADD COLUMN IF NOT EXISTS lifecycle_policy jsonb;",
+		"ALTER TABLE fused_bucket_webhooks ADD COLUMN IF NOT EXISTS managed_config jsonb;",
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_webhook_subs_primary",
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_webhook_subs_channel",
 		"CREATE INDEX IF NOT EXISTS idx_fused_webhook_subs_due",
@@ -293,7 +252,7 @@ func TestEngineSchemaDefinesWebhookLifecycleSubscriptions(t *testing.T) {
 	})
 	table := engineSchemaTable(t, "fused_webhook_lifecycle_subscriptions")
 	assertSchemaContainsAll(t, table, "webhook lifecycle subscriptions schema missing %q", []string{
-		"webhook_id               uuid REFERENCES fused_workspace_webhooks(id) ON DELETE SET NULL",
+		"webhook_id               uuid REFERENCES fused_bucket_webhooks(id) ON DELETE SET NULL",
 		"teardown_lifecycle_policy jsonb",
 		"teardown_managed_config   jsonb",
 		"bucket_id                uuid NOT NULL REFERENCES fused_buckets(id) ON DELETE RESTRICT",
@@ -307,5 +266,90 @@ func TestEngineSchemaDefinesWebhookLifecycleSubscriptions(t *testing.T) {
 		"hydrate_lease_expires_at timestamptz",
 		"superseded_by            uuid REFERENCES fused_webhook_lifecycle_subscriptions(id) ON DELETE SET NULL",
 		"drain_until              timestamptz",
+	})
+	assertSchemaContainsAll(t, engineSchemaTable(t, "fused_webhook_grants"), "webhook grants FK missing %q", []string{
+		"registration_id uuid NOT NULL REFERENCES fused_bucket_webhooks(id) ON DELETE CASCADE",
+	})
+	assertSchemaContainsAll(t, engineSchemaTable(t, "fused_webhook_receivers"), "webhook receivers FK missing %q", []string{
+		"registration_id uuid UNIQUE REFERENCES fused_bucket_webhooks(id) ON DELETE SET NULL",
+	})
+	assertSchemaContainsAll(t, engineSchemaTable(t, "fused_webhook_relay_receipts"), "webhook relay receipts FK missing %q", []string{
+		"registration_id uuid NOT NULL REFERENCES fused_bucket_webhooks(id) ON DELETE CASCADE",
+	})
+}
+
+// TestEngineSchemaDefinesOperationGrantsAndStableKey protects operation-grant constraints, partial unique indexes, and FK ordering.
+func TestEngineSchemaDefinesOperationGrantsAndStableKey(t *testing.T) {
+	queries := engineSchemaQueries()
+	schema := strings.Join(queries, "\n")
+	endpoints := engineSchemaTable(t, "fused_service_contract_endpoints")
+	assertSchemaContainsAll(t, endpoints, "contract endpoints schema missing %q", []string{
+		"stable_key      text",
+	})
+	assertSchemaContainsAll(t, schema, "stable_key convergence missing %q", []string{
+		"ALTER TABLE fused_service_contract_endpoints ADD COLUMN IF NOT EXISTS stable_key text",
+		"idx_fused_service_contract_endpoints_stable_key",
+		"WHERE stable_key IS NOT NULL",
+	})
+
+	grants := engineSchemaTable(t, "fused_operation_grants")
+	assertSchemaContainsAll(t, grants, "operation grants schema missing %q", []string{
+		"grant_id              uuid PRIMARY KEY",
+		"team_id               uuid NULL REFERENCES fused_teams(id)",
+		"chk_fused_operation_grants_principal",
+		"CHECK ((team_id IS NOT NULL) <> (subject_id IS NOT NULL))",
+		"chk_fused_operation_grants_revocation_pair",
+		"CHECK ((revoked_at IS NULL) = (revoked_revision IS NULL))",
+	})
+	assertSchemaContainsAll(t, schema, "operation grants index missing %q", []string{
+		"uq_fused_operation_grants_active_team",
+		"uq_fused_operation_grants_active_subject",
+		"idx_fused_operation_grants_service_op",
+	})
+
+	teamsIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_teams")
+	grantsIdx := indexOfSchemaFragment(queries, "CREATE TABLE IF NOT EXISTS fused_operation_grants")
+	// Referenced fused_teams parent table must appear before fused_operation_grants during clean bootstrap.
+	if teamsIdx < 0 || grantsIdx <= teamsIdx {
+		t.Fatalf("operation grant table order = teams:%d grants:%d", teamsIdx, grantsIdx)
+	}
+}
+
+// TestEngineSchemaDefinesServiceLevelOperationCache protects the app-free service-level response cache and generation tables.
+func TestEngineSchemaDefinesServiceLevelOperationCache(t *testing.T) {
+	queries := engineSchemaQueries()
+	schema := strings.Join(queries, "\n")
+	cacheTable := engineSchemaTable(t, "fused_operation_cache")
+	assertSchemaContainsAll(t, cacheTable, "operation cache schema missing %q", []string{
+		"cache_key_digest     text PRIMARY KEY",
+		"account_id           uuid NOT NULL",
+		"service_id           uuid NOT NULL",
+		"endpoint_id          uuid NOT NULL",
+		"connection_scope_key text NOT NULL",
+		"policy_digest        text NOT NULL",
+		"generation           bigint NOT NULL",
+		"encrypted_dek        text NOT NULL",
+		"encrypted_response   text NOT NULL",
+		"chk_fused_operation_cache_window CHECK (stale_until >= fresh_until)",
+		"chk_fused_operation_cache_lease CHECK ((refresh_lease_owner IS NULL) = (refresh_lease_until IS NULL))",
+	})
+	// Clean-slate v1 service-level operation cache must never couple rows to legacy app_id or app_family_id columns.
+	for _, forbidden := range []string{"app_id", "app_family_id"} {
+		if strings.Contains(cacheTable, forbidden) {
+			t.Fatalf("fused_operation_cache must not contain legacy column %q", forbidden)
+		}
+	}
+	genTable := engineSchemaTable(t, "fused_operation_cache_generations")
+	assertSchemaContainsAll(t, genTable, "operation cache generations schema missing %q", []string{
+		"connection_scope_key text NOT NULL",
+		"operation_key        text NOT NULL",
+		"generation           bigint NOT NULL DEFAULT 1",
+		"PRIMARY KEY (connection_scope_key, operation_key)",
+	})
+	assertSchemaContainsAll(t, schema, "operation cache index missing %q", []string{
+		"idx_fused_operation_cache_stale_until",
+		"ON fused_operation_cache(stale_until, cache_key_digest)",
+		"idx_fused_operation_cache_conn_scope",
+		"ON fused_operation_cache(connection_scope_key)",
 	})
 }

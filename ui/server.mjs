@@ -11,7 +11,6 @@ const clientDirPrefix = clientDir.endsWith(path.sep) ? clientDir : `${clientDir}
 const port = Number(process.env.PORT || 3000);
 const backendURL = process.env.BACKEND_URL || "http://localhost:8081";
 const enginePublicURL = process.env.FUSED_ENGINE_PUBLIC_URL || "";
-const enginePublicGRPCURL = process.env.FUSED_ENGINE_PUBLIC_GRPC_URL || "";
 
 const contentTypes = {
 	".css": "text/css; charset=utf-8",
@@ -79,9 +78,7 @@ function serveEnv(res) {
 	res.end(
 		`window.__FUSED_ENV=${JSON.stringify({
 			BACKEND_URL: backendURL,
-			IMPORTED_MCP_ENABLED: process.env.FUSED_ENABLE_IMPORTED_MCP === "true",
 			ENGINE_PUBLIC_URL: enginePublicURL,
-			ENGINE_PUBLIC_GRPC_URL: enginePublicGRPCURL,
 		})};`
 	);
 }

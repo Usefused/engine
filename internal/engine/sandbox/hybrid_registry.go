@@ -13,8 +13,6 @@ import (
 	"time"
 
 	"github.com/Usefused/engine/internal/engine/entitlement"
-	"github.com/Usefused/engine/internal/engine/store"
-	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
 )
 
@@ -101,14 +99,6 @@ type ServiceRegistrySourceResolver func(ctx context.Context, serviceIDs []uuid.U
 
 // CloudFallbackAuthorizer reports whether ctx is authorized to fall back to Fused Cloud Registry on a Local miss.
 type CloudFallbackAuthorizer func(ctx context.Context) bool
-
-// InlineSDKContractBuilder exports local snapshots for Cloud-pinned services in mixed SDK builds.
-type InlineSDKContractBuilder func(ctx context.Context, refs []store.ServiceContractMetadataRef) ([]models.InlineSDKServiceContract, error)
-
-// SetInlineSDKContractBuilder wires snapshot export so mixed Local+Cloud SDKs compile offline on Local Registry.
-func (c *HTTPRegistryClient) SetInlineSDKContractBuilder(builder InlineSDKContractBuilder) {
-	c.inlineBuilder = builder
-}
 
 // NewLocalHTTPRegistryClient constructs an HTTPRegistryClient for Enterprise Local Registry, allowing loopback HTTP.
 func NewLocalHTTPRegistryClient(endpoint, licenseKey string) *HTTPRegistryClient {

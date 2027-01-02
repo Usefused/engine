@@ -12,89 +12,61 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// TestPortableRuntimeClientToolContinuation verifies skill discovery, client-tool suspension, follow-ups and actor isolation in the real runtime.
-func TestPortableRuntimeClientToolContinuation(t *testing.T) {
-	archive := os.Getenv("FUSED_TEST_AGENT_ARCHIVE")
-	// Ordinary unit tests do not download the optional interpreter.
-	if archive == "" {
-		t.Skip("portable runtime archive not supplied")
-	}
+// TestEmbeddedRuntimeClientToolContinuation verifies progressive skills, SSE client-tool suspension, chained continuation, follow-up memory, and cross-actor isolation.
+func TestEmbeddedRuntimeClientToolContinuation(t *testing.T) {
 	var calls atomic.Int32
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The runtime must use the configured gateway credential, not its caller's identity.
-		if r.Header.Get("Authorization") != "Bearer model-fixture" {
-			t.Error("wrong model credential")
-			w.WriteHeader(401)
+		// Registry gateway mode must attach both Bearer and X-API-Key model credentials.
+		if r.Header.Get("Authorization") != "Bearer model-fixture" || r.Header.Get("X-API-Key") != "model-fixture" {
+			t.Errorf("wrong model credentials: auth=%q apiKey=%q", r.Header.Get("Authorization"), r.Header.Get("X-API-Key"))
+			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
 		var input map[string]any
 		// Broken request serialization should fail this fixture rather than inventing a response.
 		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 			t.Error(err)
-			w.WriteHeader(400)
+			w.WriteHeader(http.StatusBadRequest)
 			return
+		}
+		// Browser tool calls must remain serialized across frontend suspension boundaries.
+		if input["parallel_tool_calls"] != false {
+			t.Errorf("expected parallel_tool_calls=false, got %#v", input["parallel_tool_calls"])
 		}
 		number := calls.Add(1)
 		message := map[string]any{"role": "assistant", "content": "Updated the app name to Checkout."}
 		finish := "stop"
-		// Tool boundaries must survive suspension and resume before the model sees their results.
+		// Drive skill loading, chained browser client tools, completion, and follow-up session retention.
 		switch number {
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
+		// Step 1 confirms the embedded skill index is advertised in the system prompt and loads workspace-drafts.
 		case 1:
-			message = agentToolFixture("skills", "list_skills", `{"query":"workspace drafts"}`)
+			encoded, _ := json.Marshal(input["messages"])
+			if !bytes.Contains(encoded, []byte("workspace-drafts")) {
+				t.Errorf("system prompt missing embedded skill index: %s", encoded)
+			}
+			message = agentToolFixture("load", "load_skill", `{"skill_name":"workspace-drafts"}`)
 			finish = "tool_calls"
-		// The model loads the exact descriptor returned by the runtime's project skill catalog.
+		// Step 2 confirms full skill instructions reached the model before reading browser page context.
 		case 2:
-			messages := input["messages"].([]any)
-			last := messages[len(messages)-1].(map[string]any)
-			var catalog struct {
-				Skills []struct {
-					ID      string `json:"id"`
-					Source  string `json:"source"`
-					Version string `json:"version"`
-				} `json:"skills"`
-			}
-			// ADK wraps scalar tool output in a result envelope before sending the provider transcript.
-			content := fmt.Sprint(last["content"])
-			var envelope struct {
-				Result string `json:"result"`
-			}
-			if json.Unmarshal([]byte(content), &envelope) == nil && envelope.Result != "" {
-				content = envelope.Result
-			}
-			// Invalid skill output is a backend regression, not an excuse to continue without guidance.
-			if err := json.Unmarshal([]byte(content), &catalog); err != nil || len(catalog.Skills) == 0 {
-				t.Errorf("project skill catalog missing: %v; synthetic result: %s", err, fmt.Sprint(last["content"]))
-				w.WriteHeader(500)
-				return
-			}
-			skill := catalog.Skills[0]
-			args, _ := json.Marshal(map[string]string{"name": skill.ID, "source": skill.Source, "version": skill.Version})
-			message = agentToolFixture("load", "load_skill", string(args))
-			finish = "tool_calls"
-		// Loading must deliver full skill instructions before the first browser read.
-		case 3:
 			encoded, _ := json.Marshal(input["messages"])
 			if !bytes.Contains(encoded, []byte("Workspace drafts")) {
 				t.Error("skill instructions did not reach model")
 			}
 			message = agentToolFixture("page", "get_page_context", `{}`)
 			finish = "tool_calls"
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
-		case 4:
+		// Step 3 chains an edit client tool using the revision returned by the browser.
+		case 3:
 			message = agentToolFixture("edit", "update_form_field", `{"expected_revision":1,"field_id":"field-1","value":"Checkout"}`)
 			finish = "tool_calls"
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
-		case 6:
+		// Step 5 verifies the follow-up turn preserves prior session transcript history.
+		case 5:
 			encoded, _ := json.Marshal(input["messages"])
-			// The second user message must retain the first turn's conversation in the same session.
 			if !bytes.Contains(encoded, []byte("Checkout")) {
 				t.Error("follow-up lost session history")
 			}
@@ -103,62 +75,152 @@ func TestPortableRuntimeClientToolContinuation(t *testing.T) {
 		agentModelFixture(w, input["stream"] == true, message, finish)
 	}))
 	defer gateway.Close()
-	manager, err := New(Options{EngineURL: "http://127.0.0.1", CacheDir: t.TempDir(), ArchivePath: archive, GatewayURL: gateway.URL + "/v1", GatewayKey: "model-fixture", Model: "fused-fixture", IdentityKey: "test-identity-key-with-at-least-32-characters"})
-	// Configuration errors should fail before starting a subprocess.
+
+	manager, err := New(Options{
+		EngineURL:       "http://127.0.0.1",
+		GatewayURL:      gateway.URL + "/v1",
+		GatewayKey:      "model-fixture",
+		Model:           "fused-fixture",
+		IdentityKey:     "test-identity-key-with-at-least-32-characters",
+		RegistryGateway: "true",
+	})
+	// Configuration errors must fail before starting the runtime.
 	if err != nil {
 		t.Fatal(err)
 	}
 	manager.Start(context.Background())
 	defer manager.Close()
 	waitAgentFixture(t, manager)
+
 	endpoint, transport := manager.Endpoint()
-	client := &http.Client{Transport: transport, Timeout: 45 * time.Second}
+	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
 	bearer := "Bearer " + agentTestIdentity("actor-one")
 	session := agentRequestFixture(t, client, endpoint+"/sessions", bearer, map[string]any{"state": map[string]string{"title": "Fixture"}})
 	first := agentRequestFixture(t, client, endpoint+"/responses", bearer, map[string]any{"input": "Rename the app to Checkout.", "sessionId": session["id"], "stream": true})
 	action, _ := first["requiredAction"].(map[string]any)
-	// The first frontend action must be a read, before any update can be grounded.
+	// The first frontend action must be a read before any update can be grounded.
 	if action["name"] != "get_page_context" {
 		t.Fatalf("missing read action: %#v", first)
 	}
-	second := agentRequestFixture(t, client, endpoint+"/client-tools/"+fmt.Sprint(action["id"]), bearer, map[string]any{"output": map[string]any{"revision": 1, "fields": []any{map[string]any{"id": "field-1", "label": "Name", "value": "Old", "editable": true}}}})
+	second := agentRequestFixture(t, client, endpoint+"/client-tools/"+fmt.Sprint(action["id"]), bearer, map[string]any{
+		"output": map[string]any{
+			"revision": 1,
+			"fields":   []any{map[string]any{"id": "field-1", "label": "Name", "value": "Old", "editable": true}},
+		},
+	})
 	action, _ = second["requiredAction"].(map[string]any)
 	// Chained frontend tools must remain in the same suspended response.
 	if action["name"] != "update_form_field" {
 		t.Fatalf("missing edit action: %#v", second)
 	}
-	result := agentRequestFixture(t, client, endpoint+"/client-tools/"+fmt.Sprint(action["id"]), bearer, map[string]any{"output": map[string]any{"updated": true, "value": "Checkout"}})
+	result := agentRequestFixture(t, client, endpoint+"/client-tools/"+fmt.Sprint(action["id"]), bearer, map[string]any{
+		"output": map[string]any{"updated": true, "value": "Checkout"},
+	})
 	// A tool result must reach the model before final completion.
 	if result["status"] != "completed" {
 		t.Fatalf("continuation failed: %#v", result)
 	}
 	followup := agentRequestFixture(t, client, endpoint+"/responses", bearer, map[string]any{"input": "What is the name now?", "sessionId": session["id"], "stream": true})
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if followup["status"] != "completed" || calls.Load() != 6 {
+	// Follow-up turn must complete cleanly on the fifth model call with retained history.
+	if followup["status"] != "completed" || calls.Load() != 5 {
 		t.Fatalf("follow-up failed: %#v calls=%d", followup, calls.Load())
 	}
-	request, _ := http.NewRequest("GET", endpoint+"/sessions/"+fmt.Sprint(session["id"]), nil)
-	request.Header.Set("Authorization", "Bearer "+agentTestIdentity("actor-two"))
-	response, err := client.Do(request)
-	// Knowing a session ID never grants another actor access to its page context.
+
+	// Verify session transcript endpoint returns messages compatible with the UI history restore.
+	msgReq, _ := http.NewRequest(http.MethodGet, endpoint+"/sessions/"+fmt.Sprint(session["id"])+"/messages?limit=100", nil)
+	msgReq.Header.Set("Authorization", bearer)
+	msgResp, err := client.Do(msgReq)
+	if err != nil || msgResp.StatusCode != http.StatusOK {
+		t.Fatalf("messages request failed: %v %v", msgResp, err)
+	}
+	defer msgResp.Body.Close()
+	var page struct {
+		Messages []map[string]any `json:"messages"`
+	}
+	if err := json.NewDecoder(msgResp.Body).Decode(&page); err != nil || len(page.Messages) < 2 {
+		t.Fatalf("unexpected messages payload: %+v %v", page, err)
+	}
+
+	// Knowing a session ID must never grant another actor access to its state or messages.
+	crossReq, _ := http.NewRequest(http.MethodGet, endpoint+"/sessions/"+fmt.Sprint(session["id"]), nil)
+	crossReq.Header.Set("Authorization", "Bearer "+agentTestIdentity("actor-two"))
+	crossResp, err := client.Do(crossReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer response.Body.Close()
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if response.StatusCode != 403 && response.StatusCode != 404 {
-		t.Fatalf("cross-actor session access: %d", response.StatusCode)
+	defer crossResp.Body.Close()
+	if crossResp.StatusCode != http.StatusForbidden && crossResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("cross-actor session access: %d", crossResp.StatusCode)
+	}
+}
+
+// TestCustomGatewayOmitsRegistryLicenseHeader verifies custom OpenAI-compatible gateways never receive X-API-Key.
+func TestCustomGatewayOmitsRegistryLicenseHeader(t *testing.T) {
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Custom providers must receive Bearer auth only, never the Registry X-API-Key header.
+		if r.Header.Get("Authorization") != "Bearer custom-secret" || r.Header.Get("X-API-Key") != "" {
+			t.Errorf("unexpected custom gateway headers: auth=%q apiKey=%q", r.Header.Get("Authorization"), r.Header.Get("X-API-Key"))
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var input map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&input)
+		agentModelFixture(w, input["stream"] == true, map[string]any{"role": "assistant", "content": "Custom reply."}, "stop")
+	}))
+	defer gateway.Close()
+
+	manager, err := New(Options{
+		EngineURL:       "http://127.0.0.1",
+		GatewayURL:      gateway.URL + "/v1",
+		GatewayKey:      "custom-secret",
+		Model:           "deepseek/deepseek-flash",
+		IdentityKey:     "test-identity-key-with-at-least-32-characters",
+		RegistryGateway: "false",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.Start(context.Background())
+	defer manager.Close()
+	waitAgentFixture(t, manager)
+
+	endpoint, transport := manager.Endpoint()
+	client := &http.Client{Transport: transport, Timeout: 15 * time.Second}
+	bearer := "Bearer " + agentTestIdentity("actor-one")
+	res := agentRequestFixture(t, client, endpoint+"/responses", bearer, map[string]any{"input": "Hello", "stream": true})
+	// Custom gateway reply must reach the caller with completed status.
+	if res["status"] != "completed" || res["outputText"] != "Custom reply." {
+		t.Fatalf("custom gateway response failed: %#v", res)
 	}
 }
 
 // agentToolFixture builds a provider response in the same tool-call shape used by Registry streaming.
 func agentToolFixture(id, name, args string) map[string]any {
-	return map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{"index": 0, "id": id, "type": "function", "function": map[string]any{"name": name, "arguments": args}}}}
+	return map[string]any{
+		"role":    "assistant",
+		"content": nil,
+		"tool_calls": []any{map[string]any{
+			"index": 0,
+			"id":    id,
+			"type":  "function",
+			"function": map[string]any{
+				"name":      name,
+				"arguments": args,
+			},
+		}},
+	}
 }
 
-// agentModelFixture supports both initial streaming and Harnest's JSON client-tool continuation.
+// agentModelFixture emits OpenAI-compatible SSE chunks or JSON completions matching the requested stream mode.
 func agentModelFixture(w http.ResponseWriter, stream bool, message map[string]any, finish string) {
-	response := map[string]any{"id": "chat-fixture", "object": "chat.completion", "created": 1234567, "model": "fused-fixture", "choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": finish}}, "usage": map[string]int{"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}}
+	response := map[string]any{
+		"id":      "chat-fixture",
+		"object":  "chat.completion",
+		"created": 1234567,
+		"model":   "fused-fixture",
+		"choices": []any{map[string]any{"index": 0, "message": message, "finish_reason": finish}},
+		"usage":   map[string]int{"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+	}
 	// Streaming uses complete bounded chunks so the fixture is deterministic across runtimes.
 	if stream {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -175,48 +237,46 @@ func agentModelFixture(w http.ResponseWriter, stream bool, message map[string]an
 	_ = json.NewEncoder(w).Encode(response)
 }
 
-// waitAgentFixture bounds native startup and keeps diagnostics available only to the test runner.
+// waitAgentFixture polls manager startup with a bounded deadline so initialization failures fail immediately.
 func waitAgentFixture(t *testing.T, m *Manager) {
 	t.Helper()
-	deadline := time.Now().Add(90 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		status := m.Status()
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
+		// Readiness confirms the embedded Harnest runtime finished wiring its handler.
 		if status.State == "ready" {
 			return
-		} // Readiness requires a responding pinned-TLS child.
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
+		}
+		// Surface startup errors immediately instead of waiting out the deadline.
 		if status.State == "unavailable" {
-			data, _ := os.ReadFile(m.DiagnosticsPath())
-			t.Fatalf("%s: %s", status.Message, data)
-		} // Surface startup errors once.
-		time.Sleep(100 * time.Millisecond)
+			t.Fatalf("embedded agent unavailable: %s", status.Message)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("agent startup timed out")
 }
 
-// agentRequestFixture returns the completed or suspended response from either supported transport.
+// agentRequestFixture returns the completed or suspended response from either JSON or SSE responses.
 func agentRequestFixture(t *testing.T, client *http.Client, url, bearer string, payload any) map[string]any {
 	t.Helper()
 	body, _ := json.Marshal(payload)
-	request, _ := http.NewRequest("POST", url, bytes.NewReader(body))
+	request, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
 	request.Header.Set("Authorization", bearer)
 	request.Header.Set("Content-Type", "application/json")
 	response, err := client.Do(request)
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
+	// Network or in-memory dispatch failures cannot become empty successful fixtures.
 	if err != nil {
 		t.Fatal(err)
-	} // Network failures cannot become empty successful fixtures.
+	}
 	defer response.Body.Close()
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
+	// Reject protocol errors before decoding.
 	if response.StatusCode >= 300 {
 		data, _ := io.ReadAll(response.Body)
 		t.Fatalf("%s: %d %s", url, response.StatusCode, data)
-	} // Reject protocol errors before decoding.
+	}
 	var result map[string]any
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
-	if !strings.Contains(response.Header.Get("Content-Type"), "event-stream") { // Continuations return JSON.
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
+	// Continuations and session creation return plain JSON payloads.
+	if !strings.Contains(response.Header.Get("Content-Type"), "event-stream") {
 		if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
 			t.Fatal(err)
 		}
@@ -226,36 +286,42 @@ func agentRequestFixture(t *testing.T, client *http.Client, url, bearer string, 
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	for scanner.Scan() {
 		line := scanner.Text()
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
+		// Ignore SSE event/blank framing lines rather than parsing them as JSON.
 		if !strings.HasPrefix(line, "data:") {
 			continue
-		} // Ignore SSE framing rather than parsing it as JSON.
+		}
 		var event map[string]any
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
 		if err := json.Unmarshal([]byte(strings.TrimSpace(strings.TrimPrefix(line, "data:"))), &event); err != nil {
 			t.Fatal(err)
 		}
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
+		// Preserve only the authoritative terminal completion event.
 		if event["type"] == "response.completed" {
 			result = event
-		} // Preserve only the authoritative terminal event.
-		// Fail the fixture when this invariant would weaken runtime isolation or verification.
+		}
+		// Fail immediately on protocol error frames.
 		if event["type"] == "error" {
 			t.Fatalf("agent response error: %#v", event)
 		}
 	}
-	// Fail the fixture when this invariant would weaken runtime isolation or verification.
+	// Truncated streams are not successful replies.
 	if err := scanner.Err(); err != nil {
 		t.Fatal(err)
-	} // Truncated streams are not successful replies.
+	}
 	return result
 }
 
 // agentTestIdentity reproduces the Engine's signed actor boundary without needing workspace credentials.
 func agentTestIdentity(subject string) string {
-	body, _ := json.Marshal(map[string]any{"sub": subject, "workspace_id": "test-workspace", "iss": "fused-engine", "aud": "fused-agent", "iat": time.Now().Unix(), "exp": time.Now().Add(time.Minute).Unix()})
+	body, _ := json.Marshal(map[string]any{
+		"sub":          subject,
+		"workspace_id": "test-workspace",
+		"iss":          "fused-engine",
+		"aud":          "fused-agent",
+		"iat":          time.Now().Unix(),
+		"exp":          time.Now().Add(time.Minute).Unix(),
+	})
 	raw := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + base64.RawURLEncoding.EncodeToString(body)
 	mac := hmac.New(sha256.New, []byte("test-identity-key-with-at-least-32-characters"))
-	mac.Write([]byte(raw))
+	_, _ = mac.Write([]byte(raw))
 	return raw + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }

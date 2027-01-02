@@ -343,14 +343,14 @@ function IntegrationCard(props: IntegrationCardProps) {
     identity={<>
       {/* Owned services need no attribution; foreign services identify their actual provider. */}
       {providerName && <p className="mt-0.5 truncate text-xs text-slate-500">@{providerName}</p>}
-      {/* The effective API target belongs to service identity rather than the analytics body. */}
-      {apiURL && <p title={apiURL} className="mt-1 break-all font-mono text-[11px] leading-4 text-slate-400">{apiURL}</p>}
+      {/* Keep the effective API target on one truncated line with a tooltip so long URLs never stack vertically. */}
+      {apiURL && <p title={apiURL} className="mt-1 truncate font-mono text-[11px] leading-4 text-slate-400">{apiURL}</p>}
     </>}
     badges={<>
       <ServiceRegistrySourceBadge source={service.registry_source} />
       <ServiceVisibilityBadge isPublic={service.is_public} />
-      {/* Exact workspace versions remain visible in combined search results. */}
-      {service.version && <span className="px-2 py-0.5 bg-slate-100 text-slate-600 text-[10px] font-medium rounded-md">{formatVersion(service.version)}</span>}
+      {/* Exact workspace versions remain visible in combined search results without overflowing narrow cards. */}
+      {service.version && <span title={formatVersion(service.version)} className="max-w-full truncate rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">{formatVersion(service.version)}</span>}
     </>}
     // Workspace cards have no activation footer; discovery retains its existing permission checks.
     footer={props.isAuth && viewType !== "workspace" && <IntegrationActions {...props} />}

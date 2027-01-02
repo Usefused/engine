@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"reflect"
 	"regexp"
 	"sort"
@@ -25,7 +24,6 @@ import (
 	"github.com/Usefused/engine/internal/engine/entitlement"
 	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
-	"github.com/Usefused/engine/internal/engine/webhookid"
 	"github.com/Usefused/engine/internal/engine/workspaceplan"
 	"github.com/Usefused/engine/internal/shared/connectionprofile"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
@@ -91,9 +89,10 @@ type workspaceConfigBucket struct {
 }
 
 type workspaceConfigService struct {
-	ServiceID   string `json:"service_id"`
-	ServiceName string `json:"service_name,omitempty"`
-	Public      *bool  `json:"public,omitempty"`
+	ServiceID   string  `json:"service_id"`
+	ServiceName string  `json:"service_name,omitempty"`
+	Public      *bool   `json:"public,omitempty"`
+	OwnerTeam   *string `json:"owner_team,omitempty"`
 	// Versions is one entry per enabled version: its identity (Version, plus
 	// the Engine-resolved ServiceVersionID once known), any per-version
 	// override of Public/ExecutionPolicy, and the connection profiles scoped
@@ -171,6 +170,9 @@ type workspaceExecutionPolicy struct {
 	// Concrete variable values stay Engine-local even when Public is true;
 	// publishing them would leak workspace routing into the provider contract.
 	ServerVariables map[string]string `json:"server_variables,omitempty"`
+	// AfterHooks declares Engine-local post-call PII tokenization hooks.
+	// Like ServerVariables, these are never published into Registry contracts.
+	AfterHooks []fusedobject.AfterHookPolicy `json:"after_hooks,omitempty"`
 	// EventExtractionPath and IncomingWebhookConfig are the provider's own
 	// outbound webhook verification recipe
 	// (plans/plan-service-config-restructure.md item 3) -- distinct from a
@@ -296,6 +298,7 @@ type workspaceDesiredService struct {
 	ServiceID        uuid.UUID
 	ServiceName      string
 	Public           *bool
+	OwnerTeam        *string
 	Versions         []string
 	VersionIDs       map[string]uuid.UUID
 	ExecutionPolicy  *workspaceExecutionPolicy
@@ -388,6 +391,7 @@ type workspacePlanAction struct {
 	SuggestedCommand   string                   `json:"suggested_command,omitempty"`
 	EffectiveAt        string                   `json:"effective_at,omitempty"`
 	Reason             string                   `json:"reason,omitempty"`
+	OwnerTeam          string                   `json:"owner_team,omitempty"`
 	Public             *bool                    `json:"public,omitempty"`
 	AuthType           string                   `json:"auth_type,omitempty"`
 	ProfileRevision    int                      `json:"profile_revision,omitempty"`
@@ -565,6 +569,10 @@ func createWorkspaceConfigPlan(ctx context.Context, configStore store.ConfigRepo
 	// Explicit target admission is read-only, so rejection is authoritatively not committed.
 	if err := validateWorkspaceRemovalTargets(req.RemoveTargets, desired, currentWorkspace); err != nil {
 		return workspaceConfigPlanResult{}, withWorkspaceConfigErrorMetadata(workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}, "plan_admission", "", "not_committed")
+	}
+	// Verify every after_hooks plugin service belongs to this workspace and introduces no dependency cycle.
+	if err := validateWorkspaceAfterHooksPlan(ctx, s, desired, currentWorkspace, req.RemoveTargets); err != nil {
+		return workspaceConfigPlanResult{}, withWorkspaceConfigErrorMetadata(err, "plan_admission", "", "not_committed")
 	}
 	summary, err := buildWorkspacePlanSummary(ctx, configStore, s, verifier, apiKey, desired, currentWorkspace, previousManaged, req.RemoveTargets)
 	if err != nil {
@@ -1855,48 +1863,66 @@ func validateWorkspaceExecutionPolicyTimeouts(services map[string]workspaceConfi
 	return nil
 }
 
+// validateWorkspaceExecutionPolicy validates one service or version execution_policy block.
 func validateWorkspaceExecutionPolicy(name, version string, policy *workspaceExecutionPolicy) error {
+	// Reject conflicting fields such as reset combined with concrete settings.
 	if err := validateWorkspaceExecutionPolicyShape(name, version, policy); err != nil {
 		return err
 	}
+	// Reject out-of-range request timeout overrides.
 	if err := validateWorkspaceExecutionPolicyTimeout(name, version, policy); err != nil {
 		return err
 	}
+	// Enforce canonical retry policy schema rules.
 	if err := validateWorkspaceRetryPolicy(name, version, policy); err != nil {
 		return err
 	}
+	// Enforce bounds and safety constraints on local server variables.
 	if err := validateWorkspaceServerVariables(name, version, policy); err != nil {
 		return err
 	}
+	// Enforce bounds, JSONPath grammar, and service-ref syntax on post-call PII hooks.
+	if err := validateWorkspaceAfterHooks(name, version, policy); err != nil {
+		return err
+	}
+	// Skip pagination validation when no pagination override is configured.
 	if policy == nil || policy.Pagination == nil {
 		return nil
 	}
+	// Enforce canonical pagination contract rules.
 	if err := paginationpolicy.Validate(policy.Pagination); err != nil {
 		return fmt.Errorf("service %q version %q execution_policy.pagination: %w", name, version, err)
 	}
 	return nil
 }
 
+// validateWorkspaceExecutionPolicyShape rejects mutually exclusive fields inside one execution_policy block.
 func validateWorkspaceExecutionPolicyShape(name, version string, policy *workspaceExecutionPolicy) error {
+	// Nil policy requires no shape validation.
 	if policy == nil {
 		return nil
 	}
+	// Reject ambiguous dual retry spellings in one document.
 	if policy.Retry != nil && policy.RetryConfig != nil {
 		return workspaceExecutionPolicyError(name, version, "retry and retry_config cannot both be set")
 	}
+	// Reset clears the local tier and cannot be combined with any concrete override field.
 	if policy.Reset && workspaceExecutionPolicyHasResetConflict(policy) {
 		return workspaceExecutionPolicyError(name, version, "reset cannot include other execution policy fields")
 	}
 	return nil
 }
 
+// workspaceExecutionPolicyHasResetConflict reports whether any concrete override field is set alongside reset=true.
 func workspaceExecutionPolicyHasResetConflict(policy *workspaceExecutionPolicy) bool {
 	configured := []bool{
 		policy.Public != nil, policy.RateLimit != nil, policy.Retry != nil, policy.RetryConfig != nil,
 		policy.TimeoutMs != nil, policy.Pagination != nil, policy.BaseURL != nil,
-		len(policy.ServerVariables) > 0, policy.EventExtractionPath != nil, policy.IncomingWebhookConfig != nil,
+		len(policy.ServerVariables) > 0, len(policy.AfterHooks) > 0,
+		policy.EventExtractionPath != nil, policy.IncomingWebhookConfig != nil,
 	}
 	for _, present := range configured {
+		// Any populated policy field contradicts an intent to reset the local override row.
 		if present {
 			return true
 		}
@@ -1945,6 +1971,564 @@ func validateWorkspaceServerVariables(name, version string, policy *workspaceExe
 	return nil
 }
 
+// validateWorkspaceAfterHooks validates the syntax, bounds, JSONPaths, and service refs of after_hooks.
+func validateWorkspaceAfterHooks(name, version string, policy *workspaceExecutionPolicy) error {
+	// Skip validation when no after_hooks are configured on this policy tier.
+	if policy == nil || len(policy.AfterHooks) == 0 {
+		return nil
+	}
+	// Reject invalid hook kinds, malformed JSONPaths, wildcards, or external URLs before planning.
+	if err := fusedobject.ValidateAfterHookPolicies(policy.AfterHooks); err != nil {
+		return workspaceExecutionPolicyError(name, version, fmt.Sprintf("after_hooks: %v", err))
+	}
+	return nil
+}
+
+// activeWorkspaceServiceNode captures one post-plan active workspace service for after_hooks graph validation.
+type activeWorkspaceServiceNode struct {
+	serviceID  uuid.UUID
+	label      string
+	slugs      []string
+	versionIDs map[uuid.UUID]bool
+}
+
+// validateWorkspaceAfterHooksPlan enforces two plan-time invariants across the effective workspace state:
+// 1. Every after_hooks[].service target must resolve uniquely to an active (or being-enabled) workspace service.
+// 2. The combined effective after_hooks dependency graph (existing overrides + planned changes) must be acyclic.
+func validateWorkspaceAfterHooksPlan(
+	ctx context.Context,
+	s store.Store,
+	desired workspaceDesiredState,
+	current map[uuid.UUID]currentWorkspaceService,
+	removeTargets []workspaceRemovalTarget,
+) error {
+	// Skip graph loading when the plan neither touches after_hooks/resets nor removes any service.
+	if !workspacePlanTouchesAfterHooks(desired, removeTargets) {
+		return nil
+	}
+	nodes := buildActiveWorkspaceServiceNodes(desired, current, removeTargets)
+	// Validate every service reference explicitly authored in this plan, even if shadowed by a version tier.
+	if err := validateDesiredAfterHookTargets(desired, nodes); err != nil {
+		return workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	existing, err := loadWorkspaceAfterHookOverrides(ctx, s, nodes)
+	// Propagate persistence read failures as internal errors rather than guessing an empty graph.
+	if err != nil {
+		return workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to load workspace execution policies", cause: err}
+	}
+	effectiveExists, effectiveHooks := computeEffectiveWorkspaceAfterHooks(nodes, existing, desired)
+	adj, err := buildEffectiveAfterHookGraph(nodes, desired, effectiveExists, effectiveHooks)
+	// Reject dangling or ambiguous hook targets fail-closed (including removals of still-referenced PII services).
+	if err != nil {
+		return workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	// Reject self-loops and multi-hop cycles across the effective workspace after_hooks graph.
+	if err := detectAfterHookCycle(nodes, adj); err != nil {
+		return workspaceConfigHTTPError{status: http.StatusBadRequest, message: err.Error()}
+	}
+	return nil
+}
+
+// workspacePlanTouchesAfterHooks reports whether a plan could add, expose, or invalidate after_hooks references.
+func workspacePlanTouchesAfterHooks(desired workspaceDesiredState, removeTargets []workspaceRemovalTarget) bool {
+	// Removing any service could orphan an existing active service's after_hooks target.
+	if len(removeTargets) > 0 {
+		return true
+	}
+	for _, svc := range desired.Services {
+		// Service-level after_hooks or policy resets can add or expose hook dependencies.
+		if svc.ExecutionPolicy != nil && (len(svc.ExecutionPolicy.AfterHooks) > 0 || svc.ExecutionPolicy.Reset) {
+			return true
+		}
+		for _, vp := range svc.VersionPolicies {
+			// Version-level after_hooks or resets can introduce hooks or unmask service-default hooks.
+			if vp.ExecutionPolicy != nil && (len(vp.ExecutionPolicy.AfterHooks) > 0 || vp.ExecutionPolicy.Reset) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// buildActiveWorkspaceServiceNodes computes the projected post-plan active services, slugs, and active versions.
+func buildActiveWorkspaceServiceNodes(
+	desired workspaceDesiredState,
+	current map[uuid.UUID]currentWorkspaceService,
+	removeTargets []workspaceRemovalTarget,
+) map[uuid.UUID]*activeWorkspaceServiceNode {
+	removedServices, removedVersions := workspaceRemovalExclusions(desired, current, removeTargets)
+	nodes := make(map[uuid.UUID]*activeWorkspaceServiceNode, len(current)+len(desired.Services))
+
+	for sid, cur := range current {
+		// Exclude services explicitly scheduled for whole-service removal in this same plan.
+		if removedServices[sid] {
+			continue
+		}
+		node := &activeWorkspaceServiceNode{
+			serviceID:  sid,
+			versionIDs: make(map[uuid.UUID]bool, len(cur.VersionIDs)),
+		}
+		appendCanonicalServiceSlug(node, cur.ServiceSlug)
+		for ver, vid := range cur.VersionIDs {
+			// Exclude individual versions being removed while retaining live sibling versions.
+			if removedVersions[sid][ver] || vid == uuid.Nil {
+				continue
+			}
+			node.versionIDs[vid] = true
+		}
+		nodes[sid] = node
+	}
+
+	for sid, svc := range desired.Services {
+		node, exists := nodes[sid]
+		// Add newly enabled services from this plan so sibling services can reference them in the same plan.
+		if !exists {
+			node = &activeWorkspaceServiceNode{
+				serviceID:  sid,
+				versionIDs: make(map[uuid.UUID]bool, len(svc.VersionIDs)),
+			}
+			nodes[sid] = node
+		}
+		appendCanonicalServiceSlug(node, svc.ServiceReference)
+		// Non-UUID service map keys carry the declarative workspace slug (e.g. "presidio" or "@org/presidio").
+		if trimmedKey := strings.TrimSpace(svc.Key); trimmedKey != "" {
+			if _, parseErr := uuid.Parse(trimmedKey); parseErr != nil {
+				appendCanonicalServiceSlug(node, trimmedKey)
+			}
+		}
+		for _, vid := range svc.VersionIDs {
+			// Record every resolved version ID being enabled or retained by the plan.
+			if vid != uuid.Nil {
+				node.versionIDs[vid] = true
+			}
+		}
+		// Prefer a human-readable slug or service name for cycle diagnostic messages.
+		if node.label == "" && svc.ServiceName != "" {
+			node.label = svc.ServiceName
+		}
+	}
+
+	for sid, node := range nodes {
+		// Prefer the first canonical slug for readable cycle diagnostics, falling back to UUID.
+		if len(node.slugs) > 0 {
+			node.label = node.slugs[0]
+		} else if node.label == "" {
+			node.label = sid.String()
+		}
+	}
+	return nodes
+}
+
+// workspaceRemovalExclusions identifies services and versions that will no longer be active after removeTargets apply.
+func workspaceRemovalExclusions(
+	desired workspaceDesiredState,
+	current map[uuid.UUID]currentWorkspaceService,
+	removeTargets []workspaceRemovalTarget,
+) (map[uuid.UUID]bool, map[uuid.UUID]map[string]bool) {
+	removedServices := make(map[uuid.UUID]bool)
+	removedVersions := make(map[uuid.UUID]map[string]bool)
+	for _, target := range removeTargets {
+		sid, err := uuid.Parse(strings.TrimSpace(target.ServiceID))
+		// Ignore malformed IDs defensively; validateWorkspaceRemovalTargets rejects them beforehand.
+		if err != nil {
+			continue
+		}
+		// Empty version means whole-service removal.
+		if strings.TrimSpace(target.Version) == "" {
+			removedServices[sid] = true
+			continue
+		}
+		if removedVersions[sid] == nil {
+			removedVersions[sid] = make(map[string]bool)
+		}
+		removedVersions[sid][strings.TrimSpace(target.Version)] = true
+	}
+	for sid, removedVers := range removedVersions {
+		// A service retained in desired always keeps at least its desired versions.
+		if _, keptInDesired := desired.Services[sid]; keptInDesired {
+			continue
+		}
+		cur, exists := current[sid]
+		// If every currently enabled version is being removed, the service itself will no longer be active.
+		if exists {
+			remaining := false
+			for ver, enabled := range cur.Versions {
+				if enabled && !removedVers[ver] {
+					remaining = true
+					break
+				}
+			}
+			if !remaining {
+				removedServices[sid] = true
+			}
+		}
+	}
+	return removedServices, removedVersions
+}
+
+// appendCanonicalServiceSlug appends a normalized lowercase slug to node without duplicates.
+func appendCanonicalServiceSlug(node *activeWorkspaceServiceNode, raw string) {
+	slug := strings.ToLower(strings.TrimSpace(raw))
+	// Ignore blank slugs so display names or missing metadata never create bogus aliases.
+	if slug == "" {
+		return
+	}
+	for _, existing := range node.slugs {
+		// Deduplicate repeated slugs from current and desired sources.
+		if existing == slug {
+			return
+		}
+	}
+	node.slugs = append(node.slugs, slug)
+}
+
+// validateDesiredAfterHookTargets verifies every after_hooks[].service explicitly declared in desired
+// resolves uniquely to an active or being-enabled workspace service.
+func validateDesiredAfterHookTargets(desired workspaceDesiredState, nodes map[uuid.UUID]*activeWorkspaceServiceNode) error {
+	for _, svc := range sortedDesiredServices(desired) {
+		serviceLabel := svc.Key
+		// Fall back to ServiceID when the map key was omitted in synthetic tests.
+		if serviceLabel == "" {
+			serviceLabel = svc.ServiceID.String()
+		}
+		// Validate service-default after_hooks even when a version override might shadow them.
+		if svc.ExecutionPolicy != nil {
+			if err := validateAfterHookSliceTargets(serviceLabel, "", svc.ExecutionPolicy.AfterHooks, nodes); err != nil {
+				return err
+			}
+		}
+		for _, vp := range svc.VersionPolicies {
+			// Validate version-scoped after_hooks independently.
+			if vp.ExecutionPolicy != nil {
+				if err := validateAfterHookSliceTargets(serviceLabel, vp.Version, vp.ExecutionPolicy.AfterHooks, nodes); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// validateAfterHookSliceTargets verifies each hook's optional plugin service reference resolves to an active workspace service.
+func validateAfterHookSliceTargets(
+	serviceLabel, version string,
+	hooks []fusedobject.AfterHookPolicy,
+	nodes map[uuid.UUID]*activeWorkspaceServiceNode,
+) error {
+	for i, hook := range hooks {
+		// Manual field-only hooks do not dispatch to a custom PII plugin service.
+		if hook.Service == "" {
+			continue
+		}
+		targetSlug, _, _, err := fusedobject.ParseAfterHookServiceRef(hook.Service)
+		// Reject malformed references defensively even if plan helpers are invoked directly.
+		if err != nil {
+			return workspaceExecutionPolicyError(serviceLabel, version, fmt.Sprintf("after_hooks[%d].service %q: %v", i, hook.Service, err))
+		}
+		// Fail closed when the target service is absent from the workspace or ambiguous across providers.
+		if _, err := resolveActiveWorkspaceAfterHookTarget(nodes, targetSlug); err != nil {
+			return workspaceExecutionPolicyError(serviceLabel, version, fmt.Sprintf("after_hooks[%d].service %q: %v", i, hook.Service, err))
+		}
+	}
+	return nil
+}
+
+// resolveActiveWorkspaceAfterHookTarget mirrors FlatCatalogResolver's slug matching: exact match first,
+// then unambiguous bare suffix match against "@provider/<slug>", failing closed on ambiguity or absence.
+func resolveActiveWorkspaceAfterHookTarget(nodes map[uuid.UUID]*activeWorkspaceServiceNode, targetSlug string) (uuid.UUID, error) {
+	sortedIDs := sortedActiveNodeIDs(nodes)
+	var exactMatches []uuid.UUID
+	var suffixMatches []uuid.UUID
+
+	for _, sid := range sortedIDs {
+		node := nodes[sid]
+		matchedExact := false
+		matchedSuffix := false
+		for _, slug := range node.slugs {
+			// Exact lowercase slug match takes top priority over provider-qualified suffix matching.
+			if slug == targetSlug {
+				matchedExact = true
+				break
+			}
+			// Qualified "@provider/<slug>" services match bare "<slug>" only when unambiguous.
+			if strings.HasPrefix(slug, "@") {
+				if _, bare, ok := strings.Cut(slug, "/"); ok && bare == targetSlug {
+					matchedSuffix = true
+				}
+			}
+		}
+		// Record at most one match classification per active service node.
+		if matchedExact {
+			exactMatches = append(exactMatches, sid)
+		} else if matchedSuffix {
+			suffixMatches = append(suffixMatches, sid)
+		}
+	}
+	// Resolve exact slug match uniquely when present.
+	if len(exactMatches) == 1 {
+		return exactMatches[0], nil
+	}
+	// Multiple services claiming the same exact slug fail closed rather than picking arbitrarily.
+	if len(exactMatches) > 1 {
+		return uuid.Nil, fmt.Errorf("target service %q is ambiguous across multiple workspace services", targetSlug)
+	}
+	// Admit a bare suffix match only when uniquely resolved across all active services.
+	if len(suffixMatches) == 1 {
+		return suffixMatches[0], nil
+	}
+	// Multiple "@provider/<slug>" services sharing one bare suffix fail closed.
+	if len(suffixMatches) > 1 {
+		return uuid.Nil, fmt.Errorf("target service %q is ambiguous across multiple workspace services", targetSlug)
+	}
+	return uuid.Nil, fmt.Errorf("target service %q is not an active workspace service", targetSlug)
+}
+
+// loadWorkspaceAfterHookOverrides fetches existing exact execution policy overrides for every active service and version tier.
+func loadWorkspaceAfterHookOverrides(
+	ctx context.Context,
+	s store.Store,
+	nodes map[uuid.UUID]*activeWorkspaceServiceNode,
+) (map[store.WorkspaceExecutionPolicyRef]*store.WorkspaceExecutionPolicyOverride, error) {
+	result := make(map[store.WorkspaceExecutionPolicyRef]*store.WorkspaceExecutionPolicyOverride)
+	// Skip store lookup when no store or exact-batch capability is available (e.g. minimal unit stubs).
+	if s == nil {
+		return result, nil
+	}
+	repo, ok := s.(store.WorkspaceExecutionPolicyExactBatchStore)
+	// Minimal test doubles without exact policy batch reads fall back to desired-only validation.
+	if !ok {
+		return result, nil
+	}
+	refs := make([]store.WorkspaceExecutionPolicyRef, 0, len(nodes)*2)
+	for _, sid := range sortedActiveNodeIDs(nodes) {
+		refs = append(refs, store.WorkspaceExecutionPolicyRef{ServiceID: sid})
+		for _, vid := range sortedUUIDKeys(nodes[sid].versionIDs) {
+			refs = append(refs, store.WorkspaceExecutionPolicyRef{ServiceID: sid, ServiceVersionID: vid})
+		}
+	}
+	// Avoid querying an empty ref list when no services remain active.
+	if len(refs) == 0 {
+		return result, nil
+	}
+	loaded, err := repo.GetWorkspaceExecutionPolicyOverrides(ctx, refs)
+	// Surface storage failures fail-closed so cycles hidden in existing policies cannot slip through.
+	if err != nil {
+		return nil, err
+	}
+	for _, ref := range refs {
+		// Retain only rows scoped to active workspace service/version refs.
+		if ov := loaded[ref]; ov != nil {
+			result[ref] = ov
+		}
+	}
+	return result, nil
+}
+
+// computeEffectiveWorkspaceAfterHooks merges existing policy tiers with planned upserts and resets.
+func computeEffectiveWorkspaceAfterHooks(
+	nodes map[uuid.UUID]*activeWorkspaceServiceNode,
+	existing map[store.WorkspaceExecutionPolicyRef]*store.WorkspaceExecutionPolicyOverride,
+	desired workspaceDesiredState,
+) (map[store.WorkspaceExecutionPolicyRef]bool, map[store.WorkspaceExecutionPolicyRef][]fusedobject.AfterHookPolicy) {
+	existsMap := make(map[store.WorkspaceExecutionPolicyRef]bool, len(existing))
+	hooksMap := make(map[store.WorkspaceExecutionPolicyRef][]fusedobject.AfterHookPolicy, len(existing))
+
+	for ref, ov := range existing {
+		// Ignore rows for services excluded by removals.
+		if _, active := nodes[ref.ServiceID]; !active || ov == nil {
+			continue
+		}
+		existsMap[ref] = true
+		if len(ov.AfterHooks) > 0 {
+			hooksMap[ref] = ov.AfterHooks
+		}
+	}
+
+	for sid, svc := range desired.Services {
+		// Apply planned service-default upsert or reset.
+		if svc.ExecutionPolicy != nil {
+			ref := store.WorkspaceExecutionPolicyRef{ServiceID: sid}
+			if svc.ExecutionPolicy.Reset {
+				delete(existsMap, ref)
+				delete(hooksMap, ref)
+			} else {
+				existsMap[ref] = true
+				if len(svc.ExecutionPolicy.AfterHooks) > 0 {
+					hooksMap[ref] = svc.ExecutionPolicy.AfterHooks
+				} else {
+					delete(hooksMap, ref)
+				}
+			}
+		}
+		for _, vp := range svc.VersionPolicies {
+			// Apply planned version-tier upsert or reset.
+			if vp.ExecutionPolicy == nil {
+				continue
+			}
+			ref := store.WorkspaceExecutionPolicyRef{ServiceID: sid, ServiceVersionID: vp.VersionID}
+			if vp.ExecutionPolicy.Reset {
+				delete(existsMap, ref)
+				delete(hooksMap, ref)
+			} else {
+				existsMap[ref] = true
+				if len(vp.ExecutionPolicy.AfterHooks) > 0 {
+					hooksMap[ref] = vp.ExecutionPolicy.AfterHooks
+				} else {
+					delete(hooksMap, ref)
+				}
+			}
+		}
+	}
+	return existsMap, hooksMap
+}
+
+// buildEffectiveAfterHookGraph resolves all effective after_hooks plugin edges into a deterministic adjacency list.
+func buildEffectiveAfterHookGraph(
+	nodes map[uuid.UUID]*activeWorkspaceServiceNode,
+	desired workspaceDesiredState,
+	effectiveExists map[store.WorkspaceExecutionPolicyRef]bool,
+	effectiveHooks map[store.WorkspaceExecutionPolicyRef][]fusedobject.AfterHookPolicy,
+) (map[uuid.UUID][]uuid.UUID, error) {
+	adj := make(map[uuid.UUID][]uuid.UUID, len(nodes))
+	for _, sid := range sortedActiveNodeIDs(nodes) {
+		node := nodes[sid]
+		edgeSet := make(map[uuid.UUID]bool)
+		collectHookEdges := func(hooks []fusedobject.AfterHookPolicy) error {
+			for _, hook := range hooks {
+				// Skip manual fields-only hooks that carry no plugin service edge.
+				if hook.Service == "" {
+					continue
+				}
+				targetSlug, _, _, err := fusedobject.ParseAfterHookServiceRef(hook.Service)
+				// Fail closed on corrupted hook service refs in existing or desired rows.
+				if err != nil {
+					return fmt.Errorf("service %q execution_policy after_hooks service %q: %w", node.label, hook.Service, err)
+				}
+				targetID, err := resolveActiveWorkspaceAfterHookTarget(nodes, targetSlug)
+				// Fail closed when an active service's effective after_hooks points to a removed or missing service.
+				if err != nil {
+					return fmt.Errorf("service %q execution_policy after_hooks service %q: %w", node.label, hook.Service, err)
+				}
+				edgeSet[targetID] = true
+			}
+			return nil
+		}
+
+		// Collect effective hooks per active version using the exact version-wins-else-service-default precedence.
+		if len(node.versionIDs) > 0 {
+			for _, vid := range sortedUUIDKeys(node.versionIDs) {
+				verRef := store.WorkspaceExecutionPolicyRef{ServiceID: sid, ServiceVersionID: vid}
+				svcRef := store.WorkspaceExecutionPolicyRef{ServiceID: sid}
+				// Whole-row version override shadows the service-default tier when present.
+				if effectiveExists[verRef] {
+					if err := collectHookEdges(effectiveHooks[verRef]); err != nil {
+						return nil, err
+					}
+				} else if effectiveExists[svcRef] {
+					if err := collectHookEdges(effectiveHooks[svcRef]); err != nil {
+						return nil, err
+					}
+				}
+			}
+		} else {
+			// Fall back to the service-default tier when no individual version rows are enumerated.
+			if err := collectHookEdges(effectiveHooks[store.WorkspaceExecutionPolicyRef{ServiceID: sid}]); err != nil {
+				return nil, err
+			}
+		}
+		// Also include service-default after_hooks explicitly declared in desired so shadowed cycles are rejected upfront.
+		if svc, ok := desired.Services[sid]; ok && svc.ExecutionPolicy != nil && !svc.ExecutionPolicy.Reset && len(svc.ExecutionPolicy.AfterHooks) > 0 {
+			if err := collectHookEdges(svc.ExecutionPolicy.AfterHooks); err != nil {
+				return nil, err
+			}
+		}
+
+		if len(edgeSet) > 0 {
+			adj[sid] = sortedUUIDKeys(edgeSet)
+		}
+	}
+	return adj, nil
+}
+
+// detectAfterHookCycle runs deterministic 3-color DFS across adj and rejects any self-loop or multi-hop cycle.
+func detectAfterHookCycle(nodes map[uuid.UUID]*activeWorkspaceServiceNode, adj map[uuid.UUID][]uuid.UUID) error {
+	const (
+		visitUnvisited = 0
+		visitActive    = 1
+		visitDone      = 2
+	)
+	state := make(map[uuid.UUID]int, len(nodes))
+	path := make([]uuid.UUID, 0, len(nodes))
+	pathIndex := make(map[uuid.UUID]int, len(nodes))
+
+	var dfs func(u uuid.UUID) error
+	dfs = func(u uuid.UUID) error {
+		state[u] = visitActive
+		pathIndex[u] = len(path)
+		path = append(path, u)
+		for _, v := range adj[u] {
+			// Hitting an active ancestor proves a directed cycle (including self-loops u == v).
+			if state[v] == visitActive {
+				startIdx := pathIndex[v]
+				cycleLabels := make([]string, 0, len(path)-startIdx+1)
+				for _, id := range path[startIdx:] {
+					cycleLabels = append(cycleLabels, nodes[id].label)
+				}
+				cycleLabels = append(cycleLabels, nodes[v].label)
+				return fmt.Errorf("execution_policy.after_hooks contains a dependency cycle: %s", strings.Join(cycleLabels, " -> "))
+			}
+			// Skip already-verified acyclic subgraphs so diamond DAGs stay linear-time.
+			if state[v] == visitDone {
+				continue
+			}
+			if err := dfs(v); err != nil {
+				return err
+			}
+		}
+		path = path[:len(path)-1]
+		delete(pathIndex, u)
+		state[u] = visitDone
+		return nil
+	}
+
+	for _, sid := range sortedActiveNodeIDs(nodes) {
+		// Traverse each disconnected component once in deterministic UUID order.
+		if state[sid] == visitUnvisited {
+			if err := dfs(sid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// sortedActiveNodeIDs returns active service UUIDs in deterministic lexicographical order.
+func sortedActiveNodeIDs(nodes map[uuid.UUID]*activeWorkspaceServiceNode) []uuid.UUID {
+	ids := make([]uuid.UUID, 0, len(nodes))
+	for id := range nodes {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		return ids[i].String() < ids[j].String()
+	})
+	return ids
+}
+
+// sortedUUIDKeys returns the keys of a UUID set in deterministic lexicographical order.
+func sortedUUIDKeys(set map[uuid.UUID]bool) []uuid.UUID {
+	ids := make([]uuid.UUID, 0, len(set))
+	for id, present := range set {
+		// Exclude entries explicitly set to false.
+		if present {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		return ids[i].String() < ids[j].String()
+	})
+	return ids
+}
+
 func validateWorkspaceExecutionPolicyTimeout(name, version string, policy *workspaceExecutionPolicy) error {
 	if policy == nil || policy.TimeoutMs == nil {
 		return nil
@@ -1985,11 +2569,18 @@ func normalizeWorkspaceService(key string, svc workspaceConfigService) (workspac
 	if err != nil {
 		return workspaceDesiredService{}, err
 	}
+	var ownerTeam *string
+	// Preserve explicit owner_team intent (trimmed non-empty = assign/lock, "" = clear, nil = untouched).
+	if svc.OwnerTeam != nil {
+		trimmed := strings.TrimSpace(*svc.OwnerTeam)
+		ownerTeam = &trimmed
+	}
 	return workspaceDesiredService{
 		Key:                key,
 		ServiceID:          serviceID,
 		ServiceName:        strings.TrimSpace(svc.ServiceName),
 		Public:             svc.Public,
+		OwnerTeam:          ownerTeam,
 		Versions:           versions,
 		VersionIDs:         versionIDs,
 		ExecutionPolicy:    svc.ExecutionPolicy,
@@ -2364,6 +2955,10 @@ func buildWorkspacePlanSummary(
 	if err := reconcileWorkspaceExecutionPolicyPlanActions(ctx, s, desired, &summary); err != nil {
 		return workspacePlanSummary{}, err
 	}
+	// Validate declarative service owner_team permissions/team refs and append lock/change/clear actions.
+	if err := reconcileWorkspaceServiceOwnerPlanActions(ctx, s, desired, &summary); err != nil {
+		return workspacePlanSummary{}, err
+	}
 	// Ambiguous tuples are surfaced as warnings, not blockers: the plan still
 	// contains every other action (including unrelated attach/enable actions
 	// for the same or other services), and this tuple simply has no
@@ -2435,6 +3030,135 @@ func reconcileWorkspaceExecutionPolicyPlanActions(ctx context.Context, s store.S
 	return nil
 }
 
+// reconcileWorkspaceServiceOwnerPlanActions validates service.manage permission and active owning teams for every
+// workspace service declaring owner_team, emitting set_service_owner or clear_service_owner actions when ownership changes.
+func reconcileWorkspaceServiceOwnerPlanActions(ctx context.Context, s store.Store, desired workspaceDesiredState, summary *workspacePlanSummary) error {
+	services := make([]workspaceDesiredService, 0)
+	serviceIDs := make([]uuid.UUID, 0)
+	for _, svc := range sortedDesiredServices(desired) {
+		// Omitting owner_team leaves current service ownership untouched.
+		if svc.OwnerTeam == nil {
+			continue
+		}
+		services = append(services, svc)
+		serviceIDs = append(serviceIDs, svc.ServiceID)
+	}
+	// Skip permission, team, and owner queries when no service in the config declares owner_team.
+	if len(services) == 0 {
+		return nil
+	}
+
+	actor, hasActor := accesscontrol.ActorFromContext(ctx)
+	teamRepo, hasTeamRepo := s.(store.TeamRepository)
+	resolvedTeams := make(map[uuid.UUID]store.Team, len(services))
+	for _, svc := range services {
+		// Enforce service.manage on each service whose owner_team is being set or cleared at plan time.
+		if hasActor && !actorHasAnyServicePermission(ctx, actor, svc.ServiceID, accesscontrol.PermissionServiceManage) {
+			return workspaceConfigHTTPError{
+				status:  http.StatusForbidden,
+				message: fmt.Sprintf("missing service.manage permission to update owner_team on service %s", svc.ServiceID),
+			}
+		}
+		desiredRef := strings.TrimSpace(*svc.OwnerTeam)
+		// Empty string clears service ownership to open access without needing a team lookup.
+		if desiredRef == "" {
+			continue
+		}
+		// Require TeamRepository to verify the referenced owning team exists and is active.
+		if !hasTeamRepo {
+			return workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "team repository is unavailable"}
+		}
+		team, err := resolveActiveTeamByRefForPlan(ctx, teamRepo, desiredRef)
+		if err != nil {
+			return workspaceConfigHTTPError{
+				status:  http.StatusBadRequest,
+				message: fmt.Sprintf("service %q owner_team %q: %s", svc.Key, desiredRef, err.Error()),
+			}
+		}
+		resolvedTeams[svc.ServiceID] = team
+	}
+
+	currentOwners := make(map[uuid.UUID]store.WorkspaceServiceOwner)
+	// Load live ownership metadata so unchanged assignments remain no-ops in the reviewed plan.
+	if ownerStore := workspaceServiceOwnerRepo(s); ownerStore != nil {
+		loaded, err := ownerStore.GetWorkspaceServiceOwners(ctx, serviceIDs)
+		if err != nil {
+			return workspaceConfigHTTPError{status: http.StatusInternalServerError, message: "failed to inspect current workspace service owners"}
+		}
+		currentOwners = loaded
+	}
+
+	for _, svc := range services {
+		cur, exists := currentOwners[svc.ServiceID]
+		desiredRef := strings.TrimSpace(*svc.OwnerTeam)
+		// Emit clear_service_owner only when an existing team lock is actually being removed.
+		if desiredRef == "" {
+			if !exists || cur.OwnerTeamID == nil {
+				continue
+			}
+			summary.Actions = append(summary.Actions, workspacePlanAction{
+				ID:          workspaceActionID(workspaceplan.ActionClearServiceOwner, svc.ServiceID),
+				Type:        workspaceplan.ActionClearServiceOwner,
+				ServiceID:   svc.ServiceID.String(),
+				ServiceName: svc.ServiceName,
+				Reason:      fmt.Sprintf("clear owner_team %q (unlock service to open access)", cur.OwnerTeamSlug),
+			})
+			continue
+		}
+		targetTeam := resolvedTeams[svc.ServiceID]
+		// Suppress no-op plan actions when the service is already locked to the exact target team.
+		if exists && cur.OwnerTeamID != nil && *cur.OwnerTeamID == targetTeam.ID {
+			continue
+		}
+		reason := fmt.Sprintf("lock owner_team to %q (team approval required)", targetTeam.Slug)
+		// Distinguish ownership transfer from initial lock in the human-readable plan reason.
+		if exists && cur.OwnerTeamID != nil {
+			reason = fmt.Sprintf("change owner_team from %q to %q (team approval required)", cur.OwnerTeamSlug, targetTeam.Slug)
+		}
+		summary.Actions = append(summary.Actions, workspacePlanAction{
+			ID:          workspaceActionID(workspaceplan.ActionSetServiceOwner, svc.ServiceID),
+			Type:        workspaceplan.ActionSetServiceOwner,
+			ServiceID:   svc.ServiceID.String(),
+			ServiceName: svc.ServiceName,
+			OwnerTeam:   targetTeam.Slug,
+			Reason:      reason,
+		})
+	}
+	return nil
+}
+
+// resolveActiveTeamByRefForPlan resolves a team UUID or slug via TeamRepository and verifies status == 'active'.
+func resolveActiveTeamByRefForPlan(ctx context.Context, teamRepo store.TeamRepository, rawRef string) (store.Team, error) {
+	trimmed := strings.TrimSpace(rawRef)
+	// Reject blank team references explicitly.
+	if trimmed == "" {
+		return store.Team{}, errors.New("team reference is required")
+	}
+	var team store.Team
+	var err error
+	// Dispatch valid non-nil UUIDs to GetTeam and human slugs to GetTeamBySlug.
+	if parsed, parseErr := uuid.Parse(trimmed); parseErr == nil {
+		if parsed == uuid.Nil {
+			return store.Team{}, errors.New("team not found")
+		}
+		team, err = teamRepo.GetTeam(ctx, parsed)
+	} else {
+		team, err = teamRepo.GetTeamBySlug(ctx, trimmed)
+	}
+	// Translate missing teams cleanly for plan callers.
+	if errors.Is(err, store.ErrTeamNotFound) {
+		return store.Team{}, errors.New("team not found")
+	}
+	if err != nil {
+		return store.Team{}, errors.New("failed to verify team")
+	}
+	// Reject archived or inactive teams fail-closed.
+	if team.Status != store.TeamStatusActive {
+		return store.Team{}, errors.New("team is archived")
+	}
+	return team, nil
+}
+
 func workspaceExecutionPolicyCandidateUnchanged(candidate workspaceExecutionPolicyCandidate, actual *store.WorkspaceExecutionPolicyOverride) bool {
 	if candidate.Reset {
 		return actual == nil
@@ -2469,11 +3193,13 @@ func workspaceExecutionPolicyCandidates(desired workspaceDesiredState) []workspa
 	return candidates
 }
 
+// sameWorkspaceExecutionPolicy compares two workspace execution policy overrides for plan-diff suppression.
 func sameWorkspaceExecutionPolicy(expected, actual store.WorkspaceExecutionPolicyOverride) bool {
 	return reflect.DeepEqual(expected.RateLimit, actual.RateLimit) && reflect.DeepEqual(expected.RetryConfig, actual.RetryConfig) &&
 		reflect.DeepEqual(expected.TimeoutMs, actual.TimeoutMs) && reflect.DeepEqual(expected.Pagination, actual.Pagination) && reflect.DeepEqual(expected.EventExtractionPath, actual.EventExtractionPath) &&
 		reflect.DeepEqual(expected.IncomingWebhookConfig, actual.IncomingWebhookConfig) && reflect.DeepEqual(expected.BaseURL, actual.BaseURL) &&
-		reflect.DeepEqual(expected.ServerVariables, actual.ServerVariables)
+		reflect.DeepEqual(expected.ServerVariables, actual.ServerVariables) &&
+		fusedobject.EqualAfterHookPolicies(expected.AfterHooks, actual.AfterHooks)
 }
 
 type automaticWorkspaceProfileCandidate struct {
@@ -2594,14 +3320,17 @@ func normalizeWorkspaceDeprecation(item workspaceConfigDeprecation) (workspaceDe
 }
 
 type currentWorkspaceService struct {
-	ServiceID  uuid.UUID
-	Version    string
-	Versions   map[string]bool
-	VersionIDs map[string]uuid.UUID
+	ServiceID   uuid.UUID
+	ServiceSlug string
+	Version     string
+	Versions    map[string]bool
+	VersionIDs  map[string]uuid.UUID
 }
 
+// loadCurrentWorkspaceState loads active workspace services and their enabled version identities in two batched queries.
 func loadCurrentWorkspaceState(ctx context.Context, s store.Store) (map[uuid.UUID]currentWorkspaceService, error) {
 	services, err := s.ListWorkspaceServices(ctx, nil)
+	// Abort plan creation when active workspace service membership cannot be read.
 	if err != nil {
 		return nil, err
 	}
@@ -2610,16 +3339,18 @@ func loadCurrentWorkspaceState(ctx context.Context, s store.Store) (map[uuid.UUI
 	// below -- a workspace plan with N activated services used to cost N+1
 	// queries just to describe "what's already there".
 	allowedVersions, err := s.ListWorkspaceServiceVersionsForServices(ctx, workspaceServiceIDs(services))
+	// Abort plan creation when enabled service versions cannot be loaded.
 	if err != nil {
 		return nil, err
 	}
 	out := map[uuid.UUID]currentWorkspaceService{}
 	for _, svc := range services {
 		out[svc.ServiceID] = currentWorkspaceService{
-			ServiceID:  svc.ServiceID,
-			Version:    svc.Version,
-			Versions:   enabledVersionSet(allowedVersions[svc.ServiceID]),
-			VersionIDs: enabledVersionIDSet(allowedVersions[svc.ServiceID]),
+			ServiceID:   svc.ServiceID,
+			ServiceSlug: svc.ServiceSlug,
+			Version:     svc.Version,
+			Versions:    enabledVersionSet(allowedVersions[svc.ServiceID]),
+			VersionIDs:  enabledVersionIDSet(allowedVersions[svc.ServiceID]),
 		}
 	}
 	return out, nil
@@ -3330,6 +4061,24 @@ func upsertDesiredWorkspaceServices(
 			verSpan.End()
 		}
 
+		// Reconcile declarative owner_team strictly when specified (nil leaves ownership untouched; "" clears lock).
+		if svc.OwnerTeam != nil {
+			ownerStore := workspaceServiceOwnerRepo(s)
+			// Fail closed if service ownership persistence is unavailable when owner_team reconciliation is required.
+			if ownerStore == nil {
+				return nil, errors.New("workspace service owner storage is unavailable")
+			}
+			var teamRef *string
+			trimmedOwner := strings.TrimSpace(*svc.OwnerTeam)
+			// Non-empty values lock ownership to the active team; empty string passes nil to unlock the service.
+			if trimmedOwner != "" {
+				teamRef = &trimmedOwner
+			}
+			if _, err := ownerStore.SetWorkspaceServiceOwner(ctx, svc.ServiceID, teamRef); err != nil {
+				return nil, err
+			}
+		}
+
 		// runtime_config.webhooks (and the upsertWorkspaceServiceWebhooks call
 		// that used to run here) was removed with no backward compatibility --
 		// webhook registration is kind: webhook's job now, entirely decoupled
@@ -4015,77 +4764,6 @@ func workspaceConnectBucketName(bucketName string) string {
 	return name
 }
 
-// prepareWorkspaceWebhookRegistration is deliberately persistence-free so
-// batch app preparation can build every row without database calls in
-// its service loop.
-func prepareWorkspaceWebhookRegistration(serviceID, serviceVersionID uuid.UUID, label, secretRef string, secretBucketID *uuid.UUID, authShape fusedobject.IncomingWebhookConfig, eventExtractionPath, owningConfigKey, callbackBaseURL string) (store.WorkspaceWebhook, error) {
-	slug, err := webhookid.Generate()
-	if err != nil {
-		return store.WorkspaceWebhook{}, fmt.Errorf("generate webhook slug for %q: %w", label, err)
-	}
-	callbackURL, err := registeredCallbackURL(callbackBaseURL, slug)
-	if err != nil {
-		return store.WorkspaceWebhook{}, err
-	}
-	return store.WorkspaceWebhook{
-		ServiceID:           serviceID,
-		ServiceVersionID:    serviceVersionID,
-		Label:               label,
-		Slug:                slug,
-		AuthType:            authShape.AuthType,
-		AuthLocation:        authShape.AuthLocation,
-		AuthKeyName:         authShape.AuthKeyName,
-		SignatureHeader:     authShape.SignatureHeader,
-		VerificationHeaders: authShape.VerificationHeaders,
-		SignaturePolicy:     authShape.SignaturePolicy,
-		CallbackURL:         callbackURL,
-		EventExtractionPath: eventExtractionPath,
-		SecretRef:           secretRef,
-		SecretBucketID:      secretBucketID,
-		OwningConfigKey:     owningConfigKey,
-	}, nil
-}
-
-func registeredCallbackURL(baseURL, slug string) (string, error) {
-	if strings.TrimSpace(baseURL) == "" {
-		return "", nil
-	}
-	parsed, err := url.Parse(baseURL)
-	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", workspaceConfigHTTPError{status: http.StatusBadRequest, message: "callback_base_url is invalid"}
-	}
-	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && isLoopbackWebhookHost(parsed.Hostname())) {
-		return "", workspaceConfigHTTPError{status: http.StatusBadRequest, message: "callback_base_url must use HTTPS or loopback HTTP"}
-	}
-	// The exact route is immutable; ingress Host and forwarding headers can
-	// never change the bytes used by callback-URL signature recipes.
-	parsed.Path = strings.TrimSuffix(parsed.Path, "/") + "/webhook/" + slug
-	return parsed.String(), nil
-}
-
-func isLoopbackWebhookHost(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
-}
-
-func emitWebhookAppliedSpan(ctx context.Context, saved store.WorkspaceWebhook) {
-	_, span := otel.Tracer("engine").Start(ctx, "engine.workspace_config.webhook_upserted")
-	span.SetAttributes(
-		attribute.String("service_id", saved.ServiceID.String()),
-		attribute.String("webhook_id", saved.ID.String()),
-		attribute.String("outcome", "success"),
-		attribute.Bool("signature_policy.present", saved.SignaturePolicy != nil),
-		attribute.Int("signature_policy.version", signaturePolicyVersion(saved.SignaturePolicy)),
-	)
-	span.End()
-}
-
-func signaturePolicyVersion(policy *signaturepolicy.Config) int {
-	if policy == nil {
-		return 0
-	}
-	return policy.Version
-}
-
 // applyDeprecationActions sends explicit version directives only once per previously applied target.
 func applyDeprecationActions(
 	ctx context.Context,
@@ -4568,6 +5246,7 @@ func workspaceExecutionPolicyOverride(serviceID uuid.UUID, serviceVersionID *uui
 		EventExtractionPath: ep.EventExtractionPath,
 		BaseURL:             ep.BaseURL,
 		ServerVariables:     ep.ServerVariables,
+		AfterHooks:          fusedobject.CloneAfterHookPolicies(ep.AfterHooks),
 	}
 	if ep.RateLimit != nil {
 		mapped := fusedobject.RateLimitConfig(*ep.RateLimit)

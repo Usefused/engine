@@ -81,8 +81,8 @@ func TestWorkspaceSDKServiceImpacts_BatchPath_SortedDedupedConfigKeys(t *testing
 		artifactB: {AppID: artifactB, Selections: selectionsJSON(t, []models.SDKSelection{{ServiceID: serviceID, ServiceVersionID: versionID}})},
 	}}
 	configStore := &usageIndexMockConfigStore{states: []ConfigState{
-		{ConfigKey: "sdk:zebra", ConfigType: ConfigTypeSDK, LatestResourceID: &artifactA},
-		{ConfigKey: "sdk:apple", ConfigType: ConfigTypeSDK, LatestResourceID: &artifactB},
+		{ConfigKey: "unified_app:zebra", ConfigType: ConfigTypeUnifiedApp, LatestResourceID: &artifactA},
+		{ConfigKey: "unified_app:apple", ConfigType: ConfigTypeUnifiedApp, LatestResourceID: &artifactB},
 	}}
 
 	impacts, err := WorkspaceSDKServiceImpacts(context.Background(), configStore, batchStore)
@@ -90,8 +90,8 @@ func TestWorkspaceSDKServiceImpacts_BatchPath_SortedDedupedConfigKeys(t *testing
 		t.Fatalf("WorkspaceSDKServiceImpacts: %v", err)
 	}
 	keys := impacts[serviceID][versionID]
-	if len(keys) != 2 || keys[0] != "sdk:apple" || keys[1] != "sdk:zebra" {
-		t.Fatalf("expected sorted [sdk:apple sdk:zebra], got %#v", keys)
+	if len(keys) != 2 || keys[0] != "unified_app:apple" || keys[1] != "unified_app:zebra" {
+		t.Fatalf("expected sorted [unified_app:apple unified_app:zebra], got %#v", keys)
 	}
 	if len(batchStore.batchedAt) != 1 || len(batchStore.batchedAt[0]) != 2 {
 		t.Fatalf("expected exactly one batched lookup covering both artifacts, got %#v", batchStore.batchedAt)
@@ -127,7 +127,7 @@ func TestWorkspaceSDKSelectionsByServiceVersion_PreservesEndpointDetail(t *testi
 		})},
 	}}
 	configStore := &usageIndexMockConfigStore{states: []ConfigState{
-		{ConfigKey: "sdk:restricted", ConfigType: ConfigTypeSDK, LatestResourceID: &appID},
+		{ConfigKey: "unified_app:restricted", ConfigType: ConfigTypeUnifiedApp, LatestResourceID: &appID},
 	}}
 
 	detailed, err := WorkspaceSDKSelectionsByServiceVersion(context.Background(), configStore, batchStore)
@@ -135,8 +135,8 @@ func TestWorkspaceSDKSelectionsByServiceVersion_PreservesEndpointDetail(t *testi
 		t.Fatalf("WorkspaceSDKSelectionsByServiceVersion: %v", err)
 	}
 	matches := detailed[serviceID][versionID]
-	if len(matches) != 1 || matches[0].ConfigKey != "sdk:restricted" {
-		t.Fatalf("expected one match for sdk:restricted, got %#v", matches)
+	if len(matches) != 1 || matches[0].ConfigKey != "unified_app:restricted" {
+		t.Fatalf("expected one match for unified_app:restricted, got %#v", matches)
 	}
 	if len(matches[0].Selection.EndpointIDs) != 1 || matches[0].Selection.EndpointIDs[0] != endpointID {
 		t.Fatalf("expected the raw EndpointIDs selection preserved, got %#v", matches[0].Selection)
@@ -145,8 +145,8 @@ func TestWorkspaceSDKSelectionsByServiceVersion_PreservesEndpointDetail(t *testi
 	// collapseToConfigKeys (WorkspaceSDKServiceImpacts' own implementation)
 	// must still reduce this down to just the config key.
 	collapsed := collapseToConfigKeys(detailed)
-	if keys := collapsed[serviceID][versionID]; len(keys) != 1 || keys[0] != "sdk:restricted" {
-		t.Fatalf("expected collapseToConfigKeys to project down to [sdk:restricted], got %#v", keys)
+	if keys := collapsed[serviceID][versionID]; len(keys) != 1 || keys[0] != "unified_app:restricted" {
+		t.Fatalf("expected collapseToConfigKeys to project down to [unified_app:restricted], got %#v", keys)
 	}
 }
 
@@ -166,7 +166,7 @@ func TestWorkspaceSDKServiceImpacts_NoConfigStates_EmptyResult(t *testing.T) {
 func TestWorkspaceSDKServiceImpacts_ConfigStateWithoutLatestResourceID_Skipped(t *testing.T) {
 	batchStore := &usageIndexMockBatchStore{}
 	configStore := &usageIndexMockConfigStore{states: []ConfigState{
-		{ConfigKey: "sdk:no-resource", ConfigType: ConfigTypeSDK, LatestResourceID: nil},
+		{ConfigKey: "unified_app:no-resource", ConfigType: ConfigTypeUnifiedApp, LatestResourceID: nil},
 	}}
 
 	impacts, err := WorkspaceSDKServiceImpacts(context.Background(), configStore, batchStore)

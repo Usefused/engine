@@ -11,12 +11,10 @@ import (
 )
 
 var controlPlanePrefixes = []string{
-	"/agents",
 	"/bridges",
 	"/auth",
 	"/graphql",
 	"/integrations",
-	"/sdks",
 	"/apps",
 	"/app-families",
 	"/audit",
@@ -24,20 +22,30 @@ var controlPlanePrefixes = []string{
 	"/credits",
 	"/leads",
 	"/workspace",
+	// Published service extension plan/publish mutations authenticate via control-plane credentials.
+	"/services",
 	// Agent sessions carry user identity; they are never public runtime endpoints.
 	"/agent",
 	"/config",
-	"/sdk-config",
-	// Unified App plan/apply uses the same control credential boundary as SDK plans.
+	// Capability App and declarative Execution Grant plan/apply use the control-plane credential boundary.
 	"/unified-app-config",
-	"/mcp-config",
-	"/webhook-config",
+	"/grant-config",
 	"/engine/graphql",
 	// Only /oauth/connected-apps/* actually resolves here: the protocol
 	// endpoints under the same prefix (/oauth/authorize, /oauth/token, ...)
 	// are excluded first by isRuntimeControlExclusion, which classifyEngineRequest
 	// checks before this prefix match.
 	"/oauth",
+	// Execution token revocation uses control credentials;
+	// POST /v1/tokens/{substitute,exchange,revoke} are excluded first by isRuntimeControlExclusion.
+	"/v1/tokens",
+	// Trusted OIDC provider, Execution Grant, and Engine signing key mutations authenticate via control-plane credentials.
+	"/v1/oidc-providers",
+	"/v1/grants",
+	"/v1/signing-keys",
+	// Bucket-owned named webhook registrations and decoupled triggers use control-plane credentials.
+	"/v1/buckets",
+	"/v1/triggers",
 }
 
 var publicEngineRoutes = map[string]struct{}{
@@ -52,9 +60,10 @@ var publicEngineRoutes = map[string]struct{}{
 	"/auth/cli/start":        {},
 	"/auth/cli/poll":         {},
 	"/auth/cli/approve":      {},
-	// RFC 8414 discovery metadata must be fetchable by any OAuth client
-	// library with no credential at all, like every other .well-known route.
+	// RFC 8414 discovery metadata and RFC 7517 public JWKS must be fetchable
+	// with no credential at all, like every other .well-known route.
 	"/.well-known/oauth-authorization-server": {},
+	"/.well-known/jwks.json":                  {},
 }
 
 type engineRequestClass string
@@ -164,20 +173,15 @@ func isControlPlaneRequest(r *http.Request) bool {
 
 // classifyEngineRequest separates public discovery, runtime credentials, and management authentication.
 func classifyEngineRequest(r *http.Request) engineRequestClass {
-	// RFC 9728 metadata and the MCP issuer must be discoverable without a control credential.
-	if r.URL.Path == "/.well-known/oauth-authorization-server/mcp/oauth" || strings.HasPrefix(r.URL.Path, "/.well-known/oauth-protected-resource/mcp/") {
-		return requestClassPublic
-	}
 	// Browser preflight and health probes cannot carry workspace credentials and
 	// must stay public; business endpoints are classified below instead.
 	_, publicRoute := publicEngineRoutes[r.URL.Path]
 	if r.Method == http.MethodOptions || publicRoute {
 		return requestClassPublic
 	}
-	// Runtime tokens and provider callbacks have their own authenticators. A
-	// control-plane API key check here would conflate those independent trust
-	// boundaries and break generated SDK/MCP traffic.
-	if isRuntimeControlExclusion(r) || strings.HasPrefix(r.URL.Path, "/mcp/") || strings.HasPrefix(r.URL.Path, "/webhook/") {
+	// Execution-token runtime routes, provider webhook ingress, and OAuth protocol
+	// callbacks own their own authenticators independent of control-plane auth.
+	if isRuntimeControlExclusion(r) || strings.HasPrefix(r.URL.Path, "/webhook/") {
 		return requestClassRuntimeExcluded
 	}
 	for _, prefix := range controlPlanePrefixes {
@@ -193,35 +197,21 @@ func classifyEngineRequest(r *http.Request) engineRequestClass {
 // isRuntimeControlExclusion recognizes only runtime routes that own an
 // authenticator independent from the control-plane credential middleware.
 func isRuntimeControlExclusion(request *http.Request) bool {
-	// Exact app-agent discovery still validates the path's app ID against its family token.
-	parts := strings.Split(strings.Trim(request.URL.Path, "/"), "/")
-	if request.Method == http.MethodGet && len(parts) == 4 && parts[0] == "v1" && parts[1] == "apps" && parts[2] != "" && parts[3] == "agents" {
-		return true
-	}
-	// Registered-agent runtime routes authenticate deployment credentials independently of management.
-	if request.Method == http.MethodGet && (request.URL.Path == "/v1/agents/discover" || len(parts) == 4 && parts[0] == "v1" && parts[1] == "agents" && parts[2] != "" && parts[3] == "card") {
-		return true
-	}
-	// Only the finite mounted A2A methods own deployment-token authentication.
-	if len(parts) >= 3 && parts[0] == "a2a" && parts[1] != "" {
-		return len(parts) == 3 && parts[2] == "message:send" && request.Method == http.MethodPost || len(parts) == 4 && parts[2] == "tasks" && parts[3] != "" && (request.Method == http.MethodGet || request.Method == http.MethodPost && strings.HasSuffix(parts[3], ":cancel"))
-	}
-	// Provider callbacks and one-time input forms authenticate with opaque
-	// browser state, so requiring a control credential would expose or break the
-	// generated SDK connect flow. App execution similarly authenticates only an
-	// exact family token at its dedicated runtime boundary.
 	path := request.URL.Path
-	// App deployment owns a family-scoped bearer authenticator; no neighboring path or other method is excluded.
-	if path == "/oauth/runtime/deploy" {
+	// Single workspace execution runtime and Streamable HTTP /mcp routes own strict Execution Token bearer authentication.
+	if isTokenRuntimeRoute(request) {
+		return true
+	}
+	// Substitute derivation, OIDC workload token exchange, and minted JWT self-revocation
+	// authenticate via their own runtime/OIDC boundaries rather than control-plane API keys or browser cookies.
+	if path == "/v1/tokens/substitute" || path == "/v1/tokens/exchange" || path == "/v1/tokens/revoke" {
 		return request.Method == http.MethodPost
 	}
+	// Provider callbacks and one-time input forms authenticate with opaque browser state.
 	if path == "/workspace/connect/callback" || path == "/workspace/connect/input" {
 		return true
 	}
-	// The authorize/consent pair authenticates a browser session directly
-	// (it needs a login redirect on failure, not a JSON 401) and token/revoke
-	// authenticate a third-party client credential, never a Fused control
-	// credential -- all four are excluded from the /oauth control-plane prefix.
+	// The OAuth provider protocol routes authenticate browser sessions or client credentials directly.
 	if isOAuthProviderProtocolRoute(path) {
 		return true
 	}
@@ -233,23 +223,62 @@ func isRuntimeControlExclusion(request *http.Request) bool {
 		parts := strings.Split(strings.TrimPrefix(path, "/bridges/pairings/"), "/")
 		return len(parts) == 2 && parts[0] != "" && parts[1] == "revoke"
 	}
-	const prefix = "/v1/apps/"
-	if !strings.HasPrefix(path, prefix) {
-		return false
-	}
-	parts = strings.Split(strings.TrimPrefix(path, prefix), "/")
-	return len(parts) == 2 && parts[0] != "" && parts[1] == "executions"
+	return false
 }
 
 // isOAuthProviderProtocolRoute keeps issuer endpoints outside management bearer authorization.
 func isOAuthProviderProtocolRoute(path string) bool {
 	switch path {
-	// Each exact runtime path owns its browser or confidential-client authentication.
-	case "/oauth/runtime/register", "/oauth/runtime/authorize", "/oauth/runtime/authorize/consent", "/oauth/runtime/token", "/oauth/runtime/revoke":
-		return true
 	case "/oauth/authorize", "/oauth/authorize/consent", "/oauth/token", "/oauth/revoke", "/oauth/register":
 		return true
 	default:
 		return false
 	}
+}
+
+// isTokenRuntimeRoute recognizes the exact single-runtime HTTP and /mcp endpoints that
+// authenticate exclusively via workspace Execution Tokens rather than control-plane credentials.
+func isTokenRuntimeRoute(request *http.Request) bool {
+	path := request.URL.Path
+	// POST /v1/execute dispatches flat-catalog operations with Bearer Execution Token auth only.
+	if path == "/v1/execute" {
+		return request.Method == http.MethodPost
+	}
+	// GET /v1/catalog returns the token-filtered flat catalog using Bearer Execution Token auth only.
+	if path == "/v1/catalog" {
+		return request.Method == http.MethodGet
+	}
+	// POST /v1/connect/sessions and GET /v1/connect/status authenticate strictly via Bearer Execution Token.
+	if path == "/v1/connect/sessions" {
+		return request.Method == http.MethodPost
+	}
+	if path == "/v1/connect/status" {
+		return request.Method == http.MethodGet
+	}
+	// GET /v1/events/stream authenticates strictly via Bearer Execution Token with "webhooks" transport.
+	if path == "/v1/events/stream" {
+		return request.Method == http.MethodGet
+	}
+	// POST /v1/events/ack and POST /v1/events/nack confirm or reject durable JetStream deliveries via Execution Token auth.
+	if path == "/v1/events/ack" || path == "/v1/events/nack" {
+		return request.Method == http.MethodPost
+	}
+	// Single workspace Streamable HTTP /mcp accepts only POST (JSON-RPC) and DELETE (session close).
+	if path == "/mcp" {
+		return request.Method == http.MethodPost || request.Method == http.MethodDelete
+	}
+	// Reject trailing slashes so only exact mounted execution receipt routes bypass control auth.
+	if !strings.HasPrefix(path, "/v1/executions/") || strings.HasSuffix(path, "/") {
+		return false
+	}
+	rest := strings.Split(strings.TrimPrefix(path, "/v1/executions/"), "/")
+	// GET /v1/executions/{id} reads a principal-owned receipt.
+	if len(rest) == 1 && rest[0] != "" {
+		return request.Method == http.MethodGet
+	}
+	// POST /v1/executions/{id}/rerun replays a principal-owned terminal receipt.
+	if len(rest) == 2 && rest[0] != "" && rest[1] == "rerun" {
+		return request.Method == http.MethodPost
+	}
+	return false
 }

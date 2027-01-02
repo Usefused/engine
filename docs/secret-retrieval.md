@@ -53,11 +53,11 @@ Policy updates record their resulting exportable boolean in the same audit.
 
 ```sh
 # Interactive setup collects values when none are supplied.
-fused-cli bucket secret set MY_KEY --bucket default --exportable
+fused-cli bucket set MY_KEY --bucket default --exportable
 fused-cli connect <service> --bucket default --type api_key
 
 # Obtain the opaque secret ID from metadata, then change its policy or reveal it.
-fused-cli bucket secret list default --json
+fused-cli bucket show default --secrets --json
 fused-cli bucket secret exportable default <secret-id> --enabled=true
 fused-cli bucket secret reveal default <secret-id>
 fused-cli bucket secret reveal default <secret-id> --json
@@ -66,7 +66,7 @@ fused-cli bucket secret exportable default <secret-id> --enabled=false
 
 `connect` writes API keys with retrieval disabled. Use `bucket secret exportable`
 to opt in after setup or replacement. Generic secret writes accept `--exportable`,
-and named retrieval uses `bucket secret get MY_KEY --bucket default`.
+and named retrieval uses `bucket get MY_KEY --bucket default`.
 
 `reveal` explicitly prints plaintext. Ordinary output preserves exact bytes with
 no appended newline; `--json` returns a `value` field. Listing and writes never

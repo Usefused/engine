@@ -306,11 +306,13 @@ func (s *postgresStore) ArchiveTeam(ctx context.Context, teamID uuid.UUID, actor
 	if _, err := lockAuthorizationState(ctx, tx); err != nil {
 		return TeamMutationResult{}, recordTeamSpanError(span, err)
 	}
-	team, bindingCount, activeAppCount, err := lockOwnerAuthorizedTeamForArchive(ctx, tx, teamID, actor.SubjectID)
+	team, blockers, err := lockOwnerAuthorizedTeamForArchive(ctx, tx, teamID, actor.SubjectID)
+	// Abort archival if the team cannot be locked or Owner authorization fails.
 	if err != nil {
 		return TeamMutationResult{}, recordTeamSpanError(span, err)
 	}
-	if err := ensureTeamArchivable(team, bindingCount, activeAppCount); err != nil {
+	// Block archiving teams that still hold bindings, active apps, owned workspace services, or pending approvals.
+	if err := ensureTeamArchivable(team, blockers); err != nil {
 		return TeamMutationResult{}, recordTeamSpanError(span, err)
 	}
 	team, changed, err := archiveActiveTeam(ctx, tx, team)
@@ -332,9 +334,28 @@ func (s *postgresStore) ArchiveTeam(ctx context.Context, teamID uuid.UUID, actor
 	return TeamMutationResult{Team: team, AuthorizationRevision: revision, Changed: changed}, nil
 }
 
-func ensureTeamArchivable(team Team, bindingCount, activeAppCount int) error {
-	if team.Status == TeamStatusActive && (bindingCount > 0 || activeAppCount > 0) {
-		return &TeamArchiveConflictError{BindingCount: bindingCount, ActiveAppCount: activeAppCount}
+// teamArchiveBlockers captures every active reference preventing a team from being archived safely.
+type teamArchiveBlockers struct {
+	BindingCount         int
+	ActiveAppCount       int
+	OwnedServiceCount    int
+	OwnedGrantCount      int
+	PendingApprovalCount int
+	OperationGrantCount  int
+}
+
+// ensureTeamArchivable fails closed with TeamArchiveConflictError when an active team still owns resources, holds operation grants, or has pending approvals.
+func ensureTeamArchivable(team Team, blockers teamArchiveBlockers) error {
+	// Only active teams need blocker enforcement; archiving an already-archived team remains idempotent.
+	if team.Status == TeamStatusActive && (blockers.BindingCount > 0 || blockers.ActiveAppCount > 0 || blockers.OwnedServiceCount > 0 || blockers.OwnedGrantCount > 0 || blockers.PendingApprovalCount > 0 || blockers.OperationGrantCount > 0) {
+		return &TeamArchiveConflictError{
+			BindingCount:         blockers.BindingCount,
+			ActiveAppCount:       blockers.ActiveAppCount,
+			OwnedServiceCount:    blockers.OwnedServiceCount,
+			OwnedGrantCount:      blockers.OwnedGrantCount,
+			PendingApprovalCount: blockers.PendingApprovalCount,
+			OperationGrantCount:  blockers.OperationGrantCount,
+		}
 	}
 	return nil
 }
@@ -347,35 +368,44 @@ func archiveActiveTeam(ctx context.Context, tx pgx.Tx, team Team) (Team, bool, e
 	return archived, true, err
 }
 
-func lockTeamForArchive(ctx context.Context, tx pgx.Tx, teamID uuid.UUID) (Team, int, int, error) {
+// lockTeamForArchive acquires a FOR UPDATE lock on the team row and counts all live archival blockers.
+func lockTeamForArchive(ctx context.Context, tx pgx.Tx, teamID uuid.UUID) (Team, teamArchiveBlockers, error) {
 	var team Team
 	err := tx.QueryRow(ctx, `
 		SELECT team.id, team.name, team.slug, team.description, team.status,
 			team.created_at, team.updated_at
 		FROM fused_teams team WHERE team.id = $1 FOR UPDATE
 	`, teamID).Scan(&team.ID, &team.Name, &team.Slug, &team.Description, &team.Status, &team.CreatedAt, &team.UpdatedAt)
+	// Map missing team rows cleanly to ErrTeamNotFound.
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Team{}, 0, 0, ErrTeamNotFound
+		return Team{}, teamArchiveBlockers{}, ErrTeamNotFound
 	}
+	// Surface unexpected lock errors without guessing team state.
 	if err != nil {
-		return Team{}, 0, 0, fmt.Errorf("lock team for archive: %w", err)
+		return Team{}, teamArchiveBlockers{}, fmt.Errorf("lock team for archive: %w", err)
 	}
 	// Count blockers only after the row lock is acquired. Under READ COMMITTED
-	// this second statement gets a fresh snapshot, so an apply that held the
-	// team lock first cannot commit ownership invisibly while archive waits.
-	var bindingCount, activeAppCount int
+	// this second statement gets a fresh snapshot, so an apply or grant that held
+	// the team lock first cannot commit ownership invisibly while archive waits.
+	var blockers teamArchiveBlockers
 	err = tx.QueryRow(ctx, `
 		SELECT
 			(SELECT COUNT(*) FROM fused_role_bindings binding WHERE binding.subject_type = 'team' AND binding.subject_id = $1),
 			(SELECT COUNT(*) FROM fused_app_families family
 			 WHERE family.owner_team_id = $1
 			   AND EXISTS (SELECT 1 FROM fused_apps app WHERE app.app_family_id = family.app_family_id AND app.status IN ('active', 'deprecated'))) +
-			(SELECT COUNT(*) FROM fused_config_states state WHERE state.owner_team_id = $1 AND state.config_type = 'webhook')
-	`, teamID).Scan(&bindingCount, &activeAppCount)
+			(SELECT COUNT(*) FROM fused_config_states state WHERE state.owner_team_id = $1 AND state.config_type = 'webhook'),
+			(SELECT COUNT(*) FROM fused_workspace_services service WHERE service.owner_team_id = $1) +
+			(SELECT COUNT(*) FROM fused_published_services pub WHERE pub.owner_team_id = $1),
+			(SELECT COUNT(*) FROM fused_execution_grants grant_row WHERE grant_row.owner_team_id = $1 AND grant_row.revoked_at IS NULL),
+			(SELECT COUNT(*) FROM fused_grant_service_approvals grant_approval WHERE grant_approval.approving_team_id = $1 AND grant_approval.status = 'pending'),
+			(SELECT COUNT(*) FROM fused_operation_grants op_grant WHERE op_grant.team_id = $1 AND op_grant.revoked_at IS NULL)
+	`, teamID).Scan(&blockers.BindingCount, &blockers.ActiveAppCount, &blockers.OwnedServiceCount, &blockers.OwnedGrantCount, &blockers.PendingApprovalCount, &blockers.OperationGrantCount)
+	// Propagate count query errors fail-closed rather than permitting unsafe archival.
 	if err != nil {
-		return Team{}, 0, 0, fmt.Errorf("count team archive blockers: %w", err)
+		return Team{}, teamArchiveBlockers{}, fmt.Errorf("count team archive blockers: %w", err)
 	}
-	return team, bindingCount, activeAppCount, nil
+	return team, blockers, nil
 }
 
 func archiveTeamRow(ctx context.Context, tx pgx.Tx, teamID uuid.UUID) (Team, error) {

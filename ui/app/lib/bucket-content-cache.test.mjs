@@ -6,10 +6,10 @@ import { createBucketContentCache } from './bucket-content-cache.ts';
 
 const pages = {
   secrets: { limit: 10, offset: 0 }, values: { limit: 10, offset: 0 },
-  connections: { limit: 10, offset: 0, serviceId: '' }, sdks: { limit: 5, offset: 0 },
+  connections: { limit: 10, offset: 0, serviceId: '' },
   services: { limit: 5, offset: 0, search: '' }, connectionServices: { limit: 20, offset: 0, search: '' },
 };
-const access = { values: true, secrets: true, connections: true, apps: true, services: true };
+const access = { values: true, secrets: true, connections: true, services: true };
 
 /** Executes the real GraphQL selection code with synthetic transport responses only. */
 function reader() {
@@ -18,7 +18,7 @@ function reader() {
   const api = { mcpGraphql: async (query, variables) => {
     calls.push({ query, variables });
     return { secretMetaPage: emptyPage, bucketValuePage: emptyPage, authConnectionPage: emptyPage,
-      bucketSDKPage: emptyPage, bucketServicePage: emptyPage, connectionServicePage: emptyPage, connectSummary: null };
+      bucketServicePage: emptyPage, connectionServicePage: emptyPage, connectSummary: null };
   } };
   const source = readFileSync(new URL('./buckets.ts', import.meta.url), 'utf8');
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -34,10 +34,6 @@ test('opening secrets fetches one metadata page; each other view reads only its 
   assert.equal(calls.length, 1);
   assert.match(calls[0].query, /secretMetaPage/);
   assert.doesNotMatch(calls[0].query, /encrypted_value|bucketValuePage|authConnectionPage|bucketSDKPage|bucketServicePage/);
-  calls.length = 0;
-  await read('bucket-a', pages, access, 'apps');
-  assert.equal(calls.length, 1);
-  assert.match(calls[0].query, /bucketSDKPage/);
   calls.length = 0;
   await read('bucket-a', pages, access, 'services');
   assert.equal(calls.length, 1);
@@ -57,8 +53,8 @@ test('opening secrets fetches one metadata page; each other view reads only its 
 /** Tab selection cannot expand data access beyond the existing field-level grants. */
 test('denied views issue no requests and connected-user service filters require service access', async () => {
   const { read, calls } = reader();
-  const denied = { values: false, secrets: false, connections: false, apps: false, services: false };
-  for (const section of ['secrets', 'env', 'apps', 'services', 'connected-users']) {
+  const denied = { values: false, secrets: false, connections: false, services: false };
+  for (const section of ['secrets', 'env', 'services', 'connected-users']) {
     await read('bucket-a', pages, denied, section);
   }
   assert.equal(calls.length, 0);
@@ -73,7 +69,7 @@ test('revisiting tabs or pages reuses cached reads until the bucket is invalidat
   const first = cache.read('bucket-a', pages, access, 'secrets');
   assert.equal(cache.read('bucket-a', pages, access, 'secrets'), first);
   await first;
-  await cache.read('bucket-a', pages, access, 'apps');
+  await cache.read('bucket-a', pages, access, 'services');
   await cache.read('bucket-b', pages, access, 'secrets');
   await cache.read('bucket-a', { ...pages, services: { ...pages.services, search: 'mail' } }, access, 'secrets');
   assert.equal(calls.length, 3);
@@ -82,7 +78,7 @@ test('revisiting tabs or pages reuses cached reads until the bucket is invalidat
   assert.equal(calls.length, 4);
   cache.invalidate('bucket-a');
   await cache.read('bucket-a', pages, access, 'secrets');
-  await cache.read('bucket-a', pages, access, 'apps');
+  await cache.read('bucket-a', pages, access, 'services');
   await cache.read('bucket-b', pages, access, 'secrets');
   assert.equal(calls.length, 6);
   cache.clear();

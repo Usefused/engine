@@ -10,7 +10,7 @@ source-available, self-hosted, licensed runtime.
 - workspace secrets and bucket values
 - OAuth/OIDC client secrets, refresh tokens, and access tokens
 - webhook signing secrets
-- SDK tokens and API keys
+- Execution Tokens (`fused-tok-...`, `fused-sub-...`) and personal API keys
 - runtime request/response payloads
 - local Postgres and NATS state
 
@@ -20,39 +20,45 @@ Engine runs in the customer's infrastructure. Registry is a remote Fused control
 plane. Third-party APIs are external vendor systems. The embedded UI is served
 by Engine and calls Engine APIs.
 
-Registry owns account entitlements, catalogue services and versions, import and
-generation workflows, and provider baseline connection profiles. Engine owns
+Registry owns account entitlements, catalogue services and versions, import
+workflows, and provider baseline connection profiles. Engine owns
 workspace identities and authorization, buckets and provider credentials,
-configured apps and execution tokens, exact service-version snapshots, and
-runtime activity.
+Execution Grants, Fused Apps, revocable opaque execution tokens, exact
+service-version snapshots, and runtime activity.
 
 Engine materializes Registry contracts during explicit control-plane workflows.
-Configured SDK, MCP, and webhook execution then uses those exact local snapshots
-plus applied workspace overrides. Missing or invalid local state fails closed;
-runtime execution never falls back to current Registry metadata.
+Runtime execution (`POST /v1/execute`, `POST /mcp`, and inbound webhooks) uses
+those exact local snapshots plus applied workspace overrides. Missing or invalid
+local state fails closed; runtime execution always reads strictly from local
+snapshots.
 
 Engine does not scrape arbitrary network traffic. It injects credentials only
-when handling Fused-managed SDK, MCP, webhook, proxy, or workspace routes that
-have already resolved a configured service/bucket/auth binding.
+when handling Fused-managed runtime, MCP, webhook, proxy, or workspace routes
+that have already resolved a configured service/bucket/auth binding.
 
 ## Network Calls
 
 Engine makes outbound calls to:
 
 - Registry for licensing, explicit catalogue and contract acquisition,
-  workspace configuration, import and generation, changelog and drift polling,
+  workspace configuration, import workflows, changelog and drift polling,
   Registry-owned proxy workflows, and privacy-bounded aggregate reporting. See
   `docs/license-key.md` and `docs/telemetry.md`.
-- Third-party APIs during configured SDK/MCP/runtime execution.
-- OAuth/OIDC providers during connect-session authorization and token refresh.
+- Third-party APIs, upstream MCP servers, and A2A agents during authorized
+  runtime and MCP execution.
+- OAuth/OIDC providers during connect-session authorization, token refresh, and
+  workload/actor OIDC JWKS verification.
 - OTLP collectors when telemetry endpoints are configured.
-- An operator-configured external NATS cluster when Engine replicas share
-  JetStream state.
+- An operator-configured external NATS JetStream cluster when Engine replicas
+  share revocation fan-out, quota enforcement (`FUSED_TOKEN_QUOTAS`), and
+  webhook stream state.
 
 Inbound traffic includes:
 
-- Engine API and embedded UI on the configured HTTP port.
-- gRPC SDK connections on the configured gRPC port.
+- Engine HTTP runtime (`POST /v1/execute`, `POST /mcp`, `GET /v1/events/stream`,
+  `POST /v1/tokens/*`, `POST /v1/connect/*`), control plane (`/engine/graphql`,
+  `/v1/grants`, `/v1/buckets`, `/v1/triggers`), and embedded UI on the
+  configured HTTP port.
 - webhook ingress on the configured webhook port or shared HTTP port.
 - local NATS connections when embedded NATS is enabled.
 

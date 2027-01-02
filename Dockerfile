@@ -10,21 +10,7 @@ RUN npm ci
 COPY ui/ ./
 RUN npm rebuild && NODE_OPTIONS="--max-old-space-size=1536" npm run build
 
-FROM node:24.22.3-alpine AS mcp-runtime-builder
-
-WORKDIR /app/runtime/mcp
-
-RUN apk upgrade --no-cache
-COPY runtime/mcp/package.json runtime/mcp/package-lock.json ./
-RUN npm ci
-# Why: copying the whole development directory can replace the container's
-# platform-specific npm binaries with host node_modules (for example Mach-O
-# esbuild in a Linux/ARM64 build). Keep this stage limited to build inputs.
-COPY runtime/mcp/tsconfig.json runtime/mcp/tsconfig.build.json ./
-COPY runtime/mcp/src ./src
-RUN npm run build
-
-# Compile reviewed Unified App source inside Engine. The compiler and its
+# Compile reviewed Capability App source inside Engine. The compiler and its
 # pinned dependencies stay in the image, never in a tenant app sandbox.
 FROM node:24.22.3-alpine AS execution-compiler-builder
 
@@ -44,6 +30,12 @@ WORKDIR /app
 RUN apk upgrade --no-cache && apk add --no-cache git openssh-client
 
 COPY go.mod go.sum ./
+# Fetch the pinned pure-Go Harnest module at ../Harnest (/Harnest) until tagged on a resolvable Go proxy path.
+ARG HARNEST_REF=0dd4554a6dff42cd16e3413bb33e3a096fd5338e
+RUN git init /Harnest && \
+    git -C /Harnest remote add origin https://github.com/Usefused/harnest.git && \
+    git -C /Harnest fetch --depth 1 origin "${HARNEST_REF}" && \
+    git -C /Harnest checkout --detach FETCH_HEAD
 # Pin GitHub's published host key instead of trusting a key fetched over the build network.
 COPY .github/actions/setup-private-core/known_hosts /etc/ssh/ssh_known_hosts
 # BuildKit mounts the deploy key only for this download; no credential enters an image layer.
@@ -59,50 +51,32 @@ COPY . ./
 ARG VERSION=dev
 ARG COMMIT=dev
 
-# The MCP package is bundled before Go compilation so its complete dependency
-# graph is embedded in the Engine binary instead of installed into tenant data
-# at startup. Copying it into this shared stage also prevents a stale checked-in
-# dist file from entering either image variant.
-FROM engine-base AS engine-source
-
-# Both embedded MCP runtime artifacts must land here: bundle.js (the Node
-# server runtime) and metadata-bundle.js (the browser-side catalogue/tool
-# declarations embed). Missing either one fails the go:embed directives in
-# runtime/embed.go during the later builder stages.
-COPY --from=mcp-runtime-builder /app/runtime/mcp/dist/bundle.js /app/runtime/mcp/dist/bundle.js
-COPY --from=mcp-runtime-builder /app/runtime/mcp/dist/metadata-bundle.js /app/runtime/mcp/dist/metadata-bundle.js
-
-FROM engine-source AS engine-headless-builder
+FROM engine-base AS engine-headless-builder
 
 RUN CGO_ENABLED=0 GOOS=linux go build -tags headless \
     -ldflags="-s -w -X github.com/Usefused/engine/cmd/engine/cmd.Version=${VERSION} -X github.com/Usefused/engine/cmd/engine/cmd.BuildHash=${COMMIT}" \
     -o /out/fused-engine ./cmd/engine
 
-FROM engine-source AS engine-embedded-builder
+FROM engine-base AS engine-embedded-builder
 
 COPY --from=ui-builder /app/build/client ./ui-build
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -ldflags="-s -w -X github.com/Usefused/engine/cmd/engine/cmd.Version=${VERSION} -X github.com/Usefused/engine/cmd/engine/cmd.BuildHash=${COMMIT}" \
     -o /out/fused-engine ./cmd/engine
 
-# The optional pinned Python agent runtime requires glibc.
+# Debian slim hosts Node and the Capability App compiler alongside the statically linked Go Engine.
 FROM node:24.22.3-bookworm-slim AS engine-runtime-base
 
 WORKDIR /app
 
-# Node remains part of the slim runtime because MCP sessions execute in
-# isolated processes. Their JavaScript dependencies are already bundled into
-# the Go binary, so containers never run npm against tenant storage.
+# Node remains part of the slim runtime for the Capability App TypeScript compiler.
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends bash ca-certificates gosu tini && rm -rf /var/lib/apt/lists/*
 
-# Ship the Compose example for standard RuntimeDefault container deployments.
-COPY deploy/unified-app-workers/ /app/deploy/unified-app-workers/
-
 RUN groupadd --system fused && useradd --system --create-home --gid fused fused && \
-    mkdir -p /app/data/sandboxes && \
+    mkdir -p /app/data && \
     chown -R fused:fused /app
 
-# The unprivileged process needs a writable home and persistent optional-agent cache.
+# The unprivileged process needs a writable home and cache directory.
 ENV HOME=/home/fused XDG_CACHE_HOME=/app/data/cache
 
 EXPOSE 8081 50051

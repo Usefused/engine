@@ -360,21 +360,47 @@ func selectOperationServer(servers models.Servers, environment string) (models.S
 	return servers[0], true
 }
 
+// resolveOperationServerURL resolves an operation-scoped server template against supplied variables
+// and joins relative operation servers against serviceBaseURL while allowing standalone absolute URLs.
 func resolveOperationServerURL(serviceBaseURL string, server models.Server, supplied map[string]string) (string, bool, error) {
 	reference, dynamic, err := serverrouting.ResolveReference(server.URL, server.Variables, supplied)
 	if err != nil {
 		return "", false, err
 	}
-	base, baseErr := url.Parse(serviceBaseURL)
 	relative, relativeErr := url.Parse(reference)
-	if baseErr != nil || relativeErr != nil || !base.IsAbs() {
+	// Reject syntactically invalid operation server references before resolution.
+	if relativeErr != nil {
 		return "", false, errors.New("operation server URL is invalid")
 	}
-	resolved := base.ResolveReference(relative).String()
+	var resolved string
+	// Absolute operation server URLs (such as synthesized MCP/A2A endpoints) resolve directly even when serviceBaseURL is empty.
+	if relative.IsAbs() {
+		resolved = relative.String()
+	} else {
+		base, baseErr := url.Parse(serviceBaseURL)
+		// Relative operation servers require an absolute service-level base URL to establish origin.
+		if baseErr != nil || !base.IsAbs() {
+			return "", false, errors.New("operation server URL is invalid")
+		}
+		resolved = base.ResolveReference(relative).String()
+	}
 	if err := serverrouting.ValidateResolvedURL(resolved); err != nil {
 		return "", false, err
 	}
 	return resolved, dynamic, nil
+}
+
+// operationRuntimeServers projects operation-level servers into runtimeServer entries for environment validation.
+func operationRuntimeServers(servers fusedobject.Servers) []runtimeServer {
+	out := make([]runtimeServer, 0, len(servers))
+	for _, server := range servers {
+		name := runtimeServerName(server.Name, server.Environment)
+		// Include only operation servers declaring a concrete non-empty URL.
+		if strings.TrimSpace(server.URL) != "" {
+			out = append(out, runtimeServer{Name: name, URL: server.URL, IsDefault: server.IsDefault, Variables: server.Variables})
+		}
+	}
+	return out
 }
 
 func resourceMetadataValues(raw any) (map[string]string, error) {

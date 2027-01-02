@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -46,21 +47,16 @@ func WorkspaceSDKServiceImpacts(ctx context.Context, configStore ConfigRepositor
 type WorkspaceSDKSelectionMatch struct {
 	ConfigKey string
 	Selection models.SDKSelection
+	CreatedAt time.Time
 }
 
-// WorkspaceSDKSelectionsByServiceVersion is WorkspaceSDKServiceImpacts'
-// detail-preserving base: same underlying config-state/app-runtime
-// fetch, but keeps each config's full SDKSelection instead of collapsing
-// straight to a config-key list.
+// WorkspaceSDKSelectionsByServiceVersion builds the service-version usage index
+// over active Capability App config states.
 func WorkspaceSDKSelectionsByServiceVersion(ctx context.Context, configStore ConfigRepository, s Store) (map[uuid.UUID]map[uuid.UUID][]WorkspaceSDKSelectionMatch, error) {
-	states := make([]ConfigState, 0)
-	// Three bounded kind reads preserve removal impact for every App that holds provider authority.
-	for _, kind := range []ConfigType{ConfigTypeSDK, ConfigTypeMCP, ConfigTypeUnifiedApp} {
-		part, err := configStore.ListConfigStates(ctx, kind)
-		if err != nil {
-			return nil, err
-		}
-		states = append(states, part...)
+	states, err := configStore.ListConfigStates(ctx, ConfigTypeUnifiedApp)
+	// Propagate config state listing failures instead of under-reporting impacts.
+	if err != nil {
+		return nil, err
 	}
 	appIDs, configKeys := appRuntimeStateIndex(states)
 	scopes, err := s.ListAppRuntimes(ctx, appIDs)
@@ -102,7 +98,11 @@ func workspaceSDKSelectionsFromScopes(scopes map[uuid.UUID]*AppRuntime, configKe
 			for _, configKey := range configKeys[appID] {
 				out[selection.ServiceID][selection.ServiceVersionID] = append(
 					out[selection.ServiceID][selection.ServiceVersionID],
-					WorkspaceSDKSelectionMatch{ConfigKey: configKey, Selection: selection},
+					WorkspaceSDKSelectionMatch{
+						ConfigKey: configKey,
+						Selection: selection,
+						CreatedAt: scope.CreatedAt,
+					},
 				)
 			}
 		}

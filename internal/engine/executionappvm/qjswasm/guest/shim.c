@@ -77,6 +77,53 @@ static const char FUSED_INVOCATION_JS[] =
     "  return JSON.stringify(app.output.parse(output));\n"
     "})()";
 
+/* Multi-entry v1 Capability App invocation wrapper delegating Zod validation and dispatch to FusedCapabilityApp.invoke. */
+static const char FUSED_CAPABILITY_INVOCATION_JS[] =
+    "(async () => {\n"
+    "  const app = globalThis.FusedCapabilityApp;\n"
+    "  if (!app || app.kind !== \"capability_app\" || typeof app.invoke !== \"function\") {\n"
+    "    throw new Error(\"capability unavailable\");\n"
+    "  }\n"
+    "  const out = await app.invoke(fusedEntryName, fusedInputJSON);\n"
+    "  if (typeof out !== \"string\") {\n"
+    "    throw new Error(\"capability output is invalid\");\n"
+    "  }\n"
+    "  return out;\n"
+    "})()";
+
+/* Side-effect-free v1 Capability App declaration inspector verifying FusedCapabilityApp and serialized FusedExecutionManifest. */
+static const char FUSED_CAPABILITY_INSPECT_JS[] =
+    "(() => {\n"
+    "  const app = globalThis.FusedCapabilityApp;\n"
+    "  if (!app || app.kind !== \"capability_app\" || typeof app.invoke !== \"function\") {\n"
+    "    throw new Error(\"capability app declaration is invalid\");\n"
+    "  }\n"
+    "  const raw = JSON.stringify(globalThis.FusedExecutionManifest);\n"
+    "  if (typeof raw !== \"string\" || raw.length === 0) {\n"
+    "    throw new Error(\"capability manifest is unavailable\");\n"
+    "  }\n"
+    "  if (app.entryNames !== undefined) {\n"
+    "    const parsed = JSON.parse(raw);\n"
+    "    if (\n"
+    "      !Array.isArray(app.entryNames) ||\n"
+    "      !parsed ||\n"
+    "      typeof parsed !== \"object\" ||\n"
+    "      Array.isArray(parsed) ||\n"
+    "      !parsed.entries ||\n"
+    "      typeof parsed.entries !== \"object\" ||\n"
+    "      Array.isArray(parsed.entries)\n"
+    "    ) {\n"
+    "      throw new Error(\"capability app declaration is invalid\");\n"
+    "    }\n"
+    "    const runtimeEntries = [...app.entryNames].sort();\n"
+    "    const manifestEntries = Object.keys(parsed.entries).sort();\n"
+    "    if (runtimeEntries.length !== manifestEntries.length || runtimeEntries.some((k, i) => k !== manifestEntries[i])) {\n"
+    "      throw new Error(\"capability app entries do not match manifest\");\n"
+    "    }\n"
+    "  }\n"
+    "  return raw;\n"
+    "})()";
+
 /* buf_reserve ensures dynamic C output buffers can append without overflowing. */
 static int buf_reserve(byte_buf_t *b, size_t extra) {
     size_t need = b->len + extra + 1;
@@ -271,6 +318,8 @@ static void teardown_runtime(void) {
         g_rt = NULL;
     }
     g_call_count = 0;
+    // Clear deterministic RNG state so no prior seed lingers across pooled WASM instances.
+    g_rng_state = 0;
 }
 
 /* dup_js_string copies a bounded UTF-8 string from a JSValue without leaving pointers into QuickJS. */
@@ -481,25 +530,103 @@ static JSValue js_host_db_set(JSContext *ctx, JSValueConst this_val, int argc, J
     return promise;
 }
 
-/* install_runtime_globals binds deterministic Math.random, __fusedHost, input JSON, and phase timing. */
-static int install_runtime_globals(JSContext *ctx, const char *input, uint32_t input_len) {
+/* set_prop_checked verifies JS value construction and property assignment so OOM failures fail closed cleanly. */
+static int set_prop_checked(JSContext *ctx, JSValueConst obj, const char *name, JSValue val) {
+    // Value constructors return JS_EXCEPTION on OOM; clear it before returning failure.
+    if (JS_IsException(val)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 0;
+    }
+    // JS_SetPropertyStr consumes val on both success and failure; clear any exception on negative return.
+    if (JS_SetPropertyStr(ctx, obj, name, val) < 0) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 0;
+    }
+    return 1;
+}
+
+/* install_base_globals binds deterministic Math.random, input JSON, optional entry name, and phase timing without __fusedHost. */
+static int install_base_globals(
+    JSContext *ctx,
+    const char *entry,
+    uint32_t entry_len,
+    const char *input,
+    uint32_t input_len
+) {
     JSValue global = JS_GetGlobalObject(ctx);
+    // Reject corrupted or OOM global object handles immediately.
+    if (JS_IsException(global)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 0;
+    }
 
     JSValue math_obj = JS_GetPropertyStr(ctx, global, "Math");
+    // Check property lookup exceptions before overwriting Math.random.
+    if (JS_IsException(math_obj)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, global);
+        return 0;
+    }
+    // Replace Math.random with Engine's SplitMix64 stream when the standard Math object is present.
     if (JS_IsObject(math_obj)) {
-        JS_SetPropertyStr(ctx, math_obj, "random", JS_NewCFunction(ctx, js_deterministic_random, "random", 0));
+        if (!set_prop_checked(ctx, math_obj, "random", JS_NewCFunction(ctx, js_deterministic_random, "random", 0))) {
+            JS_FreeValue(ctx, math_obj);
+            JS_FreeValue(ctx, global);
+            return 0;
+        }
     }
     JS_FreeValue(ctx, math_obj);
 
+    // Expose serialized JSON input text cleanly under strict OOM checking.
+    if (!set_prop_checked(ctx, global, "fusedInputJSON", JS_NewStringLen(ctx, input ? input : "", input_len))) {
+        JS_FreeValue(ctx, global);
+        return 0;
+    }
+    // Expose the requested entry key only on multi-entry capability invocations.
+    if (entry && entry_len > 0) {
+        if (!set_prop_checked(ctx, global, "fusedEntryName", JS_NewStringLen(ctx, entry, entry_len))) {
+            JS_FreeValue(ctx, global);
+            return 0;
+        }
+    }
+    // Bind Engine's stage-timing hook so validation and execution phases record accurately.
+    if (!set_prop_checked(ctx, global, "__fusedExecutionPhaseTiming", JS_NewCFunction(ctx, js_phase_timing, "__fusedExecutionPhaseTiming", 1))) {
+        JS_FreeValue(ctx, global);
+        return 0;
+    }
+
+    JS_FreeValue(ctx, global);
+    return 1;
+}
+
+/* install_host_bridge binds __fusedHost (fetch, dbGet, dbSet) with strict OOM/exception checking. */
+static int install_host_bridge(JSContext *ctx) {
+    JSValue global = JS_GetGlobalObject(ctx);
+    // Bail out cleanly if fetching globalThis hits OOM.
+    if (JS_IsException(global)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return 0;
+    }
     JSValue bridge = JS_NewObject(ctx);
-    JS_SetPropertyStr(ctx, bridge, "fetch", JS_NewCFunction(ctx, js_host_fetch, "fetch", 1));
-    JS_SetPropertyStr(ctx, bridge, "dbGet", JS_NewCFunction(ctx, js_host_db_get, "dbGet", 0));
-    JS_SetPropertyStr(ctx, bridge, "dbSet", JS_NewCFunction(ctx, js_host_db_set, "dbSet", 1));
-    JS_SetPropertyStr(ctx, global, "__fusedHost", bridge);
-
-    JS_SetPropertyStr(ctx, global, "fusedInputJSON", JS_NewStringLen(ctx, input, input_len));
-    JS_SetPropertyStr(ctx, global, "__fusedExecutionPhaseTiming", JS_NewCFunction(ctx, js_phase_timing, "__fusedExecutionPhaseTiming", 1));
-
+    // Bail out cleanly if allocating the bridge object hits OOM.
+    if (JS_IsException(bridge)) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, global);
+        return 0;
+    }
+    // Attach all three host bridge callbacks before publishing __fusedHost onto globalThis.
+    if (!set_prop_checked(ctx, bridge, "fetch", JS_NewCFunction(ctx, js_host_fetch, "fetch", 1))
+        || !set_prop_checked(ctx, bridge, "dbGet", JS_NewCFunction(ctx, js_host_db_get, "dbGet", 0))
+        || !set_prop_checked(ctx, bridge, "dbSet", JS_NewCFunction(ctx, js_host_db_set, "dbSet", 1))) {
+        JS_FreeValue(ctx, bridge);
+        JS_FreeValue(ctx, global);
+        return 0;
+    }
+    // Publishing consumes bridge; abort cleanly if assigning __fusedHost fails.
+    if (!set_prop_checked(ctx, global, "__fusedHost", bridge)) {
+        JS_FreeValue(ctx, global);
+        return 0;
+    }
     JS_FreeValue(ctx, global);
     return 1;
 }
@@ -545,13 +672,30 @@ static int drain_and_report(void) {
         }
     }
 
+    // Always yield queued host calls to Go BEFORE checking promise settlement so unawaited forbidden calls cannot hide behind fulfillment or rejection.
+    if (g_queue_len > 0) {
+        if (!serialize_queued_calls()) {
+            return FUSED_STATUS_ERROR;
+        }
+        return FUSED_STATUS_YIELD;
+    }
+
     JSPromiseStateEnum state = JS_PromiseState(g_ctx, g_root_promise);
     // Fulfilled root promise carries the Zod-validated JSON string output.
     if (state == JS_PROMISE_FULFILLED) {
         JSValue res = JS_PromiseResult(g_ctx, g_root_promise);
         size_t len = 0;
         const char *str = JS_ToCStringLen(g_ctx, &len, res);
+        // Clear pending string-conversion exceptions cleanly on OOM or hostile values.
         if (!str) {
+            JS_FreeValue(g_ctx, JS_GetException(g_ctx));
+            JS_FreeValue(g_ctx, res);
+            set_diagnostic_error("output_validation", "capability output is invalid", NULL, NULL, 0);
+            return FUSED_STATUS_ERROR;
+        }
+        // Bound output bytes inside WASM before copying into the shared result buffer.
+        if (len == 0 || len > FUSED_MAX_INPUT_BYTES) {
+            JS_FreeCString(g_ctx, str);
             JS_FreeValue(g_ctx, res);
             set_diagnostic_error("output_validation", "capability output is invalid", NULL, NULL, 0);
             return FUSED_STATUS_ERROR;
@@ -559,6 +703,11 @@ static int drain_and_report(void) {
         set_result((const uint8_t *)str, (uint32_t)len);
         JS_FreeCString(g_ctx, str);
         JS_FreeValue(g_ctx, res);
+        // Fail closed if copying the output string hit C heap OOM.
+        if (!g_result_buf || g_result_len != (uint32_t)len) {
+            set_diagnostic_error("output_validation", "out of memory", NULL, NULL, 0);
+            return FUSED_STATUS_ERROR;
+        }
         return FUSED_STATUS_DONE;
     }
     // Rejected root promise extracts private diagnostics safely without leaking Go objects.
@@ -568,28 +717,35 @@ static int drain_and_report(void) {
         JS_FreeValue(g_ctx, reason);
         return FUSED_STATUS_ERROR;
     }
-    // Queued host calls yield back to Go for concurrent execution.
-    if (g_queue_len > 0) {
-        if (!serialize_queued_calls()) {
-            return FUSED_STATUS_ERROR;
-        }
-        return FUSED_STATUS_YIELD;
-    }
     // Root promise is still pending with no newly queued calls; Go waits for an in-flight reply.
     return FUSED_STATUS_WAIT;
 }
 
-/* new_bounded_js_runtime constructs a QuickJS runtime with strict memory, GC, and call-stack caps. */
-static JSRuntime *new_bounded_js_runtime(void) {
+/* new_bounded_js_runtime_with_limit constructs a QuickJS runtime with strict memory, GC, and call-stack caps. */
+static JSRuntime *new_bounded_js_runtime_with_limit(size_t memory_limit) {
     JSRuntime *rt = JS_NewRuntime();
+    // Bail out cleanly when linear memory cannot allocate a fresh JS runtime.
     if (!rt) {
         return NULL;
     }
-    JS_SetMemoryLimit(rt, FUSED_JS_MEMORY_LIMIT);
-    // Raise GC threshold above the 256 KiB default so short runs avoid wasted GC passes while loops still collect under 64 MiB.
-    JS_SetGCThreshold(rt, FUSED_JS_GC_THRESHOLD);
+    // Clamp caller-provided memory limits to Engine's hard ceiling; zero uses the default limit.
+    if (memory_limit == 0 || memory_limit > FUSED_JS_MEMORY_LIMIT) {
+        memory_limit = FUSED_JS_MEMORY_LIMIT;
+    }
+    JS_SetMemoryLimit(rt, memory_limit);
+    // Keep GC threshold below half the memory ceiling so narrower limits reclaim garbage before hitting OOM.
+    size_t gc_threshold = FUSED_JS_GC_THRESHOLD;
+    if (gc_threshold > memory_limit / 2) {
+        gc_threshold = memory_limit / 2;
+    }
+    JS_SetGCThreshold(rt, gc_threshold);
     JS_SetMaxStackSize(rt, FUSED_JS_STACK_LIMIT);
     return rt;
+}
+
+/* new_bounded_js_runtime constructs a QuickJS runtime with Engine's default memory, GC, and call-stack caps. */
+static JSRuntime *new_bounded_js_runtime(void) {
+    return new_bounded_js_runtime_with_limit(FUSED_JS_MEMORY_LIMIT);
 }
 
 /* fused_alloc allocates a guest buffer so the Go host can copy inputs into linear memory. */
@@ -682,23 +838,25 @@ int32_t fused_compile(uint32_t src_ptr, uint32_t src_len) {
     return FUSED_STATUS_DONE;
 }
 
-/* fused_inspect evaluates compiled bytecode with no host bridge and returns the published JSON manifest. */
-__attribute__((export_name("fused_inspect")))
-int32_t fused_inspect(uint32_t bc_ptr, uint32_t bc_len) {
+/* inspect_bytecode_with_js evaluates compiled bytecode without a host bridge and runs the supplied manifest reader. */
+static int32_t inspect_bytecode_with_js(uint32_t bc_ptr, uint32_t bc_len, const char *inspect_js, size_t inspect_len) {
     teardown_runtime();
     set_result(NULL, 0);
+    // Reject empty or null bytecode buffers before allocating a QuickJS runtime.
     if (!bc_ptr || bc_len == 0) {
         set_diagnostic_error("initialization", "capability bundle is invalid", NULL, NULL, 0);
         return FUSED_STATUS_ERROR;
     }
     JSRuntime *rt = new_bounded_js_runtime();
     JSContext *ctx = rt ? JS_NewContext(rt) : NULL;
+    // Fail cleanly when runtime or context allocation hits memory bounds.
     if (!ctx) {
         if (rt) JS_FreeRuntime(rt);
         set_diagnostic_error("initialization", "failed to initialize runtime", NULL, NULL, 0);
         return FUSED_STATUS_ERROR;
     }
     JSValue fn = JS_ReadObject(ctx, (const uint8_t *)(uintptr_t)bc_ptr, bc_len, JS_READ_OBJ_BYTECODE);
+    // Reject corrupted or incompatible bytecode before top-level evaluation.
     if (JS_IsException(fn)) {
         JSValue exc = JS_GetException(ctx);
         capture_exception(ctx, exc, "initialization");
@@ -708,6 +866,7 @@ int32_t fused_inspect(uint32_t bc_ptr, uint32_t bc_len) {
         return FUSED_STATUS_ERROR;
     }
     JSValue eval_res = JS_EvalFunction(ctx, fn);
+    // Top-level registration exceptions must abort manifest inspection immediately.
     if (JS_IsException(eval_res)) {
         JSValue exc = JS_GetException(ctx);
         capture_exception(ctx, exc, "initialization");
@@ -718,6 +877,52 @@ int32_t fused_inspect(uint32_t bc_ptr, uint32_t bc_len) {
     }
     JS_FreeValue(ctx, eval_res);
 
+    JSValue manifest = JS_Eval(ctx, inspect_js, inspect_len, "fused-inspect.js", JS_EVAL_TYPE_GLOBAL);
+    // Reject missing declarations or throwing manifest getters during side-effect-free inspection.
+    if (JS_IsException(manifest)) {
+        JSValue exc = JS_GetException(ctx);
+        capture_exception(ctx, exc, "initialization");
+        JS_FreeValue(ctx, exc);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return FUSED_STATUS_ERROR;
+    }
+    size_t out_len = 0;
+    const char *out_str = JS_ToCStringLen(ctx, &out_len, manifest);
+    // Non-string or OOM manifest conversions must clear the pending exception before tearing down the context.
+    if (!out_str) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, manifest);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        set_diagnostic_error("initialization", "capability manifest is invalid", NULL, NULL, 0);
+        return FUSED_STATUS_ERROR;
+    }
+    // Enforce manifest size ceiling inside WASM before copying into the shared result buffer.
+    if (out_len == 0 || out_len > FUSED_MAX_INPUT_BYTES) {
+        JS_FreeCString(ctx, out_str);
+        JS_FreeValue(ctx, manifest);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        set_diagnostic_error("initialization", "capability manifest is invalid", NULL, NULL, 0);
+        return FUSED_STATUS_ERROR;
+    }
+    set_result((const uint8_t *)out_str, (uint32_t)out_len);
+    JS_FreeCString(ctx, out_str);
+    JS_FreeValue(ctx, manifest);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    // Fail closed if copying the manifest out of JS memory hit C heap OOM.
+    if (!g_result_buf || g_result_len != (uint32_t)out_len) {
+        set_diagnostic_error("initialization", "out of memory", NULL, NULL, 0);
+        return FUSED_STATUS_ERROR;
+    }
+    return FUSED_STATUS_DONE;
+}
+
+/* fused_inspect evaluates compiled bytecode with no host bridge and returns the published JSON manifest. */
+__attribute__((export_name("fused_inspect")))
+int32_t fused_inspect(uint32_t bc_ptr, uint32_t bc_len) {
     static const char inspect_js[] =
         "(() => {\n"
         "  const app = globalThis.FusedUnifiedApp;\n"
@@ -730,50 +935,69 @@ int32_t fused_inspect(uint32_t bc_ptr, uint32_t bc_len) {
         "  }\n"
         "  return raw;\n"
         "})()";
-    JSValue manifest = JS_Eval(ctx, inspect_js, sizeof(inspect_js) - 1, "fused-inspect.js", JS_EVAL_TYPE_GLOBAL);
-    if (JS_IsException(manifest)) {
-        JSValue exc = JS_GetException(ctx);
-        capture_exception(ctx, exc, "initialization");
-        JS_FreeValue(ctx, exc);
-        JS_FreeContext(ctx);
-        JS_FreeRuntime(rt);
-        return FUSED_STATUS_ERROR;
-    }
-    size_t out_len = 0;
-    const char *out_str = JS_ToCStringLen(ctx, &out_len, manifest);
-    if (!out_str) {
-        JS_FreeValue(ctx, manifest);
-        JS_FreeContext(ctx);
-        JS_FreeRuntime(rt);
-        set_diagnostic_error("initialization", "capability manifest is invalid", NULL, NULL, 0);
-        return FUSED_STATUS_ERROR;
-    }
-    set_result((const uint8_t *)out_str, (uint32_t)out_len);
-    JS_FreeCString(ctx, out_str);
-    JS_FreeValue(ctx, manifest);
-    JS_FreeContext(ctx);
-    JS_FreeRuntime(rt);
-    return FUSED_STATUS_DONE;
+    return inspect_bytecode_with_js(bc_ptr, bc_len, inspect_js, sizeof(inspect_js) - 1);
 }
 
-/* fused_start initializes a fresh JS realm from cached bytecode and starts the authored invocation. */
-__attribute__((export_name("fused_start")))
-int32_t fused_start(uint32_t bc_ptr, uint32_t bc_len, uint32_t input_ptr, uint32_t input_len, uint64_t random_seed) {
+/* fused_inspect_capability evaluates compiled v1 Capability App bytecode with no host bridge and returns its manifest. */
+__attribute__((export_name("fused_inspect_capability")))
+int32_t fused_inspect_capability(uint32_t bc_ptr, uint32_t bc_len) {
+    return inspect_bytecode_with_js(bc_ptr, bc_len, FUSED_CAPABILITY_INSPECT_JS, sizeof(FUSED_CAPABILITY_INSPECT_JS) - 1);
+}
+
+/* start_bytecode_invocation initializes a fresh JS realm from cached bytecode and starts an invocation script. */
+static int32_t start_bytecode_invocation(
+    uint32_t bc_ptr,
+    uint32_t bc_len,
+    uint32_t entry_ptr,
+    uint32_t entry_len,
+    uint32_t input_ptr,
+    uint32_t input_len,
+    uint64_t random_seed,
+    uint32_t max_memory_bytes,
+    int defer_host_bridge,
+    const char *invoke_js,
+    size_t invoke_len
+) {
     teardown_runtime();
     set_result(NULL, 0);
+    // Validate guest pointers and buffer ceilings before allocating or dereferencing any memory.
+    if (!bc_ptr || bc_len == 0
+        || (input_len > 0 && !input_ptr) || input_len > FUSED_MAX_INPUT_BYTES
+        || (entry_len > 0 && !entry_ptr) || entry_len > 256u) {
+        set_diagnostic_error("initialization", "capability invocation is invalid", NULL, NULL, 0);
+        return FUSED_STATUS_ERROR;
+    }
     g_rng_state = random_seed;
 
-    g_rt = new_bounded_js_runtime();
+    g_rt = new_bounded_js_runtime_with_limit((size_t)max_memory_bytes);
     g_ctx = g_rt ? JS_NewContext(g_rt) : NULL;
+    // Fail cleanly if runtime or JS context creation hits memory caps.
     if (!g_ctx) {
         teardown_runtime();
         set_diagnostic_error("initialization", "failed to initialize runtime", NULL, NULL, 0);
         return FUSED_STATUS_ERROR;
     }
-    install_runtime_globals(g_ctx, (const char *)(uintptr_t)input_ptr, input_len);
+    // Bind deterministic globals and serialized input under strict OOM/exception checks.
+    if (!install_base_globals(
+            g_ctx,
+            entry_len > 0 ? (const char *)(uintptr_t)entry_ptr : NULL,
+            entry_len,
+            input_len > 0 ? (const char *)(uintptr_t)input_ptr : "",
+            input_len)) {
+        teardown_runtime();
+        set_diagnostic_error("initialization", "failed to initialize runtime", NULL, NULL, 0);
+        return FUSED_STATUS_ERROR;
+    }
+    // Legacy unified apps expect __fusedHost before module evaluation; capability apps defer it until after init.
+    if (!defer_host_bridge && !install_host_bridge(g_ctx)) {
+        teardown_runtime();
+        set_diagnostic_error("initialization", "failed to initialize runtime", NULL, NULL, 0);
+        return FUSED_STATUS_ERROR;
+    }
 
     host_phase_timing("initialization", 14);
     JSValue fn = JS_ReadObject(g_ctx, (const uint8_t *)(uintptr_t)bc_ptr, bc_len, JS_READ_OBJ_BYTECODE);
+    // Reject corrupted bytecode before executing module registration code.
     if (JS_IsException(fn)) {
         JSValue exc = JS_GetException(g_ctx);
         capture_exception(g_ctx, exc, "initialization");
@@ -781,6 +1005,7 @@ int32_t fused_start(uint32_t bc_ptr, uint32_t bc_len, uint32_t input_ptr, uint32
         return FUSED_STATUS_ERROR;
     }
     JSValue init_res = JS_EvalFunction(g_ctx, fn);
+    // Capture initialization failures before any entry invocation or host call can run.
     if (JS_IsException(init_res)) {
         JSValue exc = JS_GetException(g_ctx);
         capture_exception(g_ctx, exc, "initialization");
@@ -789,7 +1014,14 @@ int32_t fused_start(uint32_t bc_ptr, uint32_t bc_len, uint32_t input_ptr, uint32
     }
     JS_FreeValue(g_ctx, init_res);
 
-    g_root_promise = JS_Eval(g_ctx, FUSED_INVOCATION_JS, sizeof(FUSED_INVOCATION_JS) - 1, "fused-invocation.js", JS_EVAL_TYPE_GLOBAL);
+    // For v1 Capability Apps, expose __fusedHost only after side-effect-free module initialization completes.
+    if (defer_host_bridge && !install_host_bridge(g_ctx)) {
+        teardown_runtime();
+        set_diagnostic_error("initialization", "failed to initialize runtime", NULL, NULL, 0);
+        return FUSED_STATUS_ERROR;
+    }
+
+    g_root_promise = JS_Eval(g_ctx, invoke_js, invoke_len, "fused-invocation.js", JS_EVAL_TYPE_GLOBAL);
     // An invocation wrapper failure terminates before any host call can settle.
     if (JS_IsException(g_root_promise)) {
         JSValue exc = JS_GetException(g_ctx);
@@ -799,6 +1031,59 @@ int32_t fused_start(uint32_t bc_ptr, uint32_t bc_len, uint32_t input_ptr, uint32
         return FUSED_STATUS_ERROR;
     }
     return drain_and_report();
+}
+
+/* fused_start initializes a fresh JS realm from cached bytecode and starts the authored invocation. */
+__attribute__((export_name("fused_start")))
+int32_t fused_start(uint32_t bc_ptr, uint32_t bc_len, uint32_t input_ptr, uint32_t input_len, uint64_t random_seed) {
+    return start_bytecode_invocation(
+        bc_ptr,
+        bc_len,
+        0,
+        0,
+        input_ptr,
+        input_len,
+        random_seed,
+        FUSED_JS_MEMORY_LIMIT,
+        0,
+        FUSED_INVOCATION_JS,
+        sizeof(FUSED_INVOCATION_JS) - 1
+    );
+}
+
+/* fused_start_entry initializes a fresh JS realm from cached bytecode and invokes one named v1 Capability App entry. */
+__attribute__((export_name("fused_start_entry")))
+int32_t fused_start_entry(
+    uint32_t bc_ptr,
+    uint32_t bc_len,
+    uint32_t entry_ptr,
+    uint32_t entry_len,
+    uint32_t input_ptr,
+    uint32_t input_len,
+    uint64_t random_seed,
+    uint32_t max_memory_bytes
+) {
+    // Reject missing bytecode, entry names, or empty/oversized input JSON before allocating a JS runtime.
+    if (!bc_ptr || bc_len == 0
+        || !entry_ptr || entry_len == 0 || entry_len > 256u
+        || !input_ptr || input_len == 0 || input_len > FUSED_MAX_INPUT_BYTES) {
+        teardown_runtime();
+        set_diagnostic_error("initialization", "capability invocation is invalid", NULL, NULL, 0);
+        return FUSED_STATUS_ERROR;
+    }
+    return start_bytecode_invocation(
+        bc_ptr,
+        bc_len,
+        entry_ptr,
+        entry_len,
+        input_ptr,
+        input_len,
+        random_seed,
+        max_memory_bytes,
+        1,
+        FUSED_CAPABILITY_INVOCATION_JS,
+        sizeof(FUSED_CAPABILITY_INVOCATION_JS) - 1
+    );
 }
 
 /* fused_settle resolves or rejects one or more host calls by ordinal and resumes the JS microtask queue. */

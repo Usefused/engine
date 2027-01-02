@@ -91,6 +91,10 @@ func TestIncompleteContractSnapshotsQuerySelectsMissingAndPinless(t *testing.T) 
 		"snapshots.generation_contract_hash !~ '^sha256:[0-9a-f]{64}$'",
 		"versions.status <> 'deprecated'",
 		"LIMIT $1",
+		// Complete zero-op (standalone MCP/A2A) snapshots must be excluded only when active with no endpoints or webhooks.
+		"snapshots.contract_status = 'active'",
+		"NOT EXISTS (SELECT 1 FROM fused_service_contract_endpoints endpoints WHERE endpoints.snapshot_id = snapshots.id)",
+		"NOT EXISTS (SELECT 1 FROM fused_service_contract_webhooks webhooks WHERE webhooks.snapshot_id = snapshots.id)",
 	}
 	// Every predicate is required to include missing or pinless active snapshots while excluding canonical retained pins.
 	for _, fragment := range required {

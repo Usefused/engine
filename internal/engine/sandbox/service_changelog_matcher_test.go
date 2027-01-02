@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -486,7 +487,7 @@ func TestMatchAndNotifyServiceChangelog_EndToEnd_CreatesNotificationWithDedupeMe
 		},
 	}
 	configStore := &matcherMockConfigStore{
-		states: []store.ConfigState{{ConfigKey: "sdk:test", ConfigType: store.ConfigTypeSDK, LatestResourceID: &appID}},
+		states: []store.ConfigState{{ConfigKey: "unified_app:test", ConfigType: store.ConfigTypeUnifiedApp, LatestResourceID: &appID}},
 	}
 	versions := []store.WorkspaceService{{ServiceID: serviceID, Version: versionName, ServiceVersionID: versionID}}
 	changelogID := uuid.New()
@@ -507,8 +508,8 @@ func TestMatchAndNotifyServiceChangelog_EndToEnd_CreatesNotificationWithDedupeMe
 	if n.Severity != store.WorkspaceNotificationSeverityNonBreaking {
 		t.Fatalf("expected non-breaking for a version/new entry, got %s", n.Severity)
 	}
-	if n.ConfigKey != "sdk:test" {
-		t.Fatalf("expected config_key sdk:test, got %q", n.ConfigKey)
+	if n.ConfigKey != "unified_app:test" {
+		t.Fatalf("expected config_key unified_app:test, got %q", n.ConfigKey)
 	}
 	var metadata map[string]string
 	if err := json.Unmarshal(n.Metadata, &metadata); err != nil {
@@ -546,5 +547,31 @@ func TestMatchAndNotifyServiceChangelog_EmptyInputs_NoOp(t *testing.T) {
 	matchAndNotifyServiceChangelog(context.Background(), &matcherMockStore{}, configStore, []store.WorkspaceService{{}}, nil)
 	if len(configStore.created) != 0 {
 		t.Fatalf("expected no notifications for empty versions or empty entries, got %#v", configStore.created)
+	}
+}
+
+// TestNarrowByEndpointDiff_SkipsConfigsDeployedAfterChange verifies that newly deployed Fused Apps
+// created after a historical service changelog entry are not falsely flagged as affected by it.
+func TestNarrowByEndpointDiff_SkipsConfigsDeployedAfterChange(t *testing.T) {
+	changeTime := time.Date(2027, 1, 1, 3, 0, 0, 0, time.UTC)
+	diff := json.RawMessage(`{"Changed":[{"From":{"name":"GetWebhookEndpoints"},"To":{"name":"GetWebhookEndpoints"},"Changes":[{"field":"response","severity":"breaking"}]}]}`)
+
+	matches := []store.WorkspaceSDKSelectionMatch{
+		{
+			ConfigKey: "unified_app:older-app:1.0.0",
+			Selection: models.SDKSelection{OperationNames: []string{"GetWebhookEndpoints"}},
+			CreatedAt: changeTime.Add(-10 * time.Minute),
+		},
+		{
+			ConfigKey: "unified_app:payment:1.0.1",
+			Selection: models.SDKSelection{OperationNames: []string{"GetWebhookEndpoints"}},
+			CreatedAt: changeTime.Add(10 * time.Minute),
+		},
+	}
+
+	keys, impacted := narrowByEndpointDiff(matches, diff, changeTime)
+	// Only the app deployed before the change must be flagged; the newly deployed app is already on the post-change spec.
+	if !impacted || len(keys) != 1 || keys[0] != "unified_app:older-app:1.0.0" {
+		t.Fatalf("expected only older-app to be impacted, got impacted=%v keys=%#v", impacted, keys)
 	}
 }

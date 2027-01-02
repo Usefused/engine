@@ -60,20 +60,31 @@ func TestFusedToIntegrationObject_EndpointPaginationWinsOverService(t *testing.T
 	}
 }
 
-// TestFusedToIntegrationObject_FallsBackToServicePagination covers the new
-// behavior this item adds: an endpoint with no spec-derived pagination of
-// its own now inherits the service/version-level execution_policy default
-// instead of never auto-paginating.
+// TestFusedToIntegrationObject_FallsBackToServicePagination covers the
+// behavior for service/version-level execution_policy pagination defaults:
+// endpoints declaring the matching request target inherit the default, while
+// non-paginated single-resource endpoints do not break by inheriting it.
 func TestFusedToIntegrationObject_FallsBackToServicePagination(t *testing.T) {
 	svc := &fusedobject.ServiceMetadata{
 		Pagination: testCursorPagination("after", "$.page.next"),
 	}
-	ep := fusedobject.Endpoint{}
-
-	got := fusedToIntegrationObject(svc, ep)
-
+	listEp := fusedobject.Endpoint{
+		Method:     "GET",
+		Parameters: fusedobject.Parameters{{Name: "after", In: "query", Type: "string"}},
+	}
+	got := fusedToIntegrationObject(svc, listEp)
 	if got.Pagination == nil || got.Pagination.Request[0].Target.Name != "after" || got.Pagination.Response.Values[0].Source.Path != "$.page.next" {
-		t.Fatalf("expected fallback to service pagination, got %#v", got.Pagination)
+		t.Fatalf("expected matching list endpoint to inherit service pagination, got %#v", got.Pagination)
+	}
+
+	// Non-paginated lookup endpoints without the pagination parameter must stay single-call (nil Pagination).
+	getEp := fusedobject.Endpoint{
+		Method:     "GET",
+		Parameters: fusedobject.Parameters{{Name: "id", In: "path", Type: "string"}},
+	}
+	gotSingle := fusedToIntegrationObject(svc, getEp)
+	if gotSingle.Pagination != nil {
+		t.Fatalf("expected non-paginated endpoint to skip service pagination default, got %#v", gotSingle.Pagination)
 	}
 }
 

@@ -20,7 +20,7 @@ type AppPermissionResolver interface {
 func IsAppAction(permission Permission) bool {
 	// An explicit list prevents unknown app strings from becoming dispatch templates.
 	switch permission {
-	case PermissionAppRead, PermissionAppUse, PermissionAppCreate, PermissionAppManage, PermissionAppTokensManage:
+	case PermissionAppRead, PermissionAppUse, PermissionAppCreate, PermissionAppManage:
 		return true
 	default:
 		return false
@@ -46,17 +46,14 @@ func AppPermission(appType string, action Permission) Permission {
 	return permission
 }
 
-// AppPermissions expands an internal role template into explicit, reviewable grants.
+// AppPermissions expands an internal role template into explicit Capability App grants.
 func AppPermissions(action Permission) []Permission {
-	permissions := make([]Permission, 0, 5)
-	for _, appType := range []string{"sdk", "unified_app", "mcp", "api", "webhook"} {
-		permission := AppPermission(appType, action)
-		// Webhooks have no execution-token or app-use lifecycle to authorize.
-		if ValidatePermission(permission) == nil {
-			permissions = append(permissions, permission)
-		}
+	permission := AppPermission("unified_app", action)
+	// Return an empty slice if an unrecognized action template cannot map to a valid Capability App permission.
+	if ValidatePermission(permission) != nil {
+		return nil
 	}
-	return permissions
+	return []Permission{permission}
 }
 
 // HasAnyAppPermission gates read-only mixed-type discovery without requiring a matching row to exist.
@@ -72,29 +69,20 @@ func HasAnyAppPermission(actor Actor, action Permission, resource ResourceType) 
 	return false
 }
 
-// AppTypeFromConfig binds each configuration route to its own app permission namespace.
+// AppTypeFromConfig binds Capability App configuration routes strictly to the unified_app permission namespace.
 func AppTypeFromConfig(configType string, raw []byte) (string, error) {
 	var document struct {
-		Kind     string `json:"kind"`
-		Generate *bool  `json:"generate"`
+		Kind string `json:"kind"`
 	}
 	// An unreadable or mismatched document cannot establish creation authority.
 	if json.Unmarshal(raw, &document) != nil || (document.Kind != "" && document.Kind != configType) {
 		return "", ErrPolicyDenied
 	}
-	// Route/plan type is authoritative; config keys and names never select permission type.
-	switch configType {
-	case "unified_app", "mcp", "webhook":
-		return configType, nil
-	case "sdk":
-		// Only an explicit package-free configuration belongs to the API namespace.
-		if document.Generate != nil && !*document.Generate {
-			return "api", nil
-		}
-		return "sdk", nil
-	default:
+	// Clean-slate v1 admits only Capability App ("unified_app") configurations; legacy kinds fail closed.
+	if configType != "unified_app" {
 		return "", fmt.Errorf("%w: unsupported app configuration", ErrPolicyDenied)
 	}
+	return configType, nil
 }
 
 // ResolveAppRequirements removes shared-policy templates before an authorization check.

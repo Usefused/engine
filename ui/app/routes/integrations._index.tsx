@@ -1,4 +1,3 @@
-import { IntegrationSourceTabs } from "~/components/layout/IntegrationSourceTabs";
 import { importErrorDiagnostics } from "~/components/ImportDiagnostics";
 import type { SpecificationImportDiagnostic } from "~/lib/api";
 import { Layers, Plus } from "lucide-react";
@@ -33,6 +32,8 @@ type ImportIdentity = {
   name: string;
   slug?: string;
   version?: string;
+  target_type?: "endpoints" | "webhooks" | "mcp" | "agent";
+  create_only?: boolean;
   is_public?: boolean;
   registry_target?: "local" | "cloud";
 };
@@ -158,11 +159,24 @@ function canStartImport(method: ServiceImportMethod, sourceType: "url" | "text",
   return sourceType === "text" ? Boolean(source.content) : Boolean(source.url);
 }
 
+// requireNewServiceImportPlan guards the Define a service drawer against older
+// Registry servers that ignore create_only and return an implicit update plan.
+export function requireNewServiceImportPlan(plan: SpecificationImportPlan): SpecificationImportPlan {
+  // Creation flows may only proceed when the server confirms a brand-new service.
+  if (!plan.is_new_service || plan.action !== "create_service") {
+    throw new Error("A service with this slug already exists in your account. Choose a different slug, or open the existing service to update it.");
+  }
+  return plan;
+}
+
 // createSpecificationPlan lets source-aware Registry validation reveal fields
 // that cannot be inferred reliably in the browser.
 async function createSpecificationPlan(
   source: ImportSource,
-  identity: ImportIdentity,
+  identity: ImportIdentity & {
+    skip_discovery?: boolean;
+    discovery_auth?: Parameters<typeof api.integrations.planImport>[0]["discovery_auth"];
+  },
   setRequireVersion: (required: boolean) => void,
 ) {
   try {
@@ -389,6 +403,8 @@ export default function IntegrationsIndex() {
   const [startError, setStartError] = useState("");
   const [canPublishToCloud, setCanPublishToCloud] = useState(false);
   const [publishToCloud, setPublishToCloud] = useState(false);
+  const [skipDiscovery, setSkipDiscovery] = useState(false);
+  const [discoveryAuth, setDiscoveryAuth] = useState<Parameters<typeof api.integrations.planImport>[0]["discovery_auth"]>(undefined);
 
   const [importPlan, setImportPlan] = useState<SpecificationImportPlan | null>(null);
 
@@ -587,15 +603,22 @@ export default function IntegrationsIndex() {
     if (!importPlan) {
       // Map the selected drawer tab to Registry's explicit target_type contract.
       const targetType = importMethod === "mcp" ? "mcp" : importMethod === "agent" ? "agent" : undefined;
+      const effectiveSkipDiscovery = Boolean(skipDiscovery && source.url && (targetType === "mcp" || targetType === "agent"));
       const plan = await createSpecificationPlan(source, {
         repair_mode: importMethod === "openapi" ? repairMode : undefined,
         name: newName.trim(),
         slug: newSlug.trim() || undefined,
         version: newVersion.trim() || undefined,
         target_type: targetType,
+        create_only: true,
         is_public: cloudOptIn ? true : undefined,
         registry_target: cloudOptIn ? "cloud" : undefined,
+        ...(effectiveSkipDiscovery ? { skip_discovery: true } : {}),
+        // Forward workspace bucket discovery credentials only on Local Registry URL plans when live discovery runs.
+        ...(source.url && !effectiveSkipDiscovery && !cloudOptIn && discoveryAuth ? { discovery_auth: discoveryAuth } : {}),
       }, setRequireVersion);
+      // Reject implicit update plans if an older Registry ignored create_only.
+      requireNewServiceImportPlan(plan);
       // The Registry parser is authoritative for declared source versions;
       // reflecting its result avoids presenting a fallback and parsed version
       // as two competing values.
@@ -609,6 +632,8 @@ export default function IntegrationsIndex() {
     setShowNewPanel(false);
     setImportPlan(null);
     setPublishToCloud(false);
+    setSkipDiscovery(false);
+    setDiscoveryAuth(undefined);
     navigate(`/integrations/${applied.service_id}${landingTab}`);
   }
 
@@ -630,6 +655,7 @@ export default function IntegrationsIndex() {
       name: newName.trim(),
       slug: newSlug.trim(),
       version: newVersion.trim(),
+      create_only: true,
       is_public: cloudOptIn ? true : undefined,
       registry_target: cloudOptIn ? "cloud" : undefined,
       source_url: source.url || "",
@@ -685,7 +711,6 @@ export default function IntegrationsIndex() {
 
   return (
     <div>
-      <IntegrationSourceTabs />
       <div className="mb-6">
         <CataloguePageHeader title="Services" icon={Layers} description="Services are APIs your apps can connect to, such as Stripe, Slack, or your own backend." actions={
           <button
@@ -735,6 +760,8 @@ export default function IntegrationsIndex() {
             setNewContent("");
             setFileName("");
             setPublishToCloud(false);
+            setSkipDiscovery(false);
+            setDiscoveryAuth(undefined);
             setStartError("");
           },
           repairMode, setRepairMode, repairDiagnostics, importPlan, newName, setNewName, isSlugManuallyEdited, setIsSlugManuallyEdited, newSlug, setNewSlug,
@@ -742,6 +769,8 @@ export default function IntegrationsIndex() {
           setSourceType, newUrl, setNewUrl, newContent, setNewContent, fileName, setFileName, starting, startError,
           setStartError, handleStart, handleChangeImportSource,
           canPublishToCloud, publishToCloud, setPublishToCloud,
+          discoveryAuth, setDiscoveryAuth,
+          skipDiscovery, setSkipDiscovery,
         }}
       />
       <ExtractionSessionPanel

@@ -9,13 +9,17 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/Usefused/engine/internal/engine/entitlement"
 	"github.com/Usefused/engine/internal/engine/executionevent"
 	"github.com/Usefused/engine/internal/engine/webhookverify"
+	"github.com/Usefused/engine/internal/shared/messaging"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
 	"github.com/go-chi/chi/v5"
@@ -27,6 +31,25 @@ import (
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
+// withEntitlement installs a temporary RuntimeEntitlement for the duration of a test.
+func withEntitlement(t *testing.T, rt models.RuntimeEntitlement) {
+	t.Helper()
+	old := entitlement.LiveEntitlement.Load()
+	entitlement.LiveEntitlement.Store(rt)
+	t.Cleanup(func() { entitlement.LiveEntitlement.Store(old) })
+}
+
+// captureJetStreamPublisher records the most recent JetStream message published by tests.
+type captureJetStreamPublisher struct {
+	message *nats.Msg
+}
+
+// PublishMsgJS captures the published NATS message for test assertions.
+func (p *captureJetStreamPublisher) PublishMsgJS(message *nats.Msg) (*nats.PubAck, error) {
+	p.message = message
+	return &nats.PubAck{}, nil
+}
+
 func hmacBodySig(secret, body string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(body))
@@ -34,14 +57,47 @@ func hmacBodySig(secret, body string) string {
 }
 
 // stubWebhookConfigStore is a package-level, in-memory stand-in for the real
-// Postgres-backed store, letting tests seed a slug's resolved config directly
-// instead of standing up a live DB or NATS connection.
+// Postgres-backed BucketWebhookStore, letting tests seed bucket webhooks by slug
+// or (bucket_id, service_id, name) without standing up a live DB or NATS server.
 type stubWebhookConfigStore struct {
-	mu           sync.RWMutex
-	byLabel      map[string]*store.WorkspaceWebhook
-	knownEvents  map[string]map[string]bool
-	catalogErr   error
-	catalogCalls int
+	mu              sync.RWMutex
+	defaultBucketID uuid.UUID
+	servicesByKey   map[string]uuid.UUID
+	bySlug          map[string]*store.BucketWebhook
+	byKey           map[string]*store.BucketWebhook
+	knownEvents     map[string]map[string]bool
+	catalogErr      error
+	catalogCalls    int
+}
+
+// BucketWebhooks returns the in-memory stub as a store.BucketWebhookRepository.
+func (s *stubWebhookConfigStore) BucketWebhooks() store.BucketWebhookRepository {
+	return s
+}
+
+// LoadDefaultBucketID returns the synthetic workspace default bucket UUID for predictable /webhook/svc/{service} lookups.
+func (s *stubWebhookConfigStore) LoadDefaultBucketID(_ context.Context) (uuid.UUID, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	// Return ErrBucketNotFound when no default bucket has been seeded yet.
+	if s.defaultBucketID == uuid.Nil {
+		return uuid.Nil, store.ErrBucketNotFound
+	}
+	return s.defaultBucketID, nil
+}
+
+// ResolveWorkspaceServiceIDsByKeys maps lowercase service slugs to seeded test service UUIDs.
+func (s *stubWebhookConfigStore) ResolveWorkspaceServiceIDsByKeys(_ context.Context, keys []string) (map[string]uuid.UUID, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]uuid.UUID, len(keys))
+	for _, key := range keys {
+		// Emit only exact seeded service slugs.
+		if id, ok := s.servicesByKey[key]; ok {
+			out[key] = id
+		}
+	}
+	return out, nil
 }
 
 // HasServiceContractWebhookEvent implements store.WebhookEventCatalogChecker for in-memory ingress tests.
@@ -73,38 +129,105 @@ func (s *stubWebhookConfigStore) setKnownEvents(serviceID, serviceVersionID uuid
 	s.knownEvents[key] = allowed
 }
 
-func (s *stubWebhookConfigStore) GetWorkspaceWebhookBySlug(_ context.Context, slug string) (*store.WorkspaceWebhook, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	ww, ok := s.byLabel[slug]
-	if !ok {
-		return nil, store.ErrWorkspaceWebhookNotFound
-	}
-	return ww, nil
+// UpsertBucketWebhook stores a bucket webhook in memory for stub repository completeness.
+func (s *stubWebhookConfigStore) UpsertBucketWebhook(_ context.Context, webhook store.BucketWebhook) (*store.BucketWebhook, error) {
+	cp := webhook
+	s.set(cp.Slug, &cp)
+	return &cp, nil
 }
 
-func (s *stubWebhookConfigStore) GetWorkspaceWebhookByServiceAndLabel(_ context.Context, serviceSlug, label string) (*store.WorkspaceWebhook, error) {
+// GetBucketWebhook returns a bucket webhook by bucket and ID for stub repository completeness.
+func (s *stubWebhookConfigStore) GetBucketWebhook(_ context.Context, bucketID, webhookID uuid.UUID) (*store.BucketWebhook, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	ww, ok := s.byLabel[serviceSlug+"/"+label]
-	if !ok {
-		return nil, store.ErrWorkspaceWebhookNotFound
+	for _, bw := range s.bySlug {
+		if bw.BucketID == bucketID && bw.ID == webhookID {
+			return bw, nil
+		}
 	}
-	return ww, nil
+	return nil, store.ErrBucketWebhookNotFound
 }
 
-func (s *stubWebhookConfigStore) set(slug string, ww *store.WorkspaceWebhook) {
+// GetBucketWebhookBySlug looks up a seeded bucket webhook by its exact opaque URL slug.
+func (s *stubWebhookConfigStore) GetBucketWebhookBySlug(_ context.Context, slug string) (*store.BucketWebhook, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	bw, ok := s.bySlug[slug]
+	if !ok {
+		return nil, store.ErrBucketWebhookNotFound
+	}
+	return bw, nil
+}
+
+// GetBucketWebhookByKey looks up a seeded bucket webhook by (bucket_id, service_id, name).
+func (s *stubWebhookConfigStore) GetBucketWebhookByKey(_ context.Context, bucketID, serviceID uuid.UUID, name string) (*store.BucketWebhook, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	key := bucketID.String() + ":" + serviceID.String() + ":" + name
+	bw, ok := s.byKey[key]
+	if !ok {
+		return nil, store.ErrBucketWebhookNotFound
+	}
+	return bw, nil
+}
+
+// ListBucketWebhooks lists seeded bucket webhooks belonging to bucketID.
+func (s *stubWebhookConfigStore) ListBucketWebhooks(_ context.Context, bucketID uuid.UUID) ([]store.BucketWebhook, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []store.BucketWebhook
+	for _, bw := range s.bySlug {
+		if bw.BucketID == bucketID {
+			out = append(out, *bw)
+		}
+	}
+	return out, nil
+}
+
+// DeleteBucketWebhook removes a seeded bucket webhook for stub repository completeness.
+func (s *stubWebhookConfigStore) DeleteBucketWebhook(_ context.Context, bucketID, webhookID uuid.UUID, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.byLabel == nil {
-		s.byLabel = make(map[string]*store.WorkspaceWebhook)
+	for slug, bw := range s.bySlug {
+		if bw.BucketID == bucketID && bw.ID == webhookID {
+			delete(s.bySlug, slug)
+			return nil
+		}
 	}
-	s.byLabel[slug] = ww
+	return store.ErrBucketWebhookNotFound
 }
 
-// setByServiceLabel seeds the predictable-default lookup key.
-func (s *stubWebhookConfigStore) setByServiceLabel(serviceSlug, label string, ww *store.WorkspaceWebhook) {
-	s.set(serviceSlug+"/"+label, ww)
+// set seeds one bucket webhook under its opaque slug and canonical (bucket, service, name) key.
+func (s *stubWebhookConfigStore) set(slug string, bw *store.BucketWebhook) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.bySlug == nil {
+		s.bySlug = make(map[string]*store.BucketWebhook)
+	}
+	if s.byKey == nil {
+		s.byKey = make(map[string]*store.BucketWebhook)
+	}
+	s.bySlug[slug] = bw
+	s.byKey[bw.BucketID.String()+":"+bw.ServiceID.String()+":"+bw.Name] = bw
+}
+
+// setByServiceDefault seeds the predictable default-bucket registration for serviceSlug.
+func (s *stubWebhookConfigStore) setByServiceDefault(serviceSlug string, bw *store.BucketWebhook) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.defaultBucketID == uuid.Nil {
+		s.defaultBucketID = uuid.New()
+	}
+	if s.servicesByKey == nil {
+		s.servicesByKey = make(map[string]uuid.UUID)
+	}
+	if s.byKey == nil {
+		s.byKey = make(map[string]*store.BucketWebhook)
+	}
+	bw.BucketID = s.defaultBucketID
+	bw.Name = messaging.DefaultBucketWebhookName
+	s.servicesByKey[serviceSlug] = bw.ServiceID
+	s.byKey[bw.BucketID.String()+":"+bw.ServiceID.String()+":"+bw.Name] = bw
 }
 
 var testWebhookConfigStore = &stubWebhookConfigStore{}
@@ -129,22 +252,34 @@ func init() {
 	globalSecretResolver = testSecretResolver
 }
 
-// seedConfig registers a synthetic webhook route in the in-memory ingress store for tests.
-func seedConfig(slug string, cfg *webhookConfig, signingSecret string) {
+// seedConfig registers a synthetic bucket webhook route in the in-memory ingress store for tests.
+func seedConfig(slug string, cfg *webhookConfig, signingSecret string) *store.BucketWebhook {
 	accID := uuid.New()
 	svcID := uuid.New()
+	bucketID := cfg.BucketID
+	// Populate a synthetic owning bucket UUID when callers omit one so 6-segment NATS routing succeeds.
+	if bucketID == uuid.Nil {
+		bucketID = uuid.New()
+	}
 	svcVerID := cfg.ServiceVersionID
 	// Populate a synthetic service version ID when callers omit one so catalog lookups have a valid key.
 	if svcVerID == uuid.Nil {
 		svcVerID = uuid.New()
 	}
+	hookName := cfg.Name
+	// Default synthetic webhook name to "test-label" when callers omit an explicit bucket webhook name.
+	if hookName == "" {
+		hookName = "test-label"
+	}
 	const secretRef = "${bucket.default.secret.test-label}"
-	secretBucketID := uuid.New()
-	ww := &store.WorkspaceWebhook{
+	bw := &store.BucketWebhook{
+		ID:                  uuid.New(),
 		AccountID:           accID,
+		BucketID:            bucketID,
 		ServiceID:           svcID,
 		ServiceVersionID:    svcVerID,
-		Label:               "test-label",
+		Name:                hookName,
+		Slug:                slug,
 		EventExtractionPath: cfg.EventExtractionPath,
 		AuthType:            cfg.AuthType,
 		AuthLocation:        cfg.AuthLocation,
@@ -154,13 +289,14 @@ func seedConfig(slug string, cfg *webhookConfig, signingSecret string) {
 		SignaturePolicy:     cfg.SignaturePolicy,
 		CallbackURL:         cfg.CallbackURL,
 	}
+	// Seed the test secret resolver under the owning bucket UUID when signing is configured.
 	if signingSecret != "" {
-		ww.SecretRef = secretRef
-		ww.SecretBucketID = &secretBucketID
-		key := accID.String() + ":" + secretBucketID.String() + ":" + secretRef
+		bw.SecretRef = secretRef
+		key := accID.String() + ":" + bucketID.String() + ":" + secretRef
 		testSecretResolver.secrets[key] = signingSecret
 	}
-	testWebhookConfigStore.set(slug, ww)
+	testWebhookConfigStore.set(slug, bw)
+	return bw
 }
 
 // makeWebhookRequest constructs a chi-routed request matching the Engine's
@@ -237,25 +373,25 @@ func TestWebhookHandler_RejectionEventDeniesConfiguredHeaderName(t *testing.T) {
 // ─── Auth gate: valid HMAC → event IS published ───────────────────────────────
 
 // TestWebhookHandler_ValidHMAC_EventPublished proves that a correctly signed
-// request flows through auth and reaches publishWebhookEvent. A no-op publish
-// hook is injected so the test does not need a real NATS server.
+// request flows through auth, supports full-length bwh_ slugs without truncation,
+// and publishes strictly onto the 6-segment bucket-isolated NATS subject.
 func TestWebhookHandler_ValidHMAC_EventPublished(t *testing.T) {
 	withEntitlement(t, models.RuntimeEntitlement{WebhookIngestionEnabled: true})
-	const slug = "slug-valid-hmac"
+	const slug = "bwh_0123456789abcdef0123456789abcdef"
 	const body = `{"event":"charge.succeeded"}`
 	sig := hmacBodySig("real-secret", body)
 
-	seedConfig(slug, &webhookConfig{
-		AuthType:        "hmac_signature",
-		SignatureHeader: "X-Signature",
-		AccountID:       "acc-2",
-		ServiceID:       "svc-2",
+	bw := seedConfig(slug, &webhookConfig{
+		AuthType:            "hmac_signature",
+		SignatureHeader:     "X-Signature",
+		EventExtractionPath: "body.event",
+		Name:                "eu-prod",
 	}, "real-secret")
 
-	// Replace the real NATS publish with a counter; restore after the test.
-	var published int
+	// Capture published NATS message; restore after the test.
+	var published []*nats.Msg
 	orig := webhookPublishFunc
-	webhookPublishFunc = func(_ *nats.Msg) error { published++; return nil }
+	webhookPublishFunc = func(msg *nats.Msg) error { published = append(published, msg); return nil }
 	defer func() { webhookPublishFunc = orig }()
 
 	req := makeWebhookRequest(http.MethodPost, slug, body, map[string]string{
@@ -266,11 +402,22 @@ func TestWebhookHandler_ValidHMAC_EventPublished(t *testing.T) {
 	webhookIngressHandler(w, req)
 
 	// Auth passed — rejection codes must NOT appear.
-	if w.Code == http.StatusUnauthorized || w.Code == http.StatusForbidden {
-		t.Errorf("expected auth to pass, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusOK {
+		t.Errorf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
 	}
-	if published != 1 {
-		t.Errorf("expected publishWebhookEvent to be called once, got %d", published)
+	if len(published) != 1 {
+		t.Fatalf("expected publishWebhookEvent to be called once, got %d", len(published))
+	}
+	wantSubject, err := messaging.BuildBucketWebhookSubject(bw.AccountID, bw.BucketID, bw.ServiceID, "eu-prod", "charge.succeeded")
+	if err != nil {
+		t.Fatalf("BuildBucketWebhookSubject: %v", err)
+	}
+	// Verify canonical 6-segment NATS subject and deduplication headers match EventStreamHandler and TriggerDispatchWorker.
+	if published[0].Subject != wantSubject {
+		t.Fatalf("published subject = %q, want %q", published[0].Subject, wantSubject)
+	}
+	if published[0].Header.Get(nats.MsgIdHdr) == "" || published[0].Header.Get("X-Fused-Bucket-ID") != bw.BucketID.String() {
+		t.Fatalf("missing canonical bucket/dedupe headers: %+v", published[0].Header)
 	}
 }
 
@@ -309,7 +456,7 @@ func TestWebhookHandler_StructuredCallbackSignatureIgnoresSpoofedHost(t *testing
 // ─── Unknown slug gate ──────────────────────────────────────────────────────
 
 // TestWebhookHandler_UnknownSlug_404 proves that a slug with no matching
-// fused_workspace_webhooks row (never registered, or already removed) 404s
+// fused_bucket_webhooks row (never registered, or already removed) 404s
 // before any auth logic runs -- there's no config to validate against.
 func TestWebhookHandler_UnknownSlug_404(t *testing.T) {
 	withEntitlement(t, models.RuntimeEntitlement{WebhookIngestionEnabled: true})
@@ -407,17 +554,19 @@ func makePredictableWebhookRequest(method, service, body string, headers map[str
 	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
 }
 
-// seedDefaultConfig seeds the predictable-default lookup key with a
-// store.DefaultWebhookLabel registration.
-func seedDefaultConfig(serviceSlug string, cfg *webhookConfig, signingSecret string) {
+// seedDefaultConfig seeds the predictable default-bucket lookup key with a
+// canonical "default" bucket webhook registration.
+func seedDefaultConfig(serviceSlug string, cfg *webhookConfig, signingSecret string) *store.BucketWebhook {
 	accID := uuid.New()
 	svcID := uuid.New()
 	const secretRef = "${bucket.default.secret.default-signing}"
-	secretBucketID := uuid.New()
-	ww := &store.WorkspaceWebhook{
+	bw := &store.BucketWebhook{
+		ID:                  uuid.New(),
 		AccountID:           accID,
 		ServiceID:           svcID,
-		Label:               store.DefaultWebhookLabel,
+		ServiceVersionID:    uuid.New(),
+		Name:                messaging.DefaultBucketWebhookName,
+		Slug:                "bwh_default_" + serviceSlug,
 		EventExtractionPath: cfg.EventExtractionPath,
 		AuthType:            cfg.AuthType,
 		AuthLocation:        cfg.AuthLocation,
@@ -427,12 +576,13 @@ func seedDefaultConfig(serviceSlug string, cfg *webhookConfig, signingSecret str
 		SignaturePolicy:     cfg.SignaturePolicy,
 		CallbackURL:         cfg.CallbackURL,
 	}
+	testWebhookConfigStore.setByServiceDefault(serviceSlug, bw)
+	// Register the signing secret under the resolved default bucket UUID when signing is configured.
 	if signingSecret != "" {
-		ww.SecretRef = secretRef
-		ww.SecretBucketID = &secretBucketID
-		testSecretResolver.secrets[accID.String()+":"+secretBucketID.String()+":"+secretRef] = signingSecret
+		bw.SecretRef = secretRef
+		testSecretResolver.secrets[accID.String()+":"+bw.BucketID.String()+":"+secretRef] = signingSecret
 	}
-	testWebhookConfigStore.setByServiceLabel(serviceSlug, store.DefaultWebhookLabel, ww)
+	return bw
 }
 
 // TestWebhookHandler_PredictableDefault_UnsignedRejected proves the guessable
@@ -490,5 +640,76 @@ func TestWebhookRoutesPredictableDefaultTakesPrecedence(t *testing.T) {
 	// route misroute would look up slug "svc" and return 404 instead.
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("expected predictable default route (403), got %d", w.Code)
+	}
+}
+
+// TestWebhookPublishFailureReturnsOpaqueError proves raw NATS/broker errors never leak to external webhook senders.
+func TestWebhookPublishFailureReturnsOpaqueError(t *testing.T) {
+	withEntitlement(t, models.RuntimeEntitlement{WebhookIngestionEnabled: true})
+	const slug = "slug-publish-failure"
+	seedConfig(slug, &webhookConfig{
+		AuthType:            "static_token",
+		AuthLocation:        "header",
+		AuthKeyName:         "X-Token",
+		EventExtractionPath: "body.event",
+	}, "good-token")
+
+	orig := webhookPublishFunc
+	webhookPublishFunc = func(_ *nats.Msg) error {
+		return errors.New("nats://internal-jetstream-node-1:4222 stream quota exceeded")
+	}
+	t.Cleanup(func() { webhookPublishFunc = orig })
+
+	req := makeWebhookRequest(http.MethodPost, slug, `{"event":"invoice.paid"}`, map[string]string{"X-Token": "good-token"})
+	w := httptest.NewRecorder()
+	webhookIngressHandler(w, req)
+	// Publish failures must return HTTP 500 with an opaque message and zero broker details.
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on broker publish failure, got %d: %s", w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	// Confirm raw NATS connection details are stripped from the HTTP response body.
+	if strings.Contains(body, "nats://") || strings.Contains(body, "quota") || !strings.Contains(body, "internal server error") {
+		t.Fatalf("expected opaque internal server error without broker details, got %q", body)
+	}
+}
+
+// TestWebhookSecretResolutionFailsClosedWithoutPanicking verifies nil resolver and invalid AccountID
+// fail closed instead of panicking with nil dereferences or uuid.MustParse.
+func TestWebhookSecretResolutionFailsClosedWithoutPanicking(t *testing.T) {
+	ctx := context.Background()
+	validCfg := &webhookConfig{
+		AccountID:      uuid.NewString(),
+		SecretBucketID: uuid.New(),
+		SecretRef:      "whsec_signing",
+	}
+	badAccountCfg := &webhookConfig{
+		AccountID:      "not-a-uuid",
+		SecretBucketID: uuid.New(),
+		SecretRef:      "whsec_signing",
+	}
+
+	prevResolver := SetSecretResolver(nil)
+	t.Cleanup(func() { SetSecretResolver(prevResolver) })
+
+	var sub *store.WebhookSubscription
+	// Nil globalSecretResolver must fail closed on managed signature resolution.
+	if _, err := resolveManagedSignatureSecret(ctx, validCfg, validCfg.SecretRef, &sub); err == nil {
+		t.Fatal("expected error when globalSecretResolver is nil in resolveManagedSignatureSecret")
+	}
+	// Nil globalSecretResolver must fail closed on legacy auth secret resolution.
+	if _, _, status, _, err := resolveLegacyAuthSecret(ctx, validCfg); err == nil || status != http.StatusInternalServerError {
+		t.Fatalf("expected 500 error when globalSecretResolver is nil, got status=%d err=%v", status, err)
+	}
+
+	// Restore a non-nil stub resolver so AccountID parsing is exercised explicitly.
+	SetSecretResolver(&webhookMockSecretResolver{secrets: map[string]string{}})
+	// Malformed AccountID must return an error rather than panicking in resolveManagedSignatureSecret.
+	if _, err := resolveManagedSignatureSecret(ctx, badAccountCfg, badAccountCfg.SecretRef, &sub); err == nil {
+		t.Fatal("expected error for malformed AccountID in resolveManagedSignatureSecret")
+	}
+	// Malformed AccountID must return a 500 error rather than panicking in resolveLegacyAuthSecret.
+	if _, _, status, _, err := resolveLegacyAuthSecret(ctx, badAccountCfg); err == nil || status != http.StatusInternalServerError {
+		t.Fatalf("expected 500 error for malformed AccountID, got status=%d err=%v", status, err)
 	}
 }

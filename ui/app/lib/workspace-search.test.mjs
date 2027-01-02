@@ -49,7 +49,6 @@ test('workspace search handles partial text, clearing, pagination, history and s
   const dependencies = {
     '~/components/ImportDiagnostics': loadImportDiagnostics(),
     '~/components/layout/CataloguePageHeader': { CataloguePageHeader: Hidden },
-    '~/components/layout/IntegrationSourceTabs': { IntegrationSourceTabs: Hidden },
     '@remix-run/react': { useSearchParams, useNavigate: () => () => {}, useRouteLoaderData: () => ({ isAuth: true }) },
     '~/lib/api': { api: {
       // Registry matches include an enabled service and one available to add; the UI retains membership markers.
@@ -168,7 +167,6 @@ test('show catalog paginates public Registry services beyond one page without re
   const dependencies = {
     '~/components/ImportDiagnostics': loadImportDiagnostics(),
     '~/components/layout/CataloguePageHeader': { CataloguePageHeader: Hidden },
-    '~/components/layout/IntegrationSourceTabs': { IntegrationSourceTabs: Hidden },
     '@remix-run/react': { useSearchParams, useNavigate: () => () => {}, useRouteLoaderData: () => ({ isAuth: true }) },
     '~/lib/api': { api: {
       // Serve paginated public services for catalog browse queries and fail loudly if searchServices is called with empty q.

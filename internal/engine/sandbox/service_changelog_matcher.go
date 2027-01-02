@@ -227,7 +227,7 @@ func matchedVersionConfigKeys(versions []store.WorkspaceService, selections map[
 	if len(matches) == 0 {
 		return nil, false
 	}
-	return narrowByEndpointDiff(matches, entry.Diff)
+	return narrowByEndpointDiff(matches, entry.Diff, entry.CreatedAt)
 
 }
 
@@ -237,10 +237,16 @@ func matchedVersionConfigKeys(versions []store.WorkspaceService, selections map[
 // OperationNames list is included only if the diff's Removed or Changed
 // entries touch one of its selected endpoints -- never Added, since a
 // config can't have pre-selected an endpoint that didn't exist yet.
-func narrowByEndpointDiff(matches []store.WorkspaceSDKSelectionMatch, diff json.RawMessage) ([]string, bool) {
+// Configs created strictly after the changelog entry are excluded because
+// they were already compiled and applied against the post-change spec.
+func narrowByEndpointDiff(matches []store.WorkspaceSDKSelectionMatch, diff json.RawMessage, entryCreatedAt time.Time) ([]string, bool) {
 	changedIDs, changedNames := changedOrRemovedEndpoints(diff)
 	var keys []string
 	for _, match := range matches {
+		// Skip newly deployed app versions that were created after this changelog entry already occurred.
+		if !entryCreatedAt.IsZero() && !match.CreatedAt.IsZero() && match.CreatedAt.After(entryCreatedAt) {
+			continue
+		}
 		if match.Selection.SelectAll || selectionTouchesEndpoints(match.Selection, changedIDs, changedNames) {
 			keys = append(keys, match.ConfigKey)
 		}

@@ -311,3 +311,75 @@ func authSelectionStrategy(types []string) string {
 		return types[0]
 	}
 }
+
+// FallbackBearerCredential extracts an optional header-safe bearer credential from credentials
+// for standalone MCP or A2A services that declare zero explicit AuthConfigs.
+func FallbackBearerCredential(credentials map[string]any) string {
+	// Check canonical fallback keys in strict priority order: resolved bucket fallback, bearer_token, access_token, token, api_key.
+	for _, key := range []string{"fused_fallback_bearer_token", "bearer_token", "access_token", "token", "api_key"} {
+		val := strings.TrimSpace(credentialValue(credentials, key))
+		// Reject blank or control-character strings so malformed secret values never inject HTTP headers.
+		if val != "" && !strings.ContainsAny(val, "\r\n\x00") {
+			return val
+		}
+	}
+	return ""
+}
+
+// ResolveServiceOutboundAuthHeaders resolves outbound HTTP authentication headers and reflection-scrubbing
+// secret values for non-HTTP-Dispatcher protocols (such as MCP Streamable HTTP) using the same auth rules as Dispatcher.
+func ResolveServiceOutboundAuthHeaders(
+	targetURL string,
+	srv *models.Service,
+	obj *models.IntegrationObject,
+	credentials map[string]any,
+) (map[string]string, []string, error) {
+	probeURL := strings.TrimSpace(targetURL)
+	// Use a safe placeholder URL only for header construction when caller validates endpoint URLs separately.
+	if probeURL == "" {
+		probeURL = "https://fused.invalid/"
+	}
+	req, err := http.NewRequest(http.MethodPost, probeURL, nil)
+	// Fail closed if targetURL cannot even form a valid HTTP request for auth placement.
+	if err != nil {
+		return nil, nil, errors.New("failed to construct auth placement request")
+	}
+
+	var secrets []string
+	// Use declared service AuthConfigs whenever configured; otherwise check optional bucket bearer fallbacks.
+	if srv != nil && len(srv.AuthConfigs) > 0 {
+		var requirements authrouting.Requirements
+		if obj != nil {
+			requirements = obj.SecurityRequirements
+		}
+		selectedAuths, selErr := selectRequestAuth(srv.AuthConfigs, requirements, credentials)
+		// Propagate unsatisfied or invalid auth selectors identically to REST/GraphQL dispatch.
+		if selErr != nil {
+			return nil, nil, selErr
+		}
+		// Apply selected schemes onto req.Header / cookies using Dispatcher's authoritative placement helpers.
+		if applyErr := applySelectedAuthChecked(req, selectedAuths, credentials); applyErr != nil {
+			return nil, nil, applyErr
+		}
+		for _, auth := range selectedAuths {
+			// Collect raw secret material referenced by each selected auth scheme for response reflection scrubbing.
+			for _, secretKey := range []string{auth.Name, auth.Name + "_password", auth.Name + "_consumer_secret"} {
+				if raw := credentialValue(credentials, secretKey); raw != "" {
+					secrets = append(secrets, raw)
+				}
+			}
+		}
+	} else if bearer := FallbackBearerCredential(credentials); bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		secrets = append(secrets, bearer)
+	}
+
+	headers := make(map[string]string, len(req.Header))
+	for k, vals := range req.Header {
+		// Copy non-empty header values produced by auth placement (including Authorization, API-key headers, or Cookie).
+		if len(vals) > 0 && vals[0] != "" {
+			headers[k] = vals[0]
+		}
+	}
+	return headers, secrets, nil
+}

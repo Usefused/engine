@@ -102,7 +102,7 @@ func TestStartConnectSessionUsesManagedAppOnlyWhenExplicitlyReferenced(t *testin
 	managedConnect := managedauthclient.NewConnectClient(brokerServer.URL, clientService, nil)
 
 	router := newControlTestRouter(fixture.store.accountID)
-	router.Mount("/workspace", WorkspaceHandler(fixture.store, fixture.verifier, fixture.masterKey, fixture.store, managedConnect, "https://engine.example.com/workspace/connect/callback"))
+	router.Mount("/workspace", WorkspaceHandler(fixture.store, fixture.verifier, fixture.masterKey, managedConnect, "https://engine.example.com/workspace/connect/callback"))
 
 	appID := attachConnectTestArtifact(&fixture)
 	// The fused reference is what selects the managed app; without it this

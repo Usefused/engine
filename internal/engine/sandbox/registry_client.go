@@ -56,12 +56,6 @@ type RegistryClient interface {
 	FetchServiceChangelogSince(ctx context.Context, serviceID uuid.UUID, since time.Time, apiKey string) ([]models.ServiceChangelogEntry, error)
 }
 
-// SDKGenerationClient replays one immutable Engine-owned generation request
-// through the licensed Registry boundary and returns its current job state.
-type SDKGenerationClient interface {
-	GenerateSDK(context.Context, models.SDKGenerationRequest) (models.SDKGenerationResult, error)
-}
-
 type CatalogueService struct {
 	ID            string `json:"id"`
 	Name          string `json:"name"`
@@ -168,33 +162,6 @@ type EngineUsageReportRequest struct {
 	EngineBuildHash string                     `json:"engine_build_hash"`
 	ReportedAt      time.Time                  `json:"reported_at"`
 	Reports         []models.EngineUsageReport `json:"reports"`
-}
-
-type sdkPackageLeaseRequest struct {
-	Apps []models.SDKPackageLeaseRenewal `json:"apps"`
-}
-
-type sdkPackageLeaseResponse struct {
-	Renewed int64 `json:"renewed"`
-}
-
-type sdkPackageDownloadCountsRequest struct {
-	AppIDs []uuid.UUID `json:"app_ids"`
-}
-
-type sdkPackageDownloadCount struct {
-	AppID     uuid.UUID `json:"app_id"`
-	Downloads int64     `json:"downloads"`
-}
-
-type sdkPackageDownloadCountsResponse struct {
-	Counts []sdkPackageDownloadCount `json:"counts"`
-}
-
-// SDKPackageDownloadCountClient is the narrow analytics projection consumed
-// by Engine GraphQL; package bytes remain on the separate download interface.
-type SDKPackageDownloadCountClient interface {
-	FetchSDKPackageDownloadCounts(context.Context, []uuid.UUID) (map[uuid.UUID]int64, error)
 }
 
 type publicInsightEligibilityRequest struct {
@@ -1042,17 +1009,10 @@ type HTTPRegistryClient struct {
 	local          *HTTPRegistryClient
 	sourceResolver ServiceRegistrySourceResolver
 	cloudReadAuth  CloudFallbackAuthorizer
-	inlineBuilder  InlineSDKContractBuilder
 
 	// sfGroup collapses concurrent identical in-flight Registry calls into one.
-	// FetchServiceMetadata and FetchEndpointsByNames are the hot paths:
-	// multiple SDK connections arriving simultaneously for the same service +
-	// version all share a single outbound request and its result, eliminating
-	// the thundering-herd of duplicate round trips to the Registry at connect.
 	sfGroup singleflight.Group
 }
-
-var _ SDKGenerationClient = (*HTTPRegistryClient)(nil)
 
 // do sends an ordinary bounded Registry request through the shared licensed transport.
 func (c *HTTPRegistryClient) do(request *http.Request) (*http.Response, error) {
@@ -2091,150 +2051,6 @@ func (c *HTTPRegistryClient) SendUsageReports(ctx context.Context, engineVersion
 		ReportedAt:      reportedAt,
 		Reports:         reports,
 	}, nil)
-}
-
-// RenewSDKPackageLeases renews SDK package retention on Local Registry when configured and Cloud Registry for legacy packages.
-func (c *HTTPRegistryClient) RenewSDKPackageLeases(ctx context.Context, apps []models.SDKPackageLeaseRenewal) (int64, error) {
-	if len(apps) == 0 {
-		return 0, nil
-	}
-	if c.HasLocalRegistry() {
-		return c.renewHybridSDKPackageLeases(ctx, apps)
-	}
-	var response sdkPackageLeaseResponse
-	err := c.postSignedEngineJSON(ctx, "/sdk-packages/leases/renew", sdkPackageLeaseRequest{Apps: apps}, &response)
-	if err != nil {
-		return 0, err
-	}
-	return response.Renewed, nil
-}
-
-const maxSDKGenerationResponseBytes = 16 << 20
-
-// GenerateSDK routes SDK compilation to Local Registry in Hybrid mode unless every selected service is Cloud-owned.
-func (c *HTTPRegistryClient) GenerateSDK(ctx context.Context, generation models.SDKGenerationRequest) (models.SDKGenerationResult, error) {
-	if c.HasLocalRegistry() {
-		return c.generateHybridSDK(ctx, generation)
-	}
-	var result models.SDKGenerationResult
-	body, err := json.Marshal(generation)
-	// The immutable request must be encoded before any Registry mutation is attempted.
-	if err != nil {
-		return result, fmt.Errorf("SDK generation request is invalid: %w", err)
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.registryBaseURL()+"/sdks/generate", bytes.NewReader(body))
-	// A malformed configured Registry URL must fail locally without changing generation state.
-	if err != nil {
-		return result, fmt.Errorf("SDK generation request could not be created: %w", err)
-	}
-	request.Header.Set("Content-Type", "application/json")
-	response, err := c.doWithCallerDeadline(request)
-	// Transport ambiguity leaves the Engine's durable job pending for an identical later replay.
-	if err != nil {
-		return result, fmt.Errorf("SDK generation request failed: %w", err)
-	}
-	defer response.Body.Close()
-	// Registry rejection is reported without reading provider-authored or generated content into the error.
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return result, classifySDKGenerationHTTPError(response.StatusCode, response.Body)
-	}
-	decoded, err := readBoundedSDKGenerationResponse(response.Body)
-	// An oversized or malformed response cannot become Engine runtime authority.
-	if err != nil {
-		return result, err
-	}
-	// Decode only after the complete bounded body has been admitted.
-	if err := json.Unmarshal(decoded, &result); err != nil {
-		return models.SDKGenerationResult{}, errors.New("Registry SDK generation response was invalid")
-	}
-	return result, nil
-}
-
-// classifySDKGenerationHTTPError extracts only the allowlisted generator-unavailable conflict code without exposing raw Registry prose.
-func classifySDKGenerationHTTPError(statusCode int, body io.Reader) error {
-	payload, _ := io.ReadAll(io.LimitReader(body, 16<<10))
-	// Only HTTP 409 carrying the canonical nested Registry error envelope may classify as a retired generator version.
-	if statusCode == http.StatusConflict && RegistrySDKGenerationErrorCode(payload) == models.ErrSDKGeneratorVersionUnavailable.Error() {
-		return fmt.Errorf("Registry SDK generation returned status %d: %w", statusCode, models.ErrSDKGeneratorVersionUnavailable)
-	}
-	return fmt.Errorf("Registry SDK generation returned status %d", statusCode)
-}
-
-// RegistrySDKGenerationErrorCode decodes only the reviewed nested {"error":{"code":...}} Registry control-plane envelope.
-func RegistrySDKGenerationErrorCode(payload []byte) string {
-	var envelope struct {
-		Error json.RawMessage `json:"error"`
-	}
-	// Malformed or empty bodies cannot supply an allowlisted Registry error classification.
-	if json.Unmarshal(payload, &envelope) != nil || len(envelope.Error) == 0 {
-		return ""
-	}
-	var nested struct {
-		Code string `json:"code"`
-	}
-	// Only the structured nested code field is admitted; raw strings and error prose are ignored.
-	if json.Unmarshal(envelope.Error, &nested) == nil && nested.Code != "" {
-		return nested.Code
-	}
-	return ""
-}
-
-// readBoundedSDKGenerationResponse admits one complete JSON response while
-// distinguishing the exact size ceiling from a truncated transport body.
-func readBoundedSDKGenerationResponse(body io.Reader) ([]byte, error) {
-	limited, err := io.ReadAll(io.LimitReader(body, maxSDKGenerationResponseBytes+1))
-	// Read failures are transport ambiguity and must not be interpreted as a terminal Registry state.
-	if err != nil {
-		return nil, errors.New("Registry SDK generation response could not be read")
-	}
-	// One extra byte proves the response exceeded the public Engine admission bound.
-	if len(limited) > maxSDKGenerationResponseBytes {
-		return nil, errors.New("Registry SDK generation response exceeded the Engine limit")
-	}
-	return limited, nil
-}
-
-// DownloadSDKPackage retrieves SDK archives from Local Registry first in Hybrid mode, falling back to Cloud on 404.
-func (c *HTTPRegistryClient) DownloadSDKPackage(ctx context.Context, appID uuid.UUID) (*http.Response, error) {
-	if c.HasLocalRegistry() {
-		return c.downloadHybridSDKPackage(ctx, appID)
-	}
-	if appID == uuid.Nil {
-		return nil, errors.New("SDK package app ID is required")
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.registryBaseURL()+"/sdk-packages/"+appID.String()+"/download", nil)
-	if err != nil {
-		return nil, fmt.Errorf("SDK package download: create request: %w", err)
-	}
-	response, err := c.do(request)
-	if err != nil {
-		return nil, fmt.Errorf("SDK package download: request failed: %w", err)
-	}
-	return response, nil
-}
-
-// FetchSDKPackageDownloadCounts returns completed Registry download events for
-// an exact, bounded app batch without exposing event rows to the browser.
-func (c *HTTPRegistryClient) FetchSDKPackageDownloadCounts(ctx context.Context, appIDs []uuid.UUID) (map[uuid.UUID]int64, error) {
-	counts := make(map[uuid.UUID]int64, len(appIDs))
-	if len(appIDs) == 0 {
-		return counts, nil
-	}
-	// Merge Local and Cloud package download analytics in Hybrid mode.
-	if c.HasLocalRegistry() {
-		return c.fetchHybridSDKPackageDownloadCounts(ctx, appIDs)
-	}
-	if len(appIDs) > 100 {
-		return nil, errors.New("SDK package download count batch exceeds 100 apps")
-	}
-	var response sdkPackageDownloadCountsResponse
-	if err := c.postSignedEngineJSON(ctx, "/sdk-packages/download-counts", sdkPackageDownloadCountsRequest{AppIDs: appIDs}, &response); err != nil {
-		return nil, fmt.Errorf("fetch SDK package download counts: %w", err)
-	}
-	for _, item := range response.Counts {
-		counts[item.AppID] = item.Downloads
-	}
-	return counts, nil
 }
 
 func (c *HTTPRegistryClient) FetchPublicServiceInsightEligibility(ctx context.Context, serviceIDs []uuid.UUID) (map[uuid.UUID]bool, error) {

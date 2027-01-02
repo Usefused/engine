@@ -101,7 +101,7 @@ func TestWorkspaceShareRolesCannotManageSharedResources(t *testing.T) {
 		forbidden []Permission
 	}{
 		{role: RoleBucketUser, allows: PermissionBucketUse, forbidden: []Permission{PermissionBucketManage, PermissionCredentialsManage}},
-		{role: RoleAppUser, allows: PermissionAppSDKUse, forbidden: []Permission{PermissionAppSDKManage, PermissionAppSDKTokensManage}},
+		{role: RoleAppUser, allows: PermissionAppUnifiedAppUse, forbidden: []Permission{PermissionAppUnifiedAppManage}},
 	}
 	for _, test := range tests {
 		role := roleBySlug(t, test.role)

@@ -1,8 +1,9 @@
+import { DiscoveryAuthFields } from "~/components/forms/DiscoveryAuthFields";
 import { ImportDiagnostics, ImportRepairMode, importErrorDiagnostics } from "~/components/ImportDiagnostics";
 import { ImportPlanPreviewCard } from "~/components/ImportPlanPreviewCard";
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { useBeforeUnload, useBlocker } from "@remix-run/react";
-import { api, type Service, type SpecificationImportPlan, type SpecificationImportDiagnostic, type SpecificationImportStatus } from "~/lib/api";
+import { api, type Service, type SpecImportDiscoveryAuth, type SpecificationImportPlan, type SpecificationImportDiagnostic, type SpecificationImportStatus } from "~/lib/api";
 import { handleDrawerKeyboard } from "~/lib/focus-trap";
 import { webhookApplyNeedsStatus } from "~/lib/webhook-editor-import";
 
@@ -27,6 +28,7 @@ export function useEndpointImport({ service, version, onClose, onSaved }: Import
   const [diagnostics, setDiagnostics] = useState<SpecificationImportDiagnostic[]>([]);
   const [source, setSource] = useState("");
   const [url, setURL] = useState("");
+  const [discoveryAuth, setDiscoveryAuth] = useState<SpecImportDiscoveryAuth | undefined>(undefined);
   const [plan, setPlan] = useState<SpecificationImportPlan | null>(null);
   const [busy, setBusy] = useState(false);
   const [uncertain, setUncertain] = useState(false);
@@ -52,8 +54,10 @@ export function useEndpointImport({ service, version, onClose, onSaved }: Import
     if (!service.slug || busy || uncertain) return;
     setBusy(true); setError(""); setDiagnostics([]);
     try {
-      // Exactly one input source avoids ambiguous URL-versus-upload precedence.
-      const input = source.trim() ? { source_content: source } : { source_url: url.trim() };
+      // Exactly one input source avoids ambiguous URL-versus-upload precedence; attach discovery_auth only on URL fetches.
+      const input = source.trim()
+        ? { source_content: source }
+        : { source_url: url.trim(), ...(discoveryAuth ? { discovery_auth: discoveryAuth } : {}) };
       const next = await api.integrations.planImport({ name: service.name, slug: service.slug, version, target_type: "endpoints", repair_mode: repairMode, ...input });
       // An older or incompatible planner cannot redirect an existing-service action into creation.
       if (!matchesEndpointPlan(next, service.id, version)) throw new Error("The import does not target this service's endpoints and selected version. Reload before importing.");
@@ -108,7 +112,7 @@ export function useEndpointImport({ service, version, onClose, onSaved }: Import
     finally { setBusy(false); }
   }
 
-  return { repairMode, setRepairMode, diagnostics, source, setSource, url, setURL, plan, setPlan, busy, uncertain, error, confirmClose, setConfirmClose, blocker, close, review, apply, checkStatus, loadFile };
+  return { repairMode, setRepairMode, diagnostics, source, setSource, url, setURL, discoveryAuth, setDiscoveryAuth, plan, setPlan, busy, uncertain, error, confirmClose, setConfirmClose, blocker, close, review, apply, checkStatus, loadFile };
 }
 
 type Editor = ReturnType<typeof useEndpointImport>;
@@ -127,8 +131,8 @@ export function ServiceEndpointImport(props: ImportProps) {
   return <>
     <div className="fixed inset-0 z-40 bg-slate-900/30" aria-hidden="true" onClick={editor.close} />
     <section ref={panel} tabIndex={-1} onKeyDown={(event) => importKeyboard(event, panel.current, editor.close)} data-fused-detail-sidebar role="dialog" aria-modal="true" aria-labelledby="endpoint-import-title" className="fixed inset-y-0 right-0 z-50 flex w-full max-w-2xl flex-col overflow-y-auto bg-white p-6 shadow-xl">
-      <header className="mb-6 flex items-start justify-between gap-4"><div><h2 id="endpoint-import-title" className="text-lg font-semibold">Import endpoints</h2><p className="mt-1 text-sm text-slate-500">{service.name} · {version}</p></div><button type="button" aria-label="Close endpoint import" disabled={editor.busy || editor.uncertain} onClick={editor.close}>✕</button></header>
-      <p className="mb-5 text-sm text-slate-600">Import a complete specification for this version. Review additions, changes, and removals before applying.</p>
+      <header className="mb-6 flex items-start justify-between gap-4"><div><h2 id="endpoint-import-title" className="text-lg font-semibold">Import API specification</h2><p className="mt-1 text-sm text-slate-500">{service.name} · {version}</p></div><button type="button" aria-label="Close endpoint import" disabled={editor.busy || editor.uncertain} onClick={editor.close}>✕</button></header>
+      <p className="mb-5 text-sm text-slate-600">Import a complete OpenAPI, GraphQL, or Postman specification for this version. Review additions, changes, and removals before applying.</p>
       {/* Errors preserve the source and receipt so retry or status recovery remains deliberate. */}
       {editor.error && <p role="alert" className="mb-4 rounded-md bg-red-50 p-3 text-sm text-red-700">{editor.error}</p>}
       <ImportDiagnostics diagnostics={editor.diagnostics} />
@@ -148,7 +152,8 @@ function EndpointImportSource({ editor, service }: { editor: Editor; service: Se
   if (plan) return <div className="space-y-5"><ImportDiagnostics diagnostics={plan.diagnostics} /><ImportPlanPreviewCard plan={plan} /><div className="flex gap-3"><button className={buttonClass} disabled={busy || uncertain} onClick={editor.apply}>Import endpoints</button><button type="button" disabled={busy || uncertain} onClick={() => editor.setPlan(null)} className="text-sm text-slate-600 cursor-pointer">Change source</button></div></div>;
   return <form onSubmit={editor.review} className="space-y-4"><fieldset disabled={busy || uncertain} className="space-y-4">
     <ImportRepairMode value={editor.repairMode} onChange={editor.setRepairMode} />
-    <label className="block space-y-1 text-sm"><span>Specification URL</span><input type="url" className={fieldClass} value={editor.url} disabled={!!editor.source} onChange={(event) => editor.setURL(event.target.value)} placeholder="https://api.example.com/openapi.json" /></label>
+    <label className="block space-y-1 text-sm"><span>Specification URL</span><input type="url" className={fieldClass} value={editor.url} disabled={!!editor.source} onChange={(event) => editor.setURL(event.target.value)} placeholder="https://api.example.com/openapi.json or GraphQL URL" /></label>
+    {!editor.source && <DiscoveryAuthFields serviceID={service.id} error={editor.error} disabled={busy || uncertain} value={editor.discoveryAuth} onChange={editor.setDiscoveryAuth} />}
     <label className="block space-y-1 text-sm"><span>Upload specification</span><input type="file" accept=".json,.yaml,.yml,.graphql" className={fieldClass} onChange={(event) => void editor.loadFile(event.target.files?.[0])} /></label>
     <label className="block space-y-1 text-sm"><span>Or paste a specification</span><textarea className={`${fieldClass} font-mono`} rows={10} value={editor.source} onChange={(event) => { editor.setSource(event.target.value); editor.setURL(""); }} /></label>
     <button className={buttonClass} type="submit" disabled={busy || (!editor.source.trim() && !editor.url.trim()) || !service.slug}>Review import</button>
@@ -172,7 +177,7 @@ function EndpointImportDiscard({ editor, onClose }: { editor: Editor; onClose: (
 /** Keeps keyboard navigation inside the import dialog and routes Escape through its discard safeguards. */
 function importKeyboard(event: KeyboardEvent, panel: HTMLElement | null, close: () => void) {
   handleDrawerKeyboard(event, panel, close, {
-    selector: 'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), [tabindex="0"]',
+    selector: 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex="0"]',
     includePanelOnShiftTab: true,
   });
 }

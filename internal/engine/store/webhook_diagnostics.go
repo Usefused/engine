@@ -6,11 +6,17 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Usefused/engine/internal/shared/canonicaljson"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
 const WebhookDiagnosticsRetention = 7 * 24 * time.Hour
+
+var (
+	ErrExecutionResultInvalid  = errors.New("webhook diagnostics payload is invalid")
+	ErrExecutionResultNotFound = errors.New("webhook diagnostics not found")
+)
 
 // WebhookDiagnosticScope binds private evidence to the exact canonical receipt, never an event name or route prefix.
 type WebhookDiagnosticScope struct {
@@ -104,4 +110,48 @@ func (s *cachedStore) DeleteExpiredWebhookDiagnostics(ctx context.Context, cutof
 		return 0, nil
 	}
 	return repository.DeleteExpiredWebhookDiagnostics(ctx, cutoff, limit)
+}
+
+// sealReplayEvidence encrypts a bounded canonical diagnostic payload with a fresh per-record DEK.
+func sealReplayEvidence(payload json.RawMessage, masterKey []byte) (string, string, error) {
+	// Empty or oversized diagnostic payloads fail closed before encryption.
+	if len(payload) == 0 || len(payload) > canonicaljson.MaxInputBytes {
+		return "", "", ErrExecutionResultInvalid
+	}
+	canonical, err := canonicaljson.Canonicalize(payload)
+	// Malformed JSON payloads must never be persisted.
+	if err != nil {
+		return "", "", ErrExecutionResultInvalid
+	}
+	wrapped, dek, err := WrapDEK(masterKey)
+	// Abort if key wrapping fails rather than storing plaintext.
+	if err != nil {
+		return "", "", err
+	}
+	ciphertext, err := EncryptWithDEK(dek, string(canonical))
+	// Abort if payload encryption fails.
+	if err != nil {
+		return "", "", err
+	}
+	return wrapped, ciphertext, nil
+}
+
+// openReplayEvidence unwraps the per-record DEK with masterKey and returns canonicalized diagnostic JSON.
+func openReplayEvidence(wrapped, ciphertext string, masterKey []byte) (json.RawMessage, error) {
+	dek, err := UnwrapDEK(masterKey, wrapped)
+	// Key mismatch or corruption fails closed.
+	if err != nil {
+		return nil, err
+	}
+	plaintext, err := DecryptWithDEK(dek, ciphertext)
+	// Ciphertext authentication failures must never produce partial output.
+	if err != nil {
+		return nil, err
+	}
+	canonical, err := canonicaljson.Canonicalize([]byte(plaintext))
+	// Reject non-canonical or corrupted decrypted payloads.
+	if err != nil {
+		return nil, ErrExecutionResultInvalid
+	}
+	return canonical, nil
 }
