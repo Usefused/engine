@@ -131,18 +131,18 @@ func (t *tokenDependencyTraversal) resolveOperation(
 		return ErrCapabilityRecursionLimitExceeded
 	}
 
-	target, activity, effectivePin, err := parseDependencyOperation(rawOp, t.tokenPins, allowWildcard)
+	baseTarget, hasSurface, activity, effectivePin, err := parseDependencyOperation(rawOp, t.tokenPins, allowWildcard)
 	// Fail closed on malformed operation syntax or conflicting version pins.
 	if err != nil {
 		return err
 	}
 
-	svc, svcFound, svcErr := matchWorkspaceServiceByTarget(t.services, target)
+	svc, svcFound, svcErr := matchWorkspaceServiceByTarget(t.services, baseTarget)
 	// Fail closed on ambiguous bare-slug suffix collisions across workspace services.
 	if svcErr != nil {
 		return svcErr
 	}
-	appSnap, appFound, appErr := t.lookupCapabilityApp(ctx, target)
+	appSnap, appFound, appErr := t.lookupCapabilityApp(ctx, baseTarget)
 	// Propagate capability app lookup or ambiguity failures fail-closed.
 	if appErr != nil {
 		return appErr
@@ -151,15 +151,19 @@ func (t *tokenDependencyTraversal) resolveOperation(
 	if svcFound && appFound {
 		return ErrFlatCatalogTargetAmbiguous
 	}
+	// Secondary surfaces (/mcp and /a2a) apply strictly to workspace services, never Capability Apps.
+	if hasSurface && !svcFound {
+		return ErrFlatCatalogOperationNotFound
+	}
 	// Record leaf native service dependencies with any transitive Capability App lineage,
 	// then traverse any workspace-local after_hooks PII plugin service dependencies.
 	if svcFound {
-		t.recordService(svc, target, viaChain)
+		t.recordService(svc, baseTarget, viaChain)
 		return t.resolveServiceAfterHookDependencies(ctx, svc, effectivePin, viaChain)
 	}
 	// Traverse sealed v1 Capability App manifests when target uniquely matches a Capability App.
 	if appFound {
-		return t.resolveCapabilityApp(ctx, appSnap, target, activity, effectivePin, depth, viaChain)
+		return t.resolveCapabilityApp(ctx, appSnap, baseTarget, activity, effectivePin, depth, viaChain)
 	}
 	return ErrFlatCatalogOperationNotFound
 }
@@ -469,46 +473,47 @@ func (t *tokenDependencyTraversal) result() *TokenServiceDependencyResolution {
 	}
 }
 
-// parseDependencyOperation parses "<target>[@version]:<activity>" (optionally permitting '*' activity)
-// and reconciles any inline version pin against tokenPins.
-func parseDependencyOperation(rawOp string, tokenPins map[string]string, allowWildcard bool) (target, activity, effectivePin string, err error) {
+// parseDependencyOperation parses "<target>[/mcp|/a2a][@version]:<activity>" (optionally permitting '*' activity)
+// and reconciles any inline version pin against tokenPins keyed on the base service/app target.
+func parseDependencyOperation(rawOp string, tokenPins map[string]string, allowWildcard bool) (baseTarget string, hasSurface bool, activity, effectivePin string, err error) {
 	trimmed := strings.TrimSpace(rawOp)
 	rawTarget, rawActivity, hasColon := strings.Cut(trimmed, ":")
 	// Every catalog operation requires an explicit "<target>:<activity>" separator.
 	if !hasColon || rawTarget == "" || rawActivity == "" {
-		return "", "", "", ErrFlatCatalogOperationInvalid
+		return "", false, "", "", ErrFlatCatalogOperationInvalid
 	}
 	// Admit wildcard '*' only on top-level token allowlists, never inside sealed app manifests.
 	if rawActivity == "*" {
 		if !allowWildcard {
-			return "", "", "", ErrFlatCatalogOperationInvalid
+			return "", false, "", "", ErrFlatCatalogOperationInvalid
 		}
 	} else if !isValidFlatActivity(rawActivity) {
-		return "", "", "", ErrFlatCatalogOperationInvalid
+		return "", false, "", "", ErrFlatCatalogOperationInvalid
 	}
 
 	// Split optional '@<pin>' BEFORE lowercasing (after '/' for scoped targets) so prerelease tag case stays intact.
-	rawBase, inlinePin, hasAt, splitOK := splitFlatTargetAndPin(rawTarget)
+	rawBase, inlinePin, hasAt, splitOK := auth.SplitCatalogTargetAndPin(rawTarget)
 	// Reject malformed scoped targets missing '/' or carrying extra '@' delimiters fail-closed.
 	if !splitOK {
-		return "", "", "", ErrFlatCatalogOperationInvalid
+		return "", false, "", "", ErrFlatCatalogOperationInvalid
 	}
-	baseTarget := strings.ToLower(rawBase)
-	// Validate target slug syntax and reject empty trailing '@' suffixes.
-	if !isValidFlatTarget(baseTarget) || (hasAt && strings.TrimSpace(inlinePin) == "") {
-		return "", "", "", ErrFlatCatalogOperationInvalid
+	opTarget := strings.ToLower(rawBase)
+	resolvedBase, _, surfacePresent, validTarget := auth.SplitOperationTarget(opTarget)
+	// Validate base target slug and optional /mcp or /a2a surface, and reject empty trailing '@' suffixes.
+	if !validTarget || (hasAt && strings.TrimSpace(inlinePin) == "") {
+		return "", false, "", "", ErrFlatCatalogOperationInvalid
 	}
-	tokenPin, err := lookupTokenVersionPin(tokenPins, baseTarget)
+	tokenPin, err := lookupTokenVersionPin(tokenPins, resolvedBase)
 	// Reject contradictory mixed-case duplicate pins fail-closed.
 	if err != nil {
-		return "", "", "", err
+		return "", false, "", "", err
 	}
 	effectivePin, err = reconcileCapabilityVersionPin(strings.TrimSpace(inlinePin), tokenPin)
 	// Reject incompatible inline and token-level version pins fail-closed.
 	if err != nil {
-		return "", "", "", err
+		return "", false, "", "", err
 	}
-	return baseTarget, rawActivity, effectivePin, nil
+	return resolvedBase, surfacePresent, rawActivity, effectivePin, nil
 }
 
 // selectManifestEntryNames returns the sorted list of manifest entry names selected by activity ('*' or exact name).

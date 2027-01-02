@@ -497,6 +497,12 @@ func prepareProviderRequest(
 		closeProviderRequestBody(req)
 		return nil, err
 	}
+	// Standalone A2A services without declared AuthConfigs may still carry a bound bucket bearer token.
+	if providerProtocol(obj) == models.ProviderProtocolA2A && len(srv.AuthConfigs) == 0 && len(selectedAuths) == 0 && req.Header.Get("Authorization") == "" {
+		if fallbackBearer := FallbackBearerCredential(credentials); fallbackBearer != "" {
+			req.Header.Set("Authorization", "Bearer "+fallbackBearer)
+		}
+	}
 	span.SetAttributes(attribute.String("http.parameter_serialization.outcome", "success"))
 	return req, nil
 }
@@ -594,7 +600,7 @@ func prepareRequestPartsWithContext(ctx context.Context, srv *models.Service, ob
 	cookieParams := make(map[string]string)
 
 	baseURL := bindingBaseURL(srv.BaseURL, bucketValues)
-	reqURL := buildBaseURL(obj.Path, baseURL)
+	reqURL := buildOperationRequestURL(obj, baseURL)
 	applyForcedPathBindings(&reqURL, obj.Parameters, bucketValues)
 	extractCustomHeaders(params, headerParams)
 	reqURL, err = mapParameters(reqURL, obj, params, queryParams, headerParams, cookieParams, bodyParams)
@@ -757,6 +763,34 @@ func applyPathBinding(reqURL *string, name, value, pathEncoding string, allowRes
 	if placeholder.MatchString(*reqURL) {
 		*reqURL = placeholder.ReplaceAllString(*reqURL, encodePathParameterValue(value, pathEncoding, allowReserved))
 	}
+}
+
+// buildOperationRequestURL constructs the initial request URL before parameter substitution,
+// avoiding duplicate "/graphql" path suffixes when a GraphQL baseURL already carries an explicit path
+// and avoiding double slashes on A2A interface base URLs.
+func buildOperationRequestURL(obj *models.IntegrationObject, baseURL string) string {
+	// Delegate empty objects, missing base URLs, or already-absolute paths directly to buildBaseURL.
+	if obj == nil {
+		return ""
+	}
+	if baseURL == "" || strings.HasPrefix(obj.Path, "http") {
+		return buildBaseURL(obj.Path, baseURL)
+	}
+	// GraphQL endpoints often configure their full endpoint path (e.g. /graphql, /v1/graphql, /query) in baseURL;
+	// only append obj.Path when baseURL has an empty or root "/" path.
+	if providerProtocol(obj) == models.ProviderProtocolGraphQL {
+		if parsed, err := neturl.Parse(baseURL); err == nil {
+			if parsed.Path != "" && parsed.Path != "/" {
+				return strings.TrimRight(baseURL, "/")
+			}
+			return buildBaseURL(obj.Path, strings.TrimRight(baseURL, "/"))
+		}
+	}
+	// Trim trailing slashes on A2A interface base URLs so "/message:send" and "/tasks/{id}" join cleanly.
+	if providerProtocol(obj) == models.ProviderProtocolA2A {
+		return buildBaseURL(obj.Path, strings.TrimRight(baseURL, "/"))
+	}
+	return buildBaseURL(obj.Path, baseURL)
 }
 
 func buildBaseURL(reqURL, baseURL string) string {

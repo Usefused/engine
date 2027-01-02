@@ -588,8 +588,14 @@ type IntegrationObject struct {
 const (
 	ProviderProtocolREST    = "rest"
 	ProviderProtocolGraphQL = "graphql"
+	ProviderProtocolMCP     = "mcp"
+	ProviderProtocolA2A     = "a2a"
 	OperationKindQuery      = "query"
 	OperationKindMutation   = "mutation"
+	OperationKindTool       = "tool"
+	OperationKindPrompt     = "prompt"
+	OperationKindResource   = "resource"
+	OperationKindAction     = "action"
 )
 
 type PaginationConfig paginationpolicy.Config

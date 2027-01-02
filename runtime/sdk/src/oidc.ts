@@ -1,3 +1,4 @@
+import { validateAllowOperationList, validateBaseCatalogTarget } from './catalog-target.js';
 import type {
   ActorTokenSource,
   AwsWebIdentityOptions,
@@ -410,7 +411,8 @@ function serializeExchangeBinding(binding: ExchangeTokenBinding): Record<string,
     throw new Error('Invalid Fused exchange binding');
   }
   const wire: Record<string, string> = {
-    service: validateBoundedId(binding.service, MAX_OPERATION_LENGTH, 'binding service', true),
+    // Exchange connection bindings stay keyed strictly on base service targets without `/mcp` or `/a2a`.
+    service: validateBaseCatalogTarget(binding.service, 'binding service'),
   };
   let hasTarget = false;
   // Include optional auth_name when explicitly provided.
@@ -451,10 +453,7 @@ function attachExchangeNarrowing(wire: Record<string, unknown>, narrow?: OidcNar
   }
   // Validate optional allowed operations list while preserving explicit arrays.
   if (narrow.allow !== undefined) {
-    if (!Array.isArray(narrow.allow) || narrow.allow.length > MAX_GRANT_ENTRIES) {
-      throw new Error('Invalid Fused allow operation');
-    }
-    wire.allow = narrow.allow.map(op => validateBoundedId(op, MAX_OPERATION_LENGTH, 'allow operation', true));
+    wire.allow = validateAllowOperationList(narrow.allow, 'allow operation', MAX_GRANT_ENTRIES);
   }
   // Validate optional per-target version pins map.
   if (narrow.versionPins !== undefined) {
@@ -468,7 +467,8 @@ function attachExchangeNarrowing(wire: Record<string, unknown>, narrow?: OidcNar
     }
     const pins: Record<string, string> = {};
     for (const [target, version] of entries) {
-      pins[validateBoundedId(target, MAX_OPERATION_LENGTH, 'versionPins target', true)] = validateBoundedId(
+      // Version pins remain keyed strictly on base service/app targets without `/mcp` or `/a2a`.
+      pins[validateBaseCatalogTarget(target, 'versionPins target')] = validateBoundedId(
         version,
         MAX_OPERATION_LENGTH,
         'versionPins version',

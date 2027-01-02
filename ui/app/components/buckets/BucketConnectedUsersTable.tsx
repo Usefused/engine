@@ -129,7 +129,7 @@ function ConnectedUserToolbar({
         onSearchChange={onServiceSearchChange}
         onSelectedServiceChange={onServiceFilterChange}
       />
-      <p className="mt-2 text-xs leading-relaxed text-slate-500">Stored auth name links each connection to a service-defined authentication scheme. Use it as <code>auth.name</code> in SDK/MCP config; <code>end_user_ref</code> identifies the connected user.</p>
+      <p className="mt-2 text-xs leading-relaxed text-slate-500">Stored auth name links each connection to a service-defined authentication scheme. Reference it in your service config; <code>end_user_ref</code> identifies the connected user.</p>
     </div>
   );
 }

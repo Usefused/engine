@@ -49,6 +49,7 @@ func executionTokenSchemaQueries() []string {
 			allowed_transports text[] NOT NULL DEFAULT '{runtime,mcp}',
 			binding_mode       text NOT NULL DEFAULT 'dynamic'
 			                   CHECK (binding_mode IN ('dynamic', 'fixed')),
+			verified_actor_fingerprint text NOT NULL DEFAULT '',
 			can_delegate       boolean NOT NULL DEFAULT false,
 			max_child_ttl_sec  integer CHECK (max_child_ttl_sec IS NULL OR max_child_ttl_sec > 0),
 			rate_limit_rpm     integer CHECK (rate_limit_rpm IS NULL OR rate_limit_rpm > 0),
@@ -71,6 +72,9 @@ func executionTokenSchemaQueries() []string {
 		// Partial expiry index keeps bounded cleanup and expiry lookups off non-expiring credentials.
 		`CREATE INDEX IF NOT EXISTS idx_fused_execution_tokens_expiry
 			ON fused_execution_tokens(expires_at, id) WHERE expires_at IS NOT NULL;`,
+		// Ensure verified actor isolation fingerprints exist on upgraded databases for OIDC actor-bound opaque tokens.
+		`ALTER TABLE fused_execution_tokens
+			ADD COLUMN IF NOT EXISTS verified_actor_fingerprint text NOT NULL DEFAULT '';`,
 
 		// Fixed end-user bindings pin a token to exact OAuth/OIDC connections and
 		// optional active provider resources without storing credential material.

@@ -308,8 +308,8 @@ func TestCallExecuteRawAndCallRaw(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Call() failed: %v", err)
 	}
-	if invoice != (invoiceOut{ID: "inv_123", AmountCents: 4200}) {
-		t.Fatalf("unexpected invoice output: %+v", invoice)
+	if invoice.Status != StatusSucceeded || invoice.Output != (invoiceOut{ID: "inv_123", AmountCents: 4200}) {
+		t.Fatalf("unexpected invoice receipt: %+v", invoice)
 	}
 
 	mu.Lock()
@@ -334,8 +334,8 @@ func TestCallExecuteRawAndCallRaw(t *testing.T) {
 		t.Fatalf("unexpected pagination wire body: %#v", paginationMap)
 	}
 
-	// ExecuteRaw returns full pending receipt without raising EXECUTION_PENDING.
-	rawPending, err := ExecuteRaw[map[string]any, map[string]any](
+	// Call returns full pending receipt without raising an error.
+	rawPending, err := Call[map[string]any, map[string]any](
 		ctx,
 		client,
 		"billing-ops:refundInvoice",
@@ -344,9 +344,9 @@ func TestCallExecuteRawAndCallRaw(t *testing.T) {
 		WithWaitSeconds(0),
 	)
 	if err != nil {
-		t.Fatalf("ExecuteRaw() failed: %v", err)
+		t.Fatalf("Call(async) failed: %v", err)
 	}
-	if rawPending.ExecutionID != "exec_refund_2" || rawPending.Status != "pending" || rawPending.ReadHandle != "handle_abc123" {
+	if rawPending.ExecutionID != "exec_refund_2" || rawPending.Status != StatusPending || rawPending.ReadHandle != "handle_abc123" {
 		t.Fatalf("unexpected pending receipt: %+v", rawPending)
 	}
 	// Confirm ExecutionReceipt redacts ReadHandle across %+v and %#v on both value and pointer receivers.
@@ -370,44 +370,48 @@ func TestCallExecuteRawAndCallRaw(t *testing.T) {
 		t.Fatalf("unexpected Prefer header: %q", secondPrefer)
 	}
 
-	// Call() on pending/queued/running fails closed with retryable 202 EXECUTION_PENDING.
-	_, err = Call[map[string]any, any](ctx, client, "billing-ops:refundInvoice", map[string]any{"invoiceId": "inv_123"}, WithAsync())
-	assertRuntimeError(t, err, CodeExecutionPending, 202, true, "exec_refund_2")
-
-	// CallRaw with nil input normalizes input to `{}` and preserves falsy `false` output.
+	// CallRaw with nil input normalizes input to `{}` and preserves falsy `false` output on ExecutionReceipt.Output.
 	rawFlag, err := client.CallRaw(ctx, "acme-billing:checkFlag", nil)
 	if err != nil {
 		t.Fatalf("CallRaw(checkFlag) failed: %v", err)
 	}
-	if string(rawFlag) != "false" {
-		t.Fatalf("expected raw false output, got %q", string(rawFlag))
+	if rawFlag.Status != StatusCompleted || string(rawFlag.Output) != "false" {
+		t.Fatalf("expected completed raw false output, got status=%q output=%q", rawFlag.Status, string(rawFlag.Output))
 	}
 	mu.Lock()
-	flagBody := (*recorded)[3].bodyText
+	flagBody := (*recorded)[2].bodyText
 	mu.Unlock()
 	if !strings.Contains(flagBody, `"input":{}`) {
 		t.Fatalf("expected nil input normalized to {}, got %s", flagBody)
 	}
 
-	// Generic Call[any, bool] decodes falsy `false` cleanly.
-	flagVal, err := Call[any, bool](ctx, client, "acme-billing:checkFlag", nil)
-	if err != nil || flagVal != false {
-		t.Fatalf("expected false, got %v err=%v", flagVal, err)
+	// Generic Call[any, bool] decodes falsy `false` cleanly on ExecutionReceipt.Output.
+	flagRes, err := Call[any, bool](ctx, client, "acme-billing:checkFlag", nil)
+	if err != nil || flagRes.Status != StatusCompleted || flagRes.Output != false {
+		t.Fatalf("expected completed false receipt, got %+v err=%v", flagRes, err)
 	}
 
-	// Queued and running map to retryable 202 EXECUTION_PENDING.
-	_, err = Call[struct{}, any](ctx, client, "billing-ops:queuedJob", struct{}{})
-	assertRuntimeError(t, err, CodeExecutionPending, 202, true, "exec_queued_4")
-	_, err = Call[struct{}, any](ctx, client, "billing-ops:runningJob", struct{}{})
-	assertRuntimeError(t, err, CodeExecutionPending, 202, true, "exec_running_5")
+	// Queued and running return their non-terminal ExecutionReceipt cleanly.
+	queuedRes, err := Call[struct{}, any](ctx, client, "billing-ops:queuedJob", struct{}{})
+	if err != nil || queuedRes.Status != StatusQueued || queuedRes.ExecutionID != "exec_queued_4" {
+		t.Fatalf("unexpected queued receipt: %+v err=%v", queuedRes, err)
+	}
+	runningRes, err := Call[struct{}, any](ctx, client, "billing-ops:runningJob", struct{}{})
+	if err != nil || runningRes.Status != StatusRunning || runningRes.ExecutionID != "exec_running_5" {
+		t.Fatalf("unexpected running receipt: %+v err=%v", runningRes, err)
+	}
 
-	// Indeterminate maps to non-retryable EXECUTION_INDETERMINATE preserving statusCode.
-	_, err = Call[struct{}, any](ctx, client, "billing-ops:uncertainWrite", struct{}{})
-	assertRuntimeError(t, err, CodeExecutionIndeterminate, 504, false, "exec_indeterminate_6")
+	// Indeterminate returns StatusIndeterminate with synthesized non-retryable ExecutionErrorDetail.
+	indRes, err := Call[struct{}, any](ctx, client, "billing-ops:uncertainWrite", struct{}{})
+	if err != nil || indRes.Status != StatusIndeterminate || indRes.Error == nil || indRes.Error.Code != CodeExecutionIndeterminate || indRes.StatusCode == nil || *indRes.StatusCode != 504 {
+		t.Fatalf("unexpected indeterminate receipt: %+v err=%v", indRes, err)
+	}
 
-	// Cancelled maps to non-retryable EXECUTION_CANCELLED.
-	_, err = Call[struct{}, any](ctx, client, "billing-ops:cancelledJob", struct{}{})
-	assertRuntimeError(t, err, CodeExecutionCancelled, 499, false, "exec_cancelled_7")
+	// Cancelled returns StatusCancelled with synthesized non-retryable EXECUTION_CANCELLED error.
+	cancelRes, err := Call[struct{}, any](ctx, client, "billing-ops:cancelledJob", struct{}{})
+	if err != nil || cancelRes.Status != StatusCancelled || cancelRes.Error == nil || cancelRes.Error.Code != CodeExecutionCancelled || cancelRes.StatusCode == nil || *cancelRes.StatusCode != 499 {
+		t.Fatalf("unexpected cancelled receipt: %+v err=%v", cancelRes, err)
+	}
 }
 
 // TestCatalog verifies GET /v1/catalog normalization and fail-closed validation on malformed payloads.
@@ -867,7 +871,7 @@ func TestResponseBoundsAndMediaChecks(t *testing.T) {
 	mode = "valid-plus-json"
 	modeMu.Unlock()
 	out, err := Call[map[string]any, map[string]bool](ctx, client, "acme:get", map[string]any{})
-	if err != nil || !out["ok"] {
+	if err != nil || !out.Output["ok"] {
 		t.Fatalf("expected valid +json output, got %v err=%v", out, err)
 	}
 }
@@ -1095,10 +1099,9 @@ func TestSanitizedErrorsAndConcurrency(t *testing.T) {
 	modeMu.Lock()
 	mode = "failed-receipt"
 	modeMu.Unlock()
-	_, err = Call[struct{}, any](ctx, client, "acme:get", struct{}{})
-	rtErr = assertRuntimeError(t, err, "provider_unavailable", 503, true, "exec_fail_9")
-	if strings.Contains(rtErr.Error(), "RAW_PROVIDER_BODY_SECRET") {
-		t.Fatalf("error leaked provider body secret: %v", rtErr)
+	failedRes, err := Call[struct{}, any](ctx, client, "acme:get", struct{}{})
+	if err != nil || failedRes.Status != StatusFailed || failedRes.Error == nil || failedRes.Error.Code != "provider_unavailable" || failedRes.StatusCode == nil || *failedRes.StatusCode != 503 || failedRes.Error.Retryable == nil || !*failedRes.Error.Retryable {
+		t.Fatalf("unexpected failed receipt: %+v err=%v", failedRes, err)
 	}
 
 	modeMu.Lock()
@@ -1117,7 +1120,7 @@ func TestSanitizedErrorsAndConcurrency(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			res, callErr := Call[map[string]any, map[string]bool](ctx, client, "acme:ping", map[string]any{"n": 1})
-			if callErr != nil || !res["ok"] {
+			if callErr != nil || !res.Output["ok"] {
 				t.Errorf("concurrent Call failed: res=%v err=%v", res, callErr)
 			}
 		}()
@@ -1297,5 +1300,134 @@ func TestReadOptionalIntPtrBoundaries(t *testing.T) {
 		if got == nil || *got != tc.want {
 			t.Fatalf("readOptionalIntPtr(%s) = %v, want %d", tc.raw, got, tc.want)
 		}
+	}
+}
+
+// TestInBandActionRequiredAndConnectHelpers verifies status="action_required" receipts on Call,
+// Selector.ReturnURL wire encoding, unsafe authorize_url rejection, and Connect().Start / Connect().Status.
+func TestInBandActionRequiredAndConnectHelpers(t *testing.T) {
+	var modeMu sync.Mutex
+	mode := "action_required"
+
+	client, recorded, mu := startMockEngine(t, func(w http.ResponseWriter, r *http.Request, rec recordedRequest) {
+		modeMu.Lock()
+		current := mode
+		modeMu.Unlock()
+
+		// Serve action_required receipts on POST /v1/execute.
+		if rec.path == "/v1/execute" {
+			if current == "unsafe_url" {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"execution_id": "exec_bad_url",
+					"status":       "action_required",
+					"action_required": map[string]any{
+						"type":          "oauth_connect",
+						"reason":        "connection_required",
+						"service":       "github",
+						"authorize_url": "javascript:alert(1)",
+						"expires_at":    "2026-12-31T22:15:00Z",
+					},
+				})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"execution_id": "exec_oauth_go_1",
+				"operation":    "github:listRepos",
+				"kind":         "service",
+				"status":       "action_required",
+				"status_code":  409,
+				"read_handle":  "fused-rh-go-1",
+				"action_required": map[string]any{
+					"type":          "oauth_connect",
+					"reason":        "connection_required",
+					"service":       "github",
+					"auth_name":     "github_oauth",
+					"authorize_url": "https://engine.example/connect/start?session=go1",
+					"expires_at":    "2026-12-31T22:15:00Z",
+				},
+				"error": map[string]any{
+					"code":      "connection_required",
+					"message":   "End user must connect github before continuing.",
+					"retryable": true,
+				},
+			})
+			return
+		}
+		// Serve explicit POST /v1/connect/sessions.
+		if rec.path == "/v1/connect/sessions" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"service":       "github",
+				"auth_name":     "github_oauth",
+				"authorize_url": "https://engine.example/connect/start?session=go2",
+				"expires_at":    "2026-12-31T22:20:00Z",
+			})
+			return
+		}
+		// Serve explicit GET /v1/connect/status.
+		if strings.HasPrefix(rec.path, "/v1/connect/status") {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"service":      "github",
+				"end_user_ref": "user_42",
+				"connected":    true,
+				"status":       "connected",
+				"auth_name":    "github_oauth",
+			})
+			return
+		}
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]any{"code": "not_found"}})
+	}, nil)
+
+	ctx := context.Background()
+	receipt, err := Call[struct{}, map[string]any](
+		ctx,
+		client,
+		"github:listRepos",
+		struct{}{},
+		WithSelector(Selector{EndUserRef: "user_42", ReturnURL: "https://app.example/connected"}),
+	)
+	if err != nil {
+		t.Fatalf("Call(action_required) failed: %v", err)
+	}
+	if receipt.Status != StatusActionRequired || receipt.ReadHandle != "fused-rh-go-1" || receipt.ActionRequired == nil {
+		t.Fatalf("unexpected action_required receipt: %+v", receipt)
+	}
+	if receipt.ActionRequired.AuthorizeURL != "https://engine.example/connect/start?session=go1" || receipt.ActionRequired.Service != "github" {
+		t.Fatalf("unexpected action_required metadata: %+v", receipt.ActionRequired)
+	}
+	if receipt.Error == nil || receipt.Error.Code != "connection_required" || receipt.Error.Message != "End user must connect github before continuing." {
+		t.Fatalf("unexpected receipt error metadata: %+v", receipt.Error)
+	}
+	mu.Lock()
+	firstBody := (*recorded)[0].bodyText
+	mu.Unlock()
+	if !strings.Contains(firstBody, `"return_url":"https://app.example/connected"`) {
+		t.Fatalf("expected return_url in selector wire body, got %s", firstBody)
+	}
+
+	// Non-HTTP(S) authorize_url fails closed.
+	modeMu.Lock()
+	mode = "unsafe_url"
+	modeMu.Unlock()
+	_, err = Call[struct{}, any](ctx, client, "github:listRepos", struct{}{})
+	assertRuntimeError(t, err, CodeResponseInvalid, 200, false, "exec_bad_url")
+
+	// Connect().Start and Connect().Status work cleanly with typed structs.
+	started, err := client.Connect().Start(ctx, ConnectStartRequest{
+		Service:    "github",
+		EndUserRef: "user_42",
+		AuthName:   "github_oauth",
+		ReturnURL:  "https://app.example/done",
+		Scopes:     []string{"repo"},
+	})
+	if err != nil || started.AuthorizeURL != "https://engine.example/connect/start?session=go2" || started.AuthName != "github_oauth" {
+		t.Fatalf("Connect().Start failed: %+v err=%v", started, err)
+	}
+	status, err := client.Connect().Status(ctx, ConnectStatusRequest{
+		Service:    "github",
+		EndUserRef: "user_42",
+		AuthName:   "github_oauth",
+	})
+	if err != nil || !status.Connected || status.Status != "connected" || status.AuthName != "github_oauth" {
+		t.Fatalf("Connect().Status failed: %+v err=%v", status, err)
 	}
 }

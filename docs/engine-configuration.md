@@ -33,11 +33,6 @@ observability:
 engine:
   public_url: https://engine.acme.internal
   execution_result_retention_days: 7
-  unified_apps:
-    max_concurrency: 1
-    max_worker_concurrency: 4
-    queue_capacity: 256
-    queue_timeout_seconds: 5
 ```
 
 ## Database, Public Origin & Listeners
@@ -85,9 +80,9 @@ Omit `nats.url` to use Engine's embedded JetStream broker (`store_dir` applies t
 
 See [Telemetry](telemetry.md) for signal precedence, `OTEL_LOGS_EXPORTER=none`, and secret-redaction invariants.
 
-## App Admission & Retention
+## Execution Receipt Retention
 
-`engine.unified_apps.max_concurrency`, `max_worker_concurrency`, `queue_capacity`, and `queue_timeout_seconds` map directly to `FUSED_UNIFIED_APP_MAX_CONCURRENCY`, `FUSED_UNIFIED_APP_MAX_WORKER_CONCURRENCY`, `FUSED_UNIFIED_APP_QUEUE_CAPACITY`, and `FUSED_UNIFIED_APP_QUEUE_TIMEOUT_SECONDS`. Set `FUSED_UNIFIED_APP_WORKER_REQUIRED=true` to make `/health` return `503` if the QuickJS WASM sandbox readiness probe fails. Configure receipt retention with `engine.execution_result_retention_days` (default `7`; `0` disables expiry).
+Configure execution receipt and diagnostic payload retention with `engine.execution_result_retention_days` (default `7`; `0` disables expiry) and activity log retention with `engine.execution_retention_days` (default `30`).
 
 ## Environment Variable Expansion in YAML
 

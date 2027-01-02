@@ -450,6 +450,7 @@ var oauthScopeDescriptions = map[string]string{
 	"billing.manage":                "Manage billing",
 	"notification.update":           "Update notification settings",
 	"audit.read":                    "View audit history",
+	"execution.payload.read":        "View full execution request and response payloads",
 	"access.read":                   "View access and permissions",
 	"access.manage":                 "Manage access and permissions",
 }

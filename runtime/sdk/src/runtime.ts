@@ -1,10 +1,16 @@
+import { validateAllowOperationList, validateBaseCatalogTarget, validateFlatOperation } from './catalog-target.js';
 import type {
   CallOptions,
   CatalogEventDescriptor,
   CatalogOperationDescriptor,
   CatalogResponse,
+  ConnectStartRequest,
+  ConnectStartResponse,
+  ConnectStatusRequest,
+  ConnectStatusResponse,
   CreateSubstituteTokenRequest,
   CreateSubstituteTokenResponse,
+  ExecutionActionRequired,
   ExecutionErrorDetail,
   ExecutionGetOptions,
   ExecutionReceipt,
@@ -42,6 +48,7 @@ import {
 export { awsWebIdentity, cliDevAuth, custom, gcpMetadata, githubActions, k8sServiceAccount, oidc };
 
 export type {
+  ActionRequiredExecutionReceipt,
   ActorTokenSource,
   AwsWebIdentityOptions,
   CallOptions,
@@ -49,14 +56,22 @@ export type {
   CatalogOperationDescriptor,
   CatalogResponse,
   CliDevAuthOptions,
+  CompletedExecutionReceipt,
+  ConnectStartRequest,
+  ConnectStartResponse,
+  ConnectStatusRequest,
+  ConnectStatusResponse,
   CreateSubstituteTokenRequest,
   CreateSubstituteTokenResponse,
   ExchangeTokenBinding,
+  ExecutionActionRequired,
   ExecutionErrorDetail,
   ExecutionGetOptions,
   ExecutionReceipt,
+  ExecutionReceiptBase,
   ExecutionRerunOptions,
   ExecutionStatus,
+  FailedExecutionReceipt,
   FusedAllowOperation,
   FusedAuthClient,
   FusedAuthProvider,
@@ -64,6 +79,7 @@ export type {
   FusedCatalog,
   FusedCatalogEntry,
   FusedClient,
+  FusedConnectClient,
   FusedDynamicOperationName,
   FusedExecutionsClient,
   FusedOperationInput,
@@ -85,6 +101,7 @@ export type {
   OidcAssertionProvider,
   OidcNarrowOptions,
   OidcOptions,
+  PendingExecutionReceipt,
   RuntimePaginationOptions,
   RuntimeRequestOptions,
   RuntimeSelector,
@@ -105,6 +122,10 @@ const MAX_WAIT_SECONDS = 30;
 const MAX_TOKEN_BYTES = 8192;
 const MAX_OPERATION_LENGTH = 512;
 const MAX_SELECTOR_LENGTH = 512;
+const MAX_RETURN_URL_LENGTH = 2048;
+const MAX_ERROR_MESSAGE_LENGTH = 512;
+const MAX_CONNECT_SCOPES = 128;
+const MAX_RESOURCE_INPUT_ENTRIES = 64;
 const MAX_IDEMPOTENCY_KEY_LENGTH = 256;
 const MAX_EXECUTION_ID_LENGTH = 128;
 const MAX_SUBSTITUTE_NAME_LENGTH = 256;
@@ -133,20 +154,24 @@ export interface FusedRuntimeErrorOptions {
   readonly status: number;
   readonly retryable: boolean;
   readonly executionId?: string;
+  readonly readHandle?: string;
+  readonly actionRequired?: ExecutionActionRequired;
 }
 
 /**
  * Typed error raised by the Fused HTTP runtime client.
  *
- * Intentionally carries only bounded, sanitized codes and status metadata so
- * bearer tokens, allowlists, and raw upstream provider payloads never leak into
- * caller logs, exceptions, or telemetry.
+ * Intentionally carries only bounded, sanitized codes, status metadata, and
+ * structured remediation actions so bearer tokens, allowlists, and raw upstream
+ * provider payloads never leak into caller logs, exceptions, or telemetry.
  */
 export class FusedRuntimeError extends Error {
   public readonly code: string;
   public readonly status: number;
   public readonly retryable: boolean;
   public readonly executionId?: string;
+  public readonly readHandle?: string;
+  public readonly actionRequired?: ExecutionActionRequired;
 
   /** Create a sanitized runtime error whose message never contains remote diagnostic text. */
   constructor(options: FusedRuntimeErrorOptions) {
@@ -160,6 +185,19 @@ export class FusedRuntimeError extends Error {
     // Preserve execution lineage only when the identifier matches a bounded safe shape.
     if (options.executionId !== undefined && SAFE_EXECUTION_ID_PATTERN.test(options.executionId)) {
       this.executionId = options.executionId;
+    }
+    // Preserve caller-held read handles only when bounded printable ASCII so callers can rerun after OAuth completion.
+    if (
+      typeof options.readHandle === 'string' &&
+      options.readHandle.length > 0 &&
+      options.readHandle.length <= MAX_IDEMPOTENCY_KEY_LENGTH &&
+      !/[^\x21-\x7e]/.test(options.readHandle)
+    ) {
+      this.readHandle = options.readHandle;
+    }
+    // Attach structured remediation details (such as an in-band OAuth authorizeUrl) when present on action_required receipts.
+    if (options.actionRequired !== undefined) {
+      this.actionRequired = options.actionRequired;
     }
   }
 }
@@ -388,19 +426,20 @@ function serializeSelector(selector: RuntimeSelector | undefined): Record<string
   if (!selector || typeof selector !== 'object' || Array.isArray(selector)) {
     throw new Error('Invalid Fused selector');
   }
-  const mapping: ReadonlyArray<readonly [keyof RuntimeSelector, string]> = [
-    ['endUserRef', 'end_user_ref'],
-    ['authType', 'auth_type'],
-    ['authName', 'auth_name'],
-    ['resourceId', 'resource_id'],
-    ['environment', 'environment'],
+  const mapping: ReadonlyArray<readonly [keyof RuntimeSelector, string, number]> = [
+    ['endUserRef', 'end_user_ref', MAX_SELECTOR_LENGTH],
+    ['authType', 'auth_type', MAX_SELECTOR_LENGTH],
+    ['authName', 'auth_name', MAX_SELECTOR_LENGTH],
+    ['resourceId', 'resource_id', MAX_SELECTOR_LENGTH],
+    ['environment', 'environment', MAX_SELECTOR_LENGTH],
+    ['returnUrl', 'return_url', MAX_RETURN_URL_LENGTH],
   ];
   const wire: Record<string, string> = {};
-  for (const [camelKey, wireKey] of mapping) {
+  for (const [camelKey, wireKey, maxLength] of mapping) {
     const value = selector[camelKey];
     // Validate each present selector field while ignoring undefined keys.
     if (value !== undefined) {
-      wire[wireKey] = validateBoundedString(value, MAX_SELECTOR_LENGTH, 'selector', false);
+      wire[wireKey] = validateBoundedString(value, maxLength, 'selector', false);
     }
   }
   // Omit empty selector objects so Engine treats the call as using default token bindings.
@@ -425,9 +464,10 @@ function serializePagination(pagination: RuntimePaginationOptions | undefined): 
   return { max_pages: pages };
 }
 
-/** Validate and serialize the `POST /v1/execute` JSON body, enforcing input size bounds. */
+/** Validate and serialize the `POST /v1/execute` JSON body, enforcing operation syntax and input size bounds. */
 function serializeExecuteBody(operation: string, input: unknown, options?: CallOptions): string {
-  const validOperation = validateBoundedString(operation, MAX_OPERATION_LENGTH, 'operation', true);
+  // Concrete runtime calls admit primary, `/mcp`, and `/a2a` operations while rejecting wildcards and unknown surfaces.
+  const validOperation = validateFlatOperation(operation, 'operation', { allowWildcard: false });
   // Default omitted inputs to an empty object so parameterless operations send valid JSON.
   const normalizedInput = input === undefined ? {} : input;
   let encodedInput: string;
@@ -470,7 +510,8 @@ function serializeSubstituteBinding(binding: SubstituteTokenBinding): Record<str
     throw new Error('Invalid Fused substitute token binding');
   }
   const wire: Record<string, string> = {
-    service: validateBoundedString(binding.service, MAX_OPERATION_LENGTH, 'binding service', true),
+    // Fixed connection bindings always target the owning base service slug (never `/mcp` or `/a2a`).
+    service: validateBaseCatalogTarget(binding.service, 'binding service'),
   };
   let hasTarget = false;
   // Map optional authName to wire `auth_name`.
@@ -495,7 +536,7 @@ function serializeSubstituteBinding(binding: SubstituteTokenBinding): Record<str
   return wire;
 }
 
-/** Validate a bounded list of operation or event grant identifiers. */
+/** Validate a bounded list of event grant identifiers. */
 function validateGrantList(values: readonly string[], label: string): string[] {
   // Reject non-arrays or excessively large grant lists before network dispatch.
   if (!Array.isArray(values) || values.length > MAX_GRANT_ENTRIES) {
@@ -544,7 +585,8 @@ function serializeVersionPins(pins: Readonly<Record<string, string>>): Record<st
   }
   const wire: Record<string, string> = {};
   for (const [target, version] of entries) {
-    const validTarget = validateBoundedString(target, MAX_OPERATION_LENGTH, 'versionPins target', true);
+    // Version pins remain keyed strictly on base targets without `/mcp` or `/a2a` surface qualifiers.
+    const validTarget = validateBaseCatalogTarget(target, 'versionPins target');
     const validVersion = validateBoundedString(version, MAX_OPERATION_LENGTH, 'versionPins version', true);
     wire[validTarget] = validVersion;
   }
@@ -577,7 +619,7 @@ function serializeSubstituteRequest(request: CreateSubstituteTokenRequest<unknow
   let grantCount = 0;
   // Validate operation allowlist while preserving explicit empty arrays if provided.
   if (request.allow !== undefined) {
-    const allow = validateGrantList(request.allow, 'allow operation');
+    const allow = validateAllowOperationList(request.allow, 'allow operation', MAX_GRANT_ENTRIES);
     wire.allow = allow;
     grantCount += allow.length;
   }
@@ -966,7 +1008,7 @@ function assignIfDefined<T extends Record<string, unknown>>(
   }
 }
 
-/** Parse and validate an embedded receipt error object without copying raw diagnostic text. */
+/** Parse and validate an embedded receipt error object while keeping codes bounded and control-char free. */
 function parseReceiptErrorDetail(
   rawError: unknown,
   status: number,
@@ -981,9 +1023,16 @@ function parseReceiptErrorDetail(
     throw new FusedRuntimeError({ code: 'RUNTIME_RESPONSE_INVALID', status, retryable: false, executionId });
   }
   const errorObj = rawError as Record<string, unknown>;
-  const detail: { code: string; retryable?: boolean } = {
+  const detail: { code: string; message?: string; retryable?: boolean } = {
     code: sanitizeErrorCode(errorObj.code, 'EXECUTION_FAILED'),
   };
+  // Preserve bounded sanitized human-readable explanation on receipts without copying it onto FusedRuntimeError.message.
+  if (typeof errorObj.message === 'string') {
+    const cleanMessage = errorObj.message.replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+    if (cleanMessage.length > 0) {
+      detail.message = cleanMessage.slice(0, MAX_ERROR_MESSAGE_LENGTH);
+    }
+  }
   // Preserve explicit boolean retryability when supplied by Engine.
   if (typeof errorObj.retryable === 'boolean') {
     detail.retryable = errorObj.retryable;
@@ -991,7 +1040,57 @@ function parseReceiptErrorDetail(
   return detail;
 }
 
-/** Parse and validate an Engine `ExecutionReceipt<T>` envelope. */
+/** Validate that a remote authorizeUrl is a well-formed http: or https: URL (rejecting javascript: or data: URLs). */
+function isSafeHttpUrl(value: string): boolean {
+  // Fail closed when the candidate URL is oversized or cannot be parsed by the Web URL parser.
+  if (value.length === 0 || value.length > MAX_RETURN_URL_LENGTH * 2) {
+    return false;
+  }
+  try {
+    const parsed = new URL(value);
+    // Restrict browser authorization links strictly to http: and https: protocols.
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+/** Parse and validate an `action_required` block attached to an execution receipt. */
+function parseActionRequired(
+  rawAction: unknown,
+  status: number,
+  executionId: string,
+): ExecutionActionRequired | undefined {
+  // Absent or null action_required fields mean no end-user remediation is needed.
+  if (rawAction === undefined || rawAction === null) {
+    return undefined;
+  }
+  // Reject non-object remediation payloads fail-closed.
+  if (typeof rawAction !== 'object' || Array.isArray(rawAction)) {
+    throw new FusedRuntimeError({ code: 'RUNTIME_RESPONSE_INVALID', status, retryable: false, executionId });
+  }
+  const obj = rawAction as Record<string, unknown>;
+  const type = readOptionalString(obj, 'type');
+  const reason = readOptionalString(obj, 'reason');
+  const service = readOptionalString(obj, 'service');
+  const authorizeUrl = readOptionalString(obj, 'authorizeUrl', 'authorize_url');
+  const expiresAt = readOptionalString(obj, 'expiresAt', 'expires_at');
+  // Every action_required payload must carry type, reason, service, a safe HTTP(S) authorizeUrl, and expiresAt.
+  if (!type || !reason || !service || !authorizeUrl || !expiresAt || !isSafeHttpUrl(authorizeUrl)) {
+    throw new FusedRuntimeError({ code: 'RUNTIME_RESPONSE_INVALID', status, retryable: false, executionId });
+  }
+  const parsed: Record<string, unknown> = {
+    type,
+    reason,
+    service,
+    authorizeUrl,
+    expiresAt,
+  };
+  assignIfDefined(parsed, 'authName', readOptionalString(obj, 'authName', 'auth_name'));
+  return parsed as unknown as ExecutionActionRequired;
+}
+
+/** Parse and validate an Engine `ExecutionReceipt<T>` discriminated union envelope fail-closed. */
 function parseExecutionReceipt<T>(payload: Record<string, unknown>, status: number): ExecutionReceipt<T> {
   const executionId = readOptionalString(payload, 'executionId', 'execution_id');
   const receiptStatus = readOptionalString(payload, 'status');
@@ -1000,16 +1099,78 @@ function parseExecutionReceipt<T>(payload: Record<string, unknown>, status: numb
     throw new FusedRuntimeError({ code: 'RUNTIME_RESPONSE_INVALID', status, retryable: false });
   }
 
+  const rawActionRequired = payload.actionRequired !== undefined ? payload.actionRequired : payload.action_required;
+  const actionRequired = parseActionRequired(rawActionRequired, status, executionId);
+  const errorDetail = parseReceiptErrorDetail(payload.error, status, executionId);
+  const statusCode = readOptionalNumber(payload, 'statusCode', 'status_code');
+  const readHandle = readOptionalString(payload, 'readHandle', 'read_handle');
+
+  // Enforce discriminated union invariants per lifecycle status so callers can safely narrow on `receipt.status`.
+  let normalizedError = errorDetail;
+  if (receiptStatus === 'completed' || receiptStatus === 'succeeded') {
+    // Reject contradictory receipts that report success while also carrying an error payload.
+    if (errorDetail !== undefined) {
+      throw new FusedRuntimeError({
+        code: errorDetail.code,
+        status: statusCode ?? (status >= 400 ? status : 500),
+        retryable: errorDetail.retryable ?? false,
+        executionId,
+        readHandle,
+      });
+    }
+  } else if (receiptStatus === 'action_required') {
+    // Action-required receipts must include validated remediation metadata (such as an HTTP(S) authorizeUrl).
+    if (actionRequired === undefined) {
+      throw new FusedRuntimeError({
+        code: 'RUNTIME_RESPONSE_INVALID',
+        status,
+        retryable: false,
+        executionId,
+      });
+    }
+  } else if (receiptStatus === 'queued' || receiptStatus === 'pending' || receiptStatus === 'running') {
+    // Non-terminal receipts must not simultaneously carry a terminal error payload.
+    if (errorDetail !== undefined) {
+      throw new FusedRuntimeError({
+        code: errorDetail.code,
+        status: statusCode ?? (status >= 400 ? status : 500),
+        retryable: errorDetail.retryable ?? false,
+        executionId,
+        readHandle,
+      });
+    }
+  } else if (receiptStatus === 'failed' || receiptStatus === 'cancelled' || receiptStatus === 'indeterminate') {
+    // Guarantee terminal unsuccessful receipts always carry a bounded error object for narrowing.
+    if (normalizedError === undefined) {
+      const defaultCode =
+        receiptStatus === 'cancelled'
+          ? 'EXECUTION_CANCELLED'
+          : receiptStatus === 'indeterminate'
+            ? 'EXECUTION_INDETERMINATE'
+            : 'EXECUTION_FAILED';
+      normalizedError = { code: defaultCode, retryable: false };
+    }
+  } else {
+    // Fail closed on unrecognized lifecycle states rather than returning an un-narrowable receipt.
+    throw new FusedRuntimeError({
+      code: 'RUNTIME_RESPONSE_INVALID',
+      status,
+      retryable: false,
+      executionId,
+    });
+  }
+
   const receipt: Record<string, unknown> = { executionId, status: receiptStatus };
   assignIfDefined(receipt, 'operation', readOptionalString(payload, 'operation'));
   assignIfDefined(receipt, 'kind', readOptionalString(payload, 'kind'));
-  assignIfDefined(receipt, 'statusCode', readOptionalNumber(payload, 'statusCode', 'status_code'));
+  assignIfDefined(receipt, 'statusCode', statusCode);
   // Preserve falsy or null JSON output values whenever Engine explicitly includes the `output` key.
   if ('output' in payload) {
     receipt.output = payload.output as T;
   }
-  assignIfDefined(receipt, 'error', parseReceiptErrorDetail(payload.error, status, executionId));
-  assignIfDefined(receipt, 'readHandle', readOptionalString(payload, 'readHandle', 'read_handle'));
+  assignIfDefined(receipt, 'actionRequired', actionRequired);
+  assignIfDefined(receipt, 'error', normalizedError);
+  assignIfDefined(receipt, 'readHandle', readHandle);
   assignIfDefined(receipt, 'bucketId', readOptionalString(payload, 'bucketId', 'bucket_id'));
   assignIfDefined(receipt, 'tokenId', readOptionalString(payload, 'tokenId', 'token_id'));
   // Prefer camelCase `parentTokenId` while accepting Engine's snake_case `parent_token_id` wire key.
@@ -1655,55 +1816,108 @@ function validateExecutionId(executionId: string): string {
   return valid;
 }
 
-/** Unwrap the validated output payload from a completed `ExecutionReceipt`, failing closed otherwise. */
-function unwrapExecutionOutput<T>(receipt: ExecutionReceipt<T>, httpStatus: number): T {
-  // Never treat a receipt carrying an error object as a successful result regardless of status text.
-  if (receipt.error !== undefined) {
-    throw new FusedRuntimeError({
-      code: receipt.error.code,
-      status: receipt.statusCode ?? (httpStatus >= 400 ? httpStatus : 500),
-      retryable: receipt.error.retryable ?? false,
-      executionId: receipt.executionId,
-    });
+/** Validate and serialize a `POST /v1/connect/sessions` request payload to snake_case wire JSON. */
+function serializeConnectStartRequest(request: ConnectStartRequest): string {
+  // Reject missing or non-object connect requests before accessing properties.
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    throw new Error('Invalid Fused connect session request');
   }
-  // Return the validated output only when Engine reports a terminal successful state.
-  if (receipt.status === 'succeeded' || receipt.status === 'completed') {
-    return receipt.output as T;
+  const wire: Record<string, unknown> = {
+    // OAuth connect sessions always bind to the base service target without `/mcp` or `/a2a` surface suffixes.
+    service: validateBaseCatalogTarget(request.service, 'connect service'),
+    end_user_ref: validateBoundedString(request.endUserRef, MAX_SELECTOR_LENGTH, 'connect endUserRef', false),
+  };
+  // Include optional auth_type selector when supplied by the caller.
+  if (request.authType !== undefined) {
+    wire.auth_type = validateBoundedString(request.authType, MAX_SELECTOR_LENGTH, 'connect authType', false);
   }
-  // Queued, pending, or running executions cannot fabricate output T; direct callers to executeRaw / executions.get.
-  if (receipt.status === 'queued' || receipt.status === 'pending' || receipt.status === 'running') {
-    throw new FusedRuntimeError({
-      code: 'EXECUTION_PENDING',
-      status: 202,
-      retryable: true,
-      executionId: receipt.executionId,
-    });
+  // Include optional auth_name selector when disambiguating multi-auth services.
+  if (request.authName !== undefined) {
+    wire.auth_name = validateBoundedString(request.authName, MAX_SELECTOR_LENGTH, 'connect authName', false);
   }
-  // Indeterminate outcomes represent uncertain provider side effects and fail closed as non-retryable.
-  if (receipt.status === 'indeterminate') {
-    throw new FusedRuntimeError({
-      code: 'EXECUTION_INDETERMINATE',
-      status: receipt.statusCode ?? 500,
-      retryable: false,
-      executionId: receipt.executionId,
-    });
+  // Include optional return_url after bounded validation (Engine validates scheme and host).
+  if (request.returnUrl !== undefined) {
+    wire.return_url = validateBoundedString(request.returnUrl, MAX_RETURN_URL_LENGTH, 'connect returnUrl', false);
   }
-  // Terminal failed or cancelled executions surface a sanitized error with execution lineage.
-  if (receipt.status === 'failed' || receipt.status === 'cancelled') {
-    throw new FusedRuntimeError({
-      code: receipt.status === 'cancelled' ? 'EXECUTION_CANCELLED' : 'EXECUTION_FAILED',
-      status: receipt.statusCode ?? 500,
-      retryable: false,
-      executionId: receipt.executionId,
-    });
+  // Validate optional OAuth scopes array against bounded length and control-char rules.
+  if (request.scopes !== undefined) {
+    // Reject non-arrays or oversized scope lists locally before hitting Engine.
+    if (!Array.isArray(request.scopes) || request.scopes.length > MAX_CONNECT_SCOPES) {
+      throw new Error('Invalid Fused connect scopes');
+    }
+    wire.scopes = request.scopes.map(scope => validateBoundedString(scope, MAX_SELECTOR_LENGTH, 'connect scope', false));
   }
-  // Fail closed on unrecognized lifecycle states rather than returning undefined as valid output.
-  throw new FusedRuntimeError({
-    code: 'RUNTIME_RESPONSE_INVALID',
-    status: httpStatus,
-    retryable: false,
-    executionId: receipt.executionId,
-  });
+  // Validate optional resourceInput key/value map used by hosted resource-input providers (e.g. Shopify shop domain).
+  if (request.resourceInput !== undefined) {
+    // Reject null, primitives, or arrays for resourceInput maps.
+    if (!request.resourceInput || typeof request.resourceInput !== 'object' || Array.isArray(request.resourceInput)) {
+      throw new Error('Invalid Fused connect resourceInput');
+    }
+    const entries = Object.entries(request.resourceInput);
+    // Bound resourceInput entry count before serializing onto the wire.
+    if (entries.length > MAX_RESOURCE_INPUT_ENTRIES) {
+      throw new Error('Invalid Fused connect resourceInput');
+    }
+    const cleanInput: Record<string, string> = {};
+    for (const [key, value] of entries) {
+      const validKey = validateBoundedString(key, MAX_SELECTOR_LENGTH, 'connect resourceInput key', false);
+      const validVal = validateBoundedString(value, MAX_SELECTOR_LENGTH, 'connect resourceInput value', false);
+      cleanInput[validKey] = validVal;
+    }
+    wire.resource_input = cleanInput;
+  }
+  return JSON.stringify(wire);
+}
+
+/** Parse and validate a `POST /v1/connect/sessions` response payload. */
+function parseConnectStartResponse(payload: Record<string, unknown>, status: number): ConnectStartResponse {
+  const service = readOptionalString(payload, 'service');
+  const authorizeUrl = readOptionalString(payload, 'authorizeUrl', 'authorize_url');
+  const expiresAt = readOptionalString(payload, 'expiresAt', 'expires_at');
+  // Every valid connect session response must carry service, a safe HTTP(S) authorizeUrl, and expiresAt.
+  if (!service || !authorizeUrl || !expiresAt || !isSafeHttpUrl(authorizeUrl)) {
+    throw new FusedRuntimeError({ code: 'RUNTIME_RESPONSE_INVALID', status, retryable: false });
+  }
+  const parsed: Record<string, unknown> = { service, authorizeUrl, expiresAt };
+  assignIfDefined(parsed, 'authName', readOptionalString(payload, 'authName', 'auth_name'));
+  return parsed as unknown as ConnectStartResponse;
+}
+
+/** Build the validated query path for `GET /v1/connect/status`. */
+function buildConnectStatusPath(request: ConnectStatusRequest): string {
+  // Reject missing or non-object status lookup requests before accessing properties.
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    throw new Error('Invalid Fused connect status request');
+  }
+  const params = new URLSearchParams();
+  // OAuth connection status lookups always target the base service slug without `/mcp` or `/a2a` surface suffixes.
+  params.set('service', validateBaseCatalogTarget(request.service, 'connect service'));
+  params.set('end_user_ref', validateBoundedString(request.endUserRef, MAX_SELECTOR_LENGTH, 'connect endUserRef', false));
+  // Append optional auth_name filter when inspecting a specific named auth scheme.
+  if (request.authName !== undefined) {
+    params.set('auth_name', validateBoundedString(request.authName, MAX_SELECTOR_LENGTH, 'connect authName', false));
+  }
+  return `/v1/connect/status?${params.toString()}`;
+}
+
+/** Parse and validate a `GET /v1/connect/status` response payload. */
+function parseConnectStatusResponse(payload: Record<string, unknown>, status: number): ConnectStatusResponse {
+  const service = readOptionalString(payload, 'service');
+  const endUserRef = readOptionalString(payload, 'endUserRef', 'end_user_ref');
+  const connected = readOptionalBoolean(payload, 'connected');
+  const connStatus = readOptionalString(payload, 'status');
+  // Every valid connect status response must report service, endUserRef, boolean connected, and status string.
+  if (!service || !endUserRef || connected === undefined || !connStatus) {
+    throw new FusedRuntimeError({ code: 'RUNTIME_RESPONSE_INVALID', status, retryable: false });
+  }
+  const parsed: Record<string, unknown> = {
+    service,
+    endUserRef,
+    connected,
+    status: connStatus,
+  };
+  assignIfDefined(parsed, 'authName', readOptionalString(payload, 'authName', 'auth_name'));
+  return parsed as unknown as ConnectStatusResponse;
 }
 
 /**
@@ -1771,12 +1985,12 @@ export function createFused<TCatalog = FusedCatalog>(
     fetchImpl,
   };
 
-  /** Dispatch `POST /v1/execute` and return both the HTTP status and validated receipt envelope. */
-  async function executeWithEnvelope(
+  /** Dispatch `POST /v1/execute` and return the validated discriminated `ExecutionReceipt` envelope. */
+  async function call(
     operation: string,
     input?: unknown,
     callOptions?: CallOptions,
-  ): Promise<{ httpStatus: number; receipt: ExecutionReceipt<unknown> }> {
+  ): Promise<ExecutionReceipt<unknown>> {
     const body = serializeExecuteBody(operation, input, callOptions);
     const headers: Record<string, string> = {};
     const idempotencyKey = resolveIdempotencyKey(callOptions);
@@ -1796,30 +2010,7 @@ export function createFused<TCatalog = FusedCatalog>(
       headers,
       requestOptions: callOptions,
     });
-    return {
-      httpStatus: envelope.status,
-      receipt: parseExecutionReceipt<unknown>(envelope.payload, envelope.status),
-    };
-  }
-
-  /** Public `executeRaw` implementation returning the full durable execution receipt. */
-  async function executeRaw(
-    operation: string,
-    input?: unknown,
-    callOptions?: CallOptions,
-  ): Promise<ExecutionReceipt<unknown>> {
-    const { receipt } = await executeWithEnvelope(operation, input, callOptions);
-    return receipt;
-  }
-
-  /** Public `call` implementation unwrapping completed output and failing closed on non-terminal or failed receipts. */
-  async function call(
-    operation: string,
-    input?: unknown,
-    callOptions?: CallOptions,
-  ): Promise<unknown> {
-    const { httpStatus, receipt } = await executeWithEnvelope(operation, input, callOptions);
-    return unwrapExecutionOutput(receipt, httpStatus);
+    return parseExecutionReceipt<unknown>(envelope.payload, envelope.status);
   }
 
   /** Fetch the flat-catalog operations and webhook events visible to the presenting Execution Token. */
@@ -1988,9 +2179,37 @@ export function createFused<TCatalog = FusedCatalog>(
     assertEventAckStatus(envelope.payload, envelope.status, 'nacked');
   }
 
+  /** Start an end-user OAuth connect session via `POST /v1/connect/sessions` scoped to the presenting token. */
+  async function startConnectSession(
+    request: ConnectStartRequest,
+    requestOptions?: RuntimeRequestOptions,
+  ): Promise<ConnectStartResponse> {
+    const body = serializeConnectStartRequest(request);
+    const envelope = await sendJsonRequest(config, {
+      method: 'POST',
+      path: '/v1/connect/sessions',
+      body,
+      requestOptions,
+    });
+    return parseConnectStartResponse(envelope.payload, envelope.status);
+  }
+
+  /** Check whether an end-user reference currently has an active OAuth connection via `GET /v1/connect/status`. */
+  async function getConnectStatus(
+    request: ConnectStatusRequest,
+    requestOptions?: RuntimeRequestOptions,
+  ): Promise<ConnectStatusResponse> {
+    const path = buildConnectStatusPath(request);
+    const envelope = await sendJsonRequest(config, {
+      method: 'GET',
+      path,
+      requestOptions,
+    });
+    return parseConnectStatusResponse(envelope.payload, envelope.status);
+  }
+
   return {
     call: call as FusedClient<TCatalog>['call'],
-    executeRaw: executeRaw as FusedClient<TCatalog>['executeRaw'],
     catalog,
     streamEvents,
     ackEvent,
@@ -2004,6 +2223,10 @@ export function createFused<TCatalog = FusedCatalog>(
     },
     auth: {
       mint: mintToken,
+    },
+    connect: {
+      start: startConnectSession,
+      status: getConnectStatus,
     },
   };
 }

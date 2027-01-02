@@ -98,7 +98,7 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
 }
 
 // Happy-path flat-catalog execution across native operations and composed app capabilities.
-test('call and executeRaw dispatch POST /v1/execute with auth, selectors, pagination, and Prefer headers', async t => {
+test('call dispatches POST /v1/execute with auth, selectors, pagination, Prefer headers, and discriminated status receipts', async t => {
   const mock = await startMockEngine(t, (_req, res, recorded) => {
     assert.equal(recorded.method, 'POST');
     assert.equal(recorded.url, '/v1/execute');
@@ -163,11 +163,12 @@ test('call and executeRaw dispatch POST /v1/execute with auth, selectors, pagina
     sendJson(res, 404, { error: { code: 'operation_not_found' } });
   });
 
-  // Never expose bearer token credentials as enumerable or readable client properties.
+  // Never expose bearer token credentials or the removed executeRaw method on the client.
   assert.equal('token' in mock.client, false);
+  assert.equal('executeRaw' in mock.client, false);
   assert.equal(JSON.stringify(mock.client).includes('fused-root-test-token-secret'), false);
 
-  const invoice = await mock.client.call<{ id: string; amountCents: number }>(
+  const invoiceRes = await mock.client.call<{ id: string; amountCents: number }>(
     'acme-billing:getInvoice',
     { invoiceId: 'inv_123' },
     {
@@ -183,7 +184,9 @@ test('call and executeRaw dispatch POST /v1/execute with auth, selectors, pagina
       waitSeconds: 10,
     },
   );
-  assert.deepEqual(invoice, { id: 'inv_123', amountCents: 4200 });
+  assert.equal(invoiceRes.status, 'succeeded');
+  assert.equal(invoiceRes.executionId, 'exec_invoice_1');
+  assert.deepEqual(invoiceRes.output, { id: 'inv_123', amountCents: 4200 });
 
   const firstBody = JSON.parse(mock.requests[0]!.bodyText);
   assert.deepEqual(firstBody, {
@@ -201,12 +204,13 @@ test('call and executeRaw dispatch POST /v1/execute with auth, selectors, pagina
   assert.equal(mock.requests[0]!.headers['idempotency-key'], 'idem-invoice-1');
   assert.equal(mock.requests[0]!.headers.prefer, 'wait=10');
 
-  const rawPending = await mock.client.executeRaw(
+  // Async pending executions return a pending receipt carrying executionId and readHandle without throwing.
+  const pendingRes = await mock.client.call(
     'billing-ops:refundInvoice',
     { invoiceId: 'inv_123', reason: 'duplicate_charge' },
     { async: true, waitSeconds: 0 },
   );
-  assert.deepEqual(rawPending, {
+  assert.deepEqual(pendingRes, {
     executionId: 'exec_refund_2',
     operation: 'billing-ops:refundInvoice',
     kind: 'app',
@@ -218,46 +222,26 @@ test('call and executeRaw dispatch POST /v1/execute with auth, selectors, pagina
   });
   assert.equal(mock.requests[1]!.headers.prefer, 'respond-async, wait=0');
 
-  // Calling `call()` on an async pending execution must fail closed with EXECUTION_PENDING and executionId.
-  await assert.rejects(
-    mock.client.call('billing-ops:refundInvoice', { invoiceId: 'inv_123', reason: 'dup' }, { async: true }),
-    error =>
-      error instanceof FusedRuntimeError &&
-      error.code === 'EXECUTION_PENDING' &&
-      error.status === 202 &&
-      error.retryable === true &&
-      error.executionId === 'exec_refund_2',
-  );
-
-  // Omitted input serializes as `{}` and falsy completed outputs such as `false` survive unwrapping.
-  const flag = await mock.client.call<boolean>('acme-billing:checkFlag');
-  assert.equal(flag, false);
-  assert.deepEqual(JSON.parse(mock.requests[3]!.bodyText), {
+  // Omitted input serializes as `{}` and falsy completed outputs such as `false` survive intact on receipt.output.
+  const flagRes = await mock.client.call<boolean>('acme-billing:checkFlag');
+  assert.equal(flagRes.status, 'completed');
+  assert.equal(flagRes.output, false);
+  assert.deepEqual(JSON.parse(mock.requests[2]!.bodyText), {
     operation: 'acme-billing:checkFlag',
     input: {},
   });
 
-  // Queued executions fail closed in `call()` with retryable EXECUTION_PENDING and status 202.
-  await assert.rejects(
-    mock.client.call('billing-ops:queuedJob', {}),
-    error =>
-      error instanceof FusedRuntimeError &&
-      error.code === 'EXECUTION_PENDING' &&
-      error.status === 202 &&
-      error.retryable === true &&
-      error.executionId === 'exec_queued_4',
-  );
+  // Queued executions return a queued receipt cleanly without fabricating output.
+  const queuedRes = await mock.client.call('billing-ops:queuedJob', {});
+  assert.equal(queuedRes.status, 'queued');
+  assert.equal(queuedRes.executionId, 'exec_queued_4');
 
-  // Indeterminate executions represent uncertain side effects and fail closed as non-retryable.
-  await assert.rejects(
-    mock.client.call('billing-ops:uncertainWrite', {}),
-    error =>
-      error instanceof FusedRuntimeError &&
-      error.code === 'EXECUTION_INDETERMINATE' &&
-      error.status === 504 &&
-      error.retryable === false &&
-      error.executionId === 'exec_indeterminate_5',
-  );
+  // Indeterminate executions return an indeterminate receipt with a synthesized non-retryable error detail.
+  const indetRes = await mock.client.call('billing-ops:uncertainWrite', {});
+  assert.equal(indetRes.status, 'indeterminate');
+  assert.equal(indetRes.statusCode, 504);
+  assert.equal(indetRes.executionId, 'exec_indeterminate_5');
+  assert.deepEqual(indetRes.error, { code: 'EXECUTION_INDETERMINATE', retryable: false });
 });
 
 // Catalog discovery must normalize both camelCase and snake_case Engine schemas and reject malformed shapes.
@@ -793,7 +777,9 @@ test('maxResponseBytes and response media/JSON contracts fail closed', async t =
     res.writeHead(200, { 'Content-Type': 'application/vnd.fused+json; charset=utf-8' });
     res.end(JSON.stringify({ executionId: 'exec_vnd', status: 'succeeded', output: { ok: true } }));
   });
-  assert.deepEqual(await structuredMock.client.call('acme-billing:getInvoice', { invoiceId: '1' }), { ok: true });
+  const structuredRes = await structuredMock.client.call('acme-billing:getInvoice', { invoiceId: '1' });
+  assert.equal(structuredRes.status, 'succeeded');
+  assert.deepEqual(structuredRes.output, { ok: true });
 });
 
 // Timeout deadlines and caller AbortSignals must cancel requests both before headers and during body transfer.
@@ -885,10 +871,6 @@ test('idempotency key generation, preservation, opt-out, and zero auto-retry on 
   for (const badKey of ['key-café', 'key-🔑', 'key space', 'key\nline']) {
     await assert.rejects(
       mock.client.call('acme-billing:getInvoice', { invoiceId: '5' }, { idempotencyKey: badKey }),
-      /idempotency key/,
-    );
-    await assert.rejects(
-      mock.client.executeRaw('acme-billing:getInvoice', { invoiceId: '5' }, { idempotencyKey: badKey }),
       /idempotency key/,
     );
   }
@@ -1020,16 +1002,12 @@ test('errors sanitize upstream messages, unsafe codes, failed receipts, and retr
   );
 
   mode = 'failed-receipt';
-  await assert.rejects(
-    mock.client.call('acme-billing:getInvoice', { invoiceId: '1' }),
-    error =>
-      error instanceof FusedRuntimeError &&
-      error.code === 'provider_unavailable' &&
-      error.status === 503 &&
-      error.retryable === true &&
-      error.executionId === 'exec_fail_9' &&
-      !error.message.includes('RAW_PROVIDER_BODY_SECRET'),
-  );
+  const failedReceipt = await mock.client.call('acme-billing:getInvoice', { invoiceId: '1' });
+  assert.equal(failedReceipt.status, 'failed');
+  assert.equal(failedReceipt.statusCode, 503);
+  assert.equal(failedReceipt.executionId, 'exec_fail_9');
+  assert.equal(failedReceipt.error.code, 'provider_unavailable');
+  assert.equal(failedReceipt.error.retryable, true);
 
   // A receipt containing an error must never succeed even when status claims "succeeded".
   mode = 'succeeded-with-error';
@@ -1089,7 +1067,9 @@ test('createFused validates options, protects fetch this-binding, rejects redire
     fetch: customFetch as typeof fetch,
   });
 
-  assert.deepEqual(await client.call('svc:ok', {}), { ok: true });
+  const customRes = await client.call('svc:ok', {});
+  assert.equal(customRes.status, 'succeeded');
+  assert.deepEqual(customRes.output, { ok: true });
   assert.equal(observedThis, undefined);
 
   customMode = 'oversized';
@@ -1130,8 +1110,181 @@ test('createFused validates options, protects fetch this-binding, rejects redire
     engineUrl: 'https://engine.example',
     token: 'fused-default-global-fetch-token',
   });
-  assert.deepEqual(await defaultFetchClient.call('svc:ping', {}), { ok: 1 });
+  const defaultFetchRes = await defaultFetchClient.call('svc:ping', {});
+  assert.equal(defaultFetchRes.status, 'succeeded');
+  assert.deepEqual(defaultFetchRes.output, { ok: 1 });
   assert.equal(globalReceiver, globalThis);
+});
+
+// Verify in-band OAuth action_required receipts on call(), selector.returnUrl, and fused.connect.start/status.
+test('in-band action_required receipts on call(), selector.returnUrl, and fused.connect helpers', async t => {
+  let step: 'action_required' | 'action_required_unsafe_url' | 'connect_start' | 'connect_start_unsafe_url' | 'connect_status' =
+    'action_required';
+  const mock = await startMockEngine(t, (_req, res, recorded) => {
+    // Handle POST /v1/execute returning an action_required receipt with an in-band OAuth authorize_url.
+    if (recorded.url === '/v1/execute') {
+      if (step === 'action_required_unsafe_url') {
+        sendJson(res, 200, {
+          execution_id: 'exec_bad_url',
+          status: 'action_required',
+          action_required: {
+            type: 'oauth_connect',
+            reason: 'connection_required',
+            service: 'github',
+            authorize_url: 'javascript:alert(1)',
+            expires_at: '2026-12-31T22:15:00Z',
+          },
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        execution_id: 'exec_oauth_1',
+        operation: 'github:listRepos',
+        kind: 'service',
+        status: 'action_required',
+        status_code: 409,
+        read_handle: 'fused-rh-abc123',
+        action_required: {
+          type: 'oauth_connect',
+          reason: 'connection_required',
+          service: 'github',
+          auth_name: 'github_oauth',
+          authorize_url: 'https://engine.example/connect/start?session=tok_1',
+          expires_at: '2026-12-31T22:15:00Z',
+        },
+        error: {
+          code: 'connection_required',
+          message: 'End user must connect github before continuing.',
+          retryable: true,
+        },
+      });
+      return;
+    }
+    // Handle POST /v1/connect/sessions for explicit runtime connect flows.
+    if (recorded.url === '/v1/connect/sessions') {
+      if (step === 'connect_start_unsafe_url') {
+        sendJson(res, 200, {
+          service: 'github',
+          authorize_url: 'data:text/html,evil',
+          expires_at: '2026-12-31T22:15:00Z',
+        });
+        return;
+      }
+      sendJson(res, 200, {
+        service: 'github',
+        auth_name: 'github_oauth',
+        authorize_url: 'https://engine.example/connect/start?session=tok_2',
+        expires_at: '2026-12-31T22:20:00Z',
+      });
+      return;
+    }
+    // Handle GET /v1/connect/status for checking end-user connection readiness.
+    if (recorded.url.startsWith('/v1/connect/status?')) {
+      sendJson(res, 200, {
+        service: 'github',
+        end_user_ref: 'user_42',
+        connected: true,
+        status: 'connected',
+        auth_name: 'github_oauth',
+      });
+      return;
+    }
+    sendJson(res, 404, { error: { code: 'not_found' } });
+  });
+
+  // call() returns the action_required receipt, readHandle, and sanitized error message while forwarding return_url.
+  const receipt = await mock.client.call(
+    'github:listRepos',
+    {},
+    {
+      selector: {
+        endUserRef: 'user_42',
+        returnUrl: 'https://app.example/connected?tab=github',
+      },
+    },
+  );
+  assert.equal(receipt.status, 'action_required');
+  assert.equal(receipt.statusCode, 409);
+  assert.equal(receipt.readHandle, 'fused-rh-abc123');
+  assert.deepEqual(receipt.actionRequired, {
+    type: 'oauth_connect',
+    reason: 'connection_required',
+    service: 'github',
+    authName: 'github_oauth',
+    authorizeUrl: 'https://engine.example/connect/start?session=tok_1',
+    expiresAt: '2026-12-31T22:15:00Z',
+  });
+  assert.deepEqual(receipt.error, {
+    code: 'connection_required',
+    message: 'End user must connect github before continuing.',
+    retryable: true,
+  });
+  const executeBody = JSON.parse(mock.requests[0]!.bodyText);
+  assert.deepEqual(executeBody.selector, {
+    end_user_ref: 'user_42',
+    return_url: 'https://app.example/connected?tab=github',
+  });
+
+  // Non-HTTP(S) authorize_url values in action_required fail closed.
+  step = 'action_required_unsafe_url';
+  await assert.rejects(
+    mock.client.call('github:listRepos', {}, { selector: { endUserRef: 'user_42' } }),
+    error => error instanceof FusedRuntimeError && error.code === 'RUNTIME_RESPONSE_INVALID',
+  );
+
+  // fused.connect.start posts snake_case fields and returns camelCase ConnectStartResponse.
+  step = 'connect_start';
+  const started = await mock.client.connect.start({
+    service: 'github',
+    endUserRef: 'user_42',
+    authType: 'oauth2',
+    authName: 'github_oauth',
+    returnUrl: 'https://app.example/done',
+    scopes: ['repo', 'read:user'],
+    resourceInput: { tenant: 'acme' },
+  });
+  assert.deepEqual(started, {
+    service: 'github',
+    authName: 'github_oauth',
+    authorizeUrl: 'https://engine.example/connect/start?session=tok_2',
+    expiresAt: '2026-12-31T22:20:00Z',
+  });
+  const startReq = JSON.parse(mock.requests[2]!.bodyText);
+  assert.deepEqual(startReq, {
+    service: 'github',
+    end_user_ref: 'user_42',
+    auth_type: 'oauth2',
+    auth_name: 'github_oauth',
+    return_url: 'https://app.example/done',
+    scopes: ['repo', 'read:user'],
+    resource_input: { tenant: 'acme' },
+  });
+
+  // Non-HTTP(S) authorize_url values from /v1/connect/sessions fail closed.
+  step = 'connect_start_unsafe_url';
+  await assert.rejects(
+    mock.client.connect.start({ service: 'github', endUserRef: 'user_42' }),
+    error => error instanceof FusedRuntimeError && error.code === 'RUNTIME_RESPONSE_INVALID',
+  );
+
+  // fused.connect.status encodes query params and returns camelCase ConnectStatusResponse.
+  step = 'connect_status';
+  const connStatus = await mock.client.connect.status({
+    service: 'github',
+    endUserRef: 'user_42',
+    authName: 'github_oauth',
+  });
+  assert.deepEqual(connStatus, {
+    service: 'github',
+    endUserRef: 'user_42',
+    connected: true,
+    status: 'connected',
+    authName: 'github_oauth',
+  });
+  assert.equal(
+    mock.requests[4]!.url,
+    '/v1/connect/status?service=github&end_user_ref=user_42&auth_name=github_oauth',
+  );
 });
 
 // Verify zero Node built-ins, zero gRPC dependencies, and clean package exports across both root and ./http entrypoints.
@@ -1162,10 +1315,13 @@ test('universal HTTP runtime modules contain zero node:* or @grpc/* imports and 
 
   const files = [
     new URL('../../src/index.ts', import.meta.url),
+    new URL('../../src/catalog-target.ts', import.meta.url),
     new URL('../../src/runtime.ts', import.meta.url),
     new URL('../../src/runtime-types.ts', import.meta.url),
     new URL('../src/index.js', import.meta.url),
     new URL('../src/index.d.ts', import.meta.url),
+    new URL('../src/catalog-target.js', import.meta.url),
+    new URL('../src/catalog-target.d.ts', import.meta.url),
     new URL('../src/runtime.js', import.meta.url),
     new URL('../src/runtime.d.ts', import.meta.url),
     new URL('../src/runtime-types.js', import.meta.url),
@@ -1180,4 +1336,120 @@ test('universal HTTP runtime modules contain zero node:* or @grpc/* imports and 
     assert.doesNotMatch(content, /\bBuffer\b/);
     assert.doesNotMatch(content, /\bprocess\./);
   }
+});
+
+// Verify surface-qualified `/mcp` and `/a2a` operations across `call()`, `tokens.createSubstitute()`, and `connect`.
+test('call(), createSubstitute(), and connect validate surface-qualified MCP and A2A targets fail-closed', async t => {
+  const mock = await startMockEngine(t, (_req, res, recorded) => {
+    // Serve synthetic completed execution receipts for concrete surface-qualified operations.
+    if (recorded.url === '/v1/execute') {
+      const body = JSON.parse(recorded.bodyText) as { operation: string };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          executionId: 'exec_surface_1',
+          operation: body.operation,
+          status: 'completed',
+          output: { ok: true, op: body.operation },
+        }),
+      );
+      return;
+    }
+    // Serve substitute token derivation responses echoing validated allowlists and base version_pins.
+    if (recorded.url === '/v1/tokens/substitute') {
+      const body = JSON.parse(recorded.bodyText) as {
+        name: string;
+        allow?: string[];
+        version_pins?: Record<string, string>;
+      };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          token: 'fused-sub-surface',
+          token_id: 'tok_sub_surface',
+          parent_token_id: 'tok_parent_1',
+          name: body.name,
+          allow: body.allow,
+          version_pins: body.version_pins,
+          can_delegate: false,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 'not_found' } }));
+  });
+
+  // Concrete MCP and A2A calls (plain and provider-scoped) serialize cleanly onto POST /v1/execute.
+  for (const op of [
+    'github-mcp/mcp:get_me',
+    '@local/stripe/mcp:get_stripe_account_info',
+    'dispute-agent/a2a:sendMessage',
+    '@org/dispute-agent/a2a:getTask',
+  ]) {
+    const receipt = await mock.client.call(op, {});
+    assert.equal(receipt.status, 'completed');
+    assert.deepEqual(receipt.output, { ok: true, op });
+  }
+
+  // Concrete `call()` must reject wildcards, unknown surfaces, and inline version pins before hitting the wire.
+  const callsBeforeInvalid = mock.requests.length;
+  for (const badCallOp of [
+    'github-mcp/mcp:*',
+    'dispute-agent/a2a:*',
+    'github-mcp:*',
+    'github-mcp/foo:get_me',
+    '@local/stripe/foo:bar',
+    'stripe/mcp@1.0.0:tool',
+    'stripe/mcp/extra:tool',
+  ]) {
+    await assert.rejects(mock.client.call(badCallOp, {}), /Invalid Fused operation/);
+  }
+  assert.equal(mock.requests.length, callsBeforeInvalid);
+
+  // `tokens.createSubstitute()` admits surface-qualified ops & wildcards while pinning base service targets.
+  const sub = await mock.client.tokens.createSubstitute({
+    name: 'mcp-a2a-sub',
+    allow: ['github-mcp/mcp:*', '@local/stripe/mcp:get_stripe_account_info', 'dispute-agent/a2a:sendMessage'],
+    versionPins: { 'github-mcp': '1', '@local/stripe': '1.0.0' },
+    bindings: [{ service: '@local/stripe', endUserRef: 'user_1' }],
+  });
+  assert.deepEqual(sub.allow, [
+    'github-mcp/mcp:*',
+    '@local/stripe/mcp:get_stripe_account_info',
+    'dispute-agent/a2a:sendMessage',
+  ]);
+  assert.deepEqual(sub.versionPins, { 'github-mcp': '1', '@local/stripe': '1.0.0' });
+
+  // `createSubstitute()` and `connect` reject unknown surfaces and surface-qualified versionPins/bindings/service keys.
+  const reqsBeforeBadSub = mock.requests.length;
+  await assert.rejects(
+    mock.client.tokens.createSubstitute({ name: 'bad-surf', allow: ['stripe/foo:bar'] }),
+    /Invalid Fused allow operation/,
+  );
+  await assert.rejects(
+    mock.client.tokens.createSubstitute({
+      name: 'bad-pin-surf',
+      allow: ['stripe/mcp:get_me'],
+      versionPins: { 'stripe/mcp': '1.0.0' },
+    }),
+    /Invalid Fused versionPins target/,
+  );
+  await assert.rejects(
+    mock.client.tokens.createSubstitute({
+      name: 'bad-bind-surf',
+      allow: ['stripe/mcp:get_me'],
+      bindings: [{ service: 'stripe/mcp', endUserRef: 'user_1' }],
+    }),
+    /Invalid Fused binding service/,
+  );
+  await assert.rejects(
+    mock.client.connect.start({ service: 'stripe/mcp', endUserRef: 'user_1' }),
+    /Invalid Fused connect service/,
+  );
+  await assert.rejects(
+    mock.client.connect.status({ service: 'stripe/a2a', endUserRef: 'user_1' }),
+    /Invalid Fused connect service/,
+  );
+  assert.equal(mock.requests.length, reqsBeforeBadSub);
 });

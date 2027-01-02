@@ -83,6 +83,8 @@ type Selector struct {
 	AuthName    string
 	ResourceID  string
 	Environment string
+	// ReturnURL specifies an optional browser return URL when Engine generates an in-band OAuth connect link.
+	ReturnURL string
 }
 
 // Pagination carries a provider-neutral page ceiling forwarded to Engine's policy-bounded paginator.
@@ -90,13 +92,37 @@ type Pagination struct {
 	MaxPages int
 }
 
-// ExecutionErrorDetail holds the bounded, sanitized error metadata attached to a failed execution receipt.
+// Canonical execution lifecycle status strings returned on ExecutionReceipt.Status.
+const (
+	StatusCompleted      = "completed"
+	StatusSucceeded      = "succeeded"
+	StatusActionRequired = "action_required"
+	StatusPending        = "pending"
+	StatusQueued         = "queued"
+	StatusRunning        = "running"
+	StatusFailed         = "failed"
+	StatusCancelled      = "cancelled"
+	StatusIndeterminate  = "indeterminate"
+)
+
+// ExecutionErrorDetail holds the bounded, sanitized error metadata attached to a failed or action_required receipt.
 type ExecutionErrorDetail struct {
 	Code      string
+	Message   string
 	Retryable *bool
 }
 
-// ExecutionReceipt is the durable execution envelope returned by ExecuteRaw, Executions().Get, and Executions().Rerun.
+// ExecutionActionRequired carries actionable end-user remediation metadata (such as an in-band OAuth link).
+type ExecutionActionRequired struct {
+	Type         string
+	Reason       string
+	Service      string
+	AuthName     string
+	AuthorizeURL string
+	ExpiresAt    string
+}
+
+// ExecutionReceipt is the durable execution envelope returned by Call, CallRaw, Executions().Get, and Executions().Rerun.
 type ExecutionReceipt[T any] struct {
 	ExecutionID      string
 	Operation        string
@@ -105,6 +131,7 @@ type ExecutionReceipt[T any] struct {
 	StatusCode       *int
 	Output           T
 	HasOutput        bool
+	ActionRequired   *ExecutionActionRequired
 	Error            *ExecutionErrorDetail
 	ReadHandle       string
 	BucketID         string
@@ -116,6 +143,41 @@ type ExecutionReceipt[T any] struct {
 	Attempt          *int
 	CreatedAt        string
 	CompletedAt      string
+}
+
+// ConnectStartRequest requests an end-user OAuth connect session via POST /v1/connect/sessions.
+type ConnectStartRequest struct {
+	Service       string
+	EndUserRef    string
+	AuthType      string
+	AuthName      string
+	ReturnURL     string
+	Scopes        []string
+	ResourceInput map[string]string
+}
+
+// ConnectStartResponse is returned by POST /v1/connect/sessions with a one-time browser authorization URL.
+type ConnectStartResponse struct {
+	Service      string
+	AuthName     string
+	AuthorizeURL string
+	ExpiresAt    string
+}
+
+// ConnectStatusRequest queries end-user OAuth readiness via GET /v1/connect/status.
+type ConnectStatusRequest struct {
+	Service    string
+	EndUserRef string
+	AuthName   string
+}
+
+// ConnectStatusResponse is returned by GET /v1/connect/status.
+type ConnectStatusResponse struct {
+	Service    string
+	EndUserRef string
+	Connected  bool
+	Status     string
+	AuthName   string
 }
 
 // String redacts ReadHandle so %v/%+v/%s formatting never leaks caller-held receipt handles into logs.
@@ -224,7 +286,7 @@ func (r CreateSubstituteTokenResponse) GoString() string {
 	return r.String()
 }
 
-// CallOption configures POST /v1/execute invocations via Call, ExecuteRaw, and CallRaw.
+// CallOption configures POST /v1/execute invocations via Call and CallRaw.
 type CallOption interface {
 	applyCall(*callConfig)
 }

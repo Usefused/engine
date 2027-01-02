@@ -8,6 +8,7 @@ import (
 	"github.com/Usefused/engine/internal/shared/authrouting"
 	"github.com/Usefused/engine/internal/shared/catalogcontract"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
+	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/Usefused/engine/internal/shared/schemacontract"
 	"github.com/Usefused/engine/internal/shared/serverrouting"
 	"github.com/Usefused/engine/internal/shared/signaturepolicy"
@@ -48,7 +49,7 @@ func validateTransportContract(metadata *fusedobject.ServiceMetadata, endpoints 
 		return err
 	}
 	// Only endpoint requirements may consume the service's outbound auth namespace.
-	if err := validateEndpointContracts(endpoints, definitions); err != nil {
+	if err := validateEndpointContracts(metadata, endpoints, definitions); err != nil {
 		return err
 	}
 	return validatePassiveContracts(metadata, endpoints, webhooks)
@@ -61,19 +62,54 @@ func validateIncomingWebhookContract(metadata *fusedobject.ServiceMetadata) erro
 	return signaturepolicy.Validate(metadata.IncomingWebhookConfig.SignaturePolicy)
 }
 
-func validateEndpointContracts(endpoints []fusedobject.Endpoint, definitions map[string]string) error {
+// validateEndpointContracts verifies transport framing, target URLs, and auth bindings across every snapshot endpoint.
+func validateEndpointContracts(metadata *fusedobject.ServiceMetadata, endpoints []fusedobject.Endpoint, definitions map[string]string) error {
 	for _, endpoint := range endpoints {
+		// Reject malformed wire methods, parameters, or protocol metadata before checking auth.
 		if err := validateEndpointTransport(endpoint); err != nil {
 			return err
 		}
-		if err := validateSecurityRequirements(endpoint.SecurityRequirements, definitions); err != nil {
-			return err
+		// Synthesized MCP and A2A endpoints must carry an executable target URL in operation_servers or service BaseURL.
+		if endpoint.ProviderProtocol == models.ProviderProtocolMCP || endpoint.ProviderProtocol == models.ProviderProtocolA2A {
+			if !hasEndpointTargetURL(metadata, endpoint) {
+				return errors.New("runtime operation target URL is missing")
+			}
 		}
+		// Standalone unauthenticated MCP/A2A snapshots may omit explicit security requirements when zero auth configs exist;
+		// REST, GraphQL, and any service declaring auth schemes still require explicit security requirements.
+		if !allowsImplicitAnonymousProtocolRequirements(endpoint, definitions) {
+			if err := validateSecurityRequirements(endpoint.SecurityRequirements, definitions); err != nil {
+				return err
+			}
+		}
+		// Security server overrides must always reference a declared operation server.
 		if err := validateSecurityServerSelections(endpoint.SecurityRequirements, endpoint.OperationServers); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// hasEndpointTargetURL reports whether an operation supplies a non-empty target URL via operation_servers or service BaseURL.
+func hasEndpointTargetURL(metadata *fusedobject.ServiceMetadata, endpoint fusedobject.Endpoint) bool {
+	for _, srv := range endpoint.OperationServers {
+		// Multi-surface services attach the concrete MCP or A2A interface URL to operation_servers.
+		if strings.TrimSpace(srv.URL) != "" {
+			return true
+		}
+	}
+	// Standalone services may supply their target endpoint exclusively through ServiceMetadata.BaseURL.
+	return metadata != nil && strings.TrimSpace(metadata.BaseURL) != ""
+}
+
+// allowsImplicitAnonymousProtocolRequirements permits omitted security_requirements only on synthesized
+// MCP/A2A endpoints whose parent service declares zero outbound auth schemes.
+func allowsImplicitAnonymousProtocolRequirements(endpoint fusedobject.Endpoint, definitions map[string]string) bool {
+	// Any service with declared auth schemes or explicit endpoint requirements must validate them strictly.
+	if len(endpoint.SecurityRequirements) > 0 || len(definitions) > 0 {
+		return false
+	}
+	return endpoint.ProviderProtocol == models.ProviderProtocolMCP || endpoint.ProviderProtocol == models.ProviderProtocolA2A
 }
 
 func validateAuthDefinitions(auths fusedobject.AuthConfigs) (map[string]string, error) {

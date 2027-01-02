@@ -1,6 +1,6 @@
 {
-  "call_count": 103,
-  "document_count": 121,
+  "call_count": 102,
+  "document_count": 120,
   "calls": [
     {
       "endpoint": "registry",
@@ -183,7 +183,7 @@
       "document_count": 1
     },
     {
-      "endpoint": "engine",
+      "endpoint": "registry",
       "file": "app/lib/api.ts",
       "call": 19,
       "document_count": 1
@@ -207,7 +207,7 @@
       "document_count": 1
     },
     {
-      "endpoint": "registry",
+      "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 23,
       "document_count": 1
@@ -246,12 +246,6 @@
       "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 29,
-      "document_count": 1
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/api.ts",
-      "call": 30,
       "document_count": 1
     },
     {
@@ -592,19 +586,19 @@
     },
     {
       "endpoint": "engine",
-      "file": "app/routes/integrations.sdks._index.tsx",
+      "file": "app/routes/integrations.apps._index.tsx",
       "call": 1,
       "document_count": 1
     },
     {
       "endpoint": "engine",
-      "file": "app/routes/integrations.sdks._index.tsx",
+      "file": "app/routes/integrations.apps._index.tsx",
       "call": 2,
       "document_count": 1
     },
     {
       "endpoint": "engine",
-      "file": "app/routes/integrations.sdks._index.tsx",
+      "file": "app/routes/integrations.apps._index.tsx",
       "call": 3,
       "document_count": 2
     },
@@ -767,152 +761,145 @@
       "file": "app/lib/api.ts",
       "call": 9,
       "variant": 1,
-      "document": "query WorkspaceExecutionAnalytics($startDate: String, $endDate: String) {\n            workspaceExecutionAnalytics(start_date: $startDate, end_date: $endDate) {\n              total_calls successful_calls failed_calls inbound_calls average_latency_ms median_latency_ms p95_latency_ms\n              by_service { key label total_calls failed_calls inbound_calls p95_latency_ms }\n              most_used_sdk { key label total_calls failed_calls inbound_calls p95_latency_ms }\n              most_used_service { key label total_calls failed_calls inbound_calls p95_latency_ms }\n              most_failed_service { key label total_calls failed_calls inbound_calls p95_latency_ms }\n              most_used_bucket { key label total_calls failed_calls inbound_calls p95_latency_ms }\n            }\n          }"
+      "document": "query PublicServiceInsights($serviceId: String!, $startDate: String!, $endDate: String!, $granularity: String, $serviceVersionId: String, $registryObjectKind: String, $registryObjectId: String, $transport: String) {\n            publicServiceInsights(service_id: $serviceId, start_date: $startDate, end_date: $endDate, granularity: $granularity, service_version_id: $serviceVersionId, registry_object_kind: $registryObjectKind, registry_object_id: $registryObjectId, transport: $transport) {\n              source generated_at data_through partial_data total_calls successful_calls failed_calls p50_latency_ms p95_latency_ms\n              time_series { key label total_calls failed_calls p50_latency_ms p95_latency_ms }\n              top_operations { key label total_calls failed_calls p50_latency_ms p95_latency_ms }\n              version_breakdown { key label total_calls failed_calls p50_latency_ms p95_latency_ms }\n              transport_breakdown { key label total_calls failed_calls p50_latency_ms p95_latency_ms }\n            }\n          }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 10,
       "variant": 1,
-      "document": "query PublicServiceInsights($serviceId: String!, $startDate: String!, $endDate: String!, $granularity: String, $serviceVersionId: String, $registryObjectKind: String, $registryObjectId: String, $transport: String) {\n            publicServiceInsights(service_id: $serviceId, start_date: $startDate, end_date: $endDate, granularity: $granularity, service_version_id: $serviceVersionId, registry_object_kind: $registryObjectKind, registry_object_id: $registryObjectId, transport: $transport) {\n              source generated_at data_through partial_data total_calls successful_calls failed_calls p50_latency_ms p95_latency_ms\n              time_series { key label total_calls failed_calls p50_latency_ms p95_latency_ms }\n              top_operations { key label total_calls failed_calls p50_latency_ms p95_latency_ms }\n              version_breakdown { key label total_calls failed_calls p50_latency_ms p95_latency_ms }\n              transport_breakdown { key label total_calls failed_calls p50_latency_ms p95_latency_ms }\n            }\n          }"
+      "document": "query ServiceConsumers($serviceId: String!) {\n            serviceConsumers(service_id: $serviceId) {\n              id\n              name\n              version\n              kind\n              active\n              service_version_id\n              select_all\n              operation_count\n              webhook_count\n              created_at\n            }\n          }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 11,
       "variant": 1,
-      "document": "query ServiceConsumers($serviceId: String!) {\n            serviceConsumers(service_id: $serviceId) {\n              id\n              name\n              version\n              kind\n              active\n              service_version_id\n              select_all\n              operation_count\n              webhook_count\n              created_at\n            }\n          }"
+      "document": "mutation($bucketId: String!, $secrets: [SecretUpsertInput]!) {\n          upsertSecrets(bucket_id: $bucketId, secrets: $secrets)\n        }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 12,
       "variant": 1,
-      "document": "mutation($bucketId: String!, $secrets: [SecretUpsertInput]!) {\n          upsertSecrets(bucket_id: $bucketId, secrets: $secrets)\n        }"
+      "document": "mutation($bucketId: String!, $serviceId: String!, $keyNames: [String!]!) {\n          deleteSecrets(bucket_id: $bucketId, service_id: $serviceId, key_names: $keyNames)\n        }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 13,
       "variant": 1,
-      "document": "mutation($bucketId: String!, $serviceId: String!, $keyNames: [String!]!) {\n          deleteSecrets(bucket_id: $bucketId, service_id: $serviceId, key_names: $keyNames)\n        }"
+      "document": "query($connectionId: String!) {\n            connectionResources(connection_id: $connectionId) {\n              id connection_id service_id provider_resource_id resource_type\n              display_name base_url scopes is_default created_at updated_at\n            }\n          }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 14,
       "variant": 1,
-      "document": "query($connectionId: String!) {\n            connectionResources(connection_id: $connectionId) {\n              id connection_id service_id provider_resource_id resource_type\n              display_name base_url scopes is_default created_at updated_at\n            }\n          }"
+      "document": "mutation($connectionId: String!, $resourceId: String!) {\n            setDefaultConnectionResource(connection_id: $connectionId, resource_id: $resourceId) {\n              id connection_id service_id provider_resource_id resource_type\n              display_name base_url scopes is_default created_at updated_at\n            }\n          }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 15,
       "variant": 1,
-      "document": "mutation($connectionId: String!, $resourceId: String!) {\n            setDefaultConnectionResource(connection_id: $connectionId, resource_id: $resourceId) {\n              id connection_id service_id provider_resource_id resource_type\n              display_name base_url scopes is_default created_at updated_at\n            }\n          }"
+      "document": "mutation($connectionId: String!) {\n            rediscoverConnectionResources(connection_id: $connectionId) {\n              id connection_id service_id provider_resource_id resource_type\n              display_name base_url scopes is_default created_at updated_at\n            }\n          }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 16,
       "variant": 1,
-      "document": "mutation($connectionId: String!) {\n            rediscoverConnectionResources(connection_id: $connectionId) {\n              id connection_id service_id provider_resource_id resource_type\n              display_name base_url scopes is_default created_at updated_at\n            }\n          }"
+      "document": "query {\n            workspaceNotifications {\n              items {\n                id source type severity status service_id version config_key\n                message integration_object_id webhook_object_id detected_at\n                diff { field old_value new_value severity description }\n              }\n              warnings\n              total_count\n              pending_count\n            }\n          }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 17,
       "variant": 1,
-      "document": "query($serviceId: String!, $serviceVersionId: String!, $authType: String!) {\n            workspaceConnectionProfile(\n              service_id: $serviceId,\n              service_version_id: $serviceVersionId,\n              auth_type: $authType\n            ) {\n              \n  service_id\n  service_version_id\n  auth_type\n  registry_profile_id\n  profile_revision\n  profile_hash\n  provenance\n  source\n  has_workspace_override\n  is_public\n  profile\n  bindings {\n    id\n    source_kind\n    literal_value\n    source_path\n    target_location\n    target_name\n    operation_ids\n    mode\n    provenance\n    source_profile_revision\n  }\n\n            }\n          }"
+      "document": "query($page: Int!, $limit: Int!, $unreadOnly: Boolean!, $readOnly: Boolean!) {\n            workspaceNotifications(page: $page, limit: $limit, unread_only: $unreadOnly, read_only: $readOnly) {\n              items {\n                id source type severity status service_id version config_key\n                message integration_object_id webhook_object_id detected_at\n                diff { field old_value new_value severity description }\n              }\n              warnings\n              total_count\n              pending_count\n            }\n          }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
       "call": 18,
       "variant": 1,
-      "document": "mutation($serviceId: String!, $serviceVersionId: String!, $version: String!, $authType: String!, $profile: EngineJSON!) {\n            setWorkspaceConnectionProfile(\n              service_id: $serviceId,\n              service_version_id: $serviceVersionId, version: $version,\n              auth_type: $authType, profile: $profile\n            ) {\n              \n  service_id\n  service_version_id\n  auth_type\n  registry_profile_id\n  profile_revision\n  profile_hash\n  provenance\n  source\n  has_workspace_override\n  is_public\n  profile\n  bindings {\n    id\n    source_kind\n    literal_value\n    source_path\n    target_location\n    target_name\n    operation_ids\n    mode\n    provenance\n    source_profile_revision\n  }\n\n            }\n          }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/api.ts",
-      "call": 19,
-      "variant": 1,
-      "document": "mutation($serviceId: String!, $serviceVersionId: String!, $authType: String!) {\n            resetWorkspaceConnectionProfile(\n              service_id: $serviceId,\n              service_version_id: $serviceVersionId, auth_type: $authType\n            ) {\n              \n  service_id\n  service_version_id\n  auth_type\n  registry_profile_id\n  profile_revision\n  profile_hash\n  provenance\n  source\n  has_workspace_override\n  is_public\n  profile\n  bindings {\n    id\n    source_kind\n    literal_value\n    source_path\n    target_location\n    target_name\n    operation_ids\n    mode\n    provenance\n    source_profile_revision\n  }\n\n            }\n          }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/api.ts",
-      "call": 20,
-      "variant": 1,
-      "document": "query {\n            workspaceNotifications {\n              items {\n                id source type severity status service_id version config_key\n                message integration_object_id webhook_object_id detected_at\n                diff { field old_value new_value severity description }\n              }\n              warnings\n              total_count\n              pending_count\n            }\n          }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/api.ts",
-      "call": 21,
-      "variant": 1,
-      "document": "query($page: Int!, $limit: Int!, $unreadOnly: Boolean!, $readOnly: Boolean!) {\n            workspaceNotifications(page: $page, limit: $limit, unread_only: $unreadOnly, read_only: $readOnly) {\n              items {\n                id source type severity status service_id version config_key\n                message integration_object_id webhook_object_id detected_at\n                diff { field old_value new_value severity description }\n              }\n              warnings\n              total_count\n              pending_count\n            }\n          }"
-    },
-    {
-      "endpoint": "engine",
-      "file": "app/lib/api.ts",
-      "call": 22,
-      "variant": 1,
       "document": "mutation($id: String!, $status: String!) {\n            updateWorkspaceNotificationStatus(id: $id, status: $status) {\n              id source type severity status service_id version config_key\n              message integration_object_id webhook_object_id detected_at\n              diff { field old_value new_value severity description }\n            }\n          }"
     },
     {
       "endpoint": "registry",
       "file": "app/lib/api.ts",
-      "call": 23,
+      "call": 19,
       "variant": 1,
       "document": "query($serviceIds: [String!]!) {\n                servicesByIds(serviceIds: $serviceIds) {\n                  id name slug\n                }\n              }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
-      "call": 24,
+      "call": 20,
       "variant": 1,
       "document": "query WorkspaceServiceIds {\n            workspaceServiceIds\n          }"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
-      "call": 25,
+      "call": 21,
       "variant": 1,
       "document": "query ListExecutionGrants {\n  executionGrants {\n    \n  id name principal_id grant_rev owner_subject_id owner_team_id\n  default_bucket_id service_buckets webhook_buckets allowed_operations\n  version_pins allowed_events allowed_transports binding_mode actor_mode\n  default_ttl_sec max_ttl_sec cap_ttl_to_subject_exp allow_static_tokens\n  allow_developer_mint can_delegate max_child_ttl_sec rate_limit_rpm\n  concurrency_limit approval_status scope_digest revoked_at revoked_by_subject\n  created_at updated_at\n  oidc_bindings { \n  id grant_id oidc_provider_id provider_name provider_issuer name claim_rules\n  actor_provider_id actor_expected_audience actor_claim_rules\n  actor_end_user_ref_claim max_ttl_override_sec enabled created_by_subject\n  created_at updated_at\n }\n  fixed_bindings { service_id auth_name auth_connection_id resource_id created_at }\n  approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n  pending_change_request {\n    id grant_id base_grant_rev proposed_spec proposed_scope_digest status\n    requested_by_subject created_at resolved_at\n    approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n  }\n\n  }\n}"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
-      "call": 26,
+      "call": 22,
       "variant": 1,
       "document": "query GetExecutionGrant($ref: String!) {\n  executionGrant(ref: $ref) {\n    \n  id name principal_id grant_rev owner_subject_id owner_team_id\n  default_bucket_id service_buckets webhook_buckets allowed_operations\n  version_pins allowed_events allowed_transports binding_mode actor_mode\n  default_ttl_sec max_ttl_sec cap_ttl_to_subject_exp allow_static_tokens\n  allow_developer_mint can_delegate max_child_ttl_sec rate_limit_rpm\n  concurrency_limit approval_status scope_digest revoked_at revoked_by_subject\n  created_at updated_at\n  oidc_bindings { \n  id grant_id oidc_provider_id provider_name provider_issuer name claim_rules\n  actor_provider_id actor_expected_audience actor_claim_rules\n  actor_end_user_ref_claim max_ttl_override_sec enabled created_by_subject\n  created_at updated_at\n }\n  fixed_bindings { service_id auth_name auth_connection_id resource_id created_at }\n  approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n  pending_change_request {\n    id grant_id base_grant_rev proposed_spec proposed_scope_digest status\n    requested_by_subject created_at resolved_at\n    approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n  }\n\n  }\n}"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
-      "call": 27,
+      "call": 23,
       "variant": 1,
       "document": "query ListExecutionGrantTokens($grant: String!) {\n  executionGrantTokens(grant: $grant, include_revoked: true, include_expired: true) {\n    id name grant_id grant_rev parent_token_id default_bucket_id\n    service_buckets webhook_buckets allowed_operations allowed_events\n    allowed_transports version_pins binding_mode\n    bindings { service_id auth_name auth_connection_id resource_id }\n    can_delegate max_child_ttl_sec rate_limit_rpm concurrency_limit\n    expires_at created_at last_used_at revoked_at\n  }\n}"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
-      "call": 28,
+      "call": 24,
       "variant": 1,
       "document": "query GetExecutionGrantApprovals($grant: String!) {\n  executionGrantApprovals(grant: $grant) {\n    grant_id grant_name grant_rev approval_status scope_digest\n    approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n    pending_change_request {\n      id grant_id base_grant_rev proposed_spec proposed_scope_digest status\n      requested_by_subject created_at resolved_at\n      approvals { \n  id grant_id change_request_id service_id service_slug app_family_id app_slug\n  approving_team_id approving_team_slug approving_team_name scope_digest status\n  decided_by_subject decision_reason decided_at created_at\n }\n    }\n  }\n}"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
-      "call": 29,
+      "call": 25,
+      "variant": 1,
+      "document": "query GetExecutionAnalytics($grant: String, $startDate: String, $endDate: String) {\n  grantExecutionAnalytics(grant: $grant, start_date: $startDate, end_date: $endDate) {\n    total_calls successful_calls failed_calls action_required_calls\n    average_latency_ms p95_latency_ms\n    by_service { key label total_calls failed_calls action_required_calls p95_latency_ms }\n    by_operation { key label total_calls failed_calls action_required_calls p95_latency_ms }\n    by_transport { key label total_calls failed_calls action_required_calls p95_latency_ms }\n    by_grant { key label total_calls failed_calls action_required_calls p95_latency_ms }\n    by_bucket { key label total_calls failed_calls action_required_calls p95_latency_ms }\n    most_failed_service { key label total_calls failed_calls action_required_calls p95_latency_ms }\n  }\n}"
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 26,
+      "variant": 1,
+      "document": "query ListExecutionLogs($grant: String, $startDate: String, $endDate: String, $status: String, $search: String, $limit: Int, $offset: Int) {\n  grantExecutionLogs(grant: $grant, start_date: $startDate, end_date: $endDate, status: $status, search: $search, limit: $limit, offset: $offset) {\n    total\n    items {\n      execution_id operation kind version transport service_id service_slug\n      status status_code attempt principal_id grant_id grant_name\n      token_id parent_token_id bucket_id bucket_name auth_connection_id\n      error_code error_message error_retryable\n      action_required_type action_required_reason action_required_service\n      has_input has_output created_at completed_at latency_ms provider_latency_ms engine_latency_ms\n    }\n  }\n}"
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 27,
+      "variant": 1,
+      "document": "query GetExecutionLogPayload($execution_id: ID!) {\n  executionLogPayload(execution_id: $execution_id) {\n    execution_id input_json output_json selector_json pagination_json\n  }\n}"
+    },
+    {
+      "endpoint": "engine",
+      "file": "app/lib/api.ts",
+      "call": 28,
       "variant": 1,
       "document": "query ListOIDCProviders {\n  oidcProviders {\n    \n  id name issuer jwks_uri discovery_uri usage expected_audience allowed_algs\n  network_policy ca_bundle_pem static_jwks max_clock_skew_sec jwks_cache_ttl_sec\n  max_assertion_ttl_sec enabled created_by_subject created_at updated_at\n\n  }\n}"
     },
     {
       "endpoint": "engine",
       "file": "app/lib/api.ts",
-      "call": 30,
+      "call": 29,
       "variant": 1,
       "document": "query GetOIDCProvider($ref: String!) {\n  oidcProvider(ref: $ref) {\n    \n  id name issuer jwks_uri discovery_uri usage expected_audience allowed_algs\n  network_policy ca_bundle_pem static_jwks max_clock_skew_sec jwks_cache_ttl_sec\n  max_assertion_ttl_sec enabled created_by_subject created_at updated_at\n\n  }\n}"
     },
@@ -1429,28 +1416,28 @@
     },
     {
       "endpoint": "engine",
-      "file": "app/routes/integrations.sdks._index.tsx",
+      "file": "app/routes/integrations.apps._index.tsx",
       "call": 1,
       "variant": 1,
       "document": "\n    query Applications($kind: String!, $search: String!, $archived: Boolean!, $limit: Int!, $offset: Int!) {\n      appFamilies(kind: $kind, search: $search, archived: $archived, limit: $limit, offset: $offset) {\n        items {\n          app_family_id\n          app_id: latest_version_id\n          name\n          version: latest_version\n          version_count\n          kind\n          updated_at\n          status: latest_status\n          archived_at\n        }\n        total\n      }\n    }\n  "
     },
     {
       "endpoint": "engine",
-      "file": "app/routes/integrations.sdks._index.tsx",
+      "file": "app/routes/integrations.apps._index.tsx",
       "call": 2,
       "variant": 1,
       "document": "\n      query AppVersionsToDeactivate($familyId: String!) {\n        appVersions(app_family_id: $familyId) { app_id }\n      }\n    "
     },
     {
       "endpoint": "engine",
-      "file": "app/routes/integrations.sdks._index.tsx",
+      "file": "app/routes/integrations.apps._index.tsx",
       "call": 3,
       "variant": 1,
       "document": "mutation($appId: String!, $message: String!) { deprecateApp(app_id: $appId, message: $message) }"
     },
     {
       "endpoint": "engine",
-      "file": "app/routes/integrations.sdks._index.tsx",
+      "file": "app/routes/integrations.apps._index.tsx",
       "call": 3,
       "variant": 2,
       "document": "mutation($appId: String!) { undeprecateApp(app_id: $appId) }"

@@ -248,6 +248,13 @@ func isTokenRuntimeRoute(request *http.Request) bool {
 	if path == "/v1/catalog" {
 		return request.Method == http.MethodGet
 	}
+	// POST /v1/connect/sessions and GET /v1/connect/status authenticate strictly via Bearer Execution Token.
+	if path == "/v1/connect/sessions" {
+		return request.Method == http.MethodPost
+	}
+	if path == "/v1/connect/status" {
+		return request.Method == http.MethodGet
+	}
 	// GET /v1/events/stream authenticates strictly via Bearer Execution Token with "webhooks" transport.
 	if path == "/v1/events/stream" {
 		return request.Method == http.MethodGet

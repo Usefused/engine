@@ -590,3 +590,89 @@ func TestValidateCatalogOperationSlashOperationIDs(t *testing.T) {
 		}
 	}
 }
+
+// TestValidateCatalogOperationSurfaceQualifiedTargets verifies `/mcp` and `/a2a` surface-qualified catalog targets
+// (with and without inline `@<version>` pins and `@<provider>/` scopes) across validation, manifests, and EntryHost.
+func TestValidateCatalogOperationSurfaceQualifiedTargets(t *testing.T) {
+	validOps := []string{
+		"stripe/mcp:tool",
+		"stripe/mcp@1:tool",
+		"stripe/mcp@1.0.0:tool",
+		"@local/stripe/mcp:tool",
+		"@local/stripe/mcp@1:tool",
+		"@local/stripe/mcp@1.0.0:tool",
+		"agent/a2a:sendMessage",
+		"agent/a2a@1.0.0:getTask",
+		"@org/dispute-agent/a2a:cancelTask",
+		"@org/dispute-agent/a2a@2:sendMessage",
+	}
+	for _, op := range validOps {
+		// Valid surface-qualified MCP and A2A operations must satisfy ValidateCatalogOperation cleanly.
+		if err := ValidateCatalogOperation(op); err != nil {
+			t.Fatalf("ValidateCatalogOperation(%q) failed: %v", op, err)
+		}
+	}
+
+	invalidOps := []string{
+		"stripe/other:tool",
+		"@local/stripe/other:tool",
+		"stripe/mcp/extra:tool",
+		"@local/stripe/mcp/extra:tool",
+		"stripe@1.0.0/mcp:tool",
+		"@local/stripe@1.0.0/mcp:tool",
+		"stripe/mcp:*",
+		"agent/a2a:*",
+		"stripe/:tool",
+		"/mcp:tool",
+		"@local/stripe/:tool",
+		"stripe/MCP:tool",
+		"agent/A2A:sendMessage",
+	}
+	for _, op := range invalidOps {
+		// Unknown surfaces, misordered version pins, wildcards, and uppercase surfaces must fail closed.
+		if err := ValidateCatalogOperation(op); !errors.Is(err, ErrInvalidCatalogCall) {
+			t.Fatalf("ValidateCatalogOperation(%q) err = %v, want ErrInvalidCatalogCall", op, err)
+		}
+	}
+
+	// Verify ParseCapabilityAppManifest and EnforceEntryHost admit approved surface-qualified operations end-to-end.
+	surfaceManifest := `{
+		"schemaVersion": 1,
+		"kind": "capability_app",
+		"app": { "name": "support-ops", "version": "1.0.0" },
+		"entries": {
+			"triage": {
+				"idempotency": "off",
+				"inputSchema": { "type": "object" },
+				"outputSchema": { "type": "object" },
+				"operations": [
+					"stripe/mcp@1.0.0:get_stripe_account_info",
+					"@local/stripe/mcp@1.0.0:list_customers",
+					"agent/a2a:sendMessage"
+				]
+			}
+		}
+	}`
+	parsed, err := ParseCapabilityAppManifest([]byte(surfaceManifest))
+	// Surface-qualified manifest operations must parse and sort deterministically.
+	if err != nil {
+		t.Fatalf("ParseCapabilityAppManifest(surface) failed: %v", err)
+	}
+	entry := parsed.Entries["triage"]
+	if len(entry.Operations) != 3 ||
+		entry.Operations[0] != "@local/stripe/mcp@1.0.0:list_customers" ||
+		entry.Operations[1] != "agent/a2a:sendMessage" ||
+		entry.Operations[2] != "stripe/mcp@1.0.0:get_stripe_account_info" {
+		t.Fatalf("unexpected surface entry operations: %v", entry.Operations)
+	}
+	inner := &stubCatalogHost{}
+	host := EnforceEntryHost(entry, inner)
+	// Approved surface-qualified catalog_call payloads must pass EnforceEntryHost cleanly.
+	if _, err := host.Fetch(context.Background(), json.RawMessage(`{"kind":"catalog_call","operation":"stripe/mcp@1.0.0:get_stripe_account_info","input":{}}`)); err != nil {
+		t.Fatalf("EnforceEntryHost.Fetch(surface mcp) failed: %v", err)
+	}
+	// Unknown surfaces must fail closed with ErrInvalidCatalogCall before checking entry allowlists.
+	if _, err := host.Fetch(context.Background(), json.RawMessage(`{"kind":"catalog_call","operation":"stripe/other:tool","input":{}}`)); !errors.Is(err, ErrInvalidCatalogCall) {
+		t.Fatalf("EnforceEntryHost.Fetch(unknown surface) err = %v, want ErrInvalidCatalogCall", err)
+	}
+}

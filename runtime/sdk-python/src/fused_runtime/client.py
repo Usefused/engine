@@ -30,8 +30,13 @@ from .types import (
     CatalogEventDescriptor,
     CatalogOperationDescriptor,
     CatalogResponse,
+    ConnectStartRequest,
+    ConnectStartResponse,
+    ConnectStatusRequest,
+    ConnectStatusResponse,
     CreateSubstituteTokenRequest,
     CreateSubstituteTokenResponse,
+    ExecutionActionRequired,
     ExecutionErrorDetail,
     ExecutionReceipt,
     FusedRuntimeError,
@@ -59,6 +64,10 @@ MAX_WAIT_SECONDS = 30
 MAX_TOKEN_BYTES = 8192
 MAX_OPERATION_LENGTH = 512
 MAX_SELECTOR_LENGTH = 512
+MAX_RETURN_URL_LENGTH = 2048
+MAX_ERROR_MESSAGE_LENGTH = 512
+MAX_CONNECT_SCOPES = 128
+MAX_RESOURCE_INPUT_ENTRIES = 64
 MAX_IDEMPOTENCY_KEY_LENGTH = 256
 MAX_EXECUTION_ID_LENGTH = 128
 MAX_SUBSTITUTE_NAME_LENGTH = 256
@@ -94,8 +103,12 @@ _RFC3339_TIMESTAMP_PATTERN = re.compile(
 _ALLOWED_TRANSPORTS: frozenset[str] = frozenset(("runtime", "mcp", "webhooks"))
 _RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset((408, 429, 502, 503, 504))
 _SELECTOR_ALLOWED_KEYS: frozenset[str] = frozenset(
-    ("end_user_ref", "auth_type", "auth_name", "resource_id", "environment")
+    ("end_user_ref", "auth_type", "auth_name", "resource_id", "environment", "return_url")
 )
+_CONNECT_START_ALLOWED_KEYS: frozenset[str] = frozenset(
+    ("service", "end_user_ref", "auth_type", "auth_name", "return_url", "scopes", "resource_input")
+)
+_CONNECT_STATUS_ALLOWED_KEYS: frozenset[str] = frozenset(("service", "end_user_ref", "auth_name"))
 _PAGINATION_ALLOWED_KEYS: frozenset[str] = frozenset(("max_pages",))
 _BINDING_ALLOWED_KEYS: frozenset[str] = frozenset(("service", "auth_name", "end_user_ref", "resource_id"))
 _SUBSTITUTE_ALLOWED_KEYS: frozenset[str] = frozenset(
@@ -406,6 +419,7 @@ def _serialize_selector(selector: RuntimeSelector | Mapping[str, Any] | None) ->
             "auth_name": selector.auth_name,
             "resource_id": selector.resource_id,
             "environment": selector.environment,
+            "return_url": selector.return_url,
         }
     elif isinstance(selector, Mapping):
         # Reject unexpected keys so misspelled selector fields never silently drop.
@@ -417,11 +431,19 @@ def _serialize_selector(selector: RuntimeSelector | Mapping[str, Any] | None) ->
         raise ValueError("Invalid Fused selector")
 
     wire: dict[str, str] = {}
-    for wire_key in ("end_user_ref", "auth_type", "auth_name", "resource_id", "environment"):
+    selector_limits = (
+        ("end_user_ref", MAX_SELECTOR_LENGTH),
+        ("auth_type", MAX_SELECTOR_LENGTH),
+        ("auth_name", MAX_SELECTOR_LENGTH),
+        ("resource_id", MAX_SELECTOR_LENGTH),
+        ("environment", MAX_SELECTOR_LENGTH),
+        ("return_url", MAX_RETURN_URL_LENGTH),
+    )
+    for wire_key, max_len in selector_limits:
         value = raw_fields.get(wire_key)
         # Validate each present selector field while ignoring None entries.
         if value is not None:
-            wire[wire_key] = _validate_bounded_string(value, MAX_SELECTOR_LENGTH, "selector", False)
+            wire[wire_key] = _validate_bounded_string(value, max_len, "selector", False)
     # Omit empty selector objects so Engine treats the call as using default bindings.
     return wire if wire else None
 
@@ -1136,7 +1158,7 @@ def _read_optional_string_map(
 
 
 def _parse_receipt_error_detail(raw_error: Any, status: int, execution_id: str) -> ExecutionErrorDetail | None:
-    """Parse and sanitize an embedded receipt error object without copying raw diagnostic text."""
+    """Parse and sanitize an embedded receipt error object with bounded code and control-char-free message."""
     # Absent or null error fields indicate no embedded failure detail.
     if raw_error is None:
         return None
@@ -1144,14 +1166,57 @@ def _parse_receipt_error_detail(raw_error: Any, status: int, execution_id: str) 
     if not isinstance(raw_error, dict):
         raise FusedRuntimeError("RUNTIME_RESPONSE_INVALID", status, False, execution_id)
     code = sanitize_error_code(raw_error.get("code"), "EXECUTION_FAILED")
+    raw_message = raw_error.get("message")
+    message: str | None = None
+    # Preserve bounded control-character-free explanation on receipts without altering FusedRuntimeError messages.
+    if isinstance(raw_message, str):
+        cleaned = _FORBID_CONTROL_PATTERN.sub(" ", raw_message).strip()
+        if cleaned:
+            message = cleaned[:MAX_ERROR_MESSAGE_LENGTH]
     raw_retryable = raw_error.get("retryable")
     # Preserve explicit boolean retryability when supplied by Engine.
     retryable = raw_retryable if isinstance(raw_retryable, bool) else None
-    return ExecutionErrorDetail(code=code, retryable=retryable)
+    return ExecutionErrorDetail(code=code, message=message, retryable=retryable)
+
+
+def _is_safe_http_url(value: str) -> bool:
+    """Return True only when value is a bounded absolute http:// or https:// URL."""
+    # Reject empty or excessively long authorization URLs fail-closed.
+    if not value or len(value) > MAX_RETURN_URL_LENGTH * 2:
+        return False
+    parsed = urllib.parse.urlsplit(value)
+    # Restrict browser authorization links strictly to http/https schemes with a network host.
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
+def _parse_action_required(raw_action: Any, status: int, execution_id: str) -> ExecutionActionRequired | None:
+    """Parse and validate an in-band action_required payload attached to an ExecutionReceipt."""
+    # Absent or null action_required fields mean no end-user remediation is required.
+    if raw_action is None:
+        return None
+    # Reject non-object remediation payloads fail-closed.
+    if not isinstance(raw_action, dict):
+        raise FusedRuntimeError("RUNTIME_RESPONSE_INVALID", status, False, execution_id)
+    action_type = _read_optional_str(raw_action, "type")
+    reason = _read_optional_str(raw_action, "reason")
+    service = _read_optional_str(raw_action, "service")
+    authorize_url = _read_optional_str(raw_action, "authorizeUrl", "authorize_url")
+    expires_at = _read_optional_str(raw_action, "expiresAt", "expires_at")
+    # Require complete remediation metadata and an http(s) authorize_url (blocking javascript:/data: URLs).
+    if not action_type or not reason or not service or not authorize_url or not expires_at or not _is_safe_http_url(authorize_url):
+        raise FusedRuntimeError("RUNTIME_RESPONSE_INVALID", status, False, execution_id)
+    return ExecutionActionRequired(
+        type=action_type,
+        reason=reason,
+        service=service,
+        authorize_url=authorize_url,
+        expires_at=expires_at,
+        auth_name=_read_optional_str(raw_action, "authName", "auth_name"),
+    )
 
 
 def _parse_execution_receipt(payload: Mapping[str, Any], status: int) -> ExecutionReceipt[Any]:
-    """Parse and validate an Engine ExecutionReceipt envelope."""
+    """Parse and validate an Engine ExecutionReceipt envelope fail-closed."""
     execution_id = _read_optional_str(payload, "executionId", "execution_id")
     receipt_status = _read_optional_str(payload, "status")
     # Every valid Engine receipt must provide a safe bounded execution ID and non-empty status.
@@ -1162,7 +1227,44 @@ def _parse_execution_receipt(payload: Mapping[str, Any], status: int) -> Executi
     ):
         raise FusedRuntimeError("RUNTIME_RESPONSE_INVALID", status, False)
 
+    status_code = _read_optional_int(payload, "statusCode", "status_code")
+    raw_action = payload["actionRequired"] if "actionRequired" in payload else payload.get("action_required")
+    action_required = _parse_action_required(raw_action, status, execution_id)
     error_detail = _parse_receipt_error_detail(payload.get("error"), status, execution_id)
+    normalized_error = error_detail
+
+    # Enforce strict per-status invariants so callers can safely branch on receipt.status.
+    if receipt_status in ("completed", "succeeded"):
+        # Never treat a receipt carrying an error payload as successful regardless of status text.
+        if error_detail is not None:
+            err_status = status_code if status_code is not None else (status if status >= 400 else 500)
+            err_retryable = error_detail.retryable if error_detail.retryable is not None else False
+            raise FusedRuntimeError(error_detail.code, err_status, err_retryable, execution_id)
+    elif receipt_status == "action_required":
+        # Action-required receipts must carry validated remediation metadata (including a safe authorize_url).
+        if action_required is None:
+            raise FusedRuntimeError("RUNTIME_RESPONSE_INVALID", status, False, execution_id)
+    elif receipt_status in ("queued", "pending", "running"):
+        # Non-terminal receipts must not carry contradictory terminal error objects.
+        if error_detail is not None:
+            err_status = status_code if status_code is not None else (status if status >= 400 else 500)
+            err_retryable = error_detail.retryable if error_detail.retryable is not None else False
+            raise FusedRuntimeError(error_detail.code, err_status, err_retryable, execution_id)
+    elif receipt_status in ("failed", "cancelled", "indeterminate"):
+        # Guarantee terminal unsuccessful receipts always carry a bounded ExecutionErrorDetail.
+        if normalized_error is None:
+            default_code = (
+                "EXECUTION_CANCELLED"
+                if receipt_status == "cancelled"
+                else "EXECUTION_INDETERMINATE"
+                if receipt_status == "indeterminate"
+                else "EXECUTION_FAILED"
+            )
+            normalized_error = ExecutionErrorDetail(code=default_code, retryable=False)
+    else:
+        # Fail closed on unrecognized lifecycle states rather than returning an ambiguous receipt.
+        raise FusedRuntimeError("RUNTIME_RESPONSE_INVALID", status, False, execution_id)
+
     # Preserve explicit null or string parent_token_id lineage without coercing arbitrary types.
     raw_parent = payload["parentTokenId"] if "parentTokenId" in payload else payload.get("parent_token_id")
     parent_token_id = raw_parent if isinstance(raw_parent, str) else None
@@ -1172,9 +1274,10 @@ def _parse_execution_receipt(payload: Mapping[str, Any], status: int) -> Executi
         status=receipt_status,
         operation=_read_optional_str(payload, "operation"),
         kind=_read_optional_str(payload, "kind"),
-        status_code=_read_optional_int(payload, "statusCode", "status_code"),
+        status_code=status_code,
         output=payload["output"] if "output" in payload else None,
-        error=error_detail,
+        action_required=action_required,
+        error=normalized_error,
         read_handle=_read_optional_str(payload, "readHandle", "read_handle"),
         bucket_id=_read_optional_str(payload, "bucketId", "bucket_id"),
         token_id=_read_optional_str(payload, "tokenId", "token_id"),
@@ -1188,35 +1291,115 @@ def _parse_execution_receipt(payload: Mapping[str, Any], status: int) -> Executi
     )
 
 
-def _unwrap_execution_output(receipt: ExecutionReceipt[Any], http_status: int) -> Any:
-    """Unwrap validated output from a completed receipt, failing closed on all non-terminal or error states."""
-    # Never treat a receipt carrying an error object as successful regardless of status text.
-    if receipt.error is not None:
-        err_status = receipt.status_code if receipt.status_code is not None else (http_status if http_status >= 400 else 500)
-        err_retryable = receipt.error.retryable if receipt.error.retryable is not None else False
-        raise FusedRuntimeError(receipt.error.code, err_status, err_retryable, receipt.execution_id)
+def _serialize_connect_start_request(request: ConnectStartRequest | Mapping[str, Any]) -> bytes:
+    """Validate and serialize a POST /v1/connect/sessions request payload into snake_case JSON bytes."""
+    # Support both typed ConnectStartRequest dataclasses and plain snake_case mappings.
+    if isinstance(request, ConnectStartRequest):
+        raw = {
+            "service": request.service,
+            "end_user_ref": request.end_user_ref,
+            "auth_type": request.auth_type,
+            "auth_name": request.auth_name,
+            "return_url": request.return_url,
+            "scopes": request.scopes,
+            "resource_input": request.resource_input,
+        }
+    elif isinstance(request, Mapping):
+        for key in request.keys():
+            if not isinstance(key, str) or key not in _CONNECT_START_ALLOWED_KEYS:
+                raise ValueError("Invalid Fused connect session request")
+        raw = dict(request)
+    else:
+        raise ValueError("Invalid Fused connect session request")
 
-    # Return validated output (preserving falsy values like False, 0, "") only for terminal success.
-    if receipt.status in ("succeeded", "completed"):
-        return receipt.output
+    wire: dict[str, Any] = {
+        "service": _validate_bounded_string(raw.get("service"), MAX_OPERATION_LENGTH, "connect service", True),
+        "end_user_ref": _validate_bounded_string(raw.get("end_user_ref"), MAX_SELECTOR_LENGTH, "connect end_user_ref", False),
+    }
+    if raw.get("auth_type") is not None:
+        wire["auth_type"] = _validate_bounded_string(raw["auth_type"], MAX_SELECTOR_LENGTH, "connect auth_type", False)
+    if raw.get("auth_name") is not None:
+        wire["auth_name"] = _validate_bounded_string(raw["auth_name"], MAX_SELECTOR_LENGTH, "connect auth_name", False)
+    if raw.get("return_url") is not None:
+        wire["return_url"] = _validate_bounded_string(raw["return_url"], MAX_RETURN_URL_LENGTH, "connect return_url", False)
+    if raw.get("scopes") is not None:
+        scopes = raw["scopes"]
+        # Reject non-sequences, strings treated as sequences, or oversized scope lists locally.
+        if not isinstance(scopes, Sequence) or isinstance(scopes, (str, bytes, bytearray)) or len(scopes) > MAX_CONNECT_SCOPES:
+            raise ValueError("Invalid Fused connect scopes")
+        wire["scopes"] = [_validate_bounded_string(scope, MAX_SELECTOR_LENGTH, "connect scope", False) for scope in scopes]
+    if raw.get("resource_input") is not None:
+        resource_input = raw["resource_input"]
+        # Reject non-mappings or oversized resource_input maps locally.
+        if not isinstance(resource_input, Mapping) or len(resource_input) > MAX_RESOURCE_INPUT_ENTRIES:
+            raise ValueError("Invalid Fused connect resource_input")
+        wire["resource_input"] = {
+            _validate_bounded_string(k, MAX_SELECTOR_LENGTH, "connect resource_input key", False): _validate_bounded_string(
+                v, MAX_SELECTOR_LENGTH, "connect resource_input value", False
+            )
+            for k, v in resource_input.items()
+        }
+    return json.dumps(wire, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
-    # Map queued, pending, or running executions to retryable 202 EXECUTION_PENDING.
-    if receipt.status in ("queued", "pending", "running"):
-        raise FusedRuntimeError("EXECUTION_PENDING", 202, True, receipt.execution_id)
 
-    # Indeterminate outcomes indicate uncertain provider side effects and fail closed as non-retryable.
-    if receipt.status == "indeterminate":
-        status = receipt.status_code if receipt.status_code is not None else 500
-        raise FusedRuntimeError("EXECUTION_INDETERMINATE", status, False, receipt.execution_id)
+def _parse_connect_start_response(payload: Mapping[str, Any], status: int) -> ConnectStartResponse:
+    """Parse and validate a POST /v1/connect/sessions response payload."""
+    service = _read_optional_str(payload, "service")
+    authorize_url = _read_optional_str(payload, "authorizeUrl", "authorize_url")
+    expires_at = _read_optional_str(payload, "expiresAt", "expires_at")
+    # Every valid connect session response must carry service, a safe http(s) authorize_url, and expires_at.
+    if not service or not authorize_url or not expires_at or not _is_safe_http_url(authorize_url):
+        raise FusedRuntimeError("RUNTIME_RESPONSE_INVALID", status, False)
+    return ConnectStartResponse(
+        service=service,
+        authorize_url=authorize_url,
+        expires_at=expires_at,
+        auth_name=_read_optional_str(payload, "authName", "auth_name"),
+    )
 
-    # Terminal failed or cancelled executions surface a sanitized error with lineage.
-    if receipt.status in ("failed", "cancelled"):
-        code = "EXECUTION_CANCELLED" if receipt.status == "cancelled" else "EXECUTION_FAILED"
-        status = receipt.status_code if receipt.status_code is not None else 500
-        raise FusedRuntimeError(code, status, False, receipt.execution_id)
 
-    # Fail closed on unrecognized lifecycle states rather than returning None as valid output.
-    raise FusedRuntimeError("RUNTIME_RESPONSE_INVALID", http_status, False, receipt.execution_id)
+def _build_connect_status_path(request: ConnectStatusRequest | Mapping[str, Any]) -> str:
+    """Validate parameters and build the GET /v1/connect/status query path."""
+    # Support both typed ConnectStatusRequest dataclasses and plain snake_case mappings.
+    if isinstance(request, ConnectStatusRequest):
+        raw = {
+            "service": request.service,
+            "end_user_ref": request.end_user_ref,
+            "auth_name": request.auth_name,
+        }
+    elif isinstance(request, Mapping):
+        for key in request.keys():
+            if not isinstance(key, str) or key not in _CONNECT_STATUS_ALLOWED_KEYS:
+                raise ValueError("Invalid Fused connect status request")
+        raw = dict(request)
+    else:
+        raise ValueError("Invalid Fused connect status request")
+
+    params: list[tuple[str, str]] = [
+        ("service", _validate_bounded_string(raw.get("service"), MAX_OPERATION_LENGTH, "connect service", True)),
+        ("end_user_ref", _validate_bounded_string(raw.get("end_user_ref"), MAX_SELECTOR_LENGTH, "connect end_user_ref", False)),
+    ]
+    if raw.get("auth_name") is not None:
+        params.append(("auth_name", _validate_bounded_string(raw["auth_name"], MAX_SELECTOR_LENGTH, "connect auth_name", False)))
+    return f"/v1/connect/status?{urllib.parse.urlencode(params)}"
+
+
+def _parse_connect_status_response(payload: Mapping[str, Any], status: int) -> ConnectStatusResponse:
+    """Parse and validate a GET /v1/connect/status response payload."""
+    service = _read_optional_str(payload, "service")
+    end_user_ref = _read_optional_str(payload, "endUserRef", "end_user_ref")
+    connected = _read_optional_bool(payload, "connected")
+    conn_status = _read_optional_str(payload, "status")
+    # Every valid connect status response must provide service, end_user_ref, boolean connected, and status string.
+    if not service or not end_user_ref or connected is None or not conn_status:
+        raise FusedRuntimeError("RUNTIME_RESPONSE_INVALID", status, False)
+    return ConnectStatusResponse(
+        service=service,
+        end_user_ref=end_user_ref,
+        connected=connected,
+        status=conn_status,
+        auth_name=_read_optional_str(payload, "authName", "auth_name"),
+    )
 
 
 def _parse_catalog_operation(entry: Any, status: int) -> CatalogOperationDescriptor:
@@ -2016,10 +2199,49 @@ class FusedTokensClient:
         return _parse_substitute_token_response(payload, status)
 
 
+class FusedConnectClient:
+    """Runtime end-user OAuth connect session and status client using the parent transport closure."""
+
+    __slots__ = ("_send",)
+
+    def __init__(
+        self,
+        send_fn: Callable[[str, str, bytes | None, Mapping[str, str] | None, int | None], tuple[int, dict[str, Any]]],
+    ) -> None:
+        """Bind the connect sub-client to the parent client's private transport sender."""
+        self._send = send_fn
+
+    def __repr__(self) -> str:
+        """Return a safe representation without exposing transport internals."""
+        return "FusedConnectClient()"
+
+    def start(
+        self,
+        request: ConnectStartRequest | Mapping[str, Any],
+        *,
+        timeout_ms: int | None = None,
+    ) -> ConnectStartResponse:
+        """Start an end-user OAuth connect session via POST /v1/connect/sessions."""
+        body = _serialize_connect_start_request(request)
+        status, payload = self._send("POST", "/v1/connect/sessions", body, None, timeout_ms)
+        return _parse_connect_start_response(payload, status)
+
+    def status(
+        self,
+        request: ConnectStatusRequest | Mapping[str, Any],
+        *,
+        timeout_ms: int | None = None,
+    ) -> ConnectStatusResponse:
+        """Check whether an end-user reference currently has an active OAuth connection via GET /v1/connect/status."""
+        path = _build_connect_status_path(request)
+        status, payload = self._send("GET", path, None, None, timeout_ms)
+        return _parse_connect_status_response(payload, status)
+
+
 class FusedClient:
     """Zero-dependency synchronous HTTP client for Fused Engine's single runtime surface."""
 
-    __slots__ = ("_pool", "_send", "_open_stream", "executions", "tokens", "auth")
+    __slots__ = ("_pool", "_send", "_open_stream", "executions", "tokens", "auth", "connect")
 
     def __init__(
         self,
@@ -2124,6 +2346,7 @@ class FusedClient:
         self.executions = FusedExecutionsClient(self._send)
         self.tokens = FusedTokensClient(self._send)
         self.auth = FusedAuthClient(bound_auth)
+        self.connect = FusedConnectClient(self._send)
 
     def __repr__(self) -> str:
         """Return a safe representation that never reveals bearer token credentials."""
@@ -2142,60 +2365,6 @@ class FusedClient:
         self.close()
         return None
 
-    def _execute_with_envelope(
-        self,
-        operation: str,
-        input: Any = None,
-        *,
-        idempotency: bool = True,
-        idempotency_key: str | None = None,
-        selector: RuntimeSelector | Mapping[str, Any] | None = None,
-        pagination: RuntimePaginationOptions | Mapping[str, Any] | None = None,
-        wait_seconds: int | None = None,
-        async_mode: bool = False,
-        timeout_ms: int | None = None,
-    ) -> tuple[int, ExecutionReceipt[Any]]:
-        """Dispatch POST /v1/execute and return both the HTTP status and validated ExecutionReceipt."""
-        body = _serialize_execute_body(operation, input, selector, pagination)
-        headers: dict[str, str] = {}
-        resolved_key = _resolve_idempotency_key(idempotency, idempotency_key)
-        # Attach Idempotency-Key unless explicitly disabled for this invocation.
-        if resolved_key is not None:
-            headers["Idempotency-Key"] = resolved_key
-        prefer = _build_prefer_header(async_mode, wait_seconds)
-        # Forward RFC 7240 Prefer wait/async directives only when requested.
-        if prefer is not None:
-            headers["Prefer"] = prefer
-        status, payload = self._send("POST", "/v1/execute", body, headers, timeout_ms)
-        return status, _parse_execution_receipt(payload, status)
-
-    def execute_raw(
-        self,
-        operation: str,
-        input: Any = None,
-        *,
-        idempotency: bool = True,
-        idempotency_key: str | None = None,
-        selector: RuntimeSelector | Mapping[str, Any] | None = None,
-        pagination: RuntimePaginationOptions | Mapping[str, Any] | None = None,
-        wait_seconds: int | None = None,
-        async_mode: bool = False,
-        timeout_ms: int | None = None,
-    ) -> ExecutionReceipt[Any]:
-        """Execute a flat-catalog operation and return the full durable execution receipt envelope."""
-        _, receipt = self._execute_with_envelope(
-            operation,
-            input,
-            idempotency=idempotency,
-            idempotency_key=idempotency_key,
-            selector=selector,
-            pagination=pagination,
-            wait_seconds=wait_seconds,
-            async_mode=async_mode,
-            timeout_ms=timeout_ms,
-        )
-        return receipt
-
     def call(
         self,
         operation: str,
@@ -2208,20 +2377,20 @@ class FusedClient:
         wait_seconds: int | None = None,
         async_mode: bool = False,
         timeout_ms: int | None = None,
-    ) -> Any:
-        """Execute a flat-catalog operation and return its validated output, failing closed otherwise."""
-        http_status, receipt = self._execute_with_envelope(
-            operation,
-            input,
-            idempotency=idempotency,
-            idempotency_key=idempotency_key,
-            selector=selector,
-            pagination=pagination,
-            wait_seconds=wait_seconds,
-            async_mode=async_mode,
-            timeout_ms=timeout_ms,
-        )
-        return _unwrap_execution_output(receipt, http_status)
+    ) -> ExecutionReceipt[Any]:
+        """Execute a flat-catalog operation via POST /v1/execute and return its validated ExecutionReceipt."""
+        body = _serialize_execute_body(operation, input, selector, pagination)
+        headers: dict[str, str] = {}
+        resolved_key = _resolve_idempotency_key(idempotency, idempotency_key)
+        # Attach Idempotency-Key unless explicitly disabled for this invocation.
+        if resolved_key is not None:
+            headers["Idempotency-Key"] = resolved_key
+        prefer = _build_prefer_header(async_mode, wait_seconds)
+        # Forward RFC 7240 Prefer wait/async directives only when requested.
+        if prefer is not None:
+            headers["Prefer"] = prefer
+        status, payload = self._send("POST", "/v1/execute", body, headers, timeout_ms)
+        return _parse_execution_receipt(payload, status)
 
     def catalog(self, *, timeout_ms: int | None = None) -> CatalogResponse:
         """Fetch the token-filtered flat-catalog operations and webhook events from GET /v1/catalog."""
@@ -2369,10 +2538,49 @@ class AsyncFusedTokensClient:
         return _parse_substitute_token_response(payload, status)
 
 
+class AsyncFusedConnectClient:
+    """Asynchronous runtime end-user OAuth connect session and status client."""
+
+    __slots__ = ("_send",)
+
+    def __init__(
+        self,
+        send_fn: Callable[[str, str, bytes | None, Mapping[str, str] | None, int | None], Awaitable[tuple[int, dict[str, Any]]]],
+    ) -> None:
+        """Bind the async connect sub-client to the parent client's private async sender."""
+        self._send = send_fn
+
+    def __repr__(self) -> str:
+        """Return a safe representation without exposing transport internals."""
+        return "AsyncFusedConnectClient()"
+
+    async def start(
+        self,
+        request: ConnectStartRequest | Mapping[str, Any],
+        *,
+        timeout_ms: int | None = None,
+    ) -> ConnectStartResponse:
+        """Asynchronously start an end-user OAuth connect session via POST /v1/connect/sessions."""
+        body = _serialize_connect_start_request(request)
+        status, payload = await self._send("POST", "/v1/connect/sessions", body, None, timeout_ms)
+        return _parse_connect_start_response(payload, status)
+
+    async def status(
+        self,
+        request: ConnectStatusRequest | Mapping[str, Any],
+        *,
+        timeout_ms: int | None = None,
+    ) -> ConnectStatusResponse:
+        """Asynchronously check end-user OAuth connection readiness via GET /v1/connect/status."""
+        path = _build_connect_status_path(request)
+        status, payload = await self._send("GET", path, None, None, timeout_ms)
+        return _parse_connect_status_response(payload, status)
+
+
 class AsyncFusedClient:
     """Zero-dependency asynchronous HTTP client with asyncio.Lock OIDC singleflight and 1x 401 recovery."""
 
-    __slots__ = ("_pool", "_send", "_open_stream", "executions", "tokens", "auth")
+    __slots__ = ("_pool", "_send", "_open_stream", "executions", "tokens", "auth", "connect")
 
     def __init__(
         self,
@@ -2478,6 +2686,7 @@ class AsyncFusedClient:
         self.executions = AsyncFusedExecutionsClient(self._send)
         self.tokens = AsyncFusedTokensClient(self._send)
         self.auth = AsyncFusedAuthClient(bound_auth)
+        self.connect = AsyncFusedConnectClient(self._send)
 
     def __repr__(self) -> str:
         """Return a safe representation that never reveals bearer token credentials."""
@@ -2496,33 +2705,6 @@ class AsyncFusedClient:
         await self.aclose()
         return None
 
-    async def _execute_with_envelope(
-        self,
-        operation: str,
-        input: Any = None,
-        *,
-        idempotency: bool = True,
-        idempotency_key: str | None = None,
-        selector: RuntimeSelector | Mapping[str, Any] | None = None,
-        pagination: RuntimePaginationOptions | Mapping[str, Any] | None = None,
-        wait_seconds: int | None = None,
-        async_mode: bool = False,
-        timeout_ms: int | None = None,
-    ) -> tuple[int, ExecutionReceipt[Any]]:
-        """Dispatch POST /v1/execute asynchronously and parse the durable ExecutionReceipt."""
-        body = _serialize_execute_body(operation, input, selector, pagination)
-        headers: dict[str, str] = {}
-        resolved_key = _resolve_idempotency_key(idempotency, idempotency_key)
-        # Attach Idempotency-Key unless explicitly disabled for this invocation.
-        if resolved_key is not None:
-            headers["Idempotency-Key"] = resolved_key
-        prefer = _build_prefer_header(async_mode, wait_seconds)
-        # Forward RFC 7240 Prefer wait/async directives only when requested.
-        if prefer is not None:
-            headers["Prefer"] = prefer
-        status, payload = await self._send("POST", "/v1/execute", body, headers, timeout_ms)
-        return status, _parse_execution_receipt(payload, status)
-
     async def call(
         self,
         operation: str,
@@ -2535,47 +2717,20 @@ class AsyncFusedClient:
         wait_seconds: int | None = None,
         async_mode: bool = False,
         timeout_ms: int | None = None,
-    ) -> Any:
-        """Asynchronously execute a flat-catalog operation and return its validated output."""
-        http_status, receipt = await self._execute_with_envelope(
-            operation,
-            input,
-            idempotency=idempotency,
-            idempotency_key=idempotency_key,
-            selector=selector,
-            pagination=pagination,
-            wait_seconds=wait_seconds,
-            async_mode=async_mode,
-            timeout_ms=timeout_ms,
-        )
-        return _unwrap_execution_output(receipt, http_status)
-
-    async def execute_raw(
-        self,
-        operation: str,
-        input: Any = None,
-        *,
-        idempotency: bool = True,
-        idempotency_key: str | None = None,
-        selector: RuntimeSelector | Mapping[str, Any] | None = None,
-        pagination: RuntimePaginationOptions | Mapping[str, Any] | None = None,
-        wait_seconds: int | None = None,
-        async_mode: bool = False,
-        timeout_ms: int | None = None,
     ) -> ExecutionReceipt[Any]:
-        """Asynchronously execute a flat-catalog operation and return the full ExecutionReceipt."""
-        _, receipt = await self._execute_with_envelope(
-            operation,
-            input,
-            idempotency=idempotency,
-            idempotency_key=idempotency_key,
-            selector=selector,
-            pagination=pagination,
-            wait_seconds=wait_seconds,
-            async_mode=async_mode,
-            timeout_ms=timeout_ms,
-        )
-        return receipt
+        """Asynchronously execute a flat-catalog operation via POST /v1/execute and return its ExecutionReceipt."""
+        body = _serialize_execute_body(operation, input, selector, pagination)
+        headers: dict[str, str] = {}
+        resolved_key = _resolve_idempotency_key(idempotency, idempotency_key)
+        # Attach Idempotency-Key unless explicitly disabled for this invocation.
+        if resolved_key is not None:
+            headers["Idempotency-Key"] = resolved_key
+        prefer = _build_prefer_header(async_mode, wait_seconds)
+        # Forward RFC 7240 Prefer wait/async directives only when requested.
+        if prefer is not None:
+            headers["Prefer"] = prefer
+        status, payload = await self._send("POST", "/v1/execute", body, headers, timeout_ms)
+        return _parse_execution_receipt(payload, status)
 
     async def catalog(self, *, timeout_ms: int | None = None) -> CatalogResponse:
         """Asynchronously fetch the token-filtered catalog from GET /v1/catalog."""

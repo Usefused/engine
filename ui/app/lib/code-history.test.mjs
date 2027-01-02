@@ -12,6 +12,8 @@ import * as codeHistory from "./code-history.ts";
 import * as indentation from "./code-indentation.ts";
 import * as differences from "./code-diff.ts";
 import * as autocomplete from "./fused-call-autocomplete.ts";
+import * as paramAutocomplete from "./fused-call-param-autocomplete.ts";
+import * as paramContracts from "./fused-call-param-contracts.ts";
 
 // Rapid single-character typing merges into one undo step while pauses, newlines, and pastes stay separate.
 test("code history coalesces rapid typing, separates discrete edits, and preserves bounded stacks", () => {
@@ -76,6 +78,9 @@ test("UnifiedAppCodeEditor supports undo and redo via toolbar buttons and keyboa
     "~/lib/code-indentation": indentation,
     "~/lib/code-history": codeHistory,
     "~/lib/fused-call-autocomplete": autocomplete,
+    "~/lib/fused-call-param-autocomplete": paramAutocomplete,
+    "~/lib/fused-call-param-contracts": paramContracts,
+    "~/lib/fused-agent-contracts": { readAgentContracts: async () => ({ page: { complete: true, value: null } }) },
     "~/lib/api": { api: { workspace: { getServices: async () => [] } } },
     "~/hooks/useEndpointSearch": { searchServiceEndpoints: async () => [] },
     "react-syntax-highlighter/dist/esm/prism-light.js": { default: Highlighter },
@@ -192,6 +197,9 @@ test("UnifiedAppCodeEditor supports inline fused.call autocomplete, quick-insert
     "~/lib/code-indentation": indentation,
     "~/lib/code-history": codeHistory,
     "~/lib/fused-call-autocomplete": autocomplete,
+    "~/lib/fused-call-param-autocomplete": paramAutocomplete,
+    "~/lib/fused-call-param-contracts": paramContracts,
+    "~/lib/fused-agent-contracts": { readAgentContracts: async () => ({ page: { complete: true, value: null } }) },
     "~/lib/api": {
       api: {
         workspace: {

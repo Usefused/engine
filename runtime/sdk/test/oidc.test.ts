@@ -242,7 +242,9 @@ test('oidc exchanges workload assertion with exact JSON wire contract and redact
     }),
   });
   const simpleClient = createFused({ engineUrl: `${mock.origin}/`, auth: simpleAuth });
-  assert.deepEqual(await simpleClient.call('acme-billing:getInvoice', { id: '1' }), { ok: true });
+  const simpleRes = await simpleClient.call('acme-billing:getInvoice', { id: '1' });
+  assert.equal(simpleRes.status, 'succeeded');
+  assert.deepEqual(simpleRes.output, { ok: true });
   assert.equal(observedAudiences[0], mock.origin);
   assert.deepEqual(exchangeBodies[0], {
     grant: 'checkout-backend',
@@ -277,7 +279,9 @@ test('oidc exchanges workload assertion with exact JSON wire contract and redact
     },
   });
   const narrowedClient = createFused({ engineUrl: mock.origin, auth: narrowedAuth });
-  assert.deepEqual(await narrowedClient.call('acme-billing:getInvoice', { id: '2' }), { ok: true });
+  const narrowedRes = await narrowedClient.call('acme-billing:getInvoice', { id: '2' });
+  assert.equal(narrowedRes.status, 'succeeded');
+  assert.deepEqual(narrowedRes.output, { ok: true });
   assert.equal(observedAudiences[1], 'api://fused-custom-aud');
   assert.deepEqual(exchangeBodies[1], {
     grant: 'support-triage-agent',
@@ -381,19 +385,22 @@ test('proactive refresh returns cached token immediately in lead window and bloc
 
   // Cold start: ttl=300s => refreshLead=60s, hardFloor=10s.
   const r1 = await client.call<{ auth: string }>('acme:ping', {});
-  assert.equal(r1.auth, 'Bearer eyJ.tok-1.sig');
+  assert.equal(r1.status, 'succeeded');
+  assert.equal(r1.output.auth, 'Bearer eyJ.tok-1.sig');
   assert.equal(exchangeCount, 1);
 
   // Remaining = 100s (> 60s refreshLead): returns cached token with zero exchanges.
   fakeNowMs += 200_000;
   const r2 = await client.call<{ auth: string }>('acme:ping', {});
-  assert.equal(r2.auth, 'Bearer eyJ.tok-1.sig');
+  assert.equal(r2.status, 'succeeded');
+  assert.equal(r2.output.auth, 'Bearer eyJ.tok-1.sig');
   assert.equal(exchangeCount, 1);
 
   // Remaining = 30s (10s < 30s <= 60s): returns tok-1 immediately while kicking off background exchange #2!
   fakeNowMs += 70_000;
   const r3 = await client.call<{ auth: string }>('acme:ping', {});
-  assert.equal(r3.auth, 'Bearer eyJ.tok-1.sig');
+  assert.equal(r3.status, 'succeeded');
+  assert.equal(r3.output.auth, 'Bearer eyJ.tok-1.sig');
   // Yield briefly so the background refresh HTTP request reaches the mock server.
   for (let i = 0; i < 20 && !secondExchangeStarted; i++) {
     await new Promise(resolve => setTimeout(resolve, 10));
@@ -405,13 +412,15 @@ test('proactive refresh returns cached token immediately in lead window and bloc
   releaseSecondExchange?.();
   await new Promise(resolve => setTimeout(resolve, 25));
   const r4 = await client.call<{ auth: string }>('acme:ping', {});
-  assert.equal(r4.auth, 'Bearer eyJ.tok-2.sig');
+  assert.equal(r4.status, 'succeeded');
+  assert.equal(r4.output.auth, 'Bearer eyJ.tok-2.sig');
   assert.equal(exchangeCount, 2);
 
   // Advance past hardFloor (remaining = 5s <= 10s): must block and await exchange #3 synchronously.
   fakeNowMs += 295_000;
   const r5 = await client.call<{ auth: string }>('acme:ping', {});
-  assert.equal(r5.auth, 'Bearer eyJ.tok-3.sig');
+  assert.equal(r5.status, 'succeeded');
+  assert.equal(r5.output.auth, 'Bearer eyJ.tok-3.sig');
   assert.equal(exchangeCount, 3);
 });
 
@@ -476,8 +485,9 @@ test('dynamic auth performs bounded 1x 401 recovery across runtime endpoints whi
 
   // Simulate Grant revocation on Engine so rev-1 now triggers 401 on POST /v1/execute.
   activeToken = 'eyJ.stale-server-state.sig';
-  const execOut = await client.call<{ idem: string }>('acme:ping', {}, { idempotencyKey: 'idem-401-keep' });
-  assert.equal(execOut.idem, 'idem-401-keep');
+  const execRes = await client.call<{ idem: string }>('acme:ping', {}, { idempotencyKey: 'idem-401-keep' });
+  assert.equal(execRes.status, 'succeeded');
+  assert.equal(execRes.output.idem, 'idem-401-keep');
   assert.equal(exchangeCount, 2);
 
   // Simulate 401 recovery on GET /v1/catalog, GET /v1/executions/{id}, POST /rerun, and GET /v1/events/stream.
@@ -561,7 +571,8 @@ test('fused.auth.mint mints a one-off narrowed token without mutating the cached
   });
 
   const firstCall = await client.call<{ auth: string }>('acme:ping', {});
-  assert.equal(firstCall.auth, 'Bearer eyJ.tok-1.sig');
+  assert.equal(firstCall.status, 'succeeded');
+  assert.equal(firstCall.output.auth, 'Bearer eyJ.tok-1.sig');
 
   // Mint a narrowed MCP token with an end-user actorToken.
   const mcpCred = await client.auth.mint({
@@ -588,7 +599,8 @@ test('fused.auth.mint mints a one-off narrowed token without mutating the cached
 
   // Client's own cached token MUST remain eyJ.tok-1.sig (unmutated by one-off mint).
   const secondCall = await client.call<{ auth: string }>('acme:ping', {});
-  assert.equal(secondCall.auth, 'Bearer eyJ.tok-1.sig');
+  assert.equal(secondCall.status, 'succeeded');
+  assert.equal(secondCall.output.auth, 'Bearer eyJ.tok-1.sig');
 
   // Static token client rejects fused.auth.mint cleanly.
   const staticClient = createFused({ engineUrl: mock.origin, token: 'fused-tok-static' });
@@ -718,7 +730,9 @@ test('built-in assertion adapters enforce fresh reads, HTTPS/no-redirect, hardco
   );
   assert.equal(sawAbort, true);
   // Immediately invoke a new call while the aborted first attempt is still tearing down — must start fresh and succeed.
-  assert.deepEqual(await cancelClient.call('acme:ping', {}), { recovered: true });
+  const recoveredRes = await cancelClient.call('acme:ping', {});
+  assert.equal(recoveredRes.status, 'succeeded');
+  assert.deepEqual(recoveredRes.output, { recovered: true });
   assert.equal(attemptNum, 2);
 });
 
@@ -768,7 +782,9 @@ process.stdout.write(JSON.stringify({ access_token: 'eyJ.cli-dev-jwt.sig', expir
     engineUrl: mock.origin,
     auth: cliDevAuth({ grant: 'checkout-dev', binaryPath: stubPath }),
   });
-  assert.deepEqual(await directClient.call('acme:ping', {}), { dev: true });
+  const directRes = await directClient.call('acme:ping', {});
+  assert.equal(directRes.status, 'succeeded');
+  assert.deepEqual(directRes.output, { dev: true });
   assert.equal(exchangeHits, 0);
 
   // Adapter usage inside `oidc({ grant, assertion: cliDevAuth(...) })` must also skip /v1/tokens/exchange.
@@ -776,7 +792,9 @@ process.stdout.write(JSON.stringify({ access_token: 'eyJ.cli-dev-jwt.sig', expir
     engineUrl: mock.origin,
     auth: oidc({ grant: 'checkout-dev', assertion: cliDevAuth() }),
   });
-  assert.deepEqual(await wrappedClient.call('acme:ping', {}), { dev: true });
+  const wrappedRes = await wrappedClient.call('acme:ping', {});
+  assert.equal(wrappedRes.status, 'succeeded');
+  assert.deepEqual(wrappedRes.output, { dev: true });
   assert.equal(exchangeHits, 0);
 
   // Verify strict allowlisted argv passed directly to execFile (`grant mint <grant> --json`).
@@ -793,4 +811,76 @@ process.stdout.write(JSON.stringify({ access_token: 'eyJ.cli-dev-jwt.sig', expir
   }
   assert.deepEqual(events, [{ event: 'ping', data: '{"ok":true}' }]);
   assert.equal(exchangeHits, 0);
+});
+
+/** Verify `oidc({ narrow })` and `fused.auth.mint()` validate surface-qualified MCP/A2A operations and base-keyed pins. */
+test('oidc() and fused.auth.mint() admit surface-qualified MCP/A2A operations and reject unknown surfaces or surface-keyed pins', async t => {
+  let lastExchangeBody: Record<string, unknown> | undefined;
+  const mock = await startMockServer(t, (_req, res, recorded) => {
+    // Capture exchange payloads so we can verify exact allowlists and base-keyed version_pins.
+    if (recorded.url === '/v1/tokens/exchange') {
+      lastExchangeBody = JSON.parse(recorded.bodyText) as Record<string, unknown>;
+      sendJson(res, 200, {
+        access_token: 'eyJ.surface-minted.sig',
+        token_type: 'Bearer',
+        expires_in: 600,
+      });
+      return;
+    }
+    sendJson(res, 404, { error: { code: 'not_found' } });
+  });
+
+  const client = createFused({
+    engineUrl: mock.origin,
+    auth: oidc({
+      grant: 'multi-surface-grant',
+      assertion: custom(() => 'eyJ.workload-assertion.sig'),
+      narrow: {
+        allow: ['github-mcp/mcp:*', '@local/stripe/mcp:get_stripe_account_info', 'dispute-agent/a2a:sendMessage'],
+        versionPins: { 'github-mcp': '1', '@local/stripe': '1.0.0' },
+      },
+    }),
+  });
+
+  // One-off `mint()` with surface-qualified ops & wildcards succeeds cleanly.
+  const minted = await client.auth.mint({
+    allow: ['github-mcp/mcp:get_me', '@org/dispute-agent/a2a:*'],
+    versionPins: { 'github-mcp': '1.0.0', '@org/dispute-agent': '1' },
+    bindings: [{ service: '@org/dispute-agent', endUserRef: 'user_7' }],
+  });
+  assert.equal(minted.accessToken, 'eyJ.surface-minted.sig');
+  assert.deepEqual(lastExchangeBody?.allow, ['github-mcp/mcp:get_me', '@org/dispute-agent/a2a:*']);
+  assert.deepEqual(lastExchangeBody?.version_pins, { 'github-mcp': '1.0.0', '@org/dispute-agent': '1' });
+
+  // Invalid surfaces or surface-qualified `versionPins` / `bindings` fail closed locally in both `oidc()` and `mint()`.
+  assert.throws(
+    () =>
+      oidc({
+        grant: 'bad-grant',
+        assertion: custom(() => 'eyJ.a.b'),
+        narrow: { allow: ['stripe/foo:bar'] },
+      }),
+    /Invalid Fused allow operation/,
+  );
+  assert.throws(
+    () =>
+      oidc({
+        grant: 'bad-grant',
+        assertion: custom(() => 'eyJ.a.b'),
+        narrow: { versionPins: { 'stripe/mcp': '1.0.0' } },
+      }),
+    /Invalid Fused versionPins target/,
+  );
+  await assert.rejects(
+    client.auth.mint({ allow: ['@local/stripe/foo:bar'] }),
+    /Invalid Fused allow operation/,
+  );
+  await assert.rejects(
+    client.auth.mint({ versionPins: { '@local/stripe/a2a': '1.0.0' } }),
+    /Invalid Fused versionPins target/,
+  );
+  await assert.rejects(
+    client.auth.mint({ bindings: [{ service: 'stripe/mcp', endUserRef: 'user_7' }] }),
+    /Invalid Fused binding service/,
+  );
 });

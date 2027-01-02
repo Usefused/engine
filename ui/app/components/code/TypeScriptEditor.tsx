@@ -4,7 +4,8 @@ import { Loader2, Redo2, Undo2 } from "lucide-react";
 import { diffCode, codeDiffContext } from "~/lib/code-diff";
 import { classifyCodeEditKind, codeHistoryShortcut, createCodeHistory, recordCodeEdit, redoCodeHistory, syncExternalCodeValue, undoCodeHistory, type CodeEditKind, type CodeSelection } from "~/lib/code-history";
 import { indentCode } from "~/lib/code-indentation";
-import { applyFusedCallCompletion, detectFusedCallContext, filterFusedCallSuggestions, insertFusedCallSnippetAtCursor, type FusedCallContext, type FusedCallSuggestion } from "~/lib/fused-call-autocomplete";
+import { applyFusedCallCompletion, detectFusedCallContext, filterFusedCallSuggestions, fusedCallMethodBadgeClass, insertFusedCallSnippetAtCursor, type FusedCallContext, type FusedCallSuggestion } from "~/lib/fused-call-autocomplete";
+import { applyFusedCallParamCompletion, detectFusedCallParamsContext, filterFusedCallParamSuggestions, type FusedCallParamLocation, type FusedCallParamsContext, type FusedCallParamSuggestion } from "~/lib/fused-call-param-autocomplete";
 import SyntaxHighlighter from "react-syntax-highlighter/dist/esm/prism-light.js";
 import yaml from "react-syntax-highlighter/dist/esm/languages/prism/yaml.js";
 import json from "react-syntax-highlighter/dist/esm/languages/prism/json.js";
@@ -63,7 +64,46 @@ interface TypeScriptEditorProps {
   callCompletions?: FusedCallSuggestion[];
   onSearchCallCompletions?: (query: string) => void;
   loadingCompletions?: boolean;
+  callParamsByCallId?: Record<string, FusedCallParamSuggestion[]>;
+  onRequestCallParams?: (callId: string) => void;
+  loadingCallParams?: boolean;
   editorHandleRef?: MutableRefObject<TypeScriptEditorHandle | null>;
+}
+
+type ActiveCompletionContext =
+  | { kind: "call"; context: FusedCallContext }
+  | { kind: "param"; context: FusedCallParamsContext };
+
+/** Detects either an active `fused.call("` operation context or a second-arg `{ ... }` parameter context. */
+function detectActiveCompletionContext(source: string, cursor: number, forceOpen: boolean): ActiveCompletionContext | null {
+  const callCtx = detectFusedCallContext(source, cursor, forceOpen);
+  // First-argument `<service>:<operation>` completion takes priority whenever the caret is inside argument 1.
+  if (callCtx) return { kind: "call", context: callCtx };
+  const paramCtx = detectFusedCallParamsContext(source, cursor);
+  return paramCtx ? { kind: "param", context: paramCtx } : null;
+}
+
+/** Builds a stable dismissal key so Escape silences only the current completion slot until cursor moves elsewhere. */
+function completionDismissKey(active: ActiveCompletionContext): string {
+  return active.kind === "call"
+    ? `call:${active.context.tokenStart}`
+    : `param:${active.context.objectOpenPos}:${active.context.tokenStart}`;
+}
+
+/** Maps parameter location labels to subtle badge colors inside the parameter completion popover. */
+function paramLocationBadgeClass(location: FusedCallParamLocation): string {
+  switch (location) {
+    case "path":
+      return "bg-violet-50 text-violet-700";
+    case "query":
+      return "bg-sky-50 text-sky-700";
+    case "header":
+      return "bg-amber-50 text-amber-700";
+    case "cookie":
+      return "bg-orange-50 text-orange-700";
+    default:
+      return "bg-slate-100 text-slate-600";
+  }
 }
 
 /** Resolves language-specific display chrome without branching across the main editor render body. */
@@ -87,23 +127,6 @@ function editorPresentation(options: {
     langLabel: byLanguage.langLabel,
     heightClassName: options.compact || byLanguage.compactDefault ? "h-64" : "h-96",
   };
-}
-
-/** Maps HTTP method labels to compact semantic badge styles inside operation autocomplete rows. */
-function methodBadgeClass(method?: string): string {
-  switch ((method ?? "").toUpperCase()) {
-    case "GET":
-      return "bg-emerald-50 text-emerald-700";
-    case "POST":
-      return "bg-blue-50 text-blue-700";
-    case "PUT":
-    case "PATCH":
-      return "bg-amber-50 text-amber-700";
-    case "DELETE":
-      return "bg-red-50 text-red-700";
-    default:
-      return "bg-slate-100 text-slate-600";
-  }
 }
 
 /** Computes a clamped vertical pixel offset inside the editor viewport for the floating completion popover. */
@@ -200,34 +223,68 @@ function useCodeHistory(
   };
 }
 
-/** Manages inline `fused.call("` autocomplete state, keyboard selection, and imperative click-to-insert edits. */
-function useCallCompletionController(options: {
+/** Returns an empty closed completion snapshot shared across idle, disabled, and dismissed states. */
+function emptyCompletionSnapshot() {
+  return {
+    popoverOpen: false,
+    callContext: null as FusedCallContext | null,
+    paramContext: null as FusedCallParamsContext | null,
+    suggestions: [] as FusedCallSuggestion[],
+    paramSuggestions: [] as FusedCallParamSuggestion[],
+    totalParamsForCall: 0,
+    activeCount: 0,
+    activeQuery: "",
+  };
+}
+
+/** Derives the open completion snapshot for a `fused.call("<service>:<op>")` first-argument context. */
+function deriveCallModeSnapshot(callContext: FusedCallContext, callCompletions?: FusedCallSuggestion[]) {
+  const suggestions = filterFusedCallSuggestions(callCompletions ?? [], callContext.query, 10);
+  return { ...emptyCompletionSnapshot(), popoverOpen: true, callContext, suggestions, activeCount: suggestions.length, activeQuery: callContext.query };
+}
+
+/** Derives the open completion snapshot for a `fused.call("<id>", { ... })` second-argument parameter context. */
+function deriveParamModeSnapshot(
+  paramContext: FusedCallParamsContext,
+  callParamsByCallId?: Record<string, FusedCallParamSuggestion[]>,
+) {
+  const loaded = callParamsByCallId?.[paramContext.callId.trim().toLowerCase()] ?? [];
+  const paramSuggestions = filterFusedCallParamSuggestions(loaded, paramContext.query, paramContext.usedKeys, 12);
+  return { ...emptyCompletionSnapshot(), popoverOpen: true, paramContext, paramSuggestions, totalParamsForCall: loaded.length, activeCount: paramSuggestions.length, activeQuery: paramContext.query };
+}
+
+/** Derives the active popover state and filtered operation/parameter lists from controller state. */
+function deriveCompletionSnapshot(params: {
   enabled: boolean;
-  value: string;
   disabled?: boolean;
   reviewing: boolean;
-  setReview: (review: boolean) => void;
+  activeContext: ActiveCompletionContext | null;
+  dismissedKey: string | null;
   callCompletions?: FusedCallSuggestion[];
-  onSearchCallCompletions?: (query: string) => void;
-  onChange: (value: string) => void;
-  textarea: RefObject<HTMLTextAreaElement | null>;
-  pendingSelection: { current: CodeSelection | null };
-  history: ReturnType<typeof useCodeHistory>;
-  editorHandleRef?: MutableRefObject<TypeScriptEditorHandle | null>;
+  callParamsByCallId?: Record<string, FusedCallParamSuggestion[]>;
 }) {
-  const { enabled, value, disabled, reviewing, setReview, callCompletions, onSearchCallCompletions, onChange, textarea, pendingSelection, history, editorHandleRef } = options;
-  const [callContext, setCallContext] = useState<FusedCallContext | null>(null);
-  const [dismissedTokenStart, setDismissedTokenStart] = useState<number | null>(null);
-  const [activeIndex, setActiveIndex] = useState(0);
+  const { enabled, disabled, reviewing, activeContext, dismissedKey, callCompletions, callParamsByCallId } = params;
+  // Closed when completion is disabled, reviewing diffs, outside a trigger slot, or explicitly dismissed.
+  if (!enabled || disabled || reviewing || !activeContext) return emptyCompletionSnapshot();
+  if (dismissedKey === completionDismissKey(activeContext)) return emptyCompletionSnapshot();
+  return activeContext.kind === "call"
+    ? deriveCallModeSnapshot(activeContext.context, callCompletions)
+    : deriveParamModeSnapshot(activeContext.context, callParamsByCallId);
+}
+
+/** Notifies external operation-search and parameter-schema loaders when the active inline context changes. */
+function useCompletionProviderEffects(options: {
+  popoverOpen: boolean;
+  callContext: FusedCallContext | null;
+  paramContext: FusedCallParamsContext | null;
+  onSearchCallCompletions?: (query: string) => void;
+  onRequestCallParams?: (callId: string) => void;
+}) {
+  const { popoverOpen, callContext, paramContext, onSearchCallCompletions, onRequestCallParams } = options;
   const lastSearchedQuery = useRef<string | null>(null);
+  const lastRequestedCallId = useRef<string | null>(null);
 
-  const popoverOpen = enabled && !disabled && !reviewing && Boolean(callContext) && dismissedTokenStart !== callContext?.tokenStart;
-  const suggestions = useMemo(
-    () => (popoverOpen && callContext ? filterFusedCallSuggestions(callCompletions ?? [], callContext.query, 10) : []),
-    [popoverOpen, callContext, callCompletions],
-  );
-
-  // Notify the parent search provider whenever the inline `fused.call("` query text changes.
+  // Notify the parent operation search provider whenever the inline `fused.call("` query changes.
   useEffect(() => {
     if (!popoverOpen || !callContext || !onSearchCallCompletions) {
       lastSearchedQuery.current = null;
@@ -238,36 +295,79 @@ function useCallCompletionController(options: {
     onSearchCallCompletions(callContext.query);
   }, [popoverOpen, callContext?.query, onSearchCallCompletions]);
 
-  // Reset highlighted option to the top-ranked match whenever results change.
-  useEffect(() => { setActiveIndex(0); }, [callContext?.query, suggestions.length]);
+  // Request exact operation parameter metadata whenever the caret enters `fused.call("<id>", { ... })`.
+  useEffect(() => {
+    if (!popoverOpen || !paramContext || !onRequestCallParams) {
+      lastRequestedCallId.current = null;
+      return;
+    }
+    const normalized = paramContext.callId.trim().toLowerCase();
+    if (lastRequestedCallId.current === normalized) return;
+    lastRequestedCallId.current = normalized;
+    onRequestCallParams(paramContext.callId);
+  }, [popoverOpen, paramContext?.callId, onRequestCallParams]);
+}
+
+/** Manages inline `fused.call("` operation and `{ ... }` parameter autocomplete state and imperative insertions. */
+function useCallCompletionController(options: {
+  enabled: boolean;
+  value: string;
+  disabled?: boolean;
+  reviewing: boolean;
+  setReview: (review: boolean) => void;
+  callCompletions?: FusedCallSuggestion[];
+  onSearchCallCompletions?: (query: string) => void;
+  callParamsByCallId?: Record<string, FusedCallParamSuggestion[]>;
+  onRequestCallParams?: (callId: string) => void;
+  onChange: (value: string) => void;
+  textarea: RefObject<HTMLTextAreaElement | null>;
+  pendingSelection: { current: CodeSelection | null };
+  history: ReturnType<typeof useCodeHistory>;
+  editorHandleRef?: MutableRefObject<TypeScriptEditorHandle | null>;
+}) {
+  const { enabled, value, disabled, reviewing, setReview, callCompletions, onSearchCallCompletions, callParamsByCallId, onRequestCallParams, onChange, textarea, pendingSelection, history, editorHandleRef } = options;
+  const [activeContext, setActiveContext] = useState<ActiveCompletionContext | null>(null);
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+  const [activeIndex, setActiveIndex] = useState(0);
+
+  const snapshot = useMemo(
+    () => deriveCompletionSnapshot({ enabled, disabled, reviewing, activeContext, dismissedKey, callCompletions, callParamsByCallId }),
+    [enabled, disabled, reviewing, activeContext, dismissedKey, callCompletions, callParamsByCallId],
+  );
+  const { popoverOpen, callContext, paramContext, suggestions, paramSuggestions, totalParamsForCall, activeCount, activeQuery } = snapshot;
+
+  useCompletionProviderEffects({ popoverOpen, callContext, paramContext, onSearchCallCompletions, onRequestCallParams });
+
+  // Reset highlighted option to the top-ranked match whenever active context or results change.
+  useEffect(() => { setActiveIndex(0); }, [activeContext?.kind, activeQuery, activeCount]);
 
   /** Commits one completion or snippet insertion onto the undo stack and moves focus back to the editor. */
   function commitCallEdit(beforeSelection: CodeSelection | null, nextValue: string, nextSelection: CodeSelection) {
     pendingSelection.current = nextSelection;
     history.record(nextValue, "discrete", beforeSelection, nextSelection);
-    setCallContext(null);
-    setDismissedTokenStart(null);
+    setActiveContext(null);
+    setDismissedKey(null);
     onChange(nextValue);
     textarea.current?.focus();
   }
 
-  /** Refreshes inline `fused.call("` detection from the active buffer and caret offset. */
+  /** Refreshes inline operation or parameter completion detection from the active buffer and caret offset. */
   function syncContext(sourceText: string, cursor: number | null, forceOpen = false) {
     if (!enabled || disabled || cursor === null) {
-      setCallContext(null);
+      setActiveContext(null);
       return;
     }
-    const detected = detectFusedCallContext(sourceText, cursor, forceOpen);
+    const detected = detectActiveCompletionContext(sourceText, cursor, forceOpen);
     if (!detected) {
-      setCallContext(null);
-      setDismissedTokenStart(null);
+      setActiveContext(null);
+      setDismissedKey(null);
       return;
     }
-    if (forceOpen) setDismissedTokenStart(null);
-    setCallContext(detected);
+    if (forceOpen) setDismissedKey(null);
+    setActiveContext(detected);
   }
 
-  /** Applies one inline completion as a single discrete undoable edit. */
+  /** Applies one inline operation completion as a single discrete undoable edit. */
   function applySuggestion(item: FusedCallSuggestion) {
     if (disabled || !callContext) return;
     const before = textarea.current ? readTextareaSelection(textarea.current) : history.lastSelection();
@@ -275,36 +375,55 @@ function useCallCompletionController(options: {
     commitCallEdit(before, edit.nextValue, edit.nextSelection);
   }
 
+  /** Applies one inline operation parameter completion as a single discrete undoable edit. */
+  function applyParamSuggestion(item: FusedCallParamSuggestion) {
+    if (disabled || !paramContext) return;
+    const before = textarea.current ? readTextareaSelection(textarea.current) : history.lastSelection();
+    const edit = applyFusedCallParamCompletion(value, paramContext, item);
+    commitCallEdit(before, edit.nextValue, edit.nextSelection);
+  }
+
   /** Reopens or opens inline completions when the author presses Ctrl+Space inside `fused.call(...)`. */
   function tryOpenWithCtrlSpace(event: KeyboardEvent<HTMLTextAreaElement>): boolean {
     if (!enabled || disabled || reviewing || !isCtrlSpaceKey(event)) return false;
     const sel = readTextareaSelection(event.currentTarget);
-    const detected = sel ? detectFusedCallContext(value, sel.start, true) : null;
+    const detected = sel ? detectActiveCompletionContext(value, sel.start, true) : null;
     if (!detected) return false;
     event.preventDefault();
-    setDismissedTokenStart(null);
-    setCallContext(detected);
+    setDismissedKey(null);
+    setActiveContext(detected);
     return true;
+  }
+
+  /** Accepts the highlighted item from whichever inline completion list is currently active. */
+  function acceptHighlightedItem() {
+    if (callContext) {
+      applySuggestion(suggestions[Math.min(activeIndex, suggestions.length - 1)]);
+      return;
+    }
+    if (paramContext) {
+      applyParamSuggestion(paramSuggestions[Math.min(activeIndex, paramSuggestions.length - 1)]);
+    }
   }
 
   /** Handles Ctrl+Space and popover navigation keys, returning true when the event was consumed. */
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): boolean {
     if (tryOpenWithCtrlSpace(event)) return true;
-    if (!popoverOpen || !callContext) return false;
+    if (!popoverOpen || !activeContext) return false;
     if (event.key === "Escape") {
       event.preventDefault();
-      setDismissedTokenStart(callContext.tokenStart);
+      setDismissedKey(completionDismissKey(activeContext));
       return true;
     }
-    if (suggestions.length === 0) return false;
+    if (activeCount === 0) return false;
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      setActiveIndex((index) => (index + (event.key === "ArrowDown" ? 1 : -1) + suggestions.length) % suggestions.length);
+      setActiveIndex((index) => (index + (event.key === "ArrowDown" ? 1 : -1) + activeCount) % activeCount);
       return true;
     }
     if (!isCompletionAcceptKey(event)) return false;
     event.preventDefault();
-    applySuggestion(suggestions[Math.min(activeIndex, suggestions.length - 1)]);
+    acceptHighlightedItem();
     return true;
   }
 
@@ -327,7 +446,20 @@ function useCallCompletionController(options: {
     };
   }
 
-  return { popoverOpen, callContext, suggestions, activeIndex, setActiveIndex, syncContext, applySuggestion, handleKeyDown };
+  return {
+    popoverOpen,
+    callContext,
+    paramContext,
+    suggestions,
+    paramSuggestions,
+    totalParamsForCall,
+    activeIndex,
+    setActiveIndex,
+    syncContext,
+    applySuggestion,
+    applyParamSuggestion,
+    handleKeyDown,
+  };
 }
 
 /** Renders compact Undo/Redo controls beside the change-review action in the editor header. */
@@ -353,6 +485,55 @@ function CodeReviewPane({ label, rows }: { label: string; rows: ReturnType<typeo
   </div>;
 }
 
+/** Shared floating listbox shell for both operation-ID and operation-parameter inline completion popovers. */
+function CompletionPopoverShell({
+  ariaLabel,
+  header,
+  loading,
+  loadingLabel,
+  top,
+  hasItems,
+  emptyMessage,
+  children,
+}: {
+  ariaLabel: string;
+  header: ReactNode;
+  loading?: boolean;
+  loadingLabel: string;
+  top: number;
+  hasItems: boolean;
+  emptyMessage: string;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      role="listbox"
+      aria-label={ariaLabel}
+      style={{ top }}
+      className="absolute left-12 right-4 z-30 max-w-xl overflow-hidden rounded-lg border border-slate-200 bg-white font-sans shadow-lg"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-slate-100 bg-slate-50 px-3 py-1.5 text-[11px] text-slate-500">
+        {header}
+        {/* Indicate active Registry reads without blocking already-available local suggestions. */}
+        {loading && (
+          <span className="inline-flex shrink-0 items-center gap-1 text-slate-400">
+            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+            {loadingLabel}
+          </span>
+        )}
+      </div>
+      {hasItems ? (
+        <div className="max-h-44 overflow-y-auto py-1">{children}</div>
+      ) : (
+        <p className="px-3 py-2.5 text-xs text-slate-500">{emptyMessage}</p>
+      )}
+      <div className="border-t border-slate-100 bg-slate-50 px-3 py-1 text-[10px] text-slate-400">
+        ↑↓ navigate · Enter or Tab insert · Esc dismiss
+      </div>
+    </div>
+  );
+}
+
 /** Renders the floating inline `fused.call("` operation completion popover inside the editor frame. */
 function CallCompletionPopover({
   query,
@@ -372,69 +553,123 @@ function CallCompletionPopover({
   onHover: (index: number) => void;
 }) {
   return (
-    <div
-      role="listbox"
-      aria-label="Workspace operation completions"
-      style={{ top }}
-      className="absolute left-12 right-4 z-30 max-w-xl overflow-hidden rounded-lg border border-slate-200 bg-white font-sans shadow-lg"
+    <CompletionPopoverShell
+      ariaLabel="Workspace operation completions"
+      header={<span className="truncate font-mono text-slate-600">fused.call(&quot;{query}&quot;)</span>}
+      loading={loading}
+      loadingLabel="Searching…"
+      top={top}
+      hasItems={suggestions.length > 0}
+      emptyMessage={loading ? "Searching workspace operations…" : 'No matching operations. Try "service:", "service:op", or a description.'}
     >
-      <div className="flex items-center justify-between gap-2 border-b border-slate-100 bg-slate-50 px-3 py-1.5 text-[11px] text-slate-500">
-        <span className="truncate font-mono text-slate-600">fused.call(&quot;{query}&quot;)</span>
-        {/* Indicate active Registry search without blocking already-available local suggestions. */}
-        {loading && (
-          <span className="inline-flex shrink-0 items-center gap-1 text-slate-400">
-            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-            Searching…
-          </span>
-        )}
-      </div>
-      {suggestions.length > 0 ? (
-        <div className="max-h-44 overflow-y-auto py-1">
-          {suggestions.map((item, index) => {
-            const active = index === activeIndex;
-            return (
-              <button
-                key={item.callId}
-                type="button"
-                role="option"
-                aria-selected={active}
-                onMouseDown={/** Keep focus on the textarea so caret restoration stays seamless on click. */ (event) => event.preventDefault()}
-                onMouseEnter={() => onHover(index)}
-                onClick={() => onSelect(item)}
-                className={`flex w-full items-start justify-between gap-2 px-3 py-1.5 text-left transition-colors ${active ? "bg-violet-50 text-slate-950" : "text-slate-700 hover:bg-slate-50"}`}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate font-mono text-xs font-medium text-slate-900">{item.callId}</span>
-                    {item.selected && <span className="shrink-0 rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-medium text-violet-700">Selected</span>}
-                    {item.deprecated && <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">Deprecated</span>}
-                  </div>
-                  {(item.path || item.description) && (
-                    <p className="mt-0.5 truncate text-[11px] text-slate-500">
-                      {item.path && <span className="font-mono text-slate-600">{item.path}</span>}
-                      {item.path && item.description && " · "}
-                      {item.description}
-                    </p>
-                  )}
-                </div>
-                {item.method && (
-                  <span className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${methodBadgeClass(item.method)}`}>
-                    {item.method}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      ) : (
-        <p className="px-3 py-2.5 text-xs text-slate-500">
-          {loading ? "Searching workspace operations…" : 'No matching operations. Try "service:", "service:op", or a description.'}
-        </p>
-      )}
-      <div className="border-t border-slate-100 bg-slate-50 px-3 py-1 text-[10px] text-slate-400">
-        ↑↓ navigate · Enter or Tab insert · Esc dismiss
-      </div>
-    </div>
+      {suggestions.map((item, index) => {
+        const active = index === activeIndex;
+        return (
+          <button
+            key={item.callId}
+            type="button"
+            role="option"
+            aria-selected={active}
+            onMouseDown={/** Keep focus on the textarea so caret restoration stays seamless on click. */ (event) => event.preventDefault()}
+            onMouseEnter={() => onHover(index)}
+            onClick={() => onSelect(item)}
+            className={`flex w-full items-start justify-between gap-2 px-3 py-1.5 text-left transition-colors ${active ? "bg-violet-50 text-slate-950" : "text-slate-700 hover:bg-slate-50"}`}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate font-mono text-xs font-medium text-slate-900">{item.callId}</span>
+                {item.selected && <span className="shrink-0 rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-medium text-violet-700">Selected</span>}
+                {item.deprecated && <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">Deprecated</span>}
+              </div>
+              {(item.path || item.description) && (
+                <p className="mt-0.5 truncate text-[11px] text-slate-500">
+                  {item.path && <span className="font-mono text-slate-600">{item.path}</span>}
+                  {item.path && item.description && " · "}
+                  {item.description}
+                </p>
+              )}
+            </div>
+            {item.method && (
+              <span className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${fusedCallMethodBadgeClass(item.method)}`}>
+                {item.method}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </CompletionPopoverShell>
+  );
+}
+
+/** Chooses a clear empty-state message for the parameter completion popover. */
+function paramEmptyMessage(loading: boolean | undefined, query: string, totalParams: number): string {
+  // Distinguish active fetching, filtered misses, exhausted params, and zero-arg operations.
+  if (loading) return "Loading operation parameters…";
+  if (query.trim()) return `No matching parameters for "${query.trim()}".`;
+  if (totalParams > 0) return "All parameters for this operation are already set.";
+  return "This operation takes no input parameters.";
+}
+
+/** Renders the floating inline `fused.call("<service>:<op>", { ... })` parameter completion popover. */
+function ParamCompletionPopover({
+  callId,
+  query,
+  params,
+  totalParams,
+  activeIndex,
+  loading,
+  top,
+  onSelect,
+  onHover,
+}: {
+  callId: string;
+  query: string;
+  params: FusedCallParamSuggestion[];
+  totalParams: number;
+  activeIndex: number;
+  loading?: boolean;
+  top: number;
+  onSelect: (item: FusedCallParamSuggestion) => void;
+  onHover: (index: number) => void;
+}) {
+  return (
+    <CompletionPopoverShell
+      ariaLabel="Operation parameter completions"
+      header={<span className="truncate font-mono text-slate-600">{callId} <span className="font-sans text-slate-400">params</span></span>}
+      loading={loading}
+      loadingLabel="Loading…"
+      top={top}
+      hasItems={params.length > 0}
+      emptyMessage={paramEmptyMessage(loading, query, totalParams)}
+    >
+      {params.map((item, index) => {
+        const active = index === activeIndex;
+        return (
+          <button
+            key={item.name}
+            type="button"
+            role="option"
+            aria-selected={active}
+            onMouseDown={/** Keep focus on the textarea so caret restoration stays seamless on click. */ (event) => event.preventDefault()}
+            onMouseEnter={() => onHover(index)}
+            onClick={() => onSelect(item)}
+            className={`flex w-full items-start justify-between gap-2 px-3 py-1.5 text-left transition-colors ${active ? "bg-violet-50 text-slate-950" : "text-slate-700 hover:bg-slate-50"}`}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate font-mono text-xs font-medium text-slate-900">{item.name}</span>
+                {item.required && <span className="shrink-0 rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700">Required</span>}
+                <span className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${paramLocationBadgeClass(item.location)}`}>{item.location}</span>
+              </div>
+              {item.description && <p className="mt-0.5 truncate text-[11px] text-slate-500">{item.description}</p>}
+            </div>
+            <span className="mt-0.5 max-w-[10rem] shrink-0 truncate rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600" title={item.type}>
+              {item.type}
+            </span>
+          </button>
+        );
+      })}
+    </CompletionPopoverShell>
   );
 }
 
@@ -506,8 +741,55 @@ function isCallAutocompleteEnabled(
   return language === "typescript" && (callCompletions !== undefined || onSearchCallCompletions !== undefined);
 }
 
+/** Renders whichever inline completion popover (operation ID or operation parameters) is currently active. */
+function ActiveCompletionPopover({
+  completions,
+  value,
+  scrollTop,
+  loadingCompletions,
+  loadingCallParams,
+}: {
+  completions: ReturnType<typeof useCallCompletionController>;
+  value: string;
+  scrollTop: number;
+  loadingCompletions?: boolean;
+  loadingCallParams?: boolean;
+}) {
+  // Suppress popovers whenever completion is closed or neither context is active.
+  if (!completions.popoverOpen) return null;
+  if (completions.callContext) {
+    return (
+      <CallCompletionPopover
+        query={completions.callContext.query}
+        suggestions={completions.suggestions}
+        activeIndex={Math.min(completions.activeIndex, Math.max(0, completions.suggestions.length - 1))}
+        loading={loadingCompletions}
+        top={popoverTopOffset(value, completions.callContext.tokenStart, scrollTop)}
+        onSelect={completions.applySuggestion}
+        onHover={completions.setActiveIndex}
+      />
+    );
+  }
+  if (completions.paramContext) {
+    return (
+      <ParamCompletionPopover
+        callId={completions.paramContext.callId}
+        query={completions.paramContext.query}
+        params={completions.paramSuggestions}
+        totalParams={completions.totalParamsForCall}
+        activeIndex={Math.min(completions.activeIndex, Math.max(0, completions.paramSuggestions.length - 1))}
+        loading={loadingCallParams}
+        top={popoverTopOffset(value, completions.paramContext.tokenStart, scrollTop)}
+        onSelect={completions.applyParamSuggestion}
+        onHover={completions.setActiveIndex}
+      />
+    );
+  }
+  return null;
+}
+
 /** Shares native editing and line-level change review without mixing removed text into the authored value. */
-export function TypeScriptEditor({ id, value, baseline, onChange, disabled, required, language = "typescript", validationMessage = "", describedBy, label: labelOverride, filename, placeholder, compact, headerActions, formatPastedSource, callCompletions, onSearchCallCompletions, loadingCompletions, editorHandleRef }: TypeScriptEditorProps) {
+export function TypeScriptEditor({ id, value, baseline, onChange, disabled, required, language = "typescript", validationMessage = "", describedBy, label: labelOverride, filename, placeholder, compact, headerActions, formatPastedSource, callCompletions, onSearchCallCompletions, loadingCompletions, callParamsByCallId, onRequestCallParams, loadingCallParams, editorHandleRef }: TypeScriptEditorProps) {
   const presentation = editorPresentation({ language, label: labelOverride, filename, placeholder, compact });
   const textarea = useRef<HTMLTextAreaElement>(null);
   const pendingSelection = useRef<CodeSelection | null>(null);
@@ -529,6 +811,8 @@ export function TypeScriptEditor({ id, value, baseline, onChange, disabled, requ
     setReview,
     callCompletions,
     onSearchCallCompletions,
+    callParamsByCallId,
+    onRequestCallParams,
     onChange,
     textarea,
     pendingSelection,
@@ -627,17 +911,13 @@ export function TypeScriptEditor({ id, value, baseline, onChange, disabled, requ
       <div ref={highlight} aria-hidden="true" className="fused-code-highlight pointer-events-none absolute inset-0 overflow-hidden">{highlighted}</div>
       <div ref={gutter} aria-hidden="true" className="fused-code-highlight pointer-events-none absolute inset-y-0 left-0 z-10 w-10 overflow-hidden border-r border-slate-100 bg-slate-50 text-right text-slate-400"><pre className="m-0 py-4 pr-2" style={textMetrics}>{Array.from({ length: lineCount }, (_, index) => index + 1).join("\n")}</pre></div>
       <textarea ref={textarea} id={id} aria-label={presentation.label} aria-describedby={`${id}-help ${describedBy ?? ""}`} aria-invalid={Boolean(validationMessage)} onKeyDown={handleKeyDown} onPaste={handlePaste} onSelect={/** Tracks caret movement for undo selection and inline fused.call(" autocomplete context. */ (event) => { history.trackSelection(event.currentTarget); const sel = readTextareaSelection(event.currentTarget); completions.syncContext(event.currentTarget.value, sel && sel.start === sel.end ? sel.start : null); }} value={value} onChange={updateSource} onScroll={syncScroll} required={required} disabled={disabled} spellCheck={false} autoCapitalize="off" autoComplete="off" autoCorrect="off" wrap="off" placeholder={presentation.placeholder} className="absolute inset-0 m-0 h-full w-full resize-none overflow-auto border-0 bg-transparent text-transparent caret-slate-900 outline-none placeholder:text-slate-400 selection:bg-violet-200/60 disabled:cursor-wait" style={{ ...textMetrics, padding: "16px 16px 16px 56px" }} />
-      {completions.popoverOpen && completions.callContext && (
-        <CallCompletionPopover
-          query={completions.callContext.query}
-          suggestions={completions.suggestions}
-          activeIndex={Math.min(completions.activeIndex, Math.max(0, completions.suggestions.length - 1))}
-          loading={loadingCompletions}
-          top={popoverTopOffset(value, completions.callContext.tokenStart, textarea.current?.scrollTop ?? 0)}
-          onSelect={completions.applySuggestion}
-          onHover={completions.setActiveIndex}
-        />
-      )}
+      <ActiveCompletionPopover
+        completions={completions}
+        value={value}
+        scrollTop={textarea.current?.scrollTop ?? 0}
+        loadingCompletions={loadingCompletions}
+        loadingCallParams={loadingCallParams}
+      />
     </div>
     <div className="flex justify-between gap-4 border-t border-slate-100 px-4 py-1.5 text-[10px] font-normal text-slate-400"><span id={`${id}-help`}>{editorHelpCopy(diff.reviewing, autocompleteEnabled)}</span><span aria-hidden="true">{lineCount} lines</span></div>
   </div>;

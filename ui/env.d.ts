@@ -17,7 +17,6 @@ declare global {
     __FUSED_ENV?: {
       BACKEND_URL?: string;
       ENGINE_PUBLIC_URL?: string;
-      ENGINE_PUBLIC_GRPC_URL?: string;
       [key: string]: unknown;
     };
     // Re-exposed subset of __FUSED_ENV plus loader-derived values, read by

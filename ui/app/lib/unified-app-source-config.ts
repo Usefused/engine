@@ -50,7 +50,7 @@ export function renderStarterFusedAppSource(name = "my-app", version = "1.0.0", 
   const options = safeOwner
     ? `{ version: ${formatStringLiteral(safeVersion)}, ownerTeam: ${formatStringLiteral(safeOwner)} }`
     : `{ version: ${formatStringLiteral(safeVersion)} }`;
-  // Bind `{ fused: _fused }` without `void fused;` so Engine's strict AST compiler accepts starter Apps immediately.
+  // Bind `{ fused }` directly without `void fused;` so Engine's strict AST compiler accepts starter Apps immediately.
   return [
     'import * as z from "zod/mini";',
     'import { app, useFunction } from "@fused/unified-app";',
@@ -62,8 +62,8 @@ export function renderStarterFusedAppSource(name = "my-app", version = "1.0.0", 
     "    input: z.object({}),",
     "    output: z.object({ ok: z.boolean() }),",
     '    idempotency: "off",',
-    "    async execute(_input, { fused: _fused }) {",
-    '      // Rename _fused to fused and type fused.call(" to autocomplete workspace operations, or insert from the operations panel.',
+    "    async execute(_input, { fused }) {",
+    '      // Type fused.call(" to autocomplete workspace operations, or insert from the operations panel.',
     '      // const result = await fused.call("service-name:operationName", {});',
     "      return { ok: true };",
     "    },",

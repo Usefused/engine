@@ -1,5 +1,11 @@
 import type { HostedEngineState, EngineUpgradeIntent } from "./hosted-engine-upgrade";
-import { mcpCatalogPath, type McpCatalogSnapshot, type McpCatalogPreview, type McpDiscoveryInput } from "./mcp-catalog.ts";
+import {
+  mcpCatalogPath,
+  type McpBucketDiscoveryRequest,
+  type McpCatalogPreview,
+  type McpCatalogResponse,
+  type McpCatalogSnapshot,
+} from "./mcp-catalog.ts";
 import { getCSRFToken, purgeLegacyBrowserCredential } from "./session";
 import { credentialedRequestInit, credentialedResponseLoginPath } from "./browser-request";
 import type { ServiceAuthOption } from "./service-auth";
@@ -751,6 +757,13 @@ export interface SpecificationImportTarget {
   revision: number;
 }
 
+export interface SpecImportDiscoveryAuth {
+  bucket?: string;
+  secret: string;
+  service_id?: string;
+  header?: string;
+}
+
 export interface ServiceWebhookEditorSource extends SpecificationImportTarget {
   source_content: string;
 }
@@ -1186,15 +1199,6 @@ export interface AppExecutionAnalytics extends EngineExecutionAnalyticsSummary {
   by_service: EngineExecutionBreakdown[];
 }
 
-export interface WorkspaceExecutionAnalytics extends EngineExecutionAnalyticsSummary {
-  inbound_calls: number;
-  by_service: EngineExecutionBreakdown[];
-  most_used_sdk?: EngineExecutionBreakdown | null;
-  most_used_service?: EngineExecutionBreakdown | null;
-  most_failed_service?: EngineExecutionBreakdown | null;
-  most_used_bucket?: EngineExecutionBreakdown | null;
-}
-
 export interface PublicServiceInsights {
   source: "fused_engines_aggregate";
   generated_at: string;
@@ -1306,60 +1310,6 @@ export interface ConnectionResource {
   updated_at?: string;
 }
 
-export interface WorkspaceConnectionBinding {
-  id: string;
-  source_kind: "literal" | "connection_resource";
-  literal_value?: string;
-  source_path?: string;
-  target_location: "base_url" | "header" | "query" | "path" | "body";
-  target_name?: string;
-  operation_ids: string[];
-  mode: "default" | "force";
-  provenance: "workspace" | "provider" | "fused";
-  source_profile_revision?: number;
-}
-
-export interface WorkspaceConnectionProfile {
-  service_id: string;
-  service_version_id: string;
-  auth_type: "oauth" | "oidc";
-  registry_profile_id?: string;
-  profile_revision: number;
-  profile_hash: string;
-  provenance: "workspace" | "provider" | "fused";
-  source?: "workspace" | "provider" | "fused";
-  has_workspace_override?: boolean;
-  is_public: boolean;
-  profile: Record<string, unknown>;
-  bindings: WorkspaceConnectionBinding[];
-}
-
-const workspaceConnectionProfileSelection = `
-  service_id
-  service_version_id
-  auth_type
-  registry_profile_id
-  profile_revision
-  profile_hash
-  provenance
-  source
-  has_workspace_override
-  is_public
-  profile
-  bindings {
-    id
-    source_kind
-    literal_value
-    source_path
-    target_location
-    target_name
-    operation_ids
-    mode
-    provenance
-    source_profile_revision
-  }
-`;
-
 export interface SecretMeta {
   exportable?: boolean;
   service_name?: string | null;
@@ -1396,25 +1346,45 @@ export interface OAuthConnectedApp {
   granted_at: string;
 }
 
-export interface BridgeInstallation { pairing_id: string; name: string; scope: "workspace" | "profiles"; profile_ids: string[]; generation: number; }
-export interface BridgeManifest { state: "online" | "offline"; profile_id: string; revision: string; manifest_hash: string; document: { operations: Array<{ connection_id: string; operation_id: string; contract_hash: string; contract_json: string }> }; }
-
 export const api = {
-  bridges: {
-    /** Read only sanitized installation metadata through the normal browser session. */
-    list: () => req<{ bridges: BridgeInstallation[] }>("/bridges"),
-    /** Use Engine's persisted digest rather than hashing reformatted JSON in the browser. */
-    manifests: (id: string) => req<{ manifests: BridgeManifest[] }>(`/bridges/${encodeURIComponent(id)}/manifests`),
-    /** Revoke only the explicitly selected installation using the shared CSRF boundary. */
-    revoke: (id: string) => req<{ revoked: boolean }>(`/bridges/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  },
   mcpCatalog: {
-    /** Reads the caller's saved snapshot without contacting the upstream server. */
-    get: (serviceID: string, versionID: string, signal?: AbortSignal) => req<{ catalog: McpCatalogSnapshot | null }>(mcpCatalogPath(serviceID, versionID), { signal }),
-    /** Produces a bounded, server-owned preview before the user imports a catalog. */
-    discover: (serviceID: string, versionID: string, input: McpDiscoveryInput, signal?: AbortSignal) => req<McpCatalogPreview>(`${mcpCatalogPath(serviceID, versionID)}/discover`, { method: "POST", body: JSON.stringify(input), signal }),
-    /** Applies only the reviewed draft; the browser never supplies catalog definitions. */
-    apply: (serviceID: string, versionID: string, draftID: string, signal?: AbortSignal) => req<McpCatalogSnapshot>(`${mcpCatalogPath(serviceID, versionID)}/apply`, { method: "POST", body: JSON.stringify({ draft_id: draftID }), signal }),
+    /** Reads the saved bucket-scoped (or baseline) MCP snapshot and list of synced buckets without contacting upstream. */
+    get: (
+      serviceID: string,
+      versionID: string,
+      bucketOrSignal?: string | AbortSignal,
+      maybeSignal?: AbortSignal,
+    ) => {
+      // Support both get(serviceID, versionID, signal) and get(serviceID, versionID, bucket, signal) call shapes.
+      const bucket = typeof bucketOrSignal === "string" ? bucketOrSignal : undefined;
+      const signal = typeof bucketOrSignal === "string" ? maybeSignal : bucketOrSignal;
+      return req<McpCatalogResponse>(mcpCatalogPath(serviceID, versionID, bucket), { signal });
+    },
+    /** Produces a bounded, server-owned preview for a specific credential bucket using secret or OAuth connection auth. */
+    discover: (
+      serviceID: string,
+      versionID: string,
+      input: McpBucketDiscoveryRequest,
+      signal?: AbortSignal,
+    ) =>
+      req<McpCatalogPreview>(`${mcpCatalogPath(serviceID, versionID)}/discover`, {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal,
+      }),
+    /** Atomically promotes a reviewed bucket-scoped MCP catalog draft for the target bucket. */
+    apply: (
+      serviceID: string,
+      versionID: string,
+      bucket: string,
+      draftID: string,
+      signal?: AbortSignal,
+    ) =>
+      req<McpCatalogSnapshot>(`${mcpCatalogPath(serviceID, versionID)}/apply`, {
+        method: "POST",
+        body: JSON.stringify({ bucket, draft_id: draftID }),
+        signal,
+      }),
   },
   connectedApps: {
     // The authenticated Engine actor determines whose consents are returned.
@@ -1594,6 +1564,8 @@ export const api = {
       destination_version?: string;
       expected_target?: SpecificationImportTarget;
       include_webhook_draft?: boolean;
+      skip_discovery?: boolean;
+      discovery_auth?: SpecImportDiscoveryAuth;
     }) => {
       const { registry_target, ...bodyInput } = input;
       // Attach explicit Cloud target header only when the caller opted into publishing to Fused Cloud Registry.
@@ -2071,26 +2043,6 @@ export const api = {
         )
         .then(({ engineExecutionAnalytics }) => engineExecutionAnalytics),
 
-    // getWorkspaceExecutionAnalytics summarizes the actor's authorized workspace.
-    getWorkspaceExecutionAnalytics: (
-      params: { startDate?: string; endDate?: string } = {}
-    ) =>
-      api
-        .mcpGraphql<{ workspaceExecutionAnalytics: WorkspaceExecutionAnalytics }>(
-          `query WorkspaceExecutionAnalytics($startDate: String, $endDate: String) {
-            workspaceExecutionAnalytics(start_date: $startDate, end_date: $endDate) {
-              total_calls successful_calls failed_calls inbound_calls average_latency_ms median_latency_ms p95_latency_ms
-              by_service { key label total_calls failed_calls inbound_calls p95_latency_ms }
-              most_used_sdk { key label total_calls failed_calls inbound_calls p95_latency_ms }
-              most_used_service { key label total_calls failed_calls inbound_calls p95_latency_ms }
-              most_failed_service { key label total_calls failed_calls inbound_calls p95_latency_ms }
-              most_used_bucket { key label total_calls failed_calls inbound_calls p95_latency_ms }
-            }
-          }`,
-          { startDate: params.startDate || null, endDate: params.endDate || null }
-        )
-        .then(({ workspaceExecutionAnalytics }) => workspaceExecutionAnalytics),
-
     // getPublicServiceInsights forwards every current aggregate scope supported
     // by Engine so callers can choose exact-version or service-wide results.
     getPublicServiceInsights: (params: {
@@ -2344,74 +2296,6 @@ export const api = {
           ({ rediscoverConnectionResources }) => rediscoverConnectionResources
         ),
 
-    // getWorkspaceConnectionProfile reads the exact service-version/auth tuple.
-    getWorkspaceConnectionProfile: (input: {
-      serviceId: string;
-      serviceVersionId: string;
-      authType: string;
-    }) =>
-      api
-        .mcpGraphql<{
-          workspaceConnectionProfile: WorkspaceConnectionProfile | null;
-        }>(
-          `query($serviceId: String!, $serviceVersionId: String!, $authType: String!) {
-            workspaceConnectionProfile(
-              service_id: $serviceId,
-              service_version_id: $serviceVersionId,
-              auth_type: $authType
-            ) {
-              ${workspaceConnectionProfileSelection}
-            }
-          }`,
-          input
-        )
-        .then(({ workspaceConnectionProfile }) => workspaceConnectionProfile),
-
-    // setWorkspaceConnectionProfile validates and replaces one exact workspace
-    // override without floating to another service version.
-    setWorkspaceConnectionProfile: (input: {
-      serviceId: string;
-      serviceVersionId: string;
-      version: string;
-      authType: string;
-      profile: Record<string, unknown>;
-    }) =>
-      api
-        .mcpGraphql<{ setWorkspaceConnectionProfile: WorkspaceConnectionProfile }>(
-          `mutation($serviceId: String!, $serviceVersionId: String!, $version: String!, $authType: String!, $profile: EngineJSON!) {
-            setWorkspaceConnectionProfile(
-              service_id: $serviceId,
-              service_version_id: $serviceVersionId, version: $version,
-              auth_type: $authType, profile: $profile
-            ) {
-              ${workspaceConnectionProfileSelection}
-            }
-          }`,
-          input
-        )
-        .then(({ setWorkspaceConnectionProfile }) => setWorkspaceConnectionProfile),
-
-    // resetWorkspaceConnectionProfile removes only the tuple's workspace
-    // override and leaves its Registry or Fused baseline intact.
-    resetWorkspaceConnectionProfile: (input: {
-      serviceId: string;
-      serviceVersionId: string;
-      authType: string;
-    }) =>
-      api
-        .mcpGraphql<{ resetWorkspaceConnectionProfile: WorkspaceConnectionProfile | null }>(
-          `mutation($serviceId: String!, $serviceVersionId: String!, $authType: String!) {
-            resetWorkspaceConnectionProfile(
-              service_id: $serviceId,
-              service_version_id: $serviceVersionId, auth_type: $authType
-            ) {
-              ${workspaceConnectionProfileSelection}
-            }
-          }`,
-          input
-        )
-        .then(({ resetWorkspaceConnectionProfile }) => resetWorkspaceConnectionProfile),
-
     // listNotifications reads the Engine's merged inbox (Engine-local
     // workspace_*/registry_* rows plus live provider drift) -- the same
     // query `fused-cli plan`/`apply` already prints from, now also readable
@@ -2643,6 +2527,63 @@ export const api = {
           { grant }
         )
         .then(({ executionGrantApprovals }) => executionGrantApprovals),
+    // Reads aggregate execution analytics for one Grant or across the entire workspace within an optional date window.
+    getAnalytics: (
+      grantOrParams:
+        | string
+        | { grant?: string; startDate?: string; endDate?: string } = {}
+    ) => {
+      // Accept either a bare grant identifier or an options object so Grant and Workspace surfaces share one query.
+      const params =
+        typeof grantOrParams === "string"
+          ? { grant: grantOrParams }
+          : grantOrParams;
+      return api
+        .mcpGraphql<{ grantExecutionAnalytics: GrantExecutionAnalytics }>(
+          GET_GRANT_EXECUTION_ANALYTICS_QUERY,
+          {
+            // Send null for omitted filters so the Engine treats them as unscoped workspace queries.
+            grant: params.grant || null,
+            startDate: params.startDate || null,
+            endDate: params.endDate || null,
+          }
+        )
+        .then(({ grantExecutionAnalytics }) => grantExecutionAnalytics);
+    },
+    // Lists paginated metadata-only execution logs for one Grant or across the entire workspace via Engine GraphQL.
+    listExecutionLogs: (
+      params: {
+        grant?: string;
+        startDate?: string;
+        endDate?: string;
+        status?: string;
+        search?: string;
+        limit?: number;
+        offset?: number;
+      } = {}
+    ) =>
+      api
+        .mcpGraphql<{
+          grantExecutionLogs: { items: GrantExecutionLogEntry[]; total: number };
+        }>(LIST_GRANT_EXECUTION_LOGS_QUERY, {
+          // Omit optional scope and window filters as null so Engine applies only active constraints.
+          grant: params.grant || null,
+          startDate: params.startDate || null,
+          endDate: params.endDate || null,
+          status: params.status || "",
+          search: params.search || "",
+          limit: params.limit ?? 10,
+          offset: params.offset ?? 0,
+        })
+        .then(({ grantExecutionLogs }) => grantExecutionLogs),
+    // Reveal raw persisted input/output payloads for one execution on explicit operator click (requires execution.payload.read).
+    getExecutionLogPayload: (executionId: string) =>
+      api
+        .mcpGraphql<{ executionLogPayload: GrantExecutionLogPayload | null }>(
+          GET_EXECUTION_LOG_PAYLOAD_QUERY,
+          { execution_id: executionId }
+        )
+        .then(({ executionLogPayload }) => executionLogPayload),
     // Submit an owning-team approval for a Grant or pending staged change request.
     approve: (id: string, payload: GrantApprovalDecisionRequest = {}) =>
       req<GrantApprovalDecisionResponse>(
@@ -2933,6 +2874,72 @@ export interface GrantApprovalsResponse {
   pending_change_request?: GrantChangeRequest | null;
 }
 
+export interface GrantExecutionBreakdown {
+  key: string;
+  label: string;
+  total_calls: number;
+  failed_calls: number;
+  action_required_calls: number;
+  p95_latency_ms: number;
+}
+
+export interface GrantExecutionAnalytics {
+  total_calls: number;
+  successful_calls: number;
+  failed_calls: number;
+  action_required_calls: number;
+  average_latency_ms: number;
+  p95_latency_ms: number;
+  by_service: GrantExecutionBreakdown[];
+  by_operation: GrantExecutionBreakdown[];
+  by_transport: GrantExecutionBreakdown[];
+  by_grant: GrantExecutionBreakdown[];
+  by_bucket: GrantExecutionBreakdown[];
+  most_failed_service?: GrantExecutionBreakdown | null;
+}
+
+export interface GrantExecutionLogEntry {
+  execution_id: string;
+  operation: string;
+  kind: string;
+  version: string;
+  transport: string;
+  service_id?: string | null;
+  service_slug: string;
+  status: string;
+  status_code: number;
+  attempt: number;
+  principal_id: string;
+  grant_id?: string | null;
+  grant_name?: string | null;
+  token_id: string;
+  parent_token_id?: string | null;
+  bucket_id?: string | null;
+  bucket_name?: string | null;
+  auth_connection_id?: string | null;
+  error_code?: string | null;
+  error_message?: string | null;
+  error_retryable: boolean;
+  action_required_type?: string | null;
+  action_required_reason?: string | null;
+  action_required_service?: string | null;
+  has_input: boolean;
+  has_output: boolean;
+  created_at: string;
+  completed_at?: string | null;
+  latency_ms?: number | null;
+  provider_latency_ms?: number | null;
+  engine_latency_ms?: number | null;
+}
+
+export interface GrantExecutionLogPayload {
+  execution_id: string;
+  input_json?: string | null;
+  output_json?: string | null;
+  selector_json?: string | null;
+  pagination_json?: string | null;
+}
+
 export interface GrantApprovalDecisionRequest {
   service?: string;
   app?: string;
@@ -3124,6 +3131,39 @@ const GET_EXECUTION_GRANT_APPROVALS_QUERY = `query GetExecutionGrantApprovals($g
       requested_by_subject created_at resolved_at
       approvals { ${GRANT_APPROVAL_GRAPHQL_FIELDS} }
     }
+  }
+}`;
+
+const GET_GRANT_EXECUTION_ANALYTICS_QUERY = `query GetExecutionAnalytics($grant: String, $startDate: String, $endDate: String) {
+  grantExecutionAnalytics(grant: $grant, start_date: $startDate, end_date: $endDate) {
+    total_calls successful_calls failed_calls action_required_calls
+    average_latency_ms p95_latency_ms
+    by_service { key label total_calls failed_calls action_required_calls p95_latency_ms }
+    by_operation { key label total_calls failed_calls action_required_calls p95_latency_ms }
+    by_transport { key label total_calls failed_calls action_required_calls p95_latency_ms }
+    by_grant { key label total_calls failed_calls action_required_calls p95_latency_ms }
+    by_bucket { key label total_calls failed_calls action_required_calls p95_latency_ms }
+    most_failed_service { key label total_calls failed_calls action_required_calls p95_latency_ms }
+  }
+}`;
+
+const LIST_GRANT_EXECUTION_LOGS_QUERY = `query ListExecutionLogs($grant: String, $startDate: String, $endDate: String, $status: String, $search: String, $limit: Int, $offset: Int) {
+  grantExecutionLogs(grant: $grant, start_date: $startDate, end_date: $endDate, status: $status, search: $search, limit: $limit, offset: $offset) {
+    total
+    items {
+      execution_id operation kind version transport service_id service_slug
+      status status_code attempt principal_id grant_id grant_name
+      token_id parent_token_id bucket_id bucket_name auth_connection_id
+      error_code error_message error_retryable
+      action_required_type action_required_reason action_required_service
+      has_input has_output created_at completed_at latency_ms provider_latency_ms engine_latency_ms
+    }
+  }
+}`;
+
+const GET_EXECUTION_LOG_PAYLOAD_QUERY = `query GetExecutionLogPayload($execution_id: ID!) {
+  executionLogPayload(execution_id: $execution_id) {
+    execution_id input_json output_json selector_json pagination_json
   }
 }`;
 

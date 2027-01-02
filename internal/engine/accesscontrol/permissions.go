@@ -55,10 +55,12 @@ const (
 	PermissionAccountManage         Permission = "account.manage"
 	PermissionBillingRead           Permission = "billing.read"
 	PermissionBillingManage         Permission = "billing.manage"
-	PermissionNotificationUpdate    Permission = "notification.update"
-	PermissionAuditRead             Permission = "audit.read"
-	PermissionAccessRead            Permission = "access.read"
-	PermissionAccessManage          Permission = "access.manage"
+	PermissionNotificationUpdate Permission = "notification.update"
+	PermissionAuditRead          Permission = "audit.read"
+	// Revealing raw execution request inputs and response outputs requires an explicit workspace grant independent of audit metadata.
+	PermissionExecutionPayloadRead Permission = "execution.payload.read"
+	PermissionAccessRead           Permission = "access.read"
+	PermissionAccessManage         Permission = "access.manage"
 )
 
 var (
@@ -98,6 +100,7 @@ var (
 		PermissionBillingManage,
 		PermissionNotificationUpdate,
 		PermissionAuditRead,
+		PermissionExecutionPayloadRead,
 		PermissionAccessRead,
 		PermissionAccessManage,
 		PermissionBridgeRead,

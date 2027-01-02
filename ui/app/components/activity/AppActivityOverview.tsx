@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useState, type ComponentType } from "react";
-import { Activity, AlertTriangle, Clock3, Download, FileCode, ServerCrash } from "lucide-react";
+import { Activity, Clock3, FileCode, ServerCrash } from "lucide-react";
 import { api, type AppExecutionAnalytics, type EngineExecutionBreakdown } from "~/lib/api";
 import { appActivityIssue, type AppActivityIssue } from "~/lib/app-activity-error";
-import { formatAppDownloadCount } from "~/lib/app-downloads";
 import { formatDuration } from "~/lib/format";
 
 export interface AppActivityService {
@@ -12,10 +11,7 @@ export interface AppActivityService {
 
 interface AppActivityOverviewProps {
   appId: string;
-  downloads: string | null;
-  pendingDriftCount: number;
   services: AppActivityService[];
-  hostedSource?: boolean;
 }
 
 interface ServiceUsageRow extends EngineExecutionBreakdown {
@@ -144,14 +140,13 @@ function ServiceUsageTable({ rows }: { rows: ServiceUsageRow[] }) {
 
 // AppActivityOverview loads one app-scoped aggregate and renders its responsive
 // metrics and service usage views.
-export function AppActivityOverview({ appId, downloads, pendingDriftCount, services, hostedSource = false }: AppActivityOverviewProps) {
+export function AppActivityOverview({ appId, services }: AppActivityOverviewProps) {
 	const [analytics, setAnalytics] = useState<AppExecutionAnalytics | null>(null);
 	const [issue, setIssue] = useState<AppActivityIssue | null>(null);
 
   useEffect(() => {
     setIssue(null);
-	// SDK activity includes generated-client and direct REST ingress because
-	// both receipts carry the same immutable app-family identity.
+	// App activity aggregates execution receipts recorded for this exact immutable version.
 	api.workspace.getAppExecutionAnalytics({ appId, includeAllVersions: false })
       .then(setAnalytics)
       .catch((cause) => setIssue(appActivityIssue(cause, "sdk")));
@@ -169,11 +164,9 @@ export function AppActivityOverview({ appId, downloads, pendingDriftCount, servi
         <Metric label="Requests" value={requestValue} detail="Executed with this app" icon={Activity} />
         <Metric label="Failed requests" value={failedValue} detail={`${failureRate(analytics)} failure rate`} icon={ServerCrash} />
         <Metric label="Average latency" value={latencyValue} icon={Clock3} />
-        {/* Hosted source has latency analytics rather than a downloadable package. */}
-        {hostedSource ? <Metric label="P95 latency" value={hostedLatency(analytics)} icon={Clock3} /> : <Metric label="Total downloads" value={formatAppDownloadCount(downloads)} icon={Download} />}
+        <Metric label="P95 latency" value={hostedLatency(analytics)} icon={Clock3} />
         <Metric label="Connected services" value={services.length.toLocaleString()} icon={FileCode} />
-        {/* Source apps report executed outcomes instead of SDK package drift. */}
-        {hostedSource ? <Metric label="Successful requests" value={hostedSuccesses(analytics)} icon={Activity} /> : <Metric label="Pending drift" value={pendingDriftCount.toLocaleString()} icon={AlertTriangle} />}
+        <Metric label="Successful requests" value={hostedSuccesses(analytics)} icon={Activity} />
       </div>
       {issue ? (
         <div className={`rounded-lg border px-4 py-3 text-sm ${issue.tone === "neutral" ? "border-slate-200 bg-slate-50 text-slate-600" : "border-red-200 bg-red-50 text-red-700"}`}>

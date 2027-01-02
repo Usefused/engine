@@ -42,6 +42,9 @@ type SelectionMaps = {
   versionSelections: Record<string, string>;
 };
 
+// Keep service browsing crisp and predictable at 10 services per selector page.
+const BUILDER_SERVICES_PAGE_SIZE = 10;
+
 const BUILDER_RESOURCE_GQL = `
   query($resourceId: String!, $serviceId: String!, $serviceVersionId: String!, $limit: Int, $offset: Int) {
     resourceIntegrations(resourceId: $resourceId, serviceId: $serviceId, service_version_id: $serviceVersionId, limit: $limit, offset: $offset) {
@@ -315,22 +318,22 @@ function BuilderSearchForm({
   );
 }
 
-/** Renders server-backed pages only for unfiltered multi-page catalogues. */
+/** Renders server-backed page controls whenever the active selector list spans multiple pages. */
 function BuilderPagination(props: {
   loading: boolean;
-  query: string;
   page: number;
   totalPages: number;
   totalItems: number;
   setPage: (page: number | ((previous: number) => number)) => void;
 }) {
-  // Single-page, loading, or filtered lists do not need page navigation controls.
-  if (props.loading || props.query || props.totalPages <= 1) return null;
-  const start = props.totalItems === 0 ? 0 : (props.page - 1) * 20 + 1;
+  // Hide pagination while the current slice is loading or when all matching services fit on one page.
+  if (props.loading || props.totalPages <= 1) return null;
+  // Guard empty totals while computing the 1-indexed start offset from the shared page size.
+  const start = props.totalItems === 0 ? 0 : (props.page - 1) * BUILDER_SERVICES_PAGE_SIZE + 1;
   return (
     <div className="flex items-center justify-between gap-3 border border-slate-200 px-4 py-3 bg-white rounded-xl shadow-sm mt-4">
       <p className="text-xs text-slate-500">
-        {start}-{Math.min(props.totalItems, props.page * 20)} of {props.totalItems}
+        {start}-{Math.min(props.totalItems, props.page * BUILDER_SERVICES_PAGE_SIZE)} of {props.totalItems}
       </p>
       <div className="flex items-center gap-1">
         <button
@@ -393,6 +396,110 @@ function initialPickerServiceId(searchParams: URLSearchParams): string | undefin
   return searchParams.get("serviceId") || undefined;
 }
 
+/** Parses a positive 1-indexed selector page number from route search parameters. */
+function parseBuilderPageParam(pageParam: string | null): number {
+  const parsed = pageParam ? Number.parseInt(pageParam, 10) : 1;
+  // Normalize missing or non-positive page parameters to page 1.
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
+}
+
+/** Fetches either one deep-linked authorized selector or one paginated catalogue slice from Engine. */
+async function fetchBuilderSelectorSlice(params: {
+  focusedID?: string;
+  serviceNameHint: string;
+  search: string;
+  pageNum: number;
+  limit: number;
+}) {
+  // A deep link resolves one exact authorized service instead of paginating the full catalogue.
+  if (params.focusedID) {
+    return {
+      items: [
+        await findServiceAppSource(params.focusedID, (pageLimit, offset) =>
+          listAppBuildSelectors("", "SERVICE", params.serviceNameHint, pageLimit, offset)
+        ),
+      ],
+      total: 1,
+    };
+  }
+  return listAppBuildSelectors("", "SERVICE", params.search, params.limit, (params.pageNum - 1) * params.limit);
+}
+
+/** Resolves strictly the active page's ordered rows while preserving off-page selections in data. */
+function resolveBrowsePageRows(data: ServiceData[], pageServiceIds: string[]): ServiceData[] {
+  const dataById = new Map(data.map((row) => [row.service.id, row]));
+  return pageServiceIds
+    .map((id) => dataById.get(id))
+    .filter((row): row is ServiceData => Boolean(row));
+}
+
+/** Computes the deep-linked service ID only for unfocused, unfiltered catalogue loads. */
+function resolveFocusedSelectorID(
+  focusService: boolean,
+  search: string,
+  initialSelectedServiceId?: string,
+): string | undefined {
+  // Explicit search queries or pagination transitions supersede initial deep-link focus.
+  return focusService && !search ? initialSelectedServiceId : undefined;
+}
+
+/** Normalizes unknown selector-load errors into a readable operator message. */
+function builderLoadErrorMessage(err: unknown): string {
+  // Preserve explicit Error messages while falling back for non-Error rejections.
+  return err instanceof Error ? err.message : "Failed to load services";
+}
+
+/** Computes a bounded page count of at least 1 for selector pagination controls. */
+function builderPageCount(total: number, limit: number): number {
+  return Math.max(1, Math.ceil(total / limit));
+}
+
+/** Renders the browse/review mode toggle button with the live selected-service count. */
+function BuilderBrowseToggle(props: {
+  selectedCount: number;
+  browsing: boolean;
+  onToggle: () => void;
+}) {
+  // Hide the review toggle when no capabilities have been selected yet.
+  if (props.selectedCount === 0) return null;
+  return (
+    <div className="flex justify-end">
+      <button
+        type="button"
+        onClick={props.onToggle}
+        className="text-xs font-medium text-[var(--brand-violet)]"
+      >
+        {/* Show selected count while paging so off-page selections remain visible. */}
+        {props.browsing ? `Done selecting (${props.selectedCount})` : "Add services"}
+      </button>
+    </div>
+  );
+}
+
+/** Renders either the browse loading indicator or permission-aware empty catalogue guidance. */
+function BuilderRowsEmptyState(props: {
+  browsing: boolean;
+  loading: boolean;
+  rowCount: number;
+  query: string;
+  workspaceServicesLoaded: boolean;
+  workspaceServiceCount: number;
+}) {
+  // Non-empty lists render service cards directly without empty or loading placeholders.
+  if (props.rowCount > 0) return null;
+  // Show a neutral loading status while fetching the active browse page instead of flashing empty copy.
+  if (props.browsing && props.loading) {
+    return <p role="status" className="px-4 py-10 text-center text-sm text-slate-500">Loading services…</p>;
+  }
+  return (
+    <BuilderEmptyServices
+      query={props.query}
+      workspaceServicesLoaded={props.workspaceServicesLoaded}
+      workspaceServiceCount={props.workspaceServiceCount}
+    />
+  );
+}
+
 export interface PickerOptions {
   seed: Record<string, AppServicePin>;
   onChange: (services: Record<string, AppServicePin>) => void;
@@ -409,6 +516,7 @@ export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebho
   const initialSelectedServiceId = initialPickerServiceId(searchParams);
 
   const [data, setData] = useState<ServiceData[]>([]);
+  const [pageServiceIds, setPageServiceIds] = useState<string[]>([]);
   // Only non-empty proposals start in review mode; empty drafts start in service discovery.
   const [browsingServices, setBrowsingServices] = useState(Object.keys(seed).length === 0);
   const [loading, setLoading] = useState(false);
@@ -441,22 +549,33 @@ export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebho
     ...selectAllServices,
     ...Object.keys(webhookSelections).filter((id) => webhookSelections[id].size),
   ]);
+  const loadedServicesRef = useRef<Record<string, boolean>>({});
+  loadedServicesRef.current = loadedServices;
   const pickerChange = useRef(onChange);
   pickerChange.current = onChange;
   const emittedSelection = useRef("");
   const hydratedSeed = useRef<Record<string, AppServicePin> | null>(null);
 
-  const pageParam = searchParams.get("page");
-  const page = pageParam ? parseInt(pageParam, 10) : 1;
+  const page = parseBuilderPageParam(searchParams.get("page"));
 
-  /** Updates server-backed pagination state in route query parameters. */
-  const setPage = (p: number | ((prev: number) => number)) => {
-    const newPage = typeof p === "function" ? p(page) : p;
+  /** Persists the active selector page in route query parameters without pushing browser history. */
+  const writePageParam = (targetPage: number) => {
     setSearchParams((prev) => {
       const next = new URLSearchParams(prev);
-      next.set("page", newPage.toString());
+      next.set("page", targetPage.toString());
       return next;
     }, { replace: true });
+  };
+
+  /** Navigates to any requested selector page (including returning to page 1) and loads that slice. */
+  const handlePageChange = (next: number | ((prev: number) => number)) => {
+    const resolved = typeof next === "function" ? next(page) : next;
+    // Clamp page requests to valid server bounds before updating URL state or querying Engine.
+    const targetPage = Math.max(1, Math.min(totalPages, resolved));
+    // Skip redundant selector requests when selecting the already-active page.
+    if (targetPage === page) return;
+    writePageParam(targetPage);
+    void loadData(targetPage, query.trim(), false);
   };
 
   /** Commits hydrated seed pins and focuses review without discarding catalogue rows needed for later additions. */
@@ -559,9 +678,13 @@ export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebho
       return { service: s, integrations, webhooks: s.webhooks || [], serviceVersions: s.serviceVersions || [] };
     });
 
-    // Browsing cannot discard rows backing already-selected operations.
+    // Track strictly the active page's ordered service IDs so browse mode renders only this page while keeping off-page selections hydrated.
+    setPageServiceIds(validResults.map((row) => row.service.id));
+    // Browsing cannot discard rows backing already-selected or already-bootstrapped services.
     setData((previous) => {
-      const retained = previous.filter((row) => selectionRef.current.has(row.service.id));
+      const retained = previous.filter(
+        (row) => selectionRef.current.has(row.service.id) || loadedServicesRef.current[row.service.id],
+      );
       const retainedIDs = new Set(retained.map((row) => row.service.id));
       return [...retained, ...validResults.filter((row) => !retainedIDs.has(row.service.id))];
     });
@@ -593,27 +716,26 @@ export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebho
     setLoading(true);
     setError("");
     try {
-      const limit = 20;
+      const limit = BUILDER_SERVICES_PAGE_SIZE;
       // A deep link is an identity request, never permission to bypass Engine's usable-service scope.
-      const focusedID = focusService && !search ? initialSelectedServiceId : undefined;
-      const selectors = focusedID
-        ? {
-            items: [await findServiceAppSource(focusedID, (pageLimit, offset) =>
-              listAppBuildSelectors("", "SERVICE", searchParams.get("serviceName") || "", pageLimit, offset)
-            )],
-            total: 1,
-          }
-        : await listAppBuildSelectors("", "SERVICE", search, limit, (pageNum - 1) * limit);
+      const focusedID = resolveFocusedSelectorID(focusService, search, initialSelectedServiceId);
+      const selectors = await fetchBuilderSelectorSlice({
+        focusedID,
+        serviceNameHint: searchParams.get("serviceName") || "",
+        search,
+        pageNum,
+        limit,
+      });
       const servicesData = await loadRegistryServicesByIDs(selectors.items.map((item) => item.resource_id));
       // A late search response must not replace a newer authorized catalogue page.
       if (request !== catalogueRequest.current) return;
       processResponse(servicesData, selectors.total);
       // Only this completed selector lookup admits a route-selected service for automatic expansion.
       if (focusedID) setFocusedServiceAdmission(focusedID);
-      setTotalPages(Math.ceil(selectors.total / limit) || 1);
+      setTotalPages(builderPageCount(selectors.total, limit));
     } catch (err) {
       // Stale request errors cannot obscure the active catalogue result.
-      if (request === catalogueRequest.current) setError(err instanceof Error ? err.message : "Failed to load services");
+      if (request === catalogueRequest.current) setError(builderLoadErrorMessage(err));
     } finally {
       // The newest request alone owns the catalogue loading indicator.
       if (request === catalogueRequest.current) setLoading(false);
@@ -674,17 +796,12 @@ export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebho
 
   // Reopening discovery fetches authorized services; review mode never broad-loads the catalogue.
   useEffect(() => {
+    // Review mode renders selected rows without issuing a catalogue selector request.
     if (!browsingServices) return;
-    setPage(1);
+    // Reset the route page parameter when entering discovery so browsing always starts at page 1.
+    if (page !== 1) writePageParam(1);
     void loadData(1, query.trim());
   }, [browsingServices, initialSelectedServiceId]);
-
-  // Re-fetch authorized services when navigating beyond page 1.
-  useEffect(() => {
-    if (page > 1) {
-      loadData(page, query.trim());
-    }
-  }, [page]);
 
   // Track workspace services best-effort so empty-state copy distinguishes empty workspaces from access restrictions.
   useEffect(() => {
@@ -888,8 +1005,18 @@ export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebho
   const selected = data.filter((row) => hasServiceSelection(row.service.id, { selections, selectAllServices, webhookSelections, versionSelections }));
   // Clearing the last capability must keep discovery reachable.
   const browsing = browsingServices || selected.length === 0;
-  const rows = browsing ? data : selected;
+  // Browse mode renders strictly the active selector page's services while retaining off-page selections in data.
+  const pageRows = resolveBrowsePageRows(data, pageServiceIds);
+  const rows = browsing ? pageRows : selected;
   const expandedServiceId = resolveExpandedCompactService(activeServiceId, rows, browsing);
+
+  // Switch into browse mode automatically when clearing the final selection from a hydrated seed so page 1 loads.
+  useEffect(() => {
+    // Wait until seed hydration settles so initial edit/template loads never prematurely query the catalogue.
+    if (seedBusy || hydratedSeed.current !== seed || browsingServices) return;
+    // Open discovery when the operator unchecks their last selected capability.
+    if (selected.length === 0) setBrowsingServices(true);
+  }, [seedBusy, seed, browsingServices, selected.length]);
 
   /** Keeps at most one service expanded at a time and loads unloaded catalogue rows on expand. */
   function toggleCompactService(serviceId: string) {
@@ -907,17 +1034,11 @@ export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebho
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
       <div className="min-w-0 space-y-3">
         {/* Catalogue browsing is explicit without nesting a second selected-services header. */}
-        {selected.length > 0 && (
-          <div className="flex justify-end">
-            <button
-              type="button"
-              onClick={/** Switching catalogue visibility leaves all reviewed selections intact. */ () => setBrowsingServices(!browsing)}
-              className="text-xs font-medium text-[var(--brand-violet)]"
-            >
-              {browsing ? "Done selecting" : "Add services"}
-            </button>
-          </div>
-        )}
+        <BuilderBrowseToggle
+          selectedCount={selected.length}
+          browsing={browsing}
+          onToggle={/** Switching catalogue visibility leaves all reviewed selections intact. */ () => setBrowsingServices(!browsing)}
+        />
         {browsing && (
           <BuilderSearchForm
             query={query}
@@ -927,14 +1048,14 @@ export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebho
             handleClear={handleClear}
           />
         )}
-        {/* Empty catalogue results retain permission-aware recovery guidance. */}
-        {rows.length === 0 && (
-          <BuilderEmptyServices
-            query={query}
-            workspaceServicesLoaded={workspaceServicesLoaded}
-            workspaceServiceCount={workspaceServiceIds.size}
-          />
-        )}
+        <BuilderRowsEmptyState
+          browsing={browsing}
+          loading={loading}
+          rowCount={rows.length}
+          query={query}
+          workspaceServicesLoaded={workspaceServicesLoaded}
+          workspaceServiceCount={workspaceServiceIds.size}
+        />
         {rows.map((item) => (
           <CompactServiceCapabilities
             key={item.service.id}
@@ -960,11 +1081,10 @@ export function AppOperationPicker({ seed, onChange, onPendingChange, allowWebho
         {browsing && (
           <BuilderPagination
             loading={loading}
-            query={query}
             page={page}
             totalPages={totalPages}
             totalItems={totalItems}
-            setPage={setPage}
+            setPage={handlePageChange}
           />
         )}
       </div>

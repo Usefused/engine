@@ -83,14 +83,13 @@ test('Use in App offers permitted destinations and hides when none are allowed',
   }
   try {
     await render(['unified_app']);
-    assert.match(container.textContent, /Use in App/);
-    await act(async () => { /* Open through the same button the service page renders. */ container.querySelector('button').click(); });
-    const links = [...container.querySelectorAll('[role="menuitem"]')];
-    assert.equal(links.length, 1);
-    assert.deepEqual(links.map((link) => link.querySelector('.font-semibold').textContent), ['Unified App']);
-    assert.equal(new URL(links[0].href).searchParams.get('serviceId'), 'mail-id');
+    const link = container.querySelector('a');
+    assert.ok(link, 'Use in App must render directly as a link when app.unified_app.create is granted');
+    assert.match(link.textContent, /Use in App/);
+    assert.equal(new URL(link.href).pathname, '/integrations/unified-apps/new');
+    assert.equal(new URL(link.href).searchParams.get('serviceId'), 'mail-id');
     await render([]);
-    assert.equal(container.querySelector('button'), null);
+    assert.equal(container.querySelector('a'), null);
   } finally {
     await act(async () => { /* Dispose dismissal listeners before restoring the host document. */ root.unmount(); });
     dom.window.close();

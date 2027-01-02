@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/Usefused/engine/internal/shared/features"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -190,7 +189,7 @@ func TestBoundedTransportKeepsCredentialsAtOneEndpoint(t *testing.T) {
 		_, _ = io.WriteString(w, strings.Repeat("x", (2<<20)+1))
 	}))
 	defer fixture.Close()
-	transport := &boundedTransport{base: fixture.Client().Transport, endpoint: fixture.URL, token: "fixture-token"}
+	transport := &boundedTransport{base: fixture.Client().Transport, endpoint: fixture.URL, headers: sortedNonEmptyHeaderPairs(map[string]string{"Authorization": "Bearer fixture-token"})}
 	req, _ := http.NewRequest("POST", fixture.URL, nil)
 	response, err := transport.RoundTrip(req)
 	// Fixture setup must succeed before the behavior assertions can be trusted.
@@ -271,12 +270,42 @@ func TestAnonymousDiscoveryChallenges(t *testing.T) {
 	}
 }
 
-// TestDiscoveryRejectsCredentialMaterial proves direct callers cannot bypass anonymous-only import.
-func TestDiscoveryRejectsCredentialMaterial(t *testing.T) {
-	t.Setenv(features.ImportedMCPEnvironment, "true")
-	_, err := Discover(context.Background(), "https://example.com/mcp", "fixture-token")
-	// Credentials are rejected before constructing a network connection.
-	if !errors.Is(err, ErrAuthenticatedDiscoveryUnsupported) {
-		t.Fatal(err)
+// TestDiscoverWithHeadersAndToolNames verifies authenticated header discovery, rejected auth mapping, secret scrubbing, and tool-name listing.
+func TestDiscoverWithHeadersAndToolNames(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "Protected", Version: "1.0.0"}, nil)
+	server.AddTool(&mcp.Tool{
+		Name:        "billing_read",
+		Description: "Read billing summary",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+	}, nil)
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Require Bearer auth header on every MCP request.
+		if r.Header.Get("Authorization") != "Bearer valid-bucket-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer fixture.Close()
+
+	// Rejected credentials return ErrDiscoveryAuthFailed rather than anonymous discovery guidance.
+	if _, err := discoverWithClientAndHeaders(context.Background(), fixture.URL, fixture.Client(), map[string]string{"Authorization": "Bearer wrong"}); !errors.Is(err, ErrDiscoveryAuthFailed) {
+		t.Fatalf("expected ErrDiscoveryAuthFailed, got %v", err)
+	}
+
+	cat, err := discoverWithClientAndHeaders(context.Background(), fixture.URL, fixture.Client(), map[string]string{"Authorization": "Bearer valid-bucket-token"})
+	// Valid headers must discover the complete catalog cleanly.
+	if err != nil || len(cat.Tools) != 1 {
+		t.Fatalf("discoverWithClientAndHeaders = %+v, err=%v", cat, err)
+	}
+
+	names, err := discoverToolNamesWithClient(context.Background(), fixture.URL, fixture.Client(), map[string]string{"Authorization": "Bearer valid-bucket-token"})
+	// Tool-name discovery must return the exact advertised tool name set.
+	if err != nil || len(names) != 1 {
+		t.Fatalf("discoverToolNamesWithClient = %v, err=%v", names, err)
+	}
+	if _, ok := names["billing_read"]; !ok {
+		t.Fatalf("missing billing_read in %v", names)
 	}
 }

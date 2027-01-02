@@ -41,7 +41,27 @@ var (
 	ErrExecutionTokenGrantNotApproved = errors.New("execution grant is not approved")
 	// ErrExecutionTokenGrantStaticDisabled indicates the backing Execution Grant forbids issuing static tokens.
 	ErrExecutionTokenGrantStaticDisabled = errors.New("execution grant does not allow static tokens")
+	// ErrExecutionTokenGrantDeveloperMintDisabled indicates the backing Execution Grant forbids developer minting.
+	ErrExecutionTokenGrantDeveloperMintDisabled = errors.New("execution grant does not allow developer mint")
 )
+
+// ExecutionTokenMintMode classifies how a root execution token was minted under an Execution Grant
+// so the FOR SHARE transaction check enforces the exact policy flag (static, developer mint, or OIDC exchange).
+type ExecutionTokenMintMode string
+
+const (
+	// ExecutionTokenMintStatic marks break-glass/static tokens issued via POST /v1/grants/{grant}/tokens.
+	ExecutionTokenMintStatic ExecutionTokenMintMode = ""
+	// ExecutionTokenMintDeveloper marks short-lived opaque tokens minted via POST /v1/grants/{grant}/mint.
+	ExecutionTokenMintDeveloper ExecutionTokenMintMode = "developer"
+	// ExecutionTokenMintOIDC marks short-lived opaque tokens minted via POST /v1/tokens/exchange.
+	ExecutionTokenMintOIDC ExecutionTokenMintMode = "oidc"
+)
+
+// ExecutionTokenExpiryCleaner prunes long-expired short-lived execution tokens from fused_execution_tokens.
+type ExecutionTokenExpiryCleaner interface {
+	CleanupExpiredTokens(ctx context.Context, retention time.Duration, limit int) (int64, error)
+}
 
 // ExecutionTokenBindingMode governs whether end-user OAuth connections are supplied dynamically
 // per call or pinned immutably at token issuance.
@@ -122,9 +142,10 @@ type ExecutionToken struct {
 	AllowedOperations []string
 	VersionPins       map[string]string
 	AllowedEvents     []string
-	AllowedTransports []string
-	BindingMode       ExecutionTokenBindingMode
-	CanDelegate       bool
+	AllowedTransports        []string
+	BindingMode              ExecutionTokenBindingMode
+	VerifiedActorFingerprint string
+	CanDelegate              bool
 	MaxChildTTLSec    *int
 	RateLimitRPM      *int
 	ConcurrencyLimit  *int
@@ -157,11 +178,12 @@ type ExecutionTokenBindingLookup struct {
 	ResourceID      *uuid.UUID
 }
 
-// ExecutionTokenIssue pairs the token metadata with its one-way SHA-256 verifier hash and bindings.
+// ExecutionTokenIssue pairs the token metadata with its one-way SHA-256 verifier hash, bindings, and mint mode.
 type ExecutionTokenIssue struct {
 	Token     ExecutionToken
 	TokenHash string
 	Bindings  []ExecutionTokenBinding
+	MintMode  ExecutionTokenMintMode
 }
 
 // ExecutionTokenListFilter bounds management queries over workspace execution tokens.
@@ -496,7 +518,7 @@ func insertExecutionTokenTx(ctx context.Context, tx pgx.Tx, issue ExecutionToken
 
 	// Serialize substitute creation against concurrent parent or Grant revocation via FOR SHARE.
 	if isSubstitute {
-		parentGrantID, parentGrantRev, err := lockAndVerifyDelegableParentTx(ctx, tx, *tok.ParentTokenID)
+		parentGrantID, parentGrantRev, parentActorFP, err := lockAndVerifyDelegableParentTx(ctx, tx, *tok.ParentTokenID)
 		if err != nil {
 			return nil, err
 		}
@@ -509,9 +531,14 @@ func insertExecutionTokenTx(ctx context.Context, tx pgx.Tx, issue ExecutionToken
 				tok.GrantRev = &copiedRev
 			}
 		}
+		// Inherit the parent's verified end-user actor fingerprint so depth-1 substitutes can never shed actor isolation.
+		if parentActorFP != "" {
+			tok.VerifiedActorFingerprint = parentActorFP
+			tok.BindingMode = ExecutionTokenBindingFixed
+		}
 	} else if tok.GrantID != nil && *tok.GrantID != uuid.Nil {
-		// Serialize Grant-backed static token creation against concurrent Grant revocation or revision bump via FOR SHARE.
-		liveRev, err := lockAndVerifyStaticTokenGrantTx(ctx, tx, *tok.GrantID, tok.GrantRev)
+		// Serialize Grant-backed token creation against concurrent Grant revocation or revision bump via FOR SHARE.
+		liveRev, err := lockAndVerifyTokenGrantTx(ctx, tx, *tok.GrantID, tok.GrantRev, issue.MintMode, strings.TrimSpace(tok.VerifiedActorFingerprint) != "")
 		if err != nil {
 			return nil, err
 		}
@@ -529,26 +556,26 @@ func insertExecutionTokenTx(ctx context.Context, tx pgx.Tx, issue ExecutionToken
 			id, token_hash, name, policy_id, grant_id, grant_rev, parent_token_id, principal_id,
 			default_bucket_id, service_buckets, webhook_buckets,
 			allowed_operations, version_pins, allowed_events, allowed_transports,
-			binding_mode, can_delegate, max_child_ttl_sec, rate_limit_rpm,
+			binding_mode, verified_actor_fingerprint, can_delegate, max_child_ttl_sec, rate_limit_rpm,
 			concurrency_limit, issued_by_subject, expires_at
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8,
 			$9, $10, $11,
 			$12, $13, $14, $15,
-			$16, $17, $18, $19,
-			$20, $21, $22
+			$16, $17, $18, $19, $20,
+			$21, $22, $23
 		)
 		RETURNING id, name, policy_id, grant_id, grant_rev, parent_token_id, principal_id,
 		          default_bucket_id, service_buckets, webhook_buckets,
 		          allowed_operations, version_pins, allowed_events, allowed_transports,
-		          binding_mode, can_delegate, max_child_ttl_sec, rate_limit_rpm,
+		          binding_mode, verified_actor_fingerprint, can_delegate, max_child_ttl_sec, rate_limit_rpm,
 		          concurrency_limit, issued_by_subject, expires_at, revoked_at,
 		          last_used_at, created_at
 	`, tok.ID, issue.TokenHash, strings.TrimSpace(tok.Name), nullableUUIDPtr(tok.PolicyID),
 		nullableUUIDPtr(tok.GrantID), tok.GrantRev, nullableUUIDPtr(tok.ParentTokenID), tok.PrincipalID,
 		nullableUUIDPtr(tok.DefaultBucketID), serviceBucketsJSON, webhookBucketsJSON,
 		nonNilStrings(tok.AllowedOperations), versionPinsJSON, nonNilStrings(tok.AllowedEvents), nonNilStrings(tok.AllowedTransports),
-		string(tok.BindingMode), tok.CanDelegate, tok.MaxChildTTLSec, tok.RateLimitRPM,
+		string(tok.BindingMode), strings.TrimSpace(tok.VerifiedActorFingerprint), tok.CanDelegate, tok.MaxChildTTLSec, tok.RateLimitRPM,
 		tok.ConcurrencyLimit, nullableUUIDPtr(tok.IssuedBySubject), tok.ExpiresAt)
 	stored, err := scanExecutionToken(row)
 	// Map constraint failures to explicit domain errors without exposing hashes or SQL internals.
@@ -566,35 +593,58 @@ func insertExecutionTokenTx(ctx context.Context, tx pgx.Tx, issue ExecutionToken
 	return stored, nil
 }
 
-// lockAndVerifyStaticTokenGrantTx locks a Grant row FOR SHARE and verifies it is approved, unrevoked,
-// permits static token issuance, does not mandate end-user actor tokens, and matches any expected revision fence.
-func lockAndVerifyStaticTokenGrantTx(ctx context.Context, tx pgx.Tx, grantID uuid.UUID, expectedRev *int64) (int64, error) {
+// lockAndVerifyTokenGrantTx locks a Grant row FOR SHARE and verifies it is approved, unrevoked,
+// permits the requested mint mode (static, developer mint, or OIDC exchange), satisfies actor_mode,
+// and matches any expected revision fence.
+func lockAndVerifyTokenGrantTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	grantID uuid.UUID,
+	expectedRev *int64,
+	mintMode ExecutionTokenMintMode,
+	hasVerifiedActor bool,
+) (int64, error) {
 	var approvalStatus string
 	var revokedAt *time.Time
 	var allowStaticTokens bool
+	var allowDeveloperMint bool
 	var actorMode string
 	var liveGrantRev int64
 	err := tx.QueryRow(ctx, `
-		SELECT approval_status, revoked_at, allow_static_tokens, actor_mode, grant_rev
+		SELECT approval_status, revoked_at, allow_static_tokens, allow_developer_mint, actor_mode, grant_rev
 		FROM fused_execution_grants
 		WHERE id = $1
 		FOR SHARE
-	`, grantID).Scan(&approvalStatus, &revokedAt, &allowStaticTokens, &actorMode, &liveGrantRev)
+	`, grantID).Scan(&approvalStatus, &revokedAt, &allowStaticTokens, &allowDeveloperMint, &actorMode, &liveGrantRev)
 	// Missing Grants map cleanly to ErrExecutionGrantNotFound.
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, ErrExecutionGrantNotFound
 	}
 	// Propagate database lock errors fail-closed.
 	if err != nil {
-		return 0, fmt.Errorf("lock execution grant for static token: %w", err)
+		return 0, fmt.Errorf("lock execution grant for token issuance: %w", err)
 	}
-	// Unapproved or revoked Grants may never issue static credentials.
+	// Unapproved or revoked Grants may never issue credentials.
 	if ExecutionGrantApprovalStatus(approvalStatus) != ExecutionGrantApproved || revokedAt != nil {
 		return 0, ErrExecutionTokenGrantNotApproved
 	}
-	// Grants that disable static tokens or require verified end-user actor_tokens must never issue actor-less static tokens.
-	if !allowStaticTokens || ExecutionGrantActorMode(actorMode) == ExecutionGrantActorRequired {
-		return 0, ErrExecutionTokenGrantStaticDisabled
+	// Enforce the exact issuance policy gate for static, developer-mint, or OIDC exchange paths.
+	switch mintMode {
+	case ExecutionTokenMintOIDC:
+		// OIDC exchange tokens on actor_mode=required Grants must carry a cryptographically verified actor fingerprint.
+		if ExecutionGrantActorMode(actorMode) == ExecutionGrantActorRequired && !hasVerifiedActor {
+			return 0, ErrExecutionTokenGrantNotApproved
+		}
+	case ExecutionTokenMintDeveloper:
+		// Developer mint requires allow_developer_mint and forbids actor_mode=required Grants.
+		if !allowDeveloperMint || ExecutionGrantActorMode(actorMode) == ExecutionGrantActorRequired {
+			return 0, ErrExecutionTokenGrantDeveloperMintDisabled
+		}
+	default:
+		// Static token issuance requires allow_static_tokens and forbids actor_mode=required Grants.
+		if !allowStaticTokens || ExecutionGrantActorMode(actorMode) == ExecutionGrantActorRequired {
+			return 0, ErrExecutionTokenGrantStaticDisabled
+		}
 	}
 	// Reject issuance if the Grant revision drifted after scope narrowing validation ran.
 	if expectedRev != nil && *expectedRev != liveGrantRev {
@@ -606,33 +656,34 @@ func lockAndVerifyStaticTokenGrantTx(ctx context.Context, tx pgx.Tx, grantID uui
 // lockAndVerifyDelegableParentTx takes a FOR SHARE lock on the parent token (and its backing Grant if any)
 // so concurrent parent or Grant revocation cannot race with substitute creation and leave an unrevoked child active.
 // Expiry is evaluated against PostgreSQL NOW() to avoid Engine/DB clock skew.
-func lockAndVerifyDelegableParentTx(ctx context.Context, tx pgx.Tx, parentID uuid.UUID) (*uuid.UUID, *int64, error) {
+func lockAndVerifyDelegableParentTx(ctx context.Context, tx pgx.Tx, parentID uuid.UUID) (*uuid.UUID, *int64, string, error) {
 	var parentOfParent *uuid.UUID
 	var parentGrantID *uuid.UUID
 	var parentGrantRev *int64
+	var parentActorFP string
 	var canDelegate bool
 	var revokedAt *time.Time
 	var isExpired bool
 	err := tx.QueryRow(ctx, `
-		SELECT parent_token_id, grant_id, grant_rev, can_delegate, revoked_at,
+		SELECT parent_token_id, grant_id, grant_rev, verified_actor_fingerprint, can_delegate, revoked_at,
 		       (expires_at IS NOT NULL AND expires_at <= NOW()) AS is_expired
 		FROM fused_execution_tokens
 		WHERE id = $1
 		FOR SHARE
-	`, parentID).Scan(&parentOfParent, &parentGrantID, &parentGrantRev, &canDelegate, &revokedAt, &isExpired)
+	`, parentID).Scan(&parentOfParent, &parentGrantID, &parentGrantRev, &parentActorFP, &canDelegate, &revokedAt, &isExpired)
 	// Missing parents fail closed with delegation forbidden rather than leaking existence.
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil, ErrExecutionTokenDelegationForbidden
+		return nil, nil, "", ErrExecutionTokenDelegationForbidden
 	}
 	// Propagate unexpected database failures directly.
 	if err != nil {
-		return nil, nil, fmt.Errorf("lock parent execution token: %w", err)
+		return nil, nil, "", fmt.Errorf("lock parent execution token: %w", err)
 	}
 	// Hard depth-1 invariant: only an active, unexpired, delegable root token may mint a substitute.
 	if parentOfParent != nil || !canDelegate || revokedAt != nil || isExpired {
-		return nil, nil, ErrExecutionTokenDelegationForbidden
+		return nil, nil, "", ErrExecutionTokenDelegationForbidden
 	}
-	// When the parent static token was issued under a Grant, verify that Grant is still approved, not actor-required, and unbumped under FOR SHARE.
+	// When the parent token was issued under a Grant, verify that Grant is still approved, unbumped, and satisfies actor_mode under FOR SHARE.
 	if parentGrantID != nil && *parentGrantID != uuid.Nil {
 		var approvalStatus string
 		var actorMode string
@@ -644,18 +695,19 @@ func lockAndVerifyDelegableParentTx(ctx context.Context, tx pgx.Tx, parentID uui
 			WHERE id = $1
 			FOR SHARE
 		`, *parentGrantID).Scan(&approvalStatus, &actorMode, &grantRevokedAt, &liveGrantRev)
-		// Missing, unapproved, actor-required, revoked, or revision-advanced backing Grants forbid child delegation fail-closed.
+		// Missing, unapproved, actor-missing, revoked, or revision-advanced backing Grants forbid child delegation fail-closed.
 		if errors.Is(gErr, pgx.ErrNoRows) {
-			return nil, nil, ErrExecutionTokenDelegationForbidden
+			return nil, nil, "", ErrExecutionTokenDelegationForbidden
 		}
 		if gErr != nil {
-			return nil, nil, fmt.Errorf("lock parent execution grant: %w", gErr)
+			return nil, nil, "", fmt.Errorf("lock parent execution grant: %w", gErr)
 		}
-		if ExecutionGrantApprovalStatus(approvalStatus) != ExecutionGrantApproved || ExecutionGrantActorMode(actorMode) == ExecutionGrantActorRequired || grantRevokedAt != nil || (parentGrantRev != nil && *parentGrantRev < liveGrantRev) {
-			return nil, nil, ErrExecutionTokenDelegationForbidden
+		actorMissing := ExecutionGrantActorMode(actorMode) == ExecutionGrantActorRequired && strings.TrimSpace(parentActorFP) == ""
+		if ExecutionGrantApprovalStatus(approvalStatus) != ExecutionGrantApproved || actorMissing || grantRevokedAt != nil || (parentGrantRev != nil && *parentGrantRev < liveGrantRev) {
+			return nil, nil, "", ErrExecutionTokenDelegationForbidden
 		}
 	}
-	return parentGrantID, parentGrantRev, nil
+	return parentGrantID, parentGrantRev, strings.TrimSpace(parentActorFP), nil
 }
 
 // GetToken loads secret-free execution token metadata by UUID.
@@ -668,7 +720,7 @@ func (r *postgresExecutionTokens) GetToken(ctx context.Context, tokenID uuid.UUI
 		SELECT id, name, policy_id, grant_id, grant_rev, parent_token_id, principal_id,
 		       default_bucket_id, service_buckets, webhook_buckets,
 		       allowed_operations, version_pins, allowed_events, allowed_transports,
-		       binding_mode, can_delegate, max_child_ttl_sec, rate_limit_rpm,
+		       binding_mode, verified_actor_fingerprint, can_delegate, max_child_ttl_sec, rate_limit_rpm,
 		       concurrency_limit, issued_by_subject, expires_at, revoked_at,
 		       last_used_at, created_at
 		FROM fused_execution_tokens
@@ -721,7 +773,7 @@ func (r *postgresExecutionTokens) ListTokens(ctx context.Context, filter Executi
 		SELECT id, name, policy_id, grant_id, grant_rev, parent_token_id, principal_id,
 		       default_bucket_id, service_buckets, webhook_buckets,
 		       allowed_operations, version_pins, allowed_events, allowed_transports,
-		       binding_mode, can_delegate, max_child_ttl_sec, rate_limit_rpm,
+		       binding_mode, verified_actor_fingerprint, can_delegate, max_child_ttl_sec, rate_limit_rpm,
 		       concurrency_limit, issued_by_subject, expires_at, revoked_at,
 		       last_used_at, created_at
 		FROM fused_execution_tokens`
@@ -966,7 +1018,7 @@ func (r *postgresExecutionTokens) AuthorizeToken(ctx context.Context, tokenHash 
 			       c.parent_token_id, c.principal_id,
 			       c.default_bucket_id, c.service_buckets, c.webhook_buckets,
 			       c.allowed_operations, c.version_pins, c.allowed_events, c.allowed_transports,
-			       c.binding_mode, c.can_delegate, c.max_child_ttl_sec, c.rate_limit_rpm,
+			       c.binding_mode, c.verified_actor_fingerprint, c.can_delegate, c.max_child_ttl_sec, c.rate_limit_rpm,
 			       c.concurrency_limit, c.issued_by_subject, c.expires_at, c.revoked_at,
 			       c.created_at,
 			       p.expires_at AS parent_expires_at,
@@ -989,7 +1041,7 @@ func (r *postgresExecutionTokens) AuthorizeToken(ctx context.Context, tokenHash 
 			      g.id IS NOT NULL
 			      AND g.approval_status = 'approved'
 			      AND g.revoked_at IS NULL
-			      AND g.actor_mode <> 'required'
+			      AND (g.actor_mode <> 'required' OR c.verified_actor_fingerprint <> '')
 			      AND (COALESCE(c.grant_rev, p.grant_rev) IS NULL OR COALESCE(c.grant_rev, p.grant_rev) >= g.grant_rev)
 			  ))
 		), touched AS (
@@ -1002,7 +1054,7 @@ func (r *postgresExecutionTokens) AuthorizeToken(ctx context.Context, tokenHash 
 		SELECT m.id, m.name, m.policy_id, m.grant_id, m.grant_rev, m.parent_token_id, m.principal_id,
 		       m.default_bucket_id, m.service_buckets, m.webhook_buckets,
 		       m.allowed_operations, m.version_pins, m.allowed_events, m.allowed_transports,
-		       m.binding_mode, m.can_delegate, m.max_child_ttl_sec, m.rate_limit_rpm,
+		       m.binding_mode, m.verified_actor_fingerprint, m.can_delegate, m.max_child_ttl_sec, m.rate_limit_rpm,
 		       m.concurrency_limit, m.issued_by_subject, m.expires_at, m.revoked_at,
 		       t.last_used_at, m.created_at,
 		       m.parent_expires_at, m.parent_rate_limit_rpm, m.parent_concurrency_limit,
@@ -1030,7 +1082,7 @@ func (r *postgresExecutionTokens) AuthorizeToken(ctx context.Context, tokenHash 
 		&authz.Token.ID, &authz.Token.Name, &authz.Token.PolicyID, &authz.Token.GrantID, &authz.Token.GrantRev,
 		&authz.Token.ParentTokenID, &authz.Token.PrincipalID, &authz.Token.DefaultBucketID, &serviceBucketsRaw, &webhookBucketsRaw,
 		&authz.Token.AllowedOperations, &versionPinsRaw, &authz.Token.AllowedEvents, &authz.Token.AllowedTransports,
-		&bindingMode, &authz.Token.CanDelegate, &authz.Token.MaxChildTTLSec, &authz.Token.RateLimitRPM,
+		&bindingMode, &authz.Token.VerifiedActorFingerprint, &authz.Token.CanDelegate, &authz.Token.MaxChildTTLSec, &authz.Token.RateLimitRPM,
 		&authz.Token.ConcurrencyLimit, &authz.Token.IssuedBySubject, &authz.Token.ExpiresAt, &authz.Token.RevokedAt,
 		&authz.Token.LastUsedAt, &authz.Token.CreatedAt,
 		&authz.ParentExpiresAt, &authz.ParentRateLimitRPM, &authz.ParentConcurrencyLimit,
@@ -1053,6 +1105,72 @@ func (r *postgresExecutionTokens) AuthorizeToken(ctx context.Context, tokenHash 
 		return nil, fmt.Errorf("decode authorized execution token bindings: %w", err)
 	}
 	return &authz, nil
+}
+
+// CleanupExpiredTokens deletes expired short-lived execution tokens older than retention in bounded batches,
+// removing depth-1 substitute children before root parents so foreign-key references remain intact.
+func (r *postgresExecutionTokens) CleanupExpiredTokens(ctx context.Context, retention time.Duration, limit int) (int64, error) {
+	// Default retention to 24 hours so recently expired tokens remain visible for audit correlation before pruning.
+	if retention <= 0 {
+		retention = 24 * time.Hour
+	}
+	// Bound batch size to prevent long lock holds on busy workspaces.
+	if limit <= 0 {
+		limit = 500
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	cutoff := time.Now().UTC().Add(-retention)
+	// Delete expired depth-1 substitutes first so root rows without active children can be pruned cleanly.
+	childTag, err := r.db.Exec(ctx, `
+		WITH doomed AS (
+			SELECT id
+			FROM fused_execution_tokens
+			WHERE parent_token_id IS NOT NULL
+			  AND expires_at IS NOT NULL
+			  AND expires_at <= $1
+			ORDER BY expires_at ASC, id ASC
+			LIMIT $2
+		)
+		DELETE FROM fused_execution_tokens t
+		USING doomed d
+		WHERE t.id = d.id
+	`, cutoff, limit)
+	if err != nil {
+		return 0, fmt.Errorf("cleanup expired substitute execution tokens: %w", err)
+	}
+	deleted := childTag.RowsAffected()
+	remaining := limit - int(deleted)
+	// Skip parent pruning if the batch budget was already consumed by child rows.
+	if remaining <= 0 {
+		return deleted, nil
+	}
+	// Delete expired root tokens that no longer have child tokens or active triggers referencing them.
+	rootTag, err := r.db.Exec(ctx, `
+		WITH doomed AS (
+			SELECT t.id
+			FROM fused_execution_tokens t
+			WHERE t.parent_token_id IS NULL
+			  AND t.expires_at IS NOT NULL
+			  AND t.expires_at <= $1
+			  AND NOT EXISTS (
+			      SELECT 1 FROM fused_execution_tokens c WHERE c.parent_token_id = t.id
+			  )
+			  AND NOT EXISTS (
+			      SELECT 1 FROM fused_triggers tr WHERE tr.execution_token_id = t.id
+			  )
+			ORDER BY t.expires_at ASC, t.id ASC
+			LIMIT $2
+		)
+		DELETE FROM fused_execution_tokens t
+		USING doomed d
+		WHERE t.id = d.id
+	`, cutoff, remaining)
+	if err != nil {
+		return deleted, fmt.Errorf("cleanup expired root execution tokens: %w", err)
+	}
+	return deleted + rootTag.RowsAffected(), nil
 }
 
 // validateTokenPolicy checks non-empty name, capability scope, transports, and positive numeric bounds.
@@ -1106,7 +1224,7 @@ func validateExecutionTokenIssue(issue ExecutionTokenIssue, isSubstitute bool) e
 	if !tok.BindingMode.Valid() {
 		return fmt.Errorf("%w: invalid binding_mode", ErrExecutionTokenInvalid)
 	}
-	if err := validateExecutionTokenBindings(tok.BindingMode, issue.Bindings); err != nil {
+	if err := validateExecutionTokenBindings(tok.BindingMode, issue.Bindings, strings.TrimSpace(tok.VerifiedActorFingerprint) != ""); err != nil {
 		return err
 	}
 	// Validate positive optional ceilings.
@@ -1134,13 +1252,13 @@ func validateOptionalPositiveLimits(maxChildTTL, rateLimitRPM, concurrencyLimit 
 }
 
 // validateExecutionTokenBindings enforces consistency between binding_mode and binding entries.
-func validateExecutionTokenBindings(mode ExecutionTokenBindingMode, bindings []ExecutionTokenBinding) error {
+func validateExecutionTokenBindings(mode ExecutionTokenBindingMode, bindings []ExecutionTokenBinding, hasVerifiedActor bool) error {
 	// Dynamic tokens cannot carry pre-pinned connection rows.
 	if mode == ExecutionTokenBindingDynamic && len(bindings) > 0 {
 		return ErrExecutionTokenBindingInvalid
 	}
-	// Fixed tokens require at least one pinned connection row.
-	if mode == ExecutionTokenBindingFixed && len(bindings) == 0 {
+	// Fixed tokens require at least one pinned connection row unless locked in actor-isolated mode for API-key services.
+	if mode == ExecutionTokenBindingFixed && len(bindings) == 0 && !hasVerifiedActor {
 		return ErrExecutionTokenBindingInvalid
 	}
 	type bindingKey struct {
@@ -1449,7 +1567,7 @@ func scanExecutionToken(scanner interface{ Scan(...any) error }) (*ExecutionToke
 		&tok.ID, &tok.Name, &tok.PolicyID, &tok.GrantID, &tok.GrantRev, &tok.ParentTokenID, &tok.PrincipalID,
 		&tok.DefaultBucketID, &serviceBucketsRaw, &webhookBucketsRaw,
 		&tok.AllowedOperations, &versionPinsRaw, &tok.AllowedEvents, &tok.AllowedTransports,
-		&bindingMode, &tok.CanDelegate, &tok.MaxChildTTLSec, &tok.RateLimitRPM,
+		&bindingMode, &tok.VerifiedActorFingerprint, &tok.CanDelegate, &tok.MaxChildTTLSec, &tok.RateLimitRPM,
 		&tok.ConcurrencyLimit, &tok.IssuedBySubject, &tok.ExpiresAt, &tok.RevokedAt,
 		&tok.LastUsedAt, &tok.CreatedAt,
 	)

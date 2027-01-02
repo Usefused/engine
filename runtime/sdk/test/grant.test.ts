@@ -344,3 +344,65 @@ test('grant.ts has zero external or Node built-in imports', () => {
   assert.equal(/from\s+['"]node:/.test(source), false);
   assert.equal(/import\(['"]node:/.test(source), false);
 });
+
+/** Verify `grant()` admits surface-qualified `/mcp` and `/a2a` operations & wildcards while keeping pins/buckets base-keyed. */
+test('grant() validates surface-qualified MCP and A2A operations and rejects surface-keyed pins or buckets', () => {
+  const def = grant('multi-surface-agent', {
+    bucket: 'prod',
+    serviceBuckets: { stripe: 'stripe-prod', '@local/github-mcp': 'gh-prod' },
+    webhookBuckets: { '@local/github-mcp': 'gh-hooks' },
+    versionPins: { stripe: '1.0.0', '@local/github-mcp': '2' },
+    allow: [
+      'stripe:getInvoice',
+      'stripe/mcp:get_stripe_account_info',
+      'stripe/mcp:*',
+      '@local/github-mcp/mcp:get_me',
+      '@local/github-mcp/mcp:*',
+      'dispute-agent/a2a:sendMessage',
+      '@org/dispute-agent/a2a:*',
+    ],
+  });
+
+  assert.deepEqual(def.allow, [
+    'stripe:getInvoice',
+    'stripe/mcp:get_stripe_account_info',
+    'stripe/mcp:*',
+    '@local/github-mcp/mcp:get_me',
+    '@local/github-mcp/mcp:*',
+    'dispute-agent/a2a:sendMessage',
+    '@org/dispute-agent/a2a:*',
+  ]);
+  assert.deepEqual(def.versionPins, { stripe: '1.0.0', '@local/github-mcp': '2' });
+  assert.deepEqual(def.serviceBuckets, { stripe: 'stripe-prod', '@local/github-mcp': 'gh-prod' });
+
+  // Reject unknown surfaces, extra slashes, inline version pins, and global wildcards in `allow`.
+  for (const badOp of [
+    'stripe/foo:bar',
+    '@local/stripe/foo:bar',
+    'stripe/mcp/extra:tool',
+    '@local/stripe/mcp/extra:tool',
+    'stripe/mcp@1.0.0:tool',
+    '@local/stripe/mcp@1.0.0:tool',
+    '*:get_me',
+    '*:*',
+    'stripe:get*',
+  ]) {
+    assert.throws(() => grant('bad-allow', { allow: [badOp] }), /Invalid Fused grant allow/);
+  }
+
+  // Reject surface-qualified keys in `versionPins`, `serviceBuckets`, and `webhookBuckets`.
+  for (const badTarget of ['stripe/mcp', 'stripe/a2a', '@local/stripe/mcp', '@local/stripe/a2a', 'stripe@1.0.0']) {
+    assert.throws(
+      () => grant('bad-pin', { allow: ['stripe/mcp:get_me'], versionPins: { [badTarget]: '1.0.0' } }),
+      /Invalid Fused grant versionPins target/,
+    );
+    assert.throws(
+      () => grant('bad-svc-bkt', { allow: ['stripe/mcp:get_me'], serviceBuckets: { [badTarget]: 'prod' } }),
+      /Invalid Fused grant serviceBuckets target/,
+    );
+    assert.throws(
+      () => grant('bad-hook-bkt', { allow: ['stripe/mcp:get_me'], webhookBuckets: { [badTarget]: 'prod' } }),
+      /Invalid Fused grant webhookBuckets target/,
+    );
+  }
+});

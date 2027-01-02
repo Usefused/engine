@@ -491,8 +491,9 @@ func (w *TriggerDispatchWorker) runScheduleLoop(ctx context.Context) {
 
 	var cleanupTicker *time.Ticker
 	var cleanupCh <-chan time.Time
-	// Arm optional expired execution-request cleanup only when a cleaner capability is wired.
-	if w.requestCleaner != nil {
+	// Arm periodic expiry cleanup when either execution-request cleanup or expired token cleanup is wired.
+	_, hasTokenCleaner := w.executionTokens.(store.ExecutionTokenExpiryCleaner)
+	if w.requestCleaner != nil || hasTokenCleaner {
 		cleanupTicker = time.NewTicker(w.cleanupInterval)
 		defer cleanupTicker.Stop()
 		cleanupCh = cleanupTicker.C
@@ -518,17 +519,25 @@ func (w *TriggerDispatchWorker) runScheduleLoop(ctx context.Context) {
 	}
 }
 
-// runExpiredReceiptCleanup prunes a bounded batch of expired completed/failed execution requests.
+// runExpiredReceiptCleanup prunes bounded batches of expired execution requests and expired short-lived execution tokens.
 func (w *TriggerDispatchWorker) runExpiredReceiptCleanup(ctx context.Context) {
-	// Skip cleanup if no cleaner is configured or shutdown is underway.
-	if w.requestCleaner == nil || ctx.Err() != nil {
+	// Skip cleanup if shutdown is underway.
+	if ctx.Err() != nil {
 		return
 	}
 	cleanCtx, cancel := context.WithTimeout(ctx, defaultTriggerReadTimeout)
 	defer cancel()
-	// Log only a sanitized error code if bounded receipt expiry cleanup fails transiently.
-	if _, err := w.requestCleaner.CleanupExpired(cleanCtx, defaultTriggerCleanupBatchLimit); err != nil {
-		slog.WarnContext(ctx, "Expired execution request cleanup failed", slog.String("error_code", "execution_request_cleanup_failed"))
+	// Prune expired completed/failed execution requests when a request cleaner is configured.
+	if w.requestCleaner != nil {
+		if _, err := w.requestCleaner.CleanupExpired(cleanCtx, defaultTriggerCleanupBatchLimit); err != nil {
+			slog.WarnContext(ctx, "Expired execution request cleanup failed", slog.String("error_code", "execution_request_cleanup_failed"))
+		}
+	}
+	// Prune short-lived opaque execution tokens expired for over 24 hours so OIDC/dev mints stay bounded.
+	if tokenCleaner, ok := w.executionTokens.(store.ExecutionTokenExpiryCleaner); ok && tokenCleaner != nil {
+		if _, err := tokenCleaner.CleanupExpiredTokens(cleanCtx, 24*time.Hour, defaultTriggerCleanupBatchLimit); err != nil {
+			slog.WarnContext(ctx, "Expired execution token cleanup failed", slog.String("error_code", "execution_token_cleanup_failed"))
+		}
 	}
 }
 

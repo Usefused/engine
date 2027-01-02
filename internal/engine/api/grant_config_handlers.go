@@ -33,6 +33,7 @@ const (
 
 	grantPlanActionCreate        = "create"
 	grantPlanActionTighten       = "tighten"
+	grantPlanActionUpdate        = "update"
 	grantPlanActionStageWidening = "stage_widening"
 	grantPlanActionNoop          = "noop"
 )
@@ -885,12 +886,16 @@ func classifyDeclarativeGrantPlan(
 		return grantPlanActionStageWidening, changes, warnings, approvalEval.PendingTeamSlugs
 	}
 
-	// Case 4: Immediate update (pure narrowing on approved Grant, unlocked/self-owned update, or pending/rejected Grant edit).
+	// Case 4: Immediate update (pure narrowing -> "tighten"; unlocked/self-owned widening or pending edit -> "update").
 	reqTeams := []string{}
 	if existing.ApprovalStatus != store.ExecutionGrantApproved && approvalEval.PendingCount > 0 {
 		reqTeams = approvalEval.PendingTeamSlugs
 	}
-	return grantPlanActionTighten, changes, warnings, reqTeams
+	// Only label the plan "tighten" when every authority dimension stays monotonically narrowed.
+	if pureNarrowing {
+		return grantPlanActionTighten, changes, warnings, reqTeams
+	}
+	return grantPlanActionUpdate, changes, warnings, reqTeams
 }
 
 // isDeclarativeGrantPureNarrowing returns true only when BOTH the base Grant spec AND every declarative OIDC trust binding
@@ -978,10 +983,10 @@ func summarizeGrantSpecChanges(
 		changes = append(changes, "update owner_team")
 	}
 	if !reflect.DeepEqual(cur.AllowedOperations, next.AllowedOperations) {
-		changes = append(changes, fmt.Sprintf("update allow operations (%d -> %d)", len(cur.AllowedOperations), len(next.AllowedOperations)))
+		changes = append(changes, formatGrantListChange("allow operations", cur.AllowedOperations, next.AllowedOperations))
 	}
 	if !reflect.DeepEqual(cur.AllowedEvents, next.AllowedEvents) {
-		changes = append(changes, fmt.Sprintf("update allowed events (%d -> %d)", len(cur.AllowedEvents), len(next.AllowedEvents)))
+		changes = append(changes, formatGrantListChange("allowed events", cur.AllowedEvents, next.AllowedEvents))
 	}
 	if !reflect.DeepEqual(cur.VersionPins, next.VersionPins) {
 		changes = append(changes, "update version_pins")
@@ -1013,6 +1018,46 @@ func summarizeGrantSpecChanges(
 		changes = append(changes, "update fixed bindings or grant specification")
 	}
 	return changes
+}
+
+// formatGrantListChange builds a concise diff line naming added (+) and removed (-) items
+// so Grant plan reviews clearly show which operations or events changed.
+func formatGrantListChange(label string, before, after []string) string {
+	beforeSet := make(map[string]struct{}, len(before))
+	for _, item := range before {
+		beforeSet[item] = struct{}{}
+	}
+	afterSet := make(map[string]struct{}, len(after))
+	for _, item := range after {
+		afterSet[item] = struct{}{}
+	}
+	var added, removed []string
+	for _, item := range after {
+		// Record entries newly introduced in the desired Grant list.
+		if _, existed := beforeSet[item]; !existed {
+			added = append(added, "+"+item)
+		}
+	}
+	for _, item := range before {
+		// Record entries removed from the live Grant list.
+		if _, kept := afterSet[item]; !kept {
+			removed = append(removed, "-"+item)
+		}
+	}
+	sort.Strings(added)
+	sort.Strings(removed)
+	deltas := append(added, removed...)
+	// Fall back to count-only wording if the lists differed only by ordering or duplicates.
+	if len(deltas) == 0 {
+		return fmt.Sprintf("update %s (%d -> %d)", label, len(before), len(after))
+	}
+	const maxListed = 5
+	// Cap inline item names so wide Grant changes remain readable in terminal output.
+	if len(deltas) > maxListed {
+		shown := strings.Join(deltas[:maxListed], ", ")
+		return fmt.Sprintf("update %s (%d -> %d): %s, +%d more", label, len(before), len(after), shown, len(deltas)-maxListed)
+	}
+	return fmt.Sprintf("update %s (%d -> %d): %s", label, len(before), len(after), strings.Join(deltas, ", "))
 }
 
 // oidcBindingsEqual reports whether two sets of OIDC trust bindings have identical configurations independent of DB UUIDs.

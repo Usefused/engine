@@ -297,12 +297,13 @@ class FusedRuntimeTest(unittest.TestCase):
         with MockEngineServer(handler) as mock:
             client = create_fused(mock.origin, "fused-root-test-token-secret", timeout_ms=2000, max_response_bytes=4096)
             self.assertIsInstance(client, FusedClient)
-            # Never expose bearer credentials as attributes or in string representations.
+            # Never expose bearer credentials or the removed execute_raw method on the client.
             self.assertFalse(hasattr(client, "token"))
+            self.assertFalse(hasattr(client, "execute_raw"))
             self.assertNotIn("fused-root-test-token-secret", repr(client))
             self.assertNotIn("fused-root-test-token-secret", str(client))
 
-            invoice = client.call(
+            invoice_res = client.call(
                 "acme-billing:getInvoice",
                 {"invoiceId": "inv_123"},
                 idempotency_key="idem-invoice-1",
@@ -316,7 +317,8 @@ class FusedRuntimeTest(unittest.TestCase):
                 pagination=RuntimePaginationOptions(max_pages=3),
                 wait_seconds=10,
             )
-            self.assertEqual(invoice, {"id": "inv_123", "amountCents": 4200})
+            self.assertEqual(invoice_res.status, "succeeded")
+            self.assertEqual(invoice_res.output, {"id": "inv_123", "amountCents": 4200})
             self.assertEqual(
                 json.loads(mock.requests[0].body_text),
                 {
@@ -335,66 +337,61 @@ class FusedRuntimeTest(unittest.TestCase):
             self.assertEqual(mock.requests[0].headers.get("idempotency-key"), "idem-invoice-1")
             self.assertEqual(mock.requests[0].headers.get("prefer"), "wait=10")
 
-            raw_pending = client.execute_raw(
+            # Async pending execution returns the pending ExecutionReceipt directly without throwing.
+            pending_res = client.call(
                 "billing-ops:refundInvoice",
                 {"invoiceId": "inv_123", "reason": "duplicate_charge"},
                 async_mode=True,
                 wait_seconds=0,
             )
-            self.assertEqual(raw_pending.execution_id, "exec_refund_2")
-            self.assertEqual(raw_pending.operation, "billing-ops:refundInvoice")
-            self.assertEqual(raw_pending.kind, "app")
-            self.assertEqual(raw_pending.status, "pending")
-            self.assertEqual(raw_pending.read_handle, "handle_abc123")
+            self.assertEqual(pending_res.execution_id, "exec_refund_2")
+            self.assertEqual(pending_res.operation, "billing-ops:refundInvoice")
+            self.assertEqual(pending_res.kind, "app")
+            self.assertEqual(pending_res.status, "pending")
+            self.assertEqual(pending_res.read_handle, "handle_abc123")
             # Redact read_handle from repr/str so receipts can be logged safely without leaking handles.
-            self.assertNotIn("handle_abc123", repr(raw_pending))
-            self.assertNotIn("handle_abc123", str(raw_pending))
-            self.assertIs(raw_pending.replayed, False)
-            self.assertEqual(raw_pending.attempt, 1)
-            self.assertEqual(raw_pending.created_at, "2026-12-28T22:00:00Z")
+            self.assertNotIn("handle_abc123", repr(pending_res))
+            self.assertNotIn("handle_abc123", str(pending_res))
+            self.assertIs(pending_res.replayed, False)
+            self.assertEqual(pending_res.attempt, 1)
+            self.assertEqual(pending_res.created_at, "2026-12-28T22:00:00Z")
             self.assertEqual(mock.requests[1].headers.get("prefer"), "respond-async, wait=0")
 
-            # Pending execution unwrapped via call() must raise retryable 202 EXECUTION_PENDING.
-            with self.assertRaises(FusedRuntimeError) as pending_ctx:
-                client.call("billing-ops:refundInvoice", {"invoiceId": "inv_123"}, async_mode=True)
-            self.assertEqual(pending_ctx.exception.code, "EXECUTION_PENDING")
-            self.assertEqual(str(pending_ctx.exception), "EXECUTION_PENDING")
-            self.assertEqual(pending_ctx.exception.status, 202)
-            self.assertIs(pending_ctx.exception.retryable, True)
-            self.assertEqual(pending_ctx.exception.execution_id, "exec_refund_2")
-
-            # Omitted input normalizes to `{}` and falsy `False` output is preserved verbatim.
-            flag = client.call("acme-billing:checkFlag")
-            self.assertIs(flag, False)
+            # Omitted input normalizes to `{}` and falsy `False` output is preserved verbatim on receipt.output.
+            flag_res = client.call("acme-billing:checkFlag")
+            self.assertEqual(flag_res.status, "completed")
+            self.assertIs(flag_res.output, False)
             self.assertEqual(
-                json.loads(mock.requests[3].body_text),
+                json.loads(mock.requests[2].body_text),
                 {"operation": "acme-billing:checkFlag", "input": {}},
             )
 
-            # Queued and running states both map to retryable 202 EXECUTION_PENDING.
-            for op, exec_id in (("billing-ops:queuedJob", "exec_queued_4"), ("billing-ops:runningJob", "exec_running_5")):
-                with self.assertRaises(FusedRuntimeError) as ctx:
-                    client.call(op, {})
-                self.assertEqual(ctx.exception.code, "EXECUTION_PENDING")
-                self.assertEqual(ctx.exception.status, 202)
-                self.assertIs(ctx.exception.retryable, True)
-                self.assertEqual(ctx.exception.execution_id, exec_id)
+            # Queued and running states return their non-terminal ExecutionReceipt cleanly.
+            for op, expected_status, exec_id in (
+                ("billing-ops:queuedJob", "queued", "exec_queued_4"),
+                ("billing-ops:runningJob", "running", "exec_running_5"),
+            ):
+                non_term = client.call(op, {})
+                self.assertEqual(non_term.status, expected_status)
+                self.assertEqual(non_term.execution_id, exec_id)
 
-            # Indeterminate fails closed as non-retryable with preserved status code and lineage.
-            with self.assertRaises(FusedRuntimeError) as ind_ctx:
-                client.call("billing-ops:uncertainWrite", {})
-            self.assertEqual(ind_ctx.exception.code, "EXECUTION_INDETERMINATE")
-            self.assertEqual(ind_ctx.exception.status, 504)
-            self.assertIs(ind_ctx.exception.retryable, False)
-            self.assertEqual(ind_ctx.exception.execution_id, "exec_indeterminate_6")
+            # Indeterminate returns status="indeterminate" with a synthesized non-retryable error detail.
+            ind_res = client.call("billing-ops:uncertainWrite", {})
+            self.assertEqual(ind_res.status, "indeterminate")
+            self.assertEqual(ind_res.status_code, 504)
+            self.assertEqual(ind_res.execution_id, "exec_indeterminate_6")
+            self.assertIsNotNone(ind_res.error)
+            self.assertEqual(ind_res.error.code, "EXECUTION_INDETERMINATE")  # type: ignore[union-attr]
+            self.assertIs(ind_res.error.retryable, False)  # type: ignore[union-attr]
 
-            # Cancelled fails closed as non-retryable EXECUTION_CANCELLED.
-            with self.assertRaises(FusedRuntimeError) as cancel_ctx:
-                client.call("billing-ops:cancelledJob", {})
-            self.assertEqual(cancel_ctx.exception.code, "EXECUTION_CANCELLED")
-            self.assertEqual(cancel_ctx.exception.status, 499)
-            self.assertIs(cancel_ctx.exception.retryable, False)
-            self.assertEqual(cancel_ctx.exception.execution_id, "exec_cancelled_7")
+            # Cancelled returns status="cancelled" with a synthesized non-retryable EXECUTION_CANCELLED error.
+            cancel_res = client.call("billing-ops:cancelledJob", {})
+            self.assertEqual(cancel_res.status, "cancelled")
+            self.assertEqual(cancel_res.status_code, 499)
+            self.assertEqual(cancel_res.execution_id, "exec_cancelled_7")
+            self.assertIsNotNone(cancel_res.error)
+            self.assertEqual(cancel_res.error.code, "EXECUTION_CANCELLED")  # type: ignore[union-attr]
+            self.assertIs(cancel_res.error.retryable, False)  # type: ignore[union-attr]
 
     def test_catalog_normalization_and_validation(self) -> None:
         """catalog() parses GET /v1/catalog snake_case/camelCase fields and fails closed on invalid shapes."""
@@ -892,7 +889,9 @@ class FusedRuntimeTest(unittest.TestCase):
                 self.assertIsNone(ctx.exception.__cause__)
 
             mode["value"] = "valid-plus-json"
-            self.assertEqual(client.call("acme-billing:getInvoice", {"invoiceId": "1"}), {"ok": True})
+            vnd_res = client.call("acme-billing:getInvoice", {"invoiceId": "1"})
+            self.assertEqual(vnd_res.status, "succeeded")
+            self.assertEqual(vnd_res.output, {"ok": True})
 
     def test_idempotency_headers_and_zero_auto_retry(self) -> None:
         """Idempotency keys auto-generate, validate ASCII, support opt-out, and never auto-retry socket drops."""
@@ -1064,13 +1063,13 @@ class FusedRuntimeTest(unittest.TestCase):
             self.assertIs(ctx.exception.retryable, True)
 
             mode["value"] = "failed-receipt"
-            with self.assertRaises(FusedRuntimeError) as ctx:
-                client.call("acme-billing:getInvoice", {"invoiceId": "1"})
-            self.assertEqual(ctx.exception.code, "provider_unavailable")
-            self.assertEqual(ctx.exception.status, 503)
-            self.assertIs(ctx.exception.retryable, True)
-            self.assertEqual(ctx.exception.execution_id, "exec_fail_9")
-            self.assertNotIn("RAW_PROVIDER_BODY_SECRET", str(ctx.exception))
+            failed_res = client.call("acme-billing:getInvoice", {"invoiceId": "1"})
+            self.assertEqual(failed_res.status, "failed")
+            self.assertEqual(failed_res.status_code, 503)
+            self.assertEqual(failed_res.execution_id, "exec_fail_9")
+            self.assertIsNotNone(failed_res.error)
+            self.assertEqual(failed_res.error.code, "provider_unavailable")  # type: ignore[union-attr]
+            self.assertIs(failed_res.error.retryable, True)  # type: ignore[union-attr]
 
             mode["value"] = "succeeded-with-error"
             with self.assertRaises(FusedRuntimeError) as ctx:
@@ -1172,15 +1171,17 @@ class FusedRuntimeTest(unittest.TestCase):
             async with create_async_fused(origin, "fused-async-secret") as client:
                 self.assertIsInstance(client, AsyncFusedClient)
                 self.assertFalse(hasattr(client, "token"))
+                self.assertFalse(hasattr(client, "execute_raw"))
                 self.assertNotIn("fused-async-secret", repr(client))
 
-                out, raw, cat = await asyncio.gather(
+                first_res, second_res, cat = await asyncio.gather(
                     client.call("acme:ping", {"hello": "world"}),
-                    client.execute_raw("acme:ping", {"raw": True}),
+                    client.call("acme:ping", {"raw": True}),
                     client.catalog(),
                 )
-                self.assertEqual(out, {"echo": {"hello": "world"}})
-                self.assertEqual(raw.execution_id, "exec_async_1")
+                self.assertEqual(first_res.status, "succeeded")
+                self.assertEqual(first_res.output, {"echo": {"hello": "world"}})
+                self.assertEqual(second_res.execution_id, "exec_async_1")
                 self.assertEqual(len(cat.operations), 1)
                 self.assertEqual(cat.operations[0].operation, "acme:ping")
 
@@ -1235,7 +1236,9 @@ class FusedRuntimeTest(unittest.TestCase):
             self.assertEqual(len(mock.requests), 0)
 
             # Empty RuntimeSelector() must be omitted from the serialized JSON body.
-            self.assertEqual(client.call("acme:emptySel", {}, selector=RuntimeSelector()), {"ok": True})
+            empty_sel_res = client.call("acme:emptySel", {}, selector=RuntimeSelector())
+            self.assertEqual(empty_sel_res.status, "succeeded")
+            self.assertEqual(empty_sel_res.output, {"ok": True})
             self.assertNotIn("selector", json.loads(mock.requests[0].body_text))
 
             # Oversized error bodies exceed MAX_ERROR_BODY_BYTES and cleanly fall back to HTTP_500.
@@ -1244,6 +1247,130 @@ class FusedRuntimeTest(unittest.TestCase):
             self.assertEqual(err_ctx.exception.code, "HTTP_500")
             self.assertEqual(err_ctx.exception.status, 500)
             self.assertIs(err_ctx.exception.retryable, False)
+
+    def test_in_band_action_required_and_runtime_connect_helpers(self) -> None:
+        """call() returns action_required receipts with authorize_url and connect.start/status work sync and async."""
+        step = {"value": "action_required"}
+
+        def handler(req: BaseHTTPRequestHandler, recorded: RecordedRequest) -> None:
+            """Serve action_required receipts, POST /v1/connect/sessions, and GET /v1/connect/status."""
+            if recorded.path == "/v1/execute":
+                if step["value"] == "unsafe_url":
+                    _send_json(
+                        req,
+                        200,
+                        {
+                            "execution_id": "exec_bad_url",
+                            "status": "action_required",
+                            "action_required": {
+                                "type": "oauth_connect",
+                                "reason": "connection_required",
+                                "service": "github",
+                                "authorize_url": "javascript:alert(1)",
+                                "expires_at": "2026-12-31T22:15:00Z",
+                            },
+                        },
+                    )
+                    return
+                _send_json(
+                    req,
+                    200,
+                    {
+                        "execution_id": "exec_oauth_1",
+                        "operation": "github:listRepos",
+                        "kind": "service",
+                        "status": "action_required",
+                        "status_code": 409,
+                        "read_handle": "fused-rh-py-1",
+                        "action_required": {
+                            "type": "oauth_connect",
+                            "reason": "connection_required",
+                            "service": "github",
+                            "auth_name": "github_oauth",
+                            "authorize_url": "https://engine.example/connect/start?session=py1",
+                            "expires_at": "2026-12-31T22:15:00Z",
+                        },
+                        "error": {
+                            "code": "connection_required",
+                            "message": "User must connect github first.",
+                            "retryable": True,
+                        },
+                    },
+                )
+                return
+            if recorded.path == "/v1/connect/sessions":
+                _send_json(
+                    req,
+                    200,
+                    {
+                        "service": "github",
+                        "auth_name": "github_oauth",
+                        "authorize_url": "https://engine.example/connect/start?session=py2",
+                        "expires_at": "2026-12-31T22:20:00Z",
+                    },
+                )
+                return
+            if recorded.path.startswith("/v1/connect/status?"):
+                _send_json(
+                    req,
+                    200,
+                    {
+                        "service": "github",
+                        "end_user_ref": "user_42",
+                        "connected": True,
+                        "status": "connected",
+                        "auth_name": "github_oauth",
+                    },
+                )
+                return
+            _send_json(req, 404, {"error": {"code": "not_found"}})
+
+        with MockEngineServer(handler) as mock:
+            client = create_fused(mock.origin, "fused-connect-token")
+            receipt = client.call(
+                "github:listRepos",
+                {},
+                selector=RuntimeSelector(end_user_ref="user_42", return_url="https://app.example/done"),
+            )
+            self.assertEqual(receipt.status, "action_required")
+            self.assertEqual(receipt.status_code, 409)
+            self.assertEqual(receipt.read_handle, "fused-rh-py-1")
+            self.assertIsNotNone(receipt.action_required)
+            self.assertEqual(receipt.action_required.authorize_url, "https://engine.example/connect/start?session=py1")  # type: ignore[union-attr]
+            self.assertEqual(receipt.action_required.service, "github")  # type: ignore[union-attr]
+            self.assertEqual(receipt.error.code, "connection_required")  # type: ignore[union-attr]
+            self.assertEqual(receipt.error.message, "User must connect github first.")  # type: ignore[union-attr]
+            self.assertEqual(
+                json.loads(mock.requests[0].body_text)["selector"],
+                {"end_user_ref": "user_42", "return_url": "https://app.example/done"},
+            )
+
+            # Unsafe authorize_url schemes fail closed.
+            step["value"] = "unsafe_url"
+            with self.assertRaises(FusedRuntimeError) as bad_ctx:
+                client.call("github:listRepos", {}, selector={"end_user_ref": "user_42"})
+            self.assertEqual(bad_ctx.exception.code, "RUNTIME_RESPONSE_INVALID")
+
+            # Sync connect.start and connect.status map fields cleanly.
+            started = client.connect.start(
+                {"service": "github", "end_user_ref": "user_42", "return_url": "https://app.example/done"}
+            )
+            self.assertEqual(started.authorize_url, "https://engine.example/connect/start?session=py2")
+            self.assertEqual(started.auth_name, "github_oauth")
+            status = client.connect.status({"service": "github", "end_user_ref": "user_42", "auth_name": "github_oauth"})
+            self.assertIs(status.connected, True)
+            self.assertEqual(status.status, "connected")
+
+            # Async connect.start and connect.status mirror sync parity.
+            async def run_async_connect(origin: str) -> None:
+                """Verify AsyncFusedClient.connect.start and connect.status."""
+                async with create_async_fused(origin, "fused-connect-token") as aclient:
+                    a_start = await aclient.connect.start({"service": "github", "end_user_ref": "user_42"})
+                    a_status = await aclient.connect.status({"service": "github", "end_user_ref": "user_42"})
+                    self.assertEqual(a_start.service, "github")
+                    self.assertIs(a_status.connected, True)
+
+            asyncio.run(run_async_connect(mock.origin))
 
 
 if __name__ == "__main__":

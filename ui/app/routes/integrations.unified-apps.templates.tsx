@@ -88,7 +88,7 @@ function TemplateHeader({ canCreate }: { canCreate: boolean }) {
       <Plus className="h-3.5 w-3.5" aria-hidden="true" />Create app
     </Link>
   ) : undefined;
-  return <><PageBackLink to="/integrations/sdks">Back to Unified Apps</PageBackLink><CataloguePageHeader title="Unified App templates" icon={Layers3} description="Start from a ready-made app and make it yours." actions={actions} /></>;
+  return <><PageBackLink to="/integrations/apps">Back to apps</PageBackLink><CataloguePageHeader title="App templates" icon={Layers3} description="Start from a ready-made app and make it yours." actions={actions} /></>;
 }
 
 /** Invalid page URLs return to the first bounded catalogue page. */

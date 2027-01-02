@@ -612,6 +612,16 @@ func (s *cachedStore) GetServiceContractEndpointByName(ctx context.Context, serv
 	return delegate.GetServiceContractEndpointByName(ctx, serviceID, serviceVersionID, endpointName)
 }
 
+// GetServiceContractEndpointBySurfaceAndName delegates surface-scoped endpoint lookups through the shared store helper.
+func (s *cachedStore) GetServiceContractEndpointBySurfaceAndName(ctx context.Context, serviceID, serviceVersionID uuid.UUID, surface, endpointName string) (*fusedobject.Endpoint, error) {
+	delegate, err := s.serviceContractSnapshotStore()
+	// Fail closed if the underlying store lacks contract snapshot support altogether.
+	if err != nil {
+		return nil, err
+	}
+	return LookupServiceContractEndpointBySurface(ctx, delegate, serviceID, serviceVersionID, surface, endpointName)
+}
+
 func (s *cachedStore) ListServiceContractEndpointsByNames(ctx context.Context, serviceID, serviceVersionID uuid.UUID, endpointNames []string) ([]fusedobject.Endpoint, error) {
 	delegate, err := s.serviceContractSnapshotStore()
 	if err != nil {

@@ -72,11 +72,8 @@ WORKDIR /app
 # Node remains part of the slim runtime for the Capability App TypeScript compiler.
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends bash ca-certificates gosu tini && rm -rf /var/lib/apt/lists/*
 
-# Ship the Compose example for standard RuntimeDefault container deployments.
-COPY deploy/unified-app-workers/ /app/deploy/unified-app-workers/
-
 RUN groupadd --system fused && useradd --system --create-home --gid fused fused && \
-    mkdir -p /app/data/sandboxes && \
+    mkdir -p /app/data && \
     chown -R fused:fused /app
 
 # The unprivileged process needs a writable home and cache directory.

@@ -48,8 +48,8 @@ import {
   requestsCredentialCreation,
 } from "~/lib/credential-navigation";
 
-/** Keeps the browser title aligned with the Bucket navigation and page heading. */
-export const meta: MetaFunction = () => [{ title: "Bucket - Fused" }];
+/** Keeps the browser title aligned with the Buckets navigation and page heading. */
+export const meta: MetaFunction = () => [{ title: "Buckets - Fused" }];
 
 const BUCKET_PAGE_SIZE = 12;
 const BUCKET_CONTENT_PAGE_SIZE = 10;

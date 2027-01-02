@@ -757,3 +757,228 @@ func TestScopedProviderCatalogTargetsInTokenPolicy(t *testing.T) {
 		t.Fatal("AllowsEvent did not enforce exact scoped webhook grant")
 	}
 }
+
+// TestSurfaceQualifiedOperationTargetsPolicyAndNarrowing verifies SplitOperationTarget, NormalizeAllowedOperations,
+// AllowsOperation, and ValidateSubstituteNarrowing across primary, `/mcp`, and `/a2a` operation surfaces.
+func TestSurfaceQualifiedOperationTargetsPolicyAndNarrowing(t *testing.T) {
+	// 1. SplitOperationTarget accepts plain and scoped targets with optional closed-set /mcp or /a2a surfaces.
+	validSplits := []struct {
+		raw        string
+		base       string
+		surface    string
+		hasSurface bool
+	}{
+		{"stripe", "stripe", "", false},
+		{"Stripe/MCP", "stripe", OperationSurfaceMCP, true},
+		{"dispute-agent/a2a", "dispute-agent", OperationSurfaceA2A, true},
+		{"@local/stripe", "@local/stripe", "", false},
+		{"@Local/Stripe/mcp", "@local/stripe", OperationSurfaceMCP, true},
+		{"@Org/Agent/A2A", "@org/agent", OperationSurfaceA2A, true},
+	}
+	for _, tc := range validSplits {
+		base, surface, hasSurface, ok := SplitOperationTarget(tc.raw)
+		// Valid primary and secondary surface targets must split into canonical lowercase base and surface parts.
+		if !ok || base != tc.base || surface != tc.surface || hasSurface != tc.hasSurface {
+			t.Fatalf("SplitOperationTarget(%q) = (%q, %q, %v, %v), want (%q, %q, %v, true)",
+				tc.raw, base, surface, hasSurface, ok, tc.base, tc.surface, tc.hasSurface)
+		}
+	}
+	for _, badTarget := range []string{
+		"",
+		"stripe/foo",
+		"stripe/mcp/extra",
+		"stripe/",
+		"/mcp",
+		"@local/stripe/foo",
+		"@local/stripe/mcp/extra",
+		"@local/stripe/",
+		"stripe/mcp@1.0.0",
+		"@local/stripe/mcp@1.0.0",
+	} {
+		// Unknown surfaces, extra slashes, empty segments, and inline pins must fail closed.
+		if _, _, _, ok := SplitOperationTarget(badTarget); ok {
+			t.Fatalf("SplitOperationTarget(%q) succeeded, want false", badTarget)
+		}
+	}
+
+	// 2. NormalizeAllowedOperations canonicalizes surface-qualified ops & wildcards while rejecting unknown surfaces.
+	ops, err := NormalizeAllowedOperations([]string{
+		"GitHub-MCP/MCP:get_me",
+		"GitHub-MCP/mcp:*",
+		"@Local/Stripe/MCP:get_stripe_account_info",
+		"Dispute-Agent/A2A:sendMessage",
+		"@Org/Dispute-Agent/a2a:*",
+	})
+	// Valid surface-qualified entries must lowercase target and surface while preserving activity casing.
+	if err != nil || len(ops) != 5 ||
+		ops[0] != "@local/stripe/mcp:get_stripe_account_info" ||
+		ops[1] != "@org/dispute-agent/a2a:*" ||
+		ops[2] != "dispute-agent/a2a:sendMessage" ||
+		ops[3] != "github-mcp/mcp:*" ||
+		ops[4] != "github-mcp/mcp:get_me" {
+		t.Fatalf("NormalizeAllowedOperations(surface) = (%v, %v)", ops, err)
+	}
+	for _, badOp := range []string{
+		"github-mcp/foo:get_me",
+		"@local/stripe/foo:bar",
+		"github-mcp/mcp/extra:get_me",
+		"github-mcp/mcp@1.0.0:get_me",
+		"@local/stripe/mcp@1.0.0:get_me",
+	} {
+		// Unknown surfaces and inline version suffixes in allow lists must fail closed.
+		if _, err := NormalizeAllowedOperations([]string{badOp}); !errors.Is(err, ErrInvalidTokenPolicy) {
+			t.Fatalf("NormalizeAllowedOperations(%q) err = %v, want ErrInvalidTokenPolicy", badOp, err)
+		}
+	}
+
+	// Version pins and bucket maps remain keyed strictly on base service targets (never /mcp or /a2a).
+	bktID := uuid.New()
+	for _, badKey := range []string{"stripe/mcp", "stripe/a2a", "@local/stripe/mcp", "@local/stripe/a2a"} {
+		// Reject surface-qualified version_pins keys fail-closed.
+		if _, err := NormalizeVersionPins(map[string]string{badKey: "1.0.0"}); !errors.Is(err, ErrInvalidTokenPolicy) {
+			t.Fatalf("NormalizeVersionPins(%q) err = %v, want ErrInvalidTokenPolicy", badKey, err)
+		}
+		// Reject surface-qualified bucket map keys fail-closed.
+		if _, err := NormalizeBucketMap(map[string]uuid.UUID{badKey: bktID}); !errors.Is(err, ErrInvalidTokenPolicy) {
+			t.Fatalf("NormalizeBucketMap(%q) err = %v, want ErrInvalidTokenPolicy", badKey, err)
+		}
+	}
+
+	// 3. ExecutionTokenIdentity.AllowsOperation enforces base wildcard -> all surfaces and surface wildcard isolation.
+	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	exp := now.Add(time.Hour)
+	baseWildID, err := BuildExecutionTokenIdentity(&store.AuthorizedExecutionToken{
+		Token: store.ExecutionToken{
+			ID:                uuid.New(),
+			AllowedOperations: []string{"github-mcp:*", "@local/stripe:*"},
+			AllowedTransports: []string{ExecutionTransportRuntime},
+			ExpiresAt:         &exp,
+		},
+	}, now)
+	if err != nil {
+		t.Fatalf("BuildExecutionTokenIdentity(baseWild) failed: %v", err)
+	}
+	// Base wildcard `<service>:*` authorizes primary, `/mcp`, and `/a2a` operations on that service.
+	for _, allowedOp := range []string{
+		"github-mcp:get_me",
+		"github-mcp/mcp:get_me",
+		"github-mcp/a2a:sendMessage",
+		"@local/stripe:listCharges",
+		"@local/stripe/mcp:get_stripe_account_info",
+		"@local/stripe/a2a:getTask",
+	} {
+		if !baseWildID.AllowsOperation(allowedOp) {
+			t.Fatalf("base wildcard token denied %q, want allowed", allowedOp)
+		}
+	}
+	// Unknown surfaces must still fail closed even under `<service>:*`.
+	if baseWildID.AllowsOperation("github-mcp/foo:bar") {
+		t.Fatal("base wildcard token admitted unknown surface github-mcp/foo:bar")
+	}
+
+	mcpOnlyID, err := BuildExecutionTokenIdentity(&store.AuthorizedExecutionToken{
+		Token: store.ExecutionToken{
+			ID:                uuid.New(),
+			AllowedOperations: []string{"github-mcp/mcp:*", "dispute-agent/a2a:*"},
+			AllowedTransports: []string{ExecutionTransportRuntime},
+			ExpiresAt:         &exp,
+		},
+	}, now)
+	if err != nil {
+		t.Fatalf("BuildExecutionTokenIdentity(surfaceWild) failed: %v", err)
+	}
+	// `/mcp:*` authorizes `/mcp` ops only, and `/a2a:*` authorizes `/a2a` ops only.
+	if !mcpOnlyID.AllowsOperation("github-mcp/mcp:get_me") || !mcpOnlyID.AllowsOperation("dispute-agent/a2a:sendMessage") {
+		t.Fatal("surface wildcard token denied matching surface operation")
+	}
+	for _, deniedOp := range []string{
+		"github-mcp:get_me",
+		"github-mcp/a2a:sendMessage",
+		"dispute-agent:sendMessage",
+		"dispute-agent/mcp:sendMessage",
+	} {
+		// Cross-surface checks must fail closed when only one surface wildcard was granted.
+		if mcpOnlyID.AllowsOperation(deniedOp) {
+			t.Fatalf("surface wildcard token admitted cross-surface op %q", deniedOp)
+		}
+	}
+
+	// 4. ValidateSubstituteNarrowing enforces svc:* -> svc/mcp:* -> svc/mcp:get_me and rejects all cross-surface widening.
+	defaultBkt, svcBkt := uuid.New(), uuid.New()
+	rootBaseWild := store.ExecutionToken{
+		ID:                uuid.New(),
+		Name:              "multi-surface-root",
+		PrincipalID:       uuid.New(),
+		DefaultBucketID:   &defaultBkt,
+		ServiceBuckets:    map[string]uuid.UUID{"github-mcp": svcBkt},
+		AllowedOperations: []string{"github-mcp:*"},
+		VersionPins:       map[string]string{"github-mcp": "1"},
+		AllowedTransports: []string{ExecutionTransportRuntime, ExecutionTransportMCP},
+		BindingMode:       store.ExecutionTokenBindingDynamic,
+		CanDelegate:       true,
+		ExpiresAt:         &exp,
+	}
+	// Narrowing `github-mcp:*` -> `github-mcp/mcp:*` succeeds and preserves base-keyed version pin + bucket override.
+	mcpChild, err := ValidateSubstituteNarrowing(rootBaseWild, nil, SubstituteNarrowingRequest{
+		Name:           "mcp-surface-child",
+		Allow:          []string{"github-mcp/mcp:*"},
+		VersionPins:    map[string]string{"github-mcp": "1.2.0"},
+		ServiceBuckets: map[string]uuid.UUID{"github-mcp": svcBkt},
+		Transports:     []string{ExecutionTransportMCP},
+		ExpiresIn:      ptrDuration(10 * time.Minute),
+	}, now)
+	if err != nil {
+		t.Fatalf("narrowing svc:* -> svc/mcp:* failed: %v", err)
+	}
+	if len(mcpChild.Token.AllowedOperations) != 1 || mcpChild.Token.AllowedOperations[0] != "github-mcp/mcp:*" || mcpChild.Token.VersionPins["github-mcp"] != "1.2.0" {
+		t.Fatalf("unexpected mcp child token: %+v", mcpChild.Token)
+	}
+
+	// Narrowing `github-mcp:*` -> `github-mcp/a2a:sendMessage` also succeeds cleanly.
+	if _, err := ValidateSubstituteNarrowing(rootBaseWild, nil, SubstituteNarrowingRequest{
+		Name:           "a2a-child",
+		Allow:          []string{"github-mcp/a2a:sendMessage"},
+		ServiceBuckets: map[string]uuid.UUID{"github-mcp": svcBkt},
+		Transports:     []string{ExecutionTransportRuntime},
+		ExpiresIn:      ptrDuration(10 * time.Minute),
+	}, now); err != nil {
+		t.Fatalf("narrowing svc:* -> svc/a2a:sendMessage failed: %v", err)
+	}
+
+	rootMCPWild := rootBaseWild
+	rootMCPWild.AllowedOperations = []string{"github-mcp/mcp:*"}
+	// Narrowing `github-mcp/mcp:*` -> `github-mcp/mcp:get_me` succeeds cleanly.
+	if _, err := ValidateSubstituteNarrowing(rootMCPWild, nil, SubstituteNarrowingRequest{
+		Name:           "mcp-single-tool-child",
+		Allow:          []string{"github-mcp/mcp:get_me"},
+		ServiceBuckets: map[string]uuid.UUID{"github-mcp": svcBkt},
+		Transports:     []string{ExecutionTransportMCP},
+		ExpiresIn:      ptrDuration(10 * time.Minute),
+	}, now); err != nil {
+		t.Fatalf("narrowing svc/mcp:* -> svc/mcp:get_me failed: %v", err)
+	}
+
+	// Surface-scoped parent `github-mcp/mcp:*` must NEVER widen to `github-mcp:*`, primary `github-mcp:get_me`, or `github-mcp/a2a:sendMessage`.
+	for _, widenedOp := range []string{"github-mcp:*", "github-mcp:get_me", "github-mcp/a2a:*", "github-mcp/a2a:sendMessage"} {
+		if _, err := ValidateSubstituteNarrowing(rootMCPWild, nil, SubstituteNarrowingRequest{
+			Name:           "widening-attempt",
+			Allow:          []string{widenedOp},
+			ServiceBuckets: map[string]uuid.UUID{"github-mcp": svcBkt},
+			Transports:     []string{ExecutionTransportRuntime},
+			ExpiresIn:      ptrDuration(10 * time.Minute),
+		}, now); !errors.Is(err, ErrNarrowingViolation) {
+			t.Fatalf("widening svc/mcp:* -> %q err = %v, want ErrNarrowingViolation", widenedOp, err)
+		}
+	}
+
+	// Unknown surfaces in substitute requests fail closed with ErrInvalidTokenPolicy.
+	if _, err := ValidateSubstituteNarrowing(rootBaseWild, nil, SubstituteNarrowingRequest{
+		Name:           "unknown-surface",
+		Allow:          []string{"github-mcp/foo:bar"},
+		ServiceBuckets: map[string]uuid.UUID{"github-mcp": svcBkt},
+		Transports:     []string{ExecutionTransportRuntime},
+		ExpiresIn:      ptrDuration(10 * time.Minute),
+	}, now); !errors.Is(err, ErrInvalidTokenPolicy) {
+		t.Fatalf("unknown surface substitute err = %v, want ErrInvalidTokenPolicy", err)
+	}
+}

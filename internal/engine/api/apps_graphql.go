@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,9 +10,22 @@ import (
 	"github.com/graphql-go/graphql"
 
 	"github.com/Usefused/engine/internal/engine/accesscontrol"
+	"github.com/Usefused/engine/internal/engine/sandbox"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/models"
 )
+
+var appEntryGraphQLType = graphql.NewObject(graphql.ObjectConfig{
+	Name: "AppEntry",
+	Fields: graphql.Fields{
+		"name":               &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
+		"description":        &graphql.Field{Type: graphql.String},
+		"idempotency":        &graphql.Field{Type: graphql.String},
+		"input_optional":     &graphql.Field{Type: graphql.Boolean},
+		"input_schema_json":  &graphql.Field{Type: graphql.String},
+		"output_schema_json": &graphql.Field{Type: graphql.String},
+	},
+})
 
 var appSummaryGraphQLType = graphql.NewObject(graphql.ObjectConfig{
 	Name: "AppSummary",
@@ -26,6 +40,7 @@ var appSummaryGraphQLType = graphql.NewObject(graphql.ObjectConfig{
 		"created_at":              &graphql.Field{Type: graphql.NewNonNull(graphql.String)},
 		"target_language":         &graphql.Field{Type: graphql.String},
 		"selections":              &graphql.Field{Type: graphql.NewNonNull(graphql.NewList(graphql.NewNonNull(appSelectionGraphQLType)))},
+		"entries":                 &graphql.Field{Type: graphql.NewNonNull(graphql.NewList(graphql.NewNonNull(appEntryGraphQLType))), Resolve: resolveAppSummaryEntries},
 		"planned_deactivation_at": &graphql.Field{Type: graphql.String},
 	},
 })
@@ -115,7 +130,7 @@ func appsGraphQLField(s store.Store) *graphql.Field {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]interface{}{"items": appSummaryFields(items), "total": total}, nil
+		return map[string]interface{}{"items": appSummaryFields(items, s), "total": total}, nil
 	}}
 }
 
@@ -139,7 +154,7 @@ func appGraphQLField(s store.Store) *graphql.Field {
 		if err != nil {
 			return nil, errors.New("app was not found")
 		}
-		return appSummaryField(*item), nil
+		return appSummaryField(*item, s), nil
 	}}
 }
 
@@ -163,7 +178,7 @@ func appVersionsGraphQLField(s store.Store) *graphql.Field {
 		if err != nil {
 			return nil, err
 		}
-		return appSummaryFields(items), nil
+		return appSummaryFields(items, s), nil
 	}}
 }
 
@@ -227,27 +242,112 @@ func boundedAppPage(args map[string]interface{}) (int, int) {
 }
 
 // appSummaryFields projects a stable GraphQL row for every Engine-owned Capability App version.
-func appSummaryFields(items []store.AppCatalogItem) []map[string]interface{} {
+func appSummaryFields(items []store.AppCatalogItem, s store.Store) []map[string]interface{} {
 	projected := make([]map[string]interface{}, 0, len(items))
 	for _, item := range items {
-		projected = append(projected, appSummaryField(item))
+		projected = append(projected, appSummaryField(item, s))
 	}
 	return projected
 }
 
-// appSummaryField projects one immutable Capability App version without legacy SDK or hosted-MCP metadata.
-func appSummaryField(item store.AppCatalogItem) map[string]interface{} {
+// appSummaryField projects one immutable Capability App version and wires lazy bundle-manifest resolution for entries.
+func appSummaryField(item store.AppCatalogItem, s store.Store) map[string]interface{} {
 	planned := ""
 	// Render planned deactivation timestamp only when deprecation scheduled one.
 	if item.PlannedDeactivationAt != nil {
 		planned = item.PlannedDeactivationAt.Format(mcpGraphQLTimeFormat)
 	}
-	return map[string]interface{}{
+	row := map[string]interface{}{
 		"app_family_id": item.AppFamilyID.String(), "app_id": item.AppID.String(),
 		"name": item.Name, "description": item.Description, "version": item.Version,
-		"kind": item.Kind, "status": item.Status, "created_at": item.CreatedAt.Format(mcpGraphQLTimeFormat),
+		"kind": string(item.Kind), "status": string(item.Status), "created_at": item.CreatedAt.Format(mcpGraphQLTimeFormat),
 		"target_language": item.TargetLanguage, "selections": appSelectionFields(item), "planned_deactivation_at": planned,
 	}
+	// Attach optional bundle lookup handle so `entries` hits storage only when selected in the GraphQL document.
+	if bundleStore, ok := s.(store.UnifiedAppBundleStore); ok {
+		row["_bundle_store"] = bundleStore
+	}
+	return row
+}
+
+// encodeOptionalSchemaJSON serializes an optional JSON Schema map into a compact JSON string, or "" when absent.
+func encodeOptionalSchemaJSON(schema map[string]any) (string, error) {
+	// Keep omitted schemas empty rather than emitting "null" or "{}" placeholders.
+	if len(schema) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(schema)
+	// Propagate unexpected serialization errors rather than truncating schema contracts.
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// resolveAppSummaryEntries lazily loads and projects public `useFunction` entries from a Fused App's sealed bundle manifest.
+func resolveAppSummaryEntries(p graphql.ResolveParams) (interface{}, error) {
+	empty := []map[string]interface{}{}
+	sourceMap, ok := p.Source.(map[string]interface{})
+	// Guard against unexpected parent GraphQL source objects defensively.
+	if !ok || sourceMap == nil {
+		return empty, nil
+	}
+	kind := strings.TrimSpace(fmt.Sprint(sourceMap["kind"]))
+	// Only unified_app versions carry compiled capability bundle manifests.
+	if kind != string(store.AppKindUnifiedApp) {
+		return empty, nil
+	}
+	bundleStore, ok := sourceMap["_bundle_store"].(store.UnifiedAppBundleStore)
+	// Return an empty list cleanly when in-memory test doubles omit UnifiedAppBundleStore.
+	if !ok || bundleStore == nil {
+		return empty, nil
+	}
+	rawAppID, _ := sourceMap["app_id"].(string)
+	appID, err := uuid.Parse(strings.TrimSpace(rawAppID))
+	// Invalid version UUIDs cannot resolve a stored bundle.
+	if err != nil {
+		return empty, nil
+	}
+	bundle, err := bundleStore.GetUnifiedAppBundle(p.Context, appID)
+	// Versions without a persisted bundle return zero entries without failing list/detail reads.
+	if errors.Is(err, store.ErrUnifiedAppBundleNotFound) || bundle == nil {
+		return empty, nil
+	}
+	// Propagate underlying storage failures rather than masking database outages as empty apps.
+	if err != nil {
+		return nil, err
+	}
+	entries, err := sandbox.ParsePublicCapabilityManifest(bundle.Manifest)
+	// Malformed manifests fail closed so callers never trust corrupt contract metadata.
+	if err != nil {
+		return nil, err
+	}
+	projected := make([]map[string]interface{}, 0, len(entries))
+	for _, entry := range entries {
+		inputJSON, err := encodeOptionalSchemaJSON(entry.InputSchema)
+		// Abort if an entry's input schema cannot be serialized cleanly.
+		if err != nil {
+			return nil, err
+		}
+		outputJSON, err := encodeOptionalSchemaJSON(entry.OutputSchema)
+		// Abort if an entry's output schema cannot be serialized cleanly.
+		if err != nil {
+			return nil, err
+		}
+		row := map[string]interface{}{
+			"name":               entry.Name,
+			"description":        entry.Description,
+			"idempotency":        entry.Idempotency,
+			"input_schema_json":  inputJSON,
+			"output_schema_json": outputJSON,
+		}
+		// Preserve explicit nil vs boolean input_optional semantics on the GraphQL wire.
+		if entry.InputOptional != nil {
+			row["input_optional"] = *entry.InputOptional
+		}
+		projected = append(projected, row)
+	}
+	return projected, nil
 }
 
 // optionalUUIDString keeps absent lifecycle pointers explicit without exposing

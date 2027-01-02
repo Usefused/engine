@@ -94,22 +94,34 @@ test('declare module "@fused/runtime" augments FusedCatalog with strict input/ou
         });
 
         export async function happyPaths() {
-          const { items } = await fused.call("acme-billing:listInvoices", { status: "open" });
+          const listRes = await fused.call("acme-billing:listInvoices", { status: "open" });
+          const items = listRes.status === "completed" ? listRes.output.items : [];
           const allItems = await fused.call("acme-billing:listInvoices");
-          const invoice = await fused.call("acme-billing:getInvoice", { invoiceId: "inv_1" });
-          const amount: number = invoice.amountCents;
-          const refund = await fused.call("billing-ops:refundInvoice", {
-            invoiceId: invoice.id,
+          const invoiceRes = await fused.call("acme-billing:getInvoice", { invoiceId: "inv_1" });
+          let amount = 0;
+          let invoiceId = "";
+          if (invoiceRes.status === "completed" || invoiceRes.status === "succeeded") {
+            amount = invoiceRes.output.amountCents;
+            invoiceId = invoiceRes.output.id;
+          } else if (invoiceRes.status === "action_required") {
+            const url: string = invoiceRes.actionRequired.authorizeUrl;
+            void url;
+          } else if (invoiceRes.status === "failed") {
+            const errCode: string = invoiceRes.error.code;
+            void errCode;
+          }
+          const refundRes = await fused.call("billing-ops:refundInvoice", {
+            invoiceId,
             reason: "duplicate_charge",
           });
-          const refundId: string = refund.refundId;
+          const refundId: string =
+            refundRes.status === "completed" || refundRes.status === "succeeded" ? refundRes.output.refundId : "";
+          const rawEmail: string | undefined =
+            refundRes.status === "completed" || refundRes.status === "succeeded"
+              ? refundRes.output.customerEmail
+              : undefined;
           const summaryOmitted = await fused.call("billing-ops:summarizeOpenInvoices");
           const summaryEmpty = await fused.call("billing-ops:summarizeOpenInvoices", {});
-          const rawReceipt = await fused.executeRaw("billing-ops:refundInvoice", {
-            invoiceId: "inv_1",
-            reason: "dup",
-          });
-          const rawEmail: string | undefined = rawReceipt.output?.customerEmail;
           const sub = await fused.tokens.createSubstitute({
             name: "support-agent-cust_42",
             allow: [
@@ -148,6 +160,8 @@ test('declare module "@fused/runtime" augments FusedCatalog with strict input/ou
           await fused.call("billing-ops:summarizeOpenInvoices", { unexpected: true });
           // @ts-expect-error unknown operation names must fail when FusedCatalog is augmented
           await fused.call("unregistered:op", {});
+          // @ts-expect-error executeRaw was consolidated into fused.call
+          fused.executeRaw;
         }
 
         // Explicit empty catalog generic still allows opting into dynamic calls in an augmented project.
@@ -157,7 +171,7 @@ test('declare module "@fused/runtime" augments FusedCatalog with strict input/ou
             token: "fused-root-token",
           });
           const out = await dynamicClient.call<{ ok: boolean }>("ad-hoc:ping", { a: 1 });
-          const ok: boolean = out.ok;
+          const ok: boolean = out.status === "completed" || out.status === "succeeded" ? out.output.ok : false;
           return ok;
         }
       `,
@@ -194,9 +208,11 @@ test('unaugmented FusedCatalog supports dynamic calls and explicit output generi
             { invoiceId: "inv_1" },
           );
           const omittedInput = await fused.call("acme-billing:listInvoices");
-          const raw = await fused.executeRaw<{ ok: boolean }>("svc:ping", { v: 1 });
-          const amount: number = typed.amountCents;
-          const ok: boolean | undefined = raw.output?.ok;
+          const ping = await fused.call<{ ok: boolean }>("svc:ping", { v: 1 });
+          const amount: number =
+            typed.status === "completed" || typed.status === "succeeded" ? typed.output.amountCents : 0;
+          const ok: boolean | undefined =
+            ping.status === "completed" || ping.status === "succeeded" ? ping.output.ok : undefined;
           return { untyped, amount, omittedInput, ok };
         }
       `,
@@ -263,13 +279,15 @@ test('@fused/runtime and @fused/runtime/http compile cleanly under pure DOM/Edge
           const minted = await rootClient.auth.mint({ allow: ["acme-billing:getInvoice"], transports: ["mcp"] });
           const fused = createFused({ engineUrl: origin, token: "fused-edge-token" });
           const invoice = await fused.call("acme-billing:getInvoice", { invoiceId: "inv_42" });
-          const status: string = invoice.status;
+          const status: string =
+            invoice.status === "completed" || invoice.status === "succeeded" ? invoice.output.status : invoice.status;
           // @ts-expect-error unknown operation fails on augmented root entry
           await rootClient.call("unknown:op", {});
           // @ts-expect-error unknown operation fails on augmented /http subpath
           await fused.call("unknown:op", {});
           return {
-            rootId: rootInvoice.id,
+            rootId:
+              rootInvoice.status === "completed" || rootInvoice.status === "succeeded" ? rootInvoice.output.id : "",
             mintedToken: minted.accessToken,
             status,
             FusedRuntimeError,

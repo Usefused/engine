@@ -101,7 +101,7 @@ function BucketRow({ bucket, selected, onSelect }: { bucket: BucketSummary; sele
           <KeyRound className="w-3.5 h-3.5" />
           {bucket.secret_count}
         </span>
-        <span className="inline-flex items-center gap-1.5" title="Env">
+        <span className="inline-flex items-center gap-1.5" title="Values">
           <Database className="w-3.5 h-3.5" />
           {bucket.value_count}
         </span>

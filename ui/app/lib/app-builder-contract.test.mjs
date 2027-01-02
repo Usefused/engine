@@ -144,3 +144,16 @@ test("prefers the authorized default bucket without overriding user choices", ()
   assert.equal(preferredAppBucket([other, { ...other, resource_id: "third-id" }]), "");
   assert.equal(preferredAppBucket([]), "");
 });
+
+// App builder catalogue paginates 10 services per page across unfiltered and searched lists without leaking off-page selections.
+test("paginates Create a Fused App services at 10 per page across navigation and search", async () => {
+  const source = await readFile(appBuilderPath, "utf8");
+  assert.match(source, /const BUILDER_SERVICES_PAGE_SIZE = 10;/);
+  assert.match(source, /const limit = BUILDER_SERVICES_PAGE_SIZE;/);
+  assert.match(source, /if \(props\.loading \|\| props\.totalPages <= 1\) return null;/);
+  assert.doesNotMatch(source, /if \(props\.loading \|\| props\.query \|\| props\.totalPages <= 1\)/);
+  assert.doesNotMatch(source, /if \(page > 1\)/);
+  assert.match(source, /const \[pageServiceIds, setPageServiceIds\] = useState<string\[\]>\(\[\]\);/);
+  assert.match(source, /const rows = browsing \? pageRows : selected;/);
+  assert.match(source, /Done selecting \(\$\{props\.selectedCount\}\)/);
+});

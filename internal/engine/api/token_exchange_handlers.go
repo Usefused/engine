@@ -144,7 +144,7 @@ func MountTokenExchangeRoutes(r chi.Router, deps TokenExchangeDeps) {
 
 // TokenExchangeHandler implements RFC 8693 form encoding and Fused JSON token exchange,
 // verifying workload OIDC assertions, optional end-user actor_token assertions, monotonic narrowing,
-// and signing compact Ed25519 runtime JWTs with zero PostgreSQL writes.
+// and minting short-lived opaque runtime execution tokens ("fused-tok-...") persisted in fused_execution_tokens.
 func TokenExchangeHandler(deps TokenExchangeDeps) http.HandlerFunc {
 	verifier := oidcverify.NewVerifier(deps.JWKSCache)
 	pairLimiter := newExchangeKeyLimiter(300, 3000, time.Minute, deps.Now)
@@ -160,8 +160,9 @@ func TokenExchangeHandler(deps TokenExchangeDeps) http.HandlerFunc {
 
 		grantStore := executionGrantStoreFrom(deps.Store)
 		providerStore := oidcProviderStoreFrom(deps.Store)
-		// Fail closed when Grant storage, OIDC provider storage, or Engine signing key ring is unavailable.
-		if grantStore == nil || providerStore == nil || deps.KeyRing == nil {
+		tokenRepo := executionTokenRepo(deps.Store)
+		// Fail closed when Grant storage, OIDC provider storage, or execution token storage is unavailable.
+		if grantStore == nil || providerStore == nil || tokenRepo == nil {
 			span.SetStatus(codes.Error, "unavailable")
 			writeRuntimeTokenError(w, http.StatusServiceUnavailable, "token_exchange_unavailable", "Token exchange is temporarily unavailable.")
 			return
@@ -208,25 +209,18 @@ func TokenExchangeHandler(deps TokenExchangeDeps) http.HandlerFunc {
 			return
 		}
 
-		issuer := CanonicalEngineIssuer(ctx, deps.PublicURL)
-		if issuer == "" {
-			span.SetStatus(codes.Error, "engine_public_url_unconfigured")
-			writeRuntimeTokenError(w, http.StatusServiceUnavailable, "engine_public_url_unconfigured", "Engine public URL is not configured for token exchange.")
-			return
-		}
-
 		effectiveMaxTTL := grant.MaxTTLSec
 		// Honor tighter per-binding max_ttl_override_sec ceilings without ever widening past grant.MaxTTLSec.
 		if matchedBinding.MaxTTLOverrideSec != nil && *matchedBinding.MaxTTLOverrideSec < effectiveMaxTTL {
 			effectiveMaxTTL = *matchedBinding.MaxTTLOverrideSec
 		}
 
-		// Build secret-free, PII-free opaque subject digest for JWT sub claim.
+		// Build secret-free, PII-free opaque subject label for token audit naming when caller omitted name.
 		subHash := sha256.Sum256([]byte(subjectVerified.Subject))
 		mintedSub := "oidc:" + workloadProvider.ID.String()[:8] + ":sha256:" + hex.EncodeToString(subHash[:8])
 
 		var expCaps []time.Time
-		// Cap minted JWT lifetime to workload assertion expiry when cap_ttl_to_subject_exp is enabled.
+		// Cap minted token lifetime to workload assertion expiry when cap_ttl_to_subject_exp is enabled.
 		if grant.CapTTLToSubjectExp && !subjectVerified.ExpiresAt.IsZero() {
 			expCaps = append(expCaps, subjectVerified.ExpiresAt)
 		}
@@ -235,7 +229,7 @@ func TokenExchangeHandler(deps TokenExchangeDeps) http.HandlerFunc {
 			expCaps = append(expCaps, actorExp)
 		}
 
-		resp, mintStatus, mintCode, mintMsg := mintSignedJWTFromGrant(ctx, deps.Store, deps.KeyRing, issuer, *grant, mintGrantOptions{
+		resp, mintStatus, mintCode, mintMsg := mintOpaqueTokenFromGrant(ctx, deps.Store, *grant, mintGrantOptions{
 			Subject:            mintedSub,
 			Name:               req.Name,
 			Allow:              req.Allow,
@@ -251,6 +245,7 @@ func TokenExchangeHandler(deps TokenExchangeDeps) http.HandlerFunc {
 			ExpiryCaps:         expCaps,
 			ActorClaim:         actorClaim,
 			VerifiedEndUserRef: verifiedEndUserRef,
+			MintMode:           store.ExecutionTokenMintOIDC,
 		}, nowFn().UTC())
 		if mintStatus != http.StatusOK {
 			span.SetStatus(codes.Error, mintCode)
@@ -268,8 +263,8 @@ func TokenExchangeHandler(deps TokenExchangeDeps) http.HandlerFunc {
 	}
 }
 
-// RevokeMintedTokenHandler lets a live workload self-revoke its minted Ed25519 JWT on graceful shutdown,
-// persisting to fused_revoked_tokens, evicting local caches/sessions synchronously, and broadcasting to peers.
+// RevokeMintedTokenHandler lets a live workload self-revoke its opaque runtime Execution Token on graceful shutdown,
+// marking revoked_at in fused_execution_tokens, evicting local caches/sessions synchronously, and broadcasting to peers.
 func RevokeMintedTokenHandler(deps TokenExchangeDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, span := otel.Tracer("engine").Start(r.Context(), "engine.api.tokens.self_revoke")
@@ -277,9 +272,9 @@ func RevokeMintedTokenHandler(deps TokenExchangeDeps) http.HandlerFunc {
 		setOneTimeSecretResponseHeaders(w)
 
 		rawToken, ok := bearerTokenFromRequest(r)
-		// Self-revocation authenticates exclusively via Authorization: Bearer <minted_jwt>.
+		// Self-revocation authenticates exclusively via Authorization: Bearer <execution_token>.
 		if !ok || deps.Validator == nil {
-			writeRuntimeTokenError(w, http.StatusUnauthorized, "authentication_required", "A valid minted runtime token bearer credential is required.")
+			writeRuntimeTokenError(w, http.StatusUnauthorized, "authentication_required", "A valid runtime execution token bearer credential is required.")
 			return
 		}
 		identity, err := deps.Validator.ValidateExecutionToken(ctx, rawToken)
@@ -287,24 +282,20 @@ func RevokeMintedTokenHandler(deps TokenExchangeDeps) http.HandlerFunc {
 			writeRuntimeTokenError(w, http.StatusUnauthorized, "invalid_execution_token", "The presented runtime token is invalid or already inactive.")
 			return
 		}
-		// Only minted Ed25519 JWTs support runtime self-revocation; static tokens remain controlled via DELETE /v1/tokens/{id}.
-		if !identity.IsMintedJWT || identity.GrantID == nil || *identity.GrantID == uuid.Nil {
-			writeRuntimeTokenError(w, http.StatusBadRequest, "invalid_token_type", "Only minted runtime JWTs may self-revoke via POST /v1/tokens/revoke.")
-			return
-		}
-		grantStore := executionGrantStoreFrom(deps.Store)
-		if grantStore == nil {
-			writeRuntimeTokenError(w, http.StatusServiceUnavailable, "execution_grant_store_unavailable", "Execution Grant storage is unavailable.")
+		tokenRepo := executionTokenRepo(deps.Store)
+		if tokenRepo == nil {
+			writeRuntimeTokenError(w, http.StatusServiceUnavailable, "execution_token_store_unavailable", "Execution token storage is unavailable.")
 			return
 		}
 
-		now := time.Now().UTC()
-		expiresAt := now.Add(time.Hour)
-		if identity.ExpiresAt != nil && identity.ExpiresAt.After(now) {
-			expiresAt = *identity.ExpiresAt
+		revocation, err := tokenRepo.RevokeToken(ctx, identity.TokenID)
+		// Ignore missing/already-revoked tokens fail-closed as unauthorized rather than 500.
+		if errors.Is(err, store.ErrExecutionTokenNotFound) {
+			writeRuntimeTokenError(w, http.StatusUnauthorized, "invalid_execution_token", "The presented runtime token is invalid or already inactive.")
+			return
 		}
-		if err := grantStore.RevokeMintedJTI(ctx, identity.TokenID, *identity.GrantID, identity.ParentTokenID, nil, expiresAt); err != nil {
-			slog.ErrorContext(ctx, "failed to persist minted JTI revocation", slog.String("error_code", "minted_jti_revoke_failed"))
+		if err != nil {
+			slog.ErrorContext(ctx, "failed to persist runtime token self-revocation", slog.String("error_code", "token_self_revoke_failed"))
 			writeRuntimeTokenError(w, http.StatusInternalServerError, "token_revoke_failed", "The Engine could not revoke the runtime token.")
 			return
 		}
@@ -313,13 +304,18 @@ func RevokeMintedTokenHandler(deps TokenExchangeDeps) http.HandlerFunc {
 		if deps.Invalidator != nil {
 			deps.Invalidator.InvalidateToken(identity.TokenID)
 		}
-		// Broadcast JTI revocation to peer Engine replicas on the existing ExecutionTokenInvalidatedSubject.
+		// Broadcast revocation to peer Engine replicas on ExecutionTokenInvalidatedSubject.
 		if deps.TokenPublisher != nil {
-			_ = deps.TokenPublisher.Publish(ctx, store.ExecutionTokenRevocation{
+			rev := store.ExecutionTokenRevocation{
 				TokenID:       identity.TokenID,
 				ParentTokenID: identity.ParentTokenID,
-				RevokedAt:     now,
-			})
+				RevokedAt:     time.Now().UTC(),
+			}
+			// Preserve exact store revocation timestamp and child metadata when returned.
+			if revocation != nil {
+				rev = *revocation
+			}
+			_ = deps.TokenPublisher.Publish(ctx, rev)
 		}
 
 		span.SetAttributes(attribute.String("outcome", "revoked"), attribute.String("token.id", identity.TokenID.String()))
@@ -626,7 +622,7 @@ func deriveVerifiedEndUserRef(verified *oidcverify.VerifiedAssertion, claimSpec 
 	}
 }
 
-// mintGrantOptions collects validated inputs for mintSignedJWTFromGrant (shared by /v1/tokens/exchange and /v1/grants/{id}/mint).
+// mintGrantOptions collects validated inputs for mintOpaqueTokenFromGrant (shared by /v1/tokens/exchange and /v1/grants/{id}/mint).
 type mintGrantOptions struct {
 	Subject            string
 	Name               string
@@ -643,19 +639,26 @@ type mintGrantOptions struct {
 	ExpiryCaps         []time.Time
 	ActorClaim         *oidcverify.MintedActorClaim
 	VerifiedEndUserRef string
+	IssuedBySubject    *uuid.UUID
+	MintMode           store.ExecutionTokenMintMode
 }
 
-// mintSignedJWTFromGrant enforces TTL caps, optional monotonic narrowing via ValidateSubstituteNarrowing,
-// actor fixed-binding resolution, and signs a compact Ed25519 runtime JWT with ZERO Postgres writes.
-func mintSignedJWTFromGrant(
+// mintOpaqueTokenFromGrant enforces TTL caps, optional monotonic narrowing via ValidateSubstituteNarrowing,
+// actor fixed-binding resolution, and persists a regular opaque runtime Execution Token ("fused-tok-...")
+// so every minted token is visible, individually revocable, and reveals zero metadata on the wire.
+func mintOpaqueTokenFromGrant(
 	ctx context.Context,
 	s store.Store,
-	keyRing *auth.SigningKeyRing,
-	issuer string,
 	grant store.ExecutionGrant,
 	opts mintGrantOptions,
 	now time.Time,
 ) (*TokenExchangeResponse, int, string, string) {
+	tokenRepo := executionTokenRepo(s)
+	// Fail closed when execution token persistence is unavailable.
+	if tokenRepo == nil {
+		return nil, http.StatusServiceUnavailable, "execution_token_store_unavailable", "Execution token storage is unavailable."
+	}
+
 	maxTTL := opts.EffectiveMaxTTL
 	if maxTTL <= 0 || maxTTL > grant.MaxTTLSec {
 		maxTTL = grant.MaxTTLSec
@@ -687,6 +690,16 @@ func mintSignedJWTFromGrant(
 		effectiveExpiry = requestedExp
 	}
 
+	tokenName := strings.TrimSpace(opts.Name)
+	// Default token audit label to caller subject or Grant name when omitted.
+	if tokenName == "" {
+		if strings.TrimSpace(opts.Subject) != "" {
+			tokenName = strings.TrimSpace(opts.Subject)
+		} else {
+			tokenName = grant.Name
+		}
+	}
+
 	hasNarrowing := len(opts.Allow) > 0 ||
 		len(opts.VersionPins) > 0 ||
 		opts.EventsSet ||
@@ -695,17 +708,22 @@ func mintSignedJWTFromGrant(
 		opts.RateLimitRPM != nil ||
 		opts.ConcurrencyLimit != nil
 
-	var narrowingClaim *oidcverify.MintedNarrowing
-	var fixedBindingsClaim []oidcverify.MintedFixedBinding
-	effectiveScopeOps := grant.AllowedOperations
-	effectiveScopeEvents := grant.AllowedEvents
+	parentFixed := make([]store.ExecutionTokenBinding, 0, len(grant.FixedBindings))
+	for _, b := range grant.FixedBindings {
+		parentFixed = append(parentFixed, b.ToExecutionTokenBinding())
+	}
+
+	effectiveOps := append([]string(nil), grant.AllowedOperations...)
+	effectiveEvents := append([]string(nil), grant.AllowedEvents...)
+	effectiveTransports := append([]string(nil), grant.AllowedTransports...)
+	effectiveVersionPins := grant.VersionPins
+	effectiveBindingMode := grant.BindingMode
+	effectiveBindings := parentFixed
+	effectiveRateLimit := grant.RateLimitRPM
+	effectiveConcurrency := grant.ConcurrencyLimit
 
 	if hasNarrowing {
 		parentTok := auth.ProjectGrantToVirtualParentToken(grant, maxExpiry)
-		parentFixed := make([]store.ExecutionTokenBinding, 0, len(grant.FixedBindings))
-		for _, b := range grant.FixedBindings {
-			parentFixed = append(parentFixed, b.ToExecutionTokenBinding())
-		}
 
 		// When caller narrowed transports/quotas/bindings without specifying allow or events, inherit Grant operations (events still default to []!).
 		reqAllow := opts.Allow
@@ -716,13 +734,9 @@ func mintSignedJWTFromGrant(
 		if !opts.EventsSet {
 			reqEvents = []string{}
 		}
-		name := strings.TrimSpace(opts.Name)
-		if name == "" {
-			name = grant.Name
-		}
 
 		narrowReq := auth.SubstituteNarrowingRequest{
-			Name:             name,
+			Name:             tokenName,
 			Allow:            reqAllow,
 			VersionPins:      opts.VersionPins,
 			Events:           reqEvents,
@@ -741,10 +755,6 @@ func mintSignedJWTFromGrant(
 
 		// Resolve requested fixed bindings strictly using verifiedEndUserRef when actor_token was presented.
 		if len(opts.Bindings) > 0 {
-			repo := executionTokenRepo(s)
-			if repo == nil {
-				return nil, http.StatusServiceUnavailable, "binding_resolver_unavailable", "Connection binding resolution is unavailable."
-			}
 			inputs := make([]ExecutionTokenBindingInput, len(opts.Bindings))
 			for i, b := range opts.Bindings {
 				if opts.VerifiedEndUserRef != "" {
@@ -752,15 +762,14 @@ func mintSignedJWTFromGrant(
 				}
 				inputs[i] = b
 			}
-			resolvedBindings, bErr := resolveDynamicParentSubstituteBindings(ctx, repo, scope, inputs)
+			resolvedBindings, bErr := resolveDynamicParentSubstituteBindings(ctx, tokenRepo, scope, inputs)
 			if bErr != nil {
 				if errors.Is(bErr, auth.ErrNarrowingViolation) {
 					return nil, http.StatusForbidden, "narrowing_violation", "One or more requested connection bindings target a service outside the narrowed allowlist."
 				}
 				return nil, http.StatusForbidden, "actor_binding_unavailable", "One or more requested end-user connection bindings could not be resolved in the Grant's bound bucket."
 			}
-			// Because minted JWTs never execute insertExecutionTokenBindingsTx, explicitly verify any non-actor
-			// direct (service_id, auth_connection_id, resource_id) binding against the Grant's exact outbound bucket before sealing into fbd.
+			// Explicitly verify any non-actor direct (service_id, auth_connection_id, resource_id) binding against the Grant's exact outbound bucket.
 			if opts.VerifiedEndUserRef == "" {
 				resolvedBindings, bErr = verifyMintedDirectBindings(ctx, s, scope.DefaultBucketID, scope.ServiceBuckets, inputs, resolvedBindings)
 				if bErr != nil {
@@ -777,27 +786,27 @@ func mintSignedJWTFromGrant(
 			return nil, status, code, msg
 		}
 
-		narrowingClaim = &oidcverify.MintedNarrowing{
-			Operations:       validated.Token.AllowedOperations,
-			Events:           validated.Token.AllowedEvents,
-			Transports:       validated.Token.AllowedTransports,
-			VersionPins:      validated.Token.VersionPins,
-			RateLimitRPM:     validated.Token.RateLimitRPM,
-			ConcurrencyLimit: validated.Token.ConcurrencyLimit,
-		}
-		if validated.Token.BindingMode == store.ExecutionTokenBindingFixed && len(validated.Bindings) > 0 {
-			fixedBindingsClaim = encodeMintedFixedBindings(validated.Bindings)
-		}
-		effectiveScopeOps = validated.Token.AllowedOperations
-		effectiveScopeEvents = validated.Token.AllowedEvents
+		effectiveOps = validated.Token.AllowedOperations
+		effectiveEvents = validated.Token.AllowedEvents
+		effectiveTransports = validated.Token.AllowedTransports
+		effectiveVersionPins = validated.Token.VersionPins
+		effectiveBindingMode = validated.Token.BindingMode
+		effectiveBindings = validated.Bindings
+		effectiveRateLimit = validated.Token.RateLimitRPM
+		effectiveConcurrency = validated.Token.ConcurrencyLimit
 	}
 
 	// When an actor_token verified an end-user identity without explicit JSON bindings (e.g. Mode A form exchange),
 	// auto-resolve and seal any unambiguous OAuth connections for that verified actor in the Grant's bound buckets.
 	// API-key services stay unbound (and work under actor-isolated fixed mode); unconnected OAuth services fail closed at runtime.
-	if opts.VerifiedEndUserRef != "" && len(fixedBindingsClaim) == 0 {
+	verifiedActorFP := ""
+	if opts.ActorClaim != nil && strings.TrimSpace(opts.ActorClaim.SubjectFingerprint) != "" {
+		verifiedActorFP = strings.TrimSpace(opts.ActorClaim.SubjectFingerprint)
+		effectiveBindingMode = store.ExecutionTokenBindingFixed
+	}
+	if opts.VerifiedEndUserRef != "" && len(effectiveBindings) == 0 {
 		if grantStore := executionGrantStoreFrom(s); grantStore != nil {
-			targetRefs := extractTargetSlugsFromOps(effectiveScopeOps)
+			targetRefs := extractTargetSlugsFromOps(effectiveOps)
 			autoBindings, autoErr := grantStore.ResolveActorFixedBindingsForTargets(
 				ctx, grant.DefaultBucketID, grant.ServiceBuckets, targetRefs, opts.VerifiedEndUserRef,
 			)
@@ -807,36 +816,67 @@ func mintSignedJWTFromGrant(
 				return nil, http.StatusInternalServerError, "token_mint_failed", "The Engine could not resolve verified actor connection bindings."
 			}
 			if len(autoBindings) > 0 {
-				fixedBindingsClaim = encodeMintedFixedBindings(autoBindings)
+				effectiveBindings = autoBindings
+				effectiveBindingMode = store.ExecutionTokenBindingFixed
 			}
 		}
 	}
 
-	jti := uuid.New()
-	claims := oidcverify.MintedJWTClaims{
-		Issuer:        issuer,
-		Audience:      issuer,
-		JTI:           jti.String(),
-		Subject:       opts.Subject,
-		GrantID:       grant.ID.String(),
-		GrantRev:      grant.GrantRev,
-		PrincipalID:   grant.PrincipalID.String(),
-		IssuedAt:      now.Unix(),
-		NotBefore:     now.Unix(),
-		ExpiresAt:     effectiveExpiry.Unix(),
-		CanDelegate:   grant.CanDelegate,
-		Actor:         opts.ActorClaim,
-		FixedBindings: fixedBindingsClaim,
-		Narrowing:     narrowingClaim,
+	plaintext, tokenHash, err := auth.NewRootExecutionToken()
+	// Abort if CSPRNG token generation fails.
+	if err != nil {
+		slog.ErrorContext(ctx, "failed to generate opaque runtime execution token", slog.String("error_code", "opaque_token_generate_failed"))
+		return nil, http.StatusInternalServerError, "token_mint_failed", "The Engine could not generate the runtime token."
 	}
 
-	signedJWT, err := keyRing.SignMintedJWT(claims)
-	if errors.Is(err, oidcverify.ErrMintedJWTTooLarge) {
-		return nil, http.StatusBadRequest, "narrowed_token_too_large", "The narrowed runtime token exceeded the 4096-byte wire ceiling; narrow fewer entries."
+	grantIDCopy := grant.ID
+	grantRevCopy := grant.GrantRev
+	expCopy := effectiveExpiry.UTC()
+	rootTok := store.ExecutionToken{
+		Name:                     tokenName,
+		GrantID:                  &grantIDCopy,
+		GrantRev:                 &grantRevCopy,
+		PrincipalID:              grant.PrincipalID,
+		DefaultBucketID:          grant.DefaultBucketID,
+		ServiceBuckets:           grant.ServiceBuckets,
+		WebhookBuckets:           grant.WebhookBuckets,
+		AllowedOperations:        effectiveOps,
+		VersionPins:              effectiveVersionPins,
+		AllowedEvents:            effectiveEvents,
+		AllowedTransports:        effectiveTransports,
+		BindingMode:              effectiveBindingMode,
+		VerifiedActorFingerprint: verifiedActorFP,
+		CanDelegate:              grant.CanDelegate,
+		MaxChildTTLSec:           grant.MaxChildTTLSec,
+		RateLimitRPM:             effectiveRateLimit,
+		ConcurrencyLimit:         effectiveConcurrency,
+		IssuedBySubject:          opts.IssuedBySubject,
+		ExpiresAt:                &expCopy,
 	}
-	if err != nil {
-		slog.ErrorContext(ctx, "failed to sign minted runtime JWT", slog.String("error_code", "minted_jwt_sign_failed"))
-		return nil, http.StatusInternalServerError, "token_mint_failed", "The Engine could not sign the runtime token."
+
+	stored, persistErr := tokenRepo.CreateRootToken(ctx, store.ExecutionTokenIssue{
+		Token:     rootTok,
+		TokenHash: tokenHash,
+		Bindings:  effectiveBindings,
+		MintMode:  opts.MintMode,
+	})
+	// Translate TOCTOU grant state transitions and binding rejections into clean HTTP responses.
+	if persistErr != nil {
+		switch {
+		case errors.Is(persistErr, store.ErrExecutionGrantNotFound):
+			return nil, http.StatusUnauthorized, "invalid_grant", "The requested Execution Grant is unavailable or not eligible for token minting."
+		case errors.Is(persistErr, store.ErrExecutionTokenGrantNotApproved):
+			return nil, http.StatusForbidden, "grant_not_approved", "The requested Execution Grant is not approved and active."
+		case errors.Is(persistErr, store.ErrExecutionTokenGrantDeveloperMintDisabled):
+			return nil, http.StatusForbidden, "developer_mint_forbidden", "Developer token minting is disabled on this Execution Grant."
+		case errors.Is(persistErr, store.ErrExecutionGrantConflict):
+			return nil, http.StatusConflict, "execution_grant_conflict", "The Execution Grant revision changed while minting the token; retry."
+		case errors.Is(persistErr, store.ErrExecutionTokenBindingInvalid):
+			return nil, http.StatusForbidden, "actor_binding_unavailable", "One or more requested connection bindings are invalid or outside the Grant's bound bucket."
+		default:
+			slog.ErrorContext(ctx, "failed to persist minted runtime execution token", slog.String("error_code", "opaque_token_persist_failed"))
+			return nil, http.StatusInternalServerError, "token_mint_failed", "The Engine could not persist the runtime token."
+		}
 	}
 
 	ttlSec := int64(effectiveExpiry.Sub(now).Seconds())
@@ -844,83 +884,18 @@ func mintSignedJWTFromGrant(
 		ttlSec = 1
 	}
 	return &TokenExchangeResponse{
-		AccessToken:     signedJWT,
+		AccessToken:     plaintext,
 		IssuedTokenType: issuedExecutionTokenType,
 		TokenType:       "Bearer",
 		ExpiresIn:       ttlSec,
 		ExpiresAt:       effectiveExpiry,
-		Scope:           formatExchangeScopeString(effectiveScopeOps, effectiveScopeEvents),
-		TokenID:         jti,
+		Scope:           formatExchangeScopeString(effectiveOps, effectiveEvents),
+		TokenID:         stored.ID,
 		GrantID:         grant.ID,
 		GrantRev:        grant.GrantRev,
 		PrincipalID:     grant.PrincipalID,
-		CanDelegate:     grant.CanDelegate,
+		CanDelegate:     stored.CanDelegate,
 	}, http.StatusOK, "", ""
-}
-
-// mintDepth1SubstituteJWT signs a depth-1 narrowed Ed25519 runtime JWT from an active depth-0 minted parent JWT
-// with ZERO Postgres writes and hard del=false depth-1 enforcement.
-func mintDepth1SubstituteJWT(
-	keyRing *auth.SigningKeyRing,
-	issuer string,
-	parentIdentity auth.ExecutionTokenIdentity,
-	narrowed *auth.ValidatedSubstitute,
-	now time.Time,
-) (uuid.UUID, string, error) {
-	// Require a valid signing ring, canonical issuer, and backing Grant identity on the depth-0 parent.
-	if keyRing == nil || issuer == "" || parentIdentity.GrantID == nil || *parentIdentity.GrantID == uuid.Nil {
-		return uuid.Nil, "", errors.New("minted substitute signing unavailable")
-	}
-	childExp := now.Add(time.Minute).UTC()
-	if narrowed.Token.ExpiresAt != nil {
-		childExp = narrowed.Token.ExpiresAt.UTC()
-	} else if parentIdentity.ExpiresAt != nil {
-		childExp = parentIdentity.ExpiresAt.UTC()
-	}
-	var parentExpUnix int64
-	if parentIdentity.ExpiresAt != nil {
-		parentExpUnix = parentIdentity.ExpiresAt.UTC().Unix()
-	}
-	var actorClaim *oidcverify.MintedActorClaim
-	// Preserve verified end-user actor isolation onto depth-1 sub-agent JWTs so end-user boundaries cannot be shed.
-	if strings.TrimSpace(parentIdentity.VerifiedActorFingerprint) != "" {
-		actorClaim = &oidcverify.MintedActorClaim{
-			ProviderID:         "inherited",
-			SubjectFingerprint: parentIdentity.VerifiedActorFingerprint,
-		}
-	}
-	childJTI := uuid.New()
-	claims := oidcverify.MintedJWTClaims{
-		Issuer:        issuer,
-		Audience:      issuer,
-		JTI:           childJTI.String(),
-		GrantID:       parentIdentity.GrantID.String(),
-		GrantRev:      parentIdentity.GrantRev,
-		PrincipalID:   parentIdentity.PrincipalID.String(),
-		IssuedAt:      now.Unix(),
-		NotBefore:     now.Unix(),
-		ExpiresAt:     childExp.Unix(),
-		CanDelegate:   false,
-		Actor:         actorClaim,
-		FixedBindings: encodeMintedFixedBindings(narrowed.Bindings),
-		Narrowing: &oidcverify.MintedNarrowing{
-			Operations:       narrowed.Token.AllowedOperations,
-			Events:           narrowed.Token.AllowedEvents,
-			Transports:       narrowed.Token.AllowedTransports,
-			VersionPins:      narrowed.Token.VersionPins,
-			RateLimitRPM:     narrowed.Token.RateLimitRPM,
-			ConcurrencyLimit: narrowed.Token.ConcurrencyLimit,
-		},
-		ParentTokenID:          parentIdentity.TokenID.String(),
-		ParentExpiresAt:        parentExpUnix,
-		ParentRateLimitRPM:     parentIdentity.RateLimitRPM,
-		ParentConcurrencyLimit: parentIdentity.ConcurrencyLimit,
-	}
-	signed, err := keyRing.SignMintedJWT(claims)
-	if err != nil {
-		return uuid.Nil, "", err
-	}
-	return childJTI, signed, nil
 }
 
 // verifyMintedDirectBindings validates every direct (service_id, auth_connection_id, resource_id) binding
@@ -964,42 +939,21 @@ func verifyMintedDirectBindings(
 	return verified, nil
 }
 
-// extractTargetSlugsFromOps collects the deduplicated lowercase target namespaces from "<target>:<activity>" allowlist entries.
+// extractTargetSlugsFromOps collects the deduplicated lowercase base target namespaces from "<target>[/<surface>]:<activity>" allowlist entries.
 func extractTargetSlugsFromOps(ops []string) []string {
 	seen := make(map[string]struct{}, len(ops))
 	out := make([]string, 0, len(ops))
 	for _, op := range ops {
-		if target, _, ok := strings.Cut(op, ":"); ok {
-			norm := strings.ToLower(strings.TrimSpace(target))
-			if norm == "" {
-				continue
-			}
-			if _, dup := seen[norm]; !dup {
-				seen[norm] = struct{}{}
-				out = append(out, norm)
-			}
+		// Extract canonical lowercase base targets (stripping optional /mcp or /a2a surfaces) for scope summaries.
+		norm, ok := auth.BaseTargetFromOperation(op)
+		// Skip malformed or already-recorded targets while preserving first-seen order.
+		if !ok {
+			continue
 		}
-	}
-	return out
-}
-
-// encodeMintedFixedBindings converts resolved store.ExecutionTokenBinding rows into compact JWT fbd entries.
-func encodeMintedFixedBindings(bindings []store.ExecutionTokenBinding) []oidcverify.MintedFixedBinding {
-	if len(bindings) == 0 {
-		return nil
-	}
-	out := make([]oidcverify.MintedFixedBinding, 0, len(bindings))
-	for _, b := range bindings {
-		resStr := ""
-		if b.ResourceID != nil && *b.ResourceID != uuid.Nil {
-			resStr = b.ResourceID.String()
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			out = append(out, norm)
 		}
-		out = append(out, oidcverify.MintedFixedBinding{
-			ServiceID:        b.ServiceID.String(),
-			AuthName:         b.AuthName,
-			AuthConnectionID: b.AuthConnectionID.String(),
-			ResourceID:       resStr,
-		})
 	}
 	return out
 }

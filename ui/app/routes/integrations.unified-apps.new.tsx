@@ -9,6 +9,7 @@ import { UnifiedAppBuilderLayout, type UnifiedAppBuilderTab } from "~/components
 import { useFusedAgent } from "~/components/agent/FusedAgentContext";
 import { AppOperationPicker } from "~/components/apps/AppServiceBuilder";
 import { UnifiedAppCompileAction } from "~/components/apps/UnifiedAppCompileAction";
+import { OwnerTeamAutocomplete } from "~/components/apps/OwnerTeamAutocomplete";
 import { describeSelectionKey, type AppServicePin } from "~/lib/app-describe-contract";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "@remix-run/react";
@@ -151,7 +152,7 @@ function UnifiedAppConfigPanel({
       {/* Metadata stays concise; native required controls retain validation without oversized badges. */}
       {draft && (
         <fieldset aria-label="App settings" disabled={lockedControls} className="min-w-0 space-y-3">
-          <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,2fr)_8rem_minmax(0,1fr)]">
+          <div className="grid min-w-0 items-start gap-3 sm:grid-cols-[minmax(0,2fr)_8rem_minmax(0,1.25fr)]">
             <label className="min-w-0 space-y-1 text-xs font-medium text-slate-600">
               <FieldLabel required>App name</FieldLabel>
               <input required disabled={Boolean(lockedIdentity)} className={fieldClass} value={name} onChange={(event) => onName(event.target.value)} />
@@ -161,12 +162,17 @@ function UnifiedAppConfigPanel({
               <input required className={fieldClass} value={version} onChange={(event) => onVersion(event.target.value)} />
             </label>
             <label className="min-w-0 space-y-1 text-xs font-medium text-slate-600">
-              <span className="block">Owner team</span>
-              <input disabled={Boolean(lockedIdentity?.ownerTeam)} className={fieldClass} value={ownerTeam} placeholder="Optional team slug" onChange={(event) => onOwnerTeam(event.target.value)} />
+              <FieldLabel>Owner team</FieldLabel>
+              <OwnerTeamAutocomplete
+                value={ownerTeam}
+                disabled={Boolean(lockedIdentity?.ownerTeam)}
+                inputClassName={fieldClass}
+                onChange={onOwnerTeam}
+              />
             </label>
           </div>
           <label className="block space-y-1 text-xs font-medium text-slate-600">
-            <span className="block">Description</span>
+            <FieldLabel>Description</FieldLabel>
             <textarea rows={1} className={`${fieldClass} min-h-9 resize-y py-2`} maxLength={1024} value={draft.description} onChange={(event) => onDescription(event.target.value)} placeholder="What does this app do?" />
           </label>
         </fieldset>
@@ -211,7 +217,7 @@ function UnifiedAppFooterActions({
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="inline-flex items-center gap-1.5 text-sm font-medium text-emerald-700"><Check className="h-4 w-4" />Ready to deploy</p>
-          <button type="button" className={buttonClass} onClick={onDeploy}>Deploy Unified App<ArrowRight className="h-4 w-4" /></button>
+          <button type="button" className={buttonClass} onClick={onDeploy}>Deploy App<ArrowRight className="h-4 w-4" /></button>
         </div>
         <AppCredentialWarning readiness={plan.credential_readiness} canManageBucket={canManageBucket} />
         <details>
@@ -273,9 +279,9 @@ function UnifiedAppBuilderFooter({
 /** Computes page heading and back-link metadata for create vs successor-version flows. */
 function routeHeaderMeta(launch: RouteLaunchParams) {
   return {
-    backHref: launch.existingAppID ? `/integrations/unified-apps/${encodeURIComponent(launch.existingAppID)}` : "/integrations/sdks",
+    backHref: launch.existingAppID ? `/integrations/unified-apps/${encodeURIComponent(launch.existingAppID)}` : "/integrations/apps",
     backLabel: launch.existingAppID ? "Back to app" : "Back to apps",
-    heading: launch.lockedIdentity ? `New version of ${launch.lockedIdentity.name}` : "Create a Unified App",
+    heading: launch.lockedIdentity ? `New version of ${launch.lockedIdentity.name}` : "Create a Fused App",
   };
 }
 
@@ -516,7 +522,7 @@ export default function CreateUnifiedApp() {
     agent?.open(draft ? "Help me review and improve this Unified App." : "Help me build a Unified App.");
   }
 
-  if (!canCreate) return <div className="space-y-4"><AppDetailBackLink to="/integrations/sdks" /><p className="text-slate-500">Unified App creation access is required.</p></div>;
+  if (!canCreate) return <div className="space-y-4"><AppDetailBackLink to="/integrations/apps" /><p className="text-slate-500">App creation access is required.</p></div>;
   if (result) return <CreatedUnifiedApp result={result} name={name} version={version} credentialWarning={credentialReview.warning} />;
   const header = routeHeaderMeta(launch);
 
@@ -543,7 +549,7 @@ export default function CreateUnifiedApp() {
 /** Confirms deployment and points operators to the unified Fused runtime endpoint and app detail view. */
 function CreatedUnifiedApp({ result, name, version, credentialWarning }: { result: { app_id: string; app_family_id: string }; name: string; version: string; credentialWarning?: ReactNode }) {
   return <div className="mx-auto max-w-3xl space-y-6">
-    <PageBackLink to="/integrations/sdks">Back to apps</PageBackLink>
+    <PageBackLink to="/integrations/apps">Back to apps</PageBackLink>
     {credentialWarning}
     <section className="overflow-hidden rounded-xl border border-slate-200 bg-white">
       <header className="space-y-4 p-5 sm:p-6">

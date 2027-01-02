@@ -70,7 +70,7 @@ fused-cli whoami
 
 **Configuration file.** Copy [engine.yaml](engine.yaml), replace its placeholders, and remove the local `cloud_registry_endpoint` override to use the default Fused Cloud Registry (set `registry_endpoint` only when connecting an Enterprise Engine to a self-hosted Local Registry). Start Engine with `fused-engine start --config /path/to/engine.yaml`. Existing environment variables take precedence over YAML defaults. See the [configuration reference](docs/engine-configuration.md).
 
-**Docker and hosted setup.** Follow the [Docker guide](docs/docker.md). Fused Apps execute inside Engine's embedded QuickJS WebAssembly sandbox and work under Docker's default seccomp profile with no custom host security profiles or separate worker binary. Set `FUSED_UNIFIED_APP_WORKER_REQUIRED=true` to enforce readiness and verify that `/health` reports `unified_app_worker_ready: true`.
+**Docker and hosted setup.** Follow the [Docker guide](docs/docker.md). Fused Apps execute inside Engine's embedded QuickJS WebAssembly sandbox and work under Docker's default seccomp profile with no custom host security profiles or separate worker binary. Verify readiness with `curl --fail http://localhost:8081/health`.
 
 </details>
 

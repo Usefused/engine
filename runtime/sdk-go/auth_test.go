@@ -440,21 +440,21 @@ func TestProactiveRefreshHardFloorMintAnd401Recovery(t *testing.T) {
 	ctx := context.Background()
 	// 1. Cold start: ttl=300s => refreshLead=60s, hardFloor=10s.
 	out1, err := Call[struct{}, map[string]string](ctx, client, "acme:ping", struct{}{})
-	if err != nil || out1["auth"] != "Bearer eyJ.go-tok-1.sig" {
+	if err != nil || out1.Output["auth"] != "Bearer eyJ.go-tok-1.sig" {
 		t.Fatalf("cold start Call failed: out=%v err=%v", out1, err)
 	}
 
 	// 2. Remaining=100s (> 60s refreshLead): returns cached token immediately with zero new exchanges.
 	advance(200 * time.Second)
 	out2, err := Call[struct{}, map[string]string](ctx, client, "acme:ping", struct{}{})
-	if err != nil || out2["auth"] != "Bearer eyJ.go-tok-1.sig" {
+	if err != nil || out2.Output["auth"] != "Bearer eyJ.go-tok-1.sig" {
 		t.Fatalf("cached Call failed: out=%v err=%v", out2, err)
 	}
 
 	// 3. Remaining=30s (10s < 30s <= 60s): returns go-tok-1 immediately while background exchange #2 is blocked!
 	advance(70 * time.Second)
 	out3, err := Call[struct{}, map[string]string](ctx, client, "acme:ping", struct{}{})
-	if err != nil || out3["auth"] != "Bearer eyJ.go-tok-1.sig" {
+	if err != nil || out3.Output["auth"] != "Bearer eyJ.go-tok-1.sig" {
 		t.Fatalf("proactive window Call failed: out=%v err=%v", out3, err)
 	}
 	select {
@@ -468,20 +468,20 @@ func TestProactiveRefreshHardFloorMintAnd401Recovery(t *testing.T) {
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		outCheck, checkErr := Call[struct{}, map[string]string](ctx, client, "acme:ping", struct{}{})
-		if checkErr == nil && outCheck["auth"] == "Bearer eyJ.go-tok-2.sig" {
+		if checkErr == nil && outCheck.Output["auth"] == "Bearer eyJ.go-tok-2.sig" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	out4, err := Call[struct{}, map[string]string](ctx, client, "acme:ping", struct{}{})
-	if err != nil || out4["auth"] != "Bearer eyJ.go-tok-2.sig" {
+	if err != nil || out4.Output["auth"] != "Bearer eyJ.go-tok-2.sig" {
 		t.Fatalf("expected refreshed go-tok-2 after background refresh, got out=%v err=%v", out4, err)
 	}
 
 	// 4. Hard-floor expiry (remaining=5s <= 10s): blocks synchronously and mints go-tok-3.
 	advance(295 * time.Second)
 	out5, err := Call[struct{}, map[string]string](ctx, client, "acme:ping", struct{}{})
-	if err != nil || out5["auth"] != "Bearer eyJ.go-tok-3.sig" {
+	if err != nil || out5.Output["auth"] != "Bearer eyJ.go-tok-3.sig" {
 		t.Fatalf("hard-floor Call failed: out=%v err=%v", out5, err)
 	}
 
@@ -496,7 +496,7 @@ func TestProactiveRefreshHardFloorMintAnd401Recovery(t *testing.T) {
 		t.Fatalf("MintToken failed: %+v err=%v", minted, err)
 	}
 	out6, err := Call[struct{}, map[string]string](ctx, client, "acme:ping", struct{}{})
-	if err != nil || out6["auth"] != "Bearer eyJ.go-tok-3.sig" {
+	if err != nil || out6.Output["auth"] != "Bearer eyJ.go-tok-3.sig" {
 		t.Fatalf("expected cached token to remain go-tok-3 after MintToken, got out=%v err=%v", out6, err)
 	}
 
@@ -505,7 +505,7 @@ func TestProactiveRefreshHardFloorMintAnd401Recovery(t *testing.T) {
 	clear(validTokens)
 	stateMu.Unlock()
 	out401, err := Call[struct{}, map[string]string](ctx, client, "acme:ping", struct{}{}, WithIdempotencyKey("idem-keep-401"))
-	if err != nil || out401["idem"] != "idem-keep-401" || out401["auth"] != "Bearer eyJ.go-tok-5.sig" {
+	if err != nil || out401.Output["idem"] != "idem-keep-401" || out401.Output["auth"] != "Bearer eyJ.go-tok-5.sig" {
 		t.Fatalf("401 recovery on Call failed: out=%v err=%v", out401, err)
 	}
 
@@ -738,7 +738,7 @@ func TestBuiltinAdaptersAndCLIDevAuth(t *testing.T) {
 	assertRuntimeError(t, err, CodeCancelled, 0, false, "")
 	// Immediately start a fresh call while attempt #1 is still winding down — must start attempt #2 and succeed.
 	recoveredOut, err := Call[struct{}, map[string]bool](ctx, cancelClient, "acme:ping", struct{}{})
-	if err != nil || !recoveredOut["recovered"] {
+	if err != nil || !recoveredOut.Output["recovered"] {
 		t.Fatalf("fresh call after singleflight cancel failed: out=%v err=%v", recoveredOut, err)
 	}
 	if got := attemptCount.Load(); got != 2 {
@@ -811,7 +811,7 @@ func TestBuiltinAdaptersAndCLIDevAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New directCLI failed: %v", err)
 	}
-	if out, err := Call[struct{}, map[string]bool](ctx, directCLI, "acme:ping", struct{}{}); err != nil || !out["cli"] {
+	if out, err := Call[struct{}, map[string]bool](ctx, directCLI, "acme:ping", struct{}{}); err != nil || !out.Output["cli"] {
 		t.Fatalf("directCLI Call failed: out=%v err=%v", out, err)
 	}
 
@@ -825,7 +825,7 @@ func TestBuiltinAdaptersAndCLIDevAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New wrappedCLI failed: %v", err)
 	}
-	if out, err := Call[struct{}, map[string]bool](ctx, wrappedCLI, "acme:ping", struct{}{}); err != nil || !out["cli"] {
+	if out, err := Call[struct{}, map[string]bool](ctx, wrappedCLI, "acme:ping", struct{}{}); err != nil || !out.Output["cli"] {
 		t.Fatalf("wrappedCLI Call failed: out=%v err=%v", out, err)
 	}
 

@@ -8,12 +8,15 @@ import {
 } from "@remix-run/react";
 import {
   AlertTriangle,
+  ChevronDown,
   Loader2,
+  Search,
   ShieldOff,
   Trash2,
 } from "lucide-react";
 import { useCurrentActorAccess } from "~/components/access/CurrentActorAccess";
 import { CopyValue } from "~/components/CopyValue";
+import { GrantAnalyticsTab } from "~/components/grants/GrantAnalyticsTab";
 import { GrantApprovalsTab } from "~/components/grants/GrantApprovalsTab";
 import { GrantCodeExportPanel } from "~/components/grants/GrantCodeExportPanel";
 import { GrantOIDCBindingsTab } from "~/components/grants/GrantOIDCBindingsTab";
@@ -38,13 +41,15 @@ import { listTeams } from "~/lib/teams";
 /** Keeps the browser title aligned with Execution Grant detail navigation. */
 export const meta: MetaFunction = () => [{ title: "Grant details - Fused" }];
 
-type GrantDetailTab = "overview" | "tokens" | "oidc" | "approvals";
+type GrantDetailTab = "overview" | "analytics" | "tokens" | "oidc" | "approvals";
 
-/** Resolves the active detail tab while clamping denied Static tokens access back to overview. */
+/** Resolves the active detail tab while clamping denied Analytics or Static tokens access back to overview. */
 function resolveDetailTab(
   rawTab: string | null,
-  canViewTokens: boolean
+  canViewTokens: boolean,
+  canReadAnalytics: boolean
 ): GrantDetailTab {
+  if (rawTab === "analytics" && canReadAnalytics) return "analytics";
   if (rawTab === "tokens" && canViewTokens) return "tokens";
   if (rawTab === "oidc") return "oidc";
   if (rawTab === "approvals") return "approvals";
@@ -99,6 +104,139 @@ function useGrantDisplayNameMaps(enabled: boolean): GrantCodegenOptions {
   );
 }
 
+const INLINE_SCOPE_FILTER_THRESHOLD = 12;
+
+interface GroupedScopeItems {
+  service: string;
+  items: string[];
+}
+
+/** Groups "<service>:<item>" grant scope entries by service slug for collapsible display. */
+function groupScopeEntriesByService(entries: string[]): GroupedScopeItems[] {
+  const byService = new Map<string, string[]>();
+  for (const raw of entries) {
+    const colonIndex = raw.indexOf(":");
+    // Split "<service>:<name>" pairs; keep unscoped identifiers under a fallback bucket.
+    const service = colonIndex > 0 ? raw.slice(0, colonIndex) : "Other";
+    const item = colonIndex > 0 ? raw.slice(colonIndex + 1) : raw;
+    const bucket = byService.get(service);
+    // Append to existing service group or initialize a new one.
+    if (bucket) {
+      bucket.push(item);
+    } else {
+      byService.set(service, [item]);
+    }
+  }
+  return Array.from(byService.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([service, items]) => ({
+      service,
+      items: [...items].sort((a, b) => a.localeCompare(b)),
+    }));
+}
+
+/** Renders one collapsible service group of allowed operations or webhook events with inline search for large lists. */
+function ScopeServiceGroupRow({
+  group,
+  singularLabel,
+  defaultOpen,
+}: {
+  group: GroupedScopeItems;
+  singularLabel: string;
+  defaultOpen: boolean;
+}) {
+  const [query, setQuery] = useState("");
+  const showFilter = group.items.length > INLINE_SCOPE_FILTER_THRESHOLD;
+  const filteredItems = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    // Avoid copying when the inline filter is empty.
+    if (!q) return group.items;
+    return group.items.filter((item) => item.toLowerCase().includes(q));
+  }, [group.items, query]);
+
+  const countText = `${group.items.length} ${
+    group.items.length === 1 ? singularLabel : `${singularLabel}s`
+  }`;
+
+  return (
+    <details className="group" open={defaultOpen}>
+      <summary className="flex cursor-pointer list-none items-center justify-between gap-3 bg-slate-50/80 px-3.5 py-2.5 marker:content-none hover:bg-slate-100/80">
+        <span className="min-w-0 break-all font-mono text-xs font-semibold text-slate-800">
+          {group.service}
+        </span>
+        <span className="flex shrink-0 items-center gap-2 text-xs text-slate-500">
+          <span>{countText}</span>
+          <ChevronDown
+            className="h-3.5 w-3.5 text-slate-400 transition-transform group-open:rotate-180"
+            aria-hidden="true"
+          />
+        </span>
+      </summary>
+
+      <div className="bg-white px-3.5 py-3 space-y-2.5">
+        {showFilter && (
+          <div className="relative max-w-xs">
+            <Search
+              className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={`Filter ${group.service} ${singularLabel}s…`}
+              className="w-full rounded-md border border-slate-200 bg-slate-50/60 py-1 pl-8 pr-2.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-slate-400 focus:bg-white focus:outline-none"
+            />
+          </div>
+        )}
+
+        {filteredItems.length === 0 ? (
+          <p className="text-xs text-slate-400">
+            No {singularLabel}s match &ldquo;{query}&rdquo;.
+          </p>
+        ) : (
+          <div className="flex flex-wrap gap-1.5">
+            {filteredItems.map((item) => (
+              <span
+                key={`${group.service}:${item}`}
+                className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-800"
+              >
+                {item}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    </details>
+  );
+}
+
+/** Renders a service-grouped collapsible list for allowed operations or webhook events. */
+function GroupedScopeList({
+  entries,
+  singularLabel,
+}: {
+  entries: string[];
+  singularLabel: string;
+}) {
+  const groups = useMemo(() => groupScopeEntriesByService(entries), [entries]);
+  // Keep tiny single-service grants expanded by default while collapsing multi-service or large lists.
+  const defaultOpen = groups.length === 1 && entries.length <= 5;
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-slate-200 bg-white divide-y divide-slate-100">
+      {groups.map((group) => (
+        <ScopeServiceGroupRow
+          key={group.service}
+          group={group}
+          singularLabel={singularLabel}
+          defaultOpen={defaultOpen}
+        />
+      ))}
+    </div>
+  );
+}
+
 /** Renders the Grant scope summary card (operations, events, transports, and version pins). */
 function GrantScopeSummaryCard({ grant }: { grant: ExecutionGrant }) {
   const pinEntries = Object.entries(grant.version_pins || {});
@@ -113,16 +251,10 @@ function GrantScopeSummaryCard({ grant }: { grant: ExecutionGrant }) {
         {grant.allowed_operations.length === 0 ? (
           <p className="text-xs text-slate-400">None</p>
         ) : (
-          <div className="flex flex-wrap gap-1.5">
-            {grant.allowed_operations.map((op) => (
-              <span
-                key={op}
-                className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-800"
-              >
-                {op}
-              </span>
-            ))}
-          </div>
+          <GroupedScopeList
+            entries={grant.allowed_operations}
+            singularLabel="operation"
+          />
         )}
       </div>
 
@@ -131,16 +263,10 @@ function GrantScopeSummaryCard({ grant }: { grant: ExecutionGrant }) {
           <span className="block text-xs font-medium text-slate-500">
             Allowed webhook events ({grant.allowed_events.length})
           </span>
-          <div className="flex flex-wrap gap-1.5">
-            {grant.allowed_events.map((ev) => (
-              <span
-                key={ev}
-                className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-800"
-              >
-                {ev}
-              </span>
-            ))}
-          </div>
+          <GroupedScopeList
+            entries={grant.allowed_events}
+            singularLabel="event"
+          />
         </div>
       )}
 
@@ -378,11 +504,12 @@ function GrantDetailsHeader({
   );
 }
 
-/** Builds SectionTabs descriptors for the Grant detail page respecting token-read permissions. */
+/** Builds SectionTabs descriptors for the Grant detail page respecting audit and token-read permissions. */
 function buildGrantDetailTabs(
   grant: ExecutionGrant,
   activeTab: GrantDetailTab,
   canViewTokens: boolean,
+  canReadAnalytics: boolean,
   pendingApprovalNeeded: boolean
 ): SectionTab[] {
   const basePath = `/integrations/grants/${encodeURIComponent(grant.id)}`;
@@ -392,6 +519,15 @@ function buildGrantDetailTabs(
       to: `${basePath}?tab=overview`,
       isActive: () => activeTab === "overview",
     },
+    ...(canReadAnalytics
+      ? [
+          {
+            label: "Analytics",
+            to: `${basePath}?tab=analytics`,
+            isActive: () => activeTab === "analytics",
+          },
+        ]
+      : []),
     ...(canViewTokens
       ? [
           {
@@ -420,6 +556,7 @@ function GrantDetailTabBody({
   grant,
   canManage,
   canViewTokens,
+  canReadAnalytics,
   codegenOptions,
   onReload,
 }: {
@@ -427,9 +564,13 @@ function GrantDetailTabBody({
   grant: ExecutionGrant;
   canManage: boolean;
   canViewTokens: boolean;
+  canReadAnalytics: boolean;
   codegenOptions: GrantCodegenOptions;
   onReload: () => Promise<void>;
 }) {
+  if (activeTab === "analytics" && canReadAnalytics) {
+    return <GrantAnalyticsTab grant={grant} />;
+  }
   if (activeTab === "tokens" && canViewTokens) {
     return <GrantStaticTokensTab grant={grant} canManage={canManage} />;
   }
@@ -505,8 +646,13 @@ export default function GrantDetailsPage() {
   const canManage = hasWorkspacePermission(access, "token.manage");
   const canViewTokens =
     hasWorkspacePermission(access, "token.read") || canManage;
+  const canReadAnalytics = hasWorkspacePermission(access, "audit.read");
 
-  const activeTab = resolveDetailTab(searchParams.get("tab"), canViewTokens);
+  const activeTab = resolveDetailTab(
+    searchParams.get("tab"),
+    canViewTokens,
+    canReadAnalytics
+  );
   const [grant, setGrant] = useState<ExecutionGrant | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -605,6 +751,7 @@ export default function GrantDetailsPage() {
     grant,
     activeTab,
     canViewTokens,
+    canReadAnalytics,
     pendingApprovalNeeded
   );
 
@@ -633,6 +780,7 @@ export default function GrantDetailsPage() {
         grant={grant}
         canManage={canManage}
         canViewTokens={canViewTokens}
+        canReadAnalytics={canReadAnalytics}
         codegenOptions={codegenOptions}
         onReload={loadGrant}
       />

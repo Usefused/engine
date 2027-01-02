@@ -21,7 +21,7 @@ Signal-specific environment endpoints take precedence over `OTEL_EXPORTER_OTLP_E
 Engine records bounded operational metadata and lineage on execution receipts, OTEL spans, and immutable audit events:
 
 - **Authority & routing lineage:** `grant_id`, `grant_rev`, `token_id`, `parent_token_id` (nullable for root/depth-0 tokens), `bucket_id`, and `auth_connection_id`.
-- **Execution metrics:** Route class, flat-catalog operation key, service/endpoint IDs, HTTP outcome/status labels, retry counts, pagination page counts, operation cache hit/stale/miss status, App admission wait/outcomes (`engine.unified_app.admission.wait`, `engine.unified_app.admission.requests`), and webhook verification outcomes.
+- **Execution metrics:** Route class, flat-catalog operation key, service/endpoint IDs, HTTP outcome/status labels, retry counts, pagination page counts, operation cache hit/stale/miss status, and webhook verification outcomes.
 - **Zero-secret & zero-PII invariant:** Bearer JWTs, static Execution Tokens, token hashes, OIDC assertions, `actor_token` JWTs, Grant allowlists, Bucket secrets, and raw request/response payloads are **never** written to logs, OTEL span attributes, metrics, or ordinary execution receipts.
 
 ## Registry Aggregate Reporting

@@ -6,7 +6,6 @@ import {
   buildGateDecisionPayload,
   formatClaimRuleSummary,
   formatGrantDuration,
-  generateGrantCLICommands,
   generateGrantTypeScriptFile,
   generateStaticTokenMintCommand,
   resolveStaticTokenStatus,
@@ -80,7 +79,7 @@ test("formatGrantDuration emits concise h/m/s duration literals", () => {
   assert.equal(formatGrantDuration(0), "0s");
 });
 
-test("generateGrantCLICommands emits shell-safe grant create and bind-oidc commands", () => {
+test("generateGrantTypeScriptFile resolves bucket names, ownerTeam, quotas, and actor overrides cleanly", () => {
   const grant = baseGrant({
     owner_team_id: "66666666-6666-4666-8666-666666666666",
     service_buckets: { stripe: "77777777-7777-4777-8777-777777777777" },
@@ -97,7 +96,6 @@ test("generateGrantCLICommands emits shell-safe grant create and bind-oidc comma
     allow_developer_mint: true,
     can_delegate: true,
     oidc_bindings: [
-      baseBinding(),
       baseBinding({
         id: "44444444-4444-4444-8444-444444444445",
         name: "k8s-prod",
@@ -114,7 +112,7 @@ test("generateGrantCLICommands emits shell-safe grant create and bind-oidc comma
     ],
   });
 
-  const cli = generateGrantCLICommands(grant, {
+  const ts = generateGrantTypeScriptFile(grant, {
     bucketNamesById: {
       "33333333-3333-4333-8333-333333333333": "production",
       "77777777-7777-4777-8777-777777777777": "stripe-prod",
@@ -125,31 +123,24 @@ test("generateGrantCLICommands emits shell-safe grant create and bind-oidc comma
     },
   });
 
-  assert.match(cli, /fused-cli grant create 'billing-agent'/);
-  assert.match(cli, /--owner-team 'platform-team'/);
-  assert.match(cli, /--bucket 'production'/);
-  assert.match(cli, /--service-bucket 'stripe=stripe-prod'/);
-  assert.match(cli, /--webhook-bucket 'github=hooks-prod'/);
-  assert.match(cli, /--allow 'stripe:getInvoice'/);
-  assert.match(cli, /--event 'github:push'/);
-  assert.match(cli, /--transport 'runtime'/);
-  assert.match(cli, /--transport 'webhooks'/);
-  assert.match(cli, /--version-pin 'stripe=2024-06'/);
-  assert.match(cli, /--actor-mode 'optional'/);
-  assert.match(cli, /--default-ttl '5m'/);
-  assert.match(cli, /--max-ttl '30m'/);
-  assert.match(cli, /--rate-limit-rpm 120/);
-  assert.match(cli, /--concurrency-limit 5/);
-  assert.match(cli, /--allow-static-tokens/);
-  assert.match(cli, /--allow-developer-mint/);
-  assert.match(cli, /--can-delegate/);
-  assert.match(cli, /fused-cli grant bind-oidc 'billing-agent'/);
-  assert.match(cli, /--claim 'repository_owner_id=12345'/);
-  assert.match(cli, /--claim 'repository=acme\/billing'/);
-  assert.match(cli, /--claim-rules-json '\[\{"path":\["kubernetes\.io","namespace"\],"op":"eq","value":"payments"\}/);
-  assert.match(cli, /--actor-provider 'okta'/);
-  assert.match(cli, /--actor-audience 'https:\/\/engine\.example\.com'/);
-  assert.match(cli, /--actor-claim-key 'email'/);
+  assert.match(ts, /ownerTeam: "platform-team",/);
+  assert.match(ts, /bucket: "production",/);
+  assert.match(ts, /"stripe": "stripe-prod",/);
+  assert.match(ts, /"github": "hooks-prod",/);
+  assert.match(ts, /"github:push",/);
+  assert.match(ts, /transports: \[\s*"runtime",\s*"webhooks",\s*\],/);
+  assert.match(ts, /"stripe": "2024-06",/);
+  assert.match(ts, /actorMode: "optional",/);
+  assert.match(ts, /defaultTtl: "5m",/);
+  assert.match(ts, /maxTtl: "30m",/);
+  assert.match(ts, /rateLimitRpm: 120,/);
+  assert.match(ts, /concurrencyLimit: 5,/);
+  assert.match(ts, /allowStaticTokens: true,/);
+  assert.match(ts, /allowDeveloperMint: true,/);
+  assert.match(ts, /canDelegate: true,/);
+  assert.match(ts, /actorProvider: "okta",/);
+  assert.match(ts, /actorAudience: "https:\/\/engine\.example\.com",/);
+  assert.match(ts, /actorClaimKey: "email",/);
 });
 
 test("generateGrantTypeScriptFile reconstructs trust.github, trust.k8s, trust.gcp, and trust.oidc cleanly", () => {
@@ -301,6 +292,13 @@ test("Grants UI wires reads via Engine GraphQL, marks minted secrets sensitive, 
   // Minted static token secrets must always set sensitive={true} on CopyValue so data-fused-visible="false" is enforced.
   assert.match(staticTokensSource, /<CopyValue[\s\S]*?sensitive=\{true\}/);
   assert.doesNotMatch(staticTokensSource, /\breissue\b/i);
+
+  // Grant export panel must present only the declarative TypeScript module without imperative CLI tabs.
+  const exportPanelSource = readFileSync(
+    new URL("../components/grants/GrantCodeExportPanel.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.doesNotMatch(exportPanelSource, /CLI commands|generateGrantCLICommands/);
 
   // OIDC provider Test JWKS must remain gated behind access.manage alongside Delete.
   const oidcTabSource = readFileSync(

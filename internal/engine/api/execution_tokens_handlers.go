@@ -172,15 +172,10 @@ func SubstituteExecutionTokenHandlerWithSigner(
 		}
 
 		repo := executionTokenRepo(s)
-		// Static parent tokens require execution token persistence; minted JWT parents require a signing key ring.
-		if !parentIdentity.IsMintedJWT && repo == nil {
+		// Every depth-1 substitute token is persisted in fused_execution_tokens for instant revocation and visibility.
+		if repo == nil {
 			recordExecutionTokenSpanOutcome(span, "unavailable")
 			writeRuntimeTokenError(w, http.StatusServiceUnavailable, "execution_token_store_unavailable", "Execution token storage is unavailable.")
-			return
-		}
-		if parentIdentity.IsMintedJWT && keyRing == nil {
-			recordExecutionTokenSpanOutcome(span, "unavailable")
-			writeRuntimeTokenError(w, http.StatusServiceUnavailable, "signing_key_ring_unavailable", "Minted JWT delegation is unavailable.")
 			return
 		}
 
@@ -197,21 +192,15 @@ func SubstituteExecutionTokenHandlerWithSigner(
 			writeRuntimeTokenError(w, http.StatusForbidden, "token_delegation_forbidden", "Substitute tokens can never delegate further.")
 			return
 		}
-		// Prevent a sub-agent substitute from overriding end_user_ref OR injecting an arbitrary auth_connection_id when the parent minted JWT carries a verified actor identity.
-		if parentIdentity.IsMintedJWT && parentIdentity.VerifiedActorFingerprint != "" {
+		// Prevent a sub-agent substitute from overriding end_user_ref OR injecting an arbitrary auth_connection_id when the parent carries a verified actor identity.
+		if parentIdentity.VerifiedActorFingerprint != "" {
 			for _, b := range payload.Bindings {
 				if strings.TrimSpace(b.EndUserRef) != "" || b.AuthConnectionID != nil {
 					recordExecutionTokenSpanOutcome(span, "actor_binding_mismatch")
-					writeRuntimeTokenError(w, http.StatusForbidden, "actor_binding_mismatch", "Cannot supply end_user_ref or auth_connection_id overrides on a verified actor-bound minted token.")
+					writeRuntimeTokenError(w, http.StatusForbidden, "actor_binding_mismatch", "Cannot supply end_user_ref or auth_connection_id overrides on a verified actor-bound token.")
 					return
 				}
 			}
-		}
-		// Depth-1 minted JWTs never embed internal bucket UUIDs on the wire; fail closed instead of silently ignoring bucket override requests.
-		if parentIdentity.IsMintedJWT && (payload.DefaultBucketID != nil || payload.ServiceBuckets != nil || payload.WebhookBuckets != nil) {
-			recordExecutionTokenSpanOutcome(span, "invalid")
-			writeRuntimeTokenError(w, http.StatusBadRequest, "invalid_substitute_request", "Bucket overrides cannot be changed when deriving depth-1 minted JWT substitutes.")
-			return
 		}
 
 		expiresIn, err := tokenExpiryDuration(payload.ExpiresIn)
@@ -252,24 +241,10 @@ func SubstituteExecutionTokenHandlerWithSigner(
 		// Resolve or match fixed bindings strictly within the validated child scope and parent binding mode.
 		var resolvedBindings []store.ExecutionTokenBinding
 		if len(payload.Bindings) > 0 || parentIdentity.BindingMode == store.ExecutionTokenBindingFixed {
-			if repo == nil && len(payload.Bindings) > 0 {
-				recordExecutionTokenSpanOutcome(span, "unavailable")
-				writeRuntimeTokenError(w, http.StatusServiceUnavailable, "execution_token_store_unavailable", "Connection binding resolution is unavailable.")
-				return
-			}
 			resolvedBindings, err = resolveSubstituteBindingInputs(ctx, repo, parentIdentity, scope, payload.BindingMode, payload.Bindings)
 			if err != nil {
 				writeSubstituteBindingError(w, span, err)
 				return
-			}
-			// Because depth-1 minted JWTs never execute insertExecutionTokenBindingsTx, explicitly verify any direct
-			// (service_id, auth_connection_id, resource_id) binding against the Grant's exact outbound bucket before sealing into fbd.
-			if parentIdentity.IsMintedJWT && parentIdentity.BindingMode != store.ExecutionTokenBindingFixed && len(payload.Bindings) > 0 {
-				resolvedBindings, err = verifyMintedDirectBindings(ctx, s, scope.DefaultBucketID, scope.ServiceBuckets, payload.Bindings, resolvedBindings)
-				if err != nil {
-					writeSubstituteBindingError(w, span, err)
-					return
-				}
 			}
 		}
 		narrowingReq.Bindings = resolvedBindings
@@ -281,39 +256,11 @@ func SubstituteExecutionTokenHandlerWithSigner(
 			return
 		}
 
-		// Depth-0 minted Ed25519 JWT parents mint a depth-1 Ed25519 JWT with ZERO PostgreSQL writes.
-		if parentIdentity.IsMintedJWT {
-			issuer := CanonicalEngineIssuer(ctx, publicURL)
-			childJTI, signedJWT, signErr := mintDepth1SubstituteJWT(keyRing, issuer, parentIdentity, narrowed, now)
-			if signErr != nil {
-				recordExecutionTokenSpanOutcome(span, "failed")
-				slog.ErrorContext(ctx, "failed to sign depth-1 substitute minted JWT", slog.String("error_code", "substitute_jwt_sign_failed"))
-				writeRuntimeTokenError(w, http.StatusInternalServerError, "substitute_token_create_failed", "The Engine could not sign the depth-1 substitute token.")
-				return
-			}
-			childTok := narrowed.Token
-			childTok.ID = childJTI
-			childTok.CreatedAt = now
-			// Preserve backing Grant lineage on the wire projection for minted depth-1 substitutes.
-			if parentIdentity.GrantID != nil {
-				gid := *parentIdentity.GrantID
-				childTok.GrantID = &gid
-				rev := parentIdentity.GrantRev
-				childTok.GrantRev = &rev
-			}
-			span.SetAttributes(
-				attribute.String("outcome", "created"),
-				attribute.Bool("token.is_substitute", true),
-				attribute.Bool("token.is_minted_jwt", true),
-				attribute.String("token.binding_mode", string(childTok.BindingMode)),
-				attribute.Int("token.binding_count", len(narrowed.Bindings)),
-			)
-			setOneTimeSecretResponseHeaders(w)
-			writeJSONStatus(w, http.StatusCreated, projectExecutionTokenResponse(childTok, narrowed.Bindings, signedJWT))
-			return
+		// Propagate verified end-user actor isolation and backing Grant lineage onto every depth-1 substitute child.
+		if parentIdentity.VerifiedActorFingerprint != "" {
+			narrowed.Token.VerifiedActorFingerprint = parentIdentity.VerifiedActorFingerprint
+			narrowed.Token.BindingMode = store.ExecutionTokenBindingFixed
 		}
-
-		// Propagate backing Grant lineage onto static substitute children so Grant revocation kills children too.
 		if parentIdentity.GrantID != nil {
 			gid := *parentIdentity.GrantID
 			narrowed.Token.GrantID = &gid
@@ -615,13 +562,13 @@ func resolveDynamicParentSubstituteBindings(
 	return resolveBindingInputsForToken(ctx, repo, scope.DefaultBucketID, scope.ServiceBuckets, inputs)
 }
 
-// allowedOperationTargets collects the lowercase service/app target keys granted by childAllowedOps.
+// allowedOperationTargets collects the lowercase base service/app target keys granted by childAllowedOps.
 func allowedOperationTargets(ops []string) map[string]struct{} {
 	targets := make(map[string]struct{}, len(ops))
 	for _, op := range ops {
-		// Split canonical "<target>:<activity>" entries to extract target namespaces.
-		if target, _, ok := strings.Cut(op, ":"); ok && target != "" {
-			targets[strings.ToLower(target)] = struct{}{}
+		// Extract the canonical lowercase base target (stripping optional /mcp or /a2a surfaces).
+		if baseTarget, ok := auth.BaseTargetFromOperation(op); ok {
+			targets[baseTarget] = struct{}{}
 		}
 	}
 	return targets

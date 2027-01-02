@@ -55,8 +55,7 @@ const DefaultCloudRegistryEndpoint = "https://registry.usefused.com/graphql"
 var GlobalEncryptionKey []byte
 
 type EngineConfig struct {
-	AI                    AgentConfig               `yaml:"ai"`
-	UnifiedApps           UnifiedAppAdmissionConfig `yaml:"unified_apps"`
+	AI AgentConfig `yaml:"ai"`
 	// RegistryEndpoint optionally configures an Enterprise Local Registry URL (via engine.registry_endpoint or FUSED_REGISTRY_ENDPOINT).
 	// When empty, Engine talks solely to Fused Cloud Registry.
 	RegistryEndpoint      string                    `yaml:"registry_endpoint"`
@@ -143,9 +142,8 @@ type Config struct {
 	Observability ObservabilityConfig `yaml:"observability"`
 }
 
-// Load reads the YAML configuration file and parses it.
+// Load reads the YAML configuration file, applies process overrides, and validates deployment settings.
 // If the file does not exist, it returns a Config struct with default values.
-// Unified App admission resolves defaults, YAML, then environment before any runtime starts.
 func Load(path string, options ...LoadOption) (*Config, error) {
 	cfg := defaultConfig()
 	// Invalid files must fail before process overrides or dependencies can be used.
@@ -160,13 +158,7 @@ func Load(path string, options ...LoadOption) (*Config, error) {
 	if err := applyEnvironment(cfg); err != nil {
 		return nil, err
 	}
-	// Resolve execution admission once so transports do not reread environment over the selected YAML.
-	admission, err := ResolveUnifiedAppAdmission(cfg.Engine.UnifiedApps)
-	// Invalid settings stop startup instead of causing later execution failures.
-	if err != nil {
-		return nil, err
-	}
-	cfg.Engine.UnifiedApps = admission
+	var err error
 	// Resolve agent setup once; request handling must not read changing process configuration.
 	cfg.Engine.AI, err = ResolveAgentConfig(cfg.Engine.AI)
 	// Reject malformed agent endpoints before model credentials can be used.
@@ -241,7 +233,6 @@ func defaultConfig() *Config {
 		},
 		Engine: EngineConfig{
 			AI:                           AgentConfig{Enabled: true},
-			UnifiedApps:                  DefaultUnifiedAppAdmissionConfig(),
 			CloudRegistryEndpoint:        DefaultCloudRegistryEndpoint,
 			ExecutionRetentionDays:       30,
 			ExecutionResultRetentionDays: 7,

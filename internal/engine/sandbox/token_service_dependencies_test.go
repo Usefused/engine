@@ -309,12 +309,13 @@ func TestResolveTokenServiceDependenciesCyclesDepthAndFailClosed(t *testing.T) {
 // TestParseOperationPreservesPrereleaseTagCase verifies the minor audit fix: splitting '@' before lowercasing
 // preserves case-sensitive semver prerelease tags (e.g. "1.0.0-RC1") while normalizing target slugs to lowercase.
 func TestParseOperationPreservesPrereleaseTagCase(t *testing.T) {
-	target, activity, pin, err := parseDependencyOperation("My-App@1.0.0-RC1:run", nil, false)
+	target, hasSurface, activity, pin, err := parseDependencyOperation("My-App@1.0.0-RC1:run", nil, false)
 	if err != nil {
 		t.Fatalf("parseDependencyOperation failed: %v", err)
 	}
-	if target != "my-app" || activity != "run" || pin != "1.0.0-RC1" {
-		t.Fatalf("parseDependencyOperation = (%q, %q, %q), want (my-app, run, 1.0.0-RC1)", target, activity, pin)
+	// Primary app entries must omit surface qualification while preserving prerelease tag case.
+	if target != "my-app" || hasSurface || activity != "run" || pin != "1.0.0-RC1" {
+		t.Fatalf("parseDependencyOperation = (%q, %v, %q, %q), want (my-app, false, run, 1.0.0-RC1)", target, hasSurface, activity, pin)
 	}
 
 	cTarget, cActivity, _, cPin, err := parseCapabilityCatalogOperation("My-App@1.0.0-RC1:run", nil)
@@ -326,13 +327,18 @@ func TestParseOperationPreservesPrereleaseTagCase(t *testing.T) {
 	}
 
 	// Scoped targets with and without inline version pins must split strictly after '/'.
-	sTarget, sActivity, sPin, err := parseDependencyOperation("@Acme/Billing@1.0.0-RC1:getInvoice", nil, false)
-	if err != nil || sTarget != "@acme/billing" || sActivity != "getInvoice" || sPin != "1.0.0-RC1" {
-		t.Fatalf("parseDependencyOperation(scoped pinned) = (%q, %q, %q, %v)", sTarget, sActivity, sPin, err)
+	sTarget, sHasSurface, sActivity, sPin, err := parseDependencyOperation("@Acme/Billing@1.0.0-RC1:getInvoice", nil, false)
+	if err != nil || sTarget != "@acme/billing" || sHasSurface || sActivity != "getInvoice" || sPin != "1.0.0-RC1" {
+		t.Fatalf("parseDependencyOperation(scoped pinned) = (%q, %v, %q, %q, %v)", sTarget, sHasSurface, sActivity, sPin, err)
 	}
-	sTarget, sActivity, sPin, err = parseDependencyOperation("@Local/Stripe:*", map[string]string{"@local/stripe": "2"}, true)
-	if err != nil || sTarget != "@local/stripe" || sActivity != "*" || sPin != "2" {
-		t.Fatalf("parseDependencyOperation(scoped wildcard) = (%q, %q, %q, %v)", sTarget, sActivity, sPin, err)
+	sTarget, sHasSurface, sActivity, sPin, err = parseDependencyOperation("@Local/Stripe:*", map[string]string{"@local/stripe": "2"}, true)
+	if err != nil || sTarget != "@local/stripe" || sHasSurface || sActivity != "*" || sPin != "2" {
+		t.Fatalf("parseDependencyOperation(scoped wildcard) = (%q, %v, %q, %q, %v)", sTarget, sHasSurface, sActivity, sPin, err)
+	}
+	// Surface-qualified scoped targets with inline version pins must strip /mcp and reconcile against base service pins.
+	mTarget, mHasSurface, mActivity, mPin, err := parseDependencyOperation("@Local/Stripe/mcp@1.0.0-RC1:get_account", map[string]string{"@local/stripe": "1"}, false)
+	if err != nil || mTarget != "@local/stripe" || !mHasSurface || mActivity != "get_account" || mPin != "1.0.0-RC1" {
+		t.Fatalf("parseDependencyOperation(scoped mcp pinned) = (%q, %v, %q, %q, %v)", mTarget, mHasSurface, mActivity, mPin, err)
 	}
 }
 

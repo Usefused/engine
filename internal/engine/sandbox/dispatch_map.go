@@ -3,6 +3,7 @@ package sandbox
 import (
 	"strings"
 
+	"github.com/Usefused/engine/internal/shared/authrouting"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/Usefused/engine/internal/shared/paginationpolicy"
@@ -84,9 +85,23 @@ func fusedToIntegrationObject(o *fusedobject.ServiceMetadata, ep fusedobject.End
 		ProviderProtocol:     ep.ProviderProtocol,
 		OperationKind:        ep.OperationKind,
 		Pagination:           resolvePaginationForEndpoint(ep, o.Pagination),
-		SecurityRequirements: ep.SecurityRequirements,
+		SecurityRequirements: effectiveEndpointSecurityRequirements(o, ep),
 		Documentation:        mapOperationDocumentation(ep.Documentation),
 	}
+}
+
+// effectiveEndpointSecurityRequirements preserves explicit security requirements while normalizing
+// unauthenticated standalone MCP/A2A operations with omitted requirements into an explicit anonymous alternative.
+func effectiveEndpointSecurityRequirements(o *fusedobject.ServiceMetadata, ep fusedobject.Endpoint) authrouting.Requirements {
+	// Always preserve authored requirements or fail-closed empty requirements on REST, GraphQL, or auth-bearing services.
+	if len(ep.SecurityRequirements) > 0 || (o != nil && len(o.AuthConfigs) > 0) {
+		return ep.SecurityRequirements
+	}
+	// Synthesized standalone MCP/A2A endpoints without auth schemes execute anonymously unless a bucket fallback applies.
+	if ep.ProviderProtocol == models.ProviderProtocolMCP || ep.ProviderProtocol == models.ProviderProtocolA2A {
+		return authrouting.Requirements{{Schemes: []authrouting.Requirement{}}}
+	}
+	return ep.SecurityRequirements
 }
 
 func mapRequestContent(content *fusedobject.RequestContent) *models.RequestContent {

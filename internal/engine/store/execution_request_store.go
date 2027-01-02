@@ -27,6 +27,8 @@ const (
 	ExecutionRequestStatusFailed = "failed"
 	// ExecutionRequestStatusIndeterminate indicates an execution was interrupted post-dispatch so side effects are unknown.
 	ExecutionRequestStatusIndeterminate = "indeterminate"
+	// ExecutionRequestStatusActionRequired indicates end-user action (such as OAuth connect/reconnect) is required before retrying.
+	ExecutionRequestStatusActionRequired = "action_required"
 
 	// ExecutionRequestKindService marks a single-step native service operation receipt.
 	ExecutionRequestKindService = "service"
@@ -62,6 +64,9 @@ type ExecutionRequestStore interface {
 // storage, principal/scope/read-handle authorization reads, expiry cleanup, and trigger delivery fences.
 type ExecutionRequestRepository interface {
 	ReserveOrReplay(ctx context.Context, req ExecutionRequestRecord) (*ExecutionRequestRecord, bool, error)
+	// RecordCompleted persists one already-settled execution log row (for unkeyed sync native reads and MCP tool calls)
+	// without entering the idempotency reservation path.
+	RecordCompleted(ctx context.Context, req ExecutionRequestRecord) error
 	MarkRunning(ctx context.Context, executionID uuid.UUID) error
 	Complete(ctx context.Context, executionID uuid.UUID, terminal ExecutionRequestTerminalState) (*ExecutionRequestRecord, error)
 	Delete(ctx context.Context, executionID uuid.UUID) error
@@ -81,6 +86,8 @@ type ExecutionRequestRecord struct {
 	PrincipalID        uuid.UUID
 	TokenID            uuid.UUID
 	ParentTokenID      *uuid.UUID
+	GrantID            *uuid.UUID
+	Transport          string
 	ScopeFingerprint   string
 	Operation          string
 	OperationKind      string
@@ -96,12 +103,14 @@ type ExecutionRequestRecord struct {
 	Status             string
 	StatusCode         int
 	OutputJSON         []byte
+	ActionRequired     []byte
 	BucketID           *uuid.UUID
 	AuthConnectionID   *uuid.UUID
 	ErrorCode          string
 	ErrorMessage       string
 	ErrorRetryable     bool
 	Attempt            int
+	ProviderLatencyMs  *int
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 	CompletedAt        *time.Time
@@ -113,12 +122,14 @@ type ExecutionRequestTerminalState struct {
 	Status           string
 	StatusCode       int
 	OutputJSON       []byte
+	ActionRequired   []byte
 	BucketID         *uuid.UUID
 	AuthConnectionID *uuid.UUID
-	ErrorCode        string
-	ErrorMessage     string
-	ErrorRetryable   bool
-	CompletedAt      time.Time
+	ErrorCode         string
+	ErrorMessage      string
+	ErrorRetryable    bool
+	ProviderLatencyMs *int
+	CompletedAt       time.Time
 }
 
 var _ ExecutionRequestStore = (*postgresStore)(nil)
@@ -133,12 +144,12 @@ func (s *postgresStore) ExecutionRequests() ExecutionRequestRepository {
 }
 
 const executionRequestSelectColumns = `
-	execution_id, principal_id, token_id, parent_token_id,
+	execution_id, principal_id, token_id, parent_token_id, grant_id, transport,
 	scope_fingerprint, operation, operation_kind, operation_version,
 	service_id, service_slug, idempotency_key_hash, request_hash,
 	canonical_input, request_selector, request_pagination, read_handle_hash,
-	status, status_code, output_json, bucket_id, auth_connection_id,
-	error_code, error_message, error_retryable, attempt,
+	status, status_code, output_json, action_required, bucket_id, auth_connection_id,
+	error_code, error_message, error_retryable, attempt, provider_latency_ms,
 	created_at, updated_at, completed_at, expires_at`
 
 // ReserveOrReplay atomically reserves a new execution request or resolves an existing idempotency key
@@ -221,23 +232,23 @@ func (r *postgresExecutionRequests) reserveOrReplayKeyedOnce(
 	// Attempt atomic reservation under the partial unique idempotency index.
 	row := tx.QueryRow(ctx, `
 		INSERT INTO fused_execution_requests (
-			execution_id, principal_id, token_id, parent_token_id,
+			execution_id, principal_id, token_id, parent_token_id, grant_id, transport,
 			scope_fingerprint, operation, operation_kind, operation_version,
 			service_id, service_slug, idempotency_key_hash, request_hash,
 			canonical_input, request_selector, request_pagination, read_handle_hash,
 			status, status_code, attempt, expires_at
 		) VALUES (
-			$1, $2, $3, $4,
-			$5, $6, $7, $8,
-			$9, $10, $11, $12,
-			$13, $14, $15, $16,
-			$17, $18, $19, $20
+			$1, $2, $3, $4, $5, $6,
+			$7, $8, $9, $10,
+			$11, $12, $13, $14,
+			$15, $16, $17, $18,
+			$19, $20, $21, $22
 		)
 		ON CONFLICT (principal_id, scope_fingerprint, operation, idempotency_key_hash)
 		WHERE idempotency_key_hash IS NOT NULL
 		DO NOTHING
 		RETURNING `+executionRequestSelectColumns,
-		req.ExecutionID, req.PrincipalID, req.TokenID, nullableUUIDPtr(req.ParentTokenID),
+		req.ExecutionID, req.PrincipalID, req.TokenID, nullableUUIDPtr(req.ParentTokenID), nullableUUIDPtr(req.GrantID), req.Transport,
 		req.ScopeFingerprint, req.Operation, req.OperationKind, req.OperationVersion,
 		nullableUUIDPtr(req.ServiceID), req.ServiceSlug, idemHash, req.RequestHash,
 		req.CanonicalInput, nullableJSONBytes(req.RequestSelector), nullableJSONBytes(req.RequestPagination), req.ReadHandleHash,
@@ -297,26 +308,75 @@ func (r *postgresExecutionRequests) reserveOrReplayKeyedOnce(
 func (r *postgresExecutionRequests) insertExecutionRequestDirect(ctx context.Context, req ExecutionRequestRecord) (*ExecutionRequestRecord, error) {
 	row := r.db.QueryRow(ctx, `
 		INSERT INTO fused_execution_requests (
-			execution_id, principal_id, token_id, parent_token_id,
+			execution_id, principal_id, token_id, parent_token_id, grant_id, transport,
 			scope_fingerprint, operation, operation_kind, operation_version,
 			service_id, service_slug, idempotency_key_hash, request_hash,
 			canonical_input, request_selector, request_pagination, read_handle_hash,
 			status, status_code, attempt, expires_at
 		) VALUES (
-			$1, $2, $3, $4,
-			$5, $6, $7, $8,
-			$9, $10, NULL, $11,
-			$12, $13, $14, $15,
-			$16, $17, $18, $19
+			$1, $2, $3, $4, $5, $6,
+			$7, $8, $9, $10,
+			$11, $12, NULL, $13,
+			$14, $15, $16, $17,
+			$18, $19, $20, $21
 		)
 		RETURNING `+executionRequestSelectColumns,
-		req.ExecutionID, req.PrincipalID, req.TokenID, nullableUUIDPtr(req.ParentTokenID),
+		req.ExecutionID, req.PrincipalID, req.TokenID, nullableUUIDPtr(req.ParentTokenID), nullableUUIDPtr(req.GrantID), req.Transport,
 		req.ScopeFingerprint, req.Operation, req.OperationKind, req.OperationVersion,
 		nullableUUIDPtr(req.ServiceID), req.ServiceSlug, req.RequestHash,
 		req.CanonicalInput, nullableJSONBytes(req.RequestSelector), nullableJSONBytes(req.RequestPagination), req.ReadHandleHash,
 		req.Status, req.StatusCode, req.Attempt, req.ExpiresAt,
 	)
 	return scanExecutionRequest(row)
+}
+
+// RecordCompleted inserts an already-settled execution log record (used by unkeyed sync native reads and MCP calls)
+// without taking an idempotency reservation or overwriting an existing execution_id.
+func (r *postgresExecutionRequests) RecordCompleted(ctx context.Context, req ExecutionRequestRecord) error {
+	ctx, span := otel.Tracer("engine").Start(ctx, "engine.store.execution_request.record_completed")
+	defer span.End()
+
+	normalized, err := prepareExecutionRequestForCompleted(req)
+	// Reject malformed records before touching PostgreSQL so constraints cannot mask caller bugs.
+	if err != nil {
+		span.SetAttributes(attribute.String("outcome", "invalid"))
+		return err
+	}
+	_, execErr := r.db.Exec(ctx, `
+		INSERT INTO fused_execution_requests (
+			execution_id, principal_id, token_id, parent_token_id, grant_id, transport,
+			scope_fingerprint, operation, operation_kind, operation_version,
+			service_id, service_slug, idempotency_key_hash, request_hash,
+			canonical_input, request_selector, request_pagination, read_handle_hash,
+			status, status_code, output_json, action_required, bucket_id, auth_connection_id,
+			error_code, error_message, error_retryable, attempt, provider_latency_ms,
+			created_at, updated_at, completed_at, expires_at
+		) VALUES (
+			$1, $2, $3, $4, $5, $6,
+			$7, $8, $9, $10,
+			$11, $12, NULL, $13,
+			$14, $15, $16, $17,
+			$18, $19, $20, $21, $22, $23,
+			$24, $25, $26, $27, $28,
+			$29, $30, $31, $32
+		)
+		ON CONFLICT (execution_id) DO NOTHING
+	`,
+		normalized.ExecutionID, normalized.PrincipalID, normalized.TokenID, nullableUUIDPtr(normalized.ParentTokenID), nullableUUIDPtr(normalized.GrantID), normalized.Transport,
+		normalized.ScopeFingerprint, normalized.Operation, normalized.OperationKind, normalized.OperationVersion,
+		nullableUUIDPtr(normalized.ServiceID), normalized.ServiceSlug, normalized.RequestHash,
+		normalized.CanonicalInput, nullableJSONBytes(normalized.RequestSelector), nullableJSONBytes(normalized.RequestPagination), normalized.ReadHandleHash,
+		normalized.Status, normalized.StatusCode, nullableBytes(normalized.OutputJSON), nullableJSONBytes(normalized.ActionRequired), nullableUUIDPtr(normalized.BucketID), nullableUUIDPtr(normalized.AuthConnectionID),
+		nullableString(normalized.ErrorCode), nullableString(normalized.ErrorMessage), normalized.ErrorRetryable, normalized.Attempt, normalized.ProviderLatencyMs,
+		normalized.CreatedAt, normalized.UpdatedAt, normalized.CompletedAt, normalized.ExpiresAt,
+	)
+	// Surface PostgreSQL write errors cleanly without masking transient failures.
+	if execErr != nil {
+		span.SetAttributes(attribute.String("outcome", "failed"))
+		return mapExecutionRequestPGError(execErr)
+	}
+	span.SetAttributes(attribute.String("outcome", "recorded"))
+	return nil
 }
 
 // MarkRunning promotes a queued async execution request into the active running state without altering terminal rows.
@@ -369,12 +429,14 @@ func (r *postgresExecutionRequests) Complete(
 		SET status = $2,
 		    status_code = $3,
 		    output_json = $4,
-		    bucket_id = $5,
-		    auth_connection_id = $6,
-		    error_code = $7,
-		    error_message = $8,
-		    error_retryable = $9,
-		    completed_at = $10,
+		    action_required = $5,
+		    bucket_id = $6,
+		    auth_connection_id = $7,
+		    error_code = $8,
+		    error_message = $9,
+		    error_retryable = $10,
+		    provider_latency_ms = $11,
+		    completed_at = $12,
 		    updated_at = NOW()
 		WHERE execution_id = $1
 		  AND status IN ('queued', 'running')
@@ -383,11 +445,13 @@ func (r *postgresExecutionRequests) Complete(
 		terminal.Status,
 		statusCode,
 		nullableBytes(terminal.OutputJSON),
+		nullableJSONBytes(terminal.ActionRequired),
 		nullableUUIDPtr(terminal.BucketID),
 		nullableUUIDPtr(terminal.AuthConnectionID),
 		nullableString(terminal.ErrorCode),
 		nullableString(terminal.ErrorMessage),
 		terminal.ErrorRetryable,
+		terminal.ProviderLatencyMs,
 		completedAt,
 	)
 	updated, err := scanExecutionRequest(row)
@@ -663,6 +727,8 @@ func prepareExecutionRequestForReserve(req ExecutionRequestRecord) (ExecutionReq
 	if req.OperationKind != ExecutionRequestKindService && req.OperationKind != ExecutionRequestKindApp {
 		return ExecutionRequestRecord{}, fmt.Errorf("%w: operation_kind must be 'service' or 'app'", ErrExecutionRequestInvalid)
 	}
+	// Default blank transport labels to runtime so every log row records its ingress path.
+	req.Transport = normalizeExecutionRequestTransport(req.Transport)
 	// Default empty initial reservation status to running.
 	if req.Status == "" {
 		req.Status = ExecutionRequestStatusRunning
@@ -705,6 +771,89 @@ func prepareExecutionRequestForReserve(req ExecutionRequestRecord) (ExecutionReq
 	return req, nil
 }
 
+// prepareExecutionRequestForCompleted validates and normalizes a settled execution log record before insertion.
+func prepareExecutionRequestForCompleted(req ExecutionRequestRecord) (ExecutionRequestRecord, error) {
+	// Allocate a durable execution UUID if the caller omitted one.
+	if req.ExecutionID == uuid.Nil {
+		req.ExecutionID = uuid.New()
+	}
+	// Require concrete principal and token ownership identities.
+	if req.PrincipalID == uuid.Nil || req.TokenID == uuid.Nil {
+		return ExecutionRequestRecord{}, fmt.Errorf("%w: principal_id and token_id are required", ErrExecutionRequestInvalid)
+	}
+	req.Transport = normalizeExecutionRequestTransport(req.Transport)
+	req.ScopeFingerprint = strings.TrimSpace(req.ScopeFingerprint)
+	req.Operation = strings.TrimSpace(req.Operation)
+	req.RequestHash = strings.TrimSpace(req.RequestHash)
+	req.ReadHandleHash = strings.TrimSpace(req.ReadHandleHash)
+	// Require non-blank operation names and exact 64-lowercase-hex SHA-256 digests mirroring schema CHECKs.
+	if req.Operation == "" || !isLowerHex64(req.ScopeFingerprint) || !isLowerHex64(req.RequestHash) || !isLowerHex64(req.ReadHandleHash) {
+		return ExecutionRequestRecord{}, fmt.Errorf("%w: operation and 64-hex SHA-256 scope_fingerprint, request_hash, and read_handle_hash are required", ErrExecutionRequestInvalid)
+	}
+	// Enforce the exact schema CHECK values for operation_kind.
+	if req.OperationKind != ExecutionRequestKindService && req.OperationKind != ExecutionRequestKindApp {
+		return ExecutionRequestRecord{}, fmt.Errorf("%w: operation_kind must be 'service' or 'app'", ErrExecutionRequestInvalid)
+	}
+	// Require a settled terminal status on direct completed-log writes.
+	if !isTerminalExecutionRequestStatus(req.Status) {
+		return ExecutionRequestRecord{}, fmt.Errorf("%w: completed execution record must carry a terminal status", ErrExecutionRequestInvalid)
+	}
+	// Default empty canonical input bytes to the canonical empty JSON object.
+	if len(req.CanonicalInput) == 0 {
+		req.CanonicalInput = []byte("{}")
+	}
+	// Enforce positive attempt counters matching the schema CHECK constraint.
+	if req.Attempt < 1 {
+		req.Attempt = 1
+	}
+	// Default omitted terminal status codes to 200 on success or 502 on failure/indeterminate.
+	if req.StatusCode <= 0 {
+		if req.Status == ExecutionRequestStatusCompleted {
+			req.StatusCode = 200
+		} else {
+			req.StatusCode = 502
+		}
+	}
+	now := time.Now().UTC()
+	// Default zero creation timestamps to current UTC wall clock.
+	if req.CreatedAt.IsZero() {
+		req.CreatedAt = now
+	} else {
+		req.CreatedAt = req.CreatedAt.UTC()
+	}
+	// Default zero update timestamps to current UTC wall clock.
+	if req.UpdatedAt.IsZero() {
+		req.UpdatedAt = now
+	} else {
+		req.UpdatedAt = req.UpdatedAt.UTC()
+	}
+	// Populate completion timestamp when callers omit one on a terminal log row.
+	if req.CompletedAt == nil || req.CompletedAt.IsZero() {
+		completedAt := now
+		req.CompletedAt = &completedAt
+	} else {
+		completedAt := req.CompletedAt.UTC()
+		req.CompletedAt = &completedAt
+	}
+	// Apply the default 24-hour retention window when callers omit ExpiresAt.
+	if req.ExpiresAt.IsZero() {
+		req.ExpiresAt = now.Add(defaultExecutionRequestTTL)
+	} else {
+		req.ExpiresAt = req.ExpiresAt.UTC()
+	}
+	return req, nil
+}
+
+// normalizeExecutionRequestTransport canonicalizes the ingress transport label with a safe runtime default.
+func normalizeExecutionRequestTransport(transport string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(transport))
+	// Preserve known ingress transport names and fall back to runtime when omitted.
+	if trimmed == "" {
+		return "runtime"
+	}
+	return trimmed
+}
+
 // isLowerHex64 reports whether s is an exact 64-character lowercase SHA-256 hexadecimal digest.
 func isLowerHex64(s string) bool {
 	// Reject digests shorter or longer than 32 bytes hex-encoded.
@@ -721,11 +870,11 @@ func isLowerHex64(s string) bool {
 	return true
 }
 
-// isTerminalExecutionRequestStatus reports whether status is one of the three permanent terminal states.
+// isTerminalExecutionRequestStatus reports whether status is one of the permanent terminal states.
 func isTerminalExecutionRequestStatus(status string) bool {
-	// Only completed, failed, and indeterminate represent permanent terminal execution states.
+	// Completed, failed, indeterminate, and action_required represent settled terminal execution states.
 	switch status {
-	case ExecutionRequestStatusCompleted, ExecutionRequestStatusFailed, ExecutionRequestStatusIndeterminate:
+	case ExecutionRequestStatusCompleted, ExecutionRequestStatusFailed, ExecutionRequestStatusIndeterminate, ExecutionRequestStatusActionRequired:
 		return true
 	default:
 		return false
@@ -735,7 +884,7 @@ func isTerminalExecutionRequestStatus(status string) bool {
 // isExpirableExecutionRequestStatus reports whether status is safe to evict after expires_at passes.
 func isExpirableExecutionRequestStatus(status string) bool {
 	// Active queued/running work and indeterminate fences must never be auto-evicted on expiry.
-	return status == ExecutionRequestStatusCompleted || status == ExecutionRequestStatusFailed
+	return status == ExecutionRequestStatusCompleted || status == ExecutionRequestStatusFailed || status == ExecutionRequestStatusActionRequired
 }
 
 // executionRequestErrorOutcome maps reservation errors to bounded secret-free OTEL span attribute values.
@@ -760,12 +909,12 @@ func scanExecutionRequest(scanner rowScanner) (*ExecutionRequestRecord, error) {
 	var rec ExecutionRequestRecord
 	var errorCode, errorMessage *string
 	err := scanner.Scan(
-		&rec.ExecutionID, &rec.PrincipalID, &rec.TokenID, &rec.ParentTokenID,
+		&rec.ExecutionID, &rec.PrincipalID, &rec.TokenID, &rec.ParentTokenID, &rec.GrantID, &rec.Transport,
 		&rec.ScopeFingerprint, &rec.Operation, &rec.OperationKind, &rec.OperationVersion,
 		&rec.ServiceID, &rec.ServiceSlug, &rec.IdempotencyKeyHash, &rec.RequestHash,
 		&rec.CanonicalInput, &rec.RequestSelector, &rec.RequestPagination, &rec.ReadHandleHash,
-		&rec.Status, &rec.StatusCode, &rec.OutputJSON, &rec.BucketID, &rec.AuthConnectionID,
-		&errorCode, &errorMessage, &rec.ErrorRetryable, &rec.Attempt,
+		&rec.Status, &rec.StatusCode, &rec.OutputJSON, &rec.ActionRequired, &rec.BucketID, &rec.AuthConnectionID,
+		&errorCode, &errorMessage, &rec.ErrorRetryable, &rec.Attempt, &rec.ProviderLatencyMs,
 		&rec.CreatedAt, &rec.UpdatedAt, &rec.CompletedAt, &rec.ExpiresAt,
 	)
 	// Propagate pgx.ErrNoRows and scan errors directly to callers.
@@ -789,12 +938,12 @@ func scanExecutionRequestWithNow(scanner rowScanner) (*ExecutionRequestRecord, t
 	var errorCode, errorMessage *string
 	var dbNow time.Time
 	err := scanner.Scan(
-		&rec.ExecutionID, &rec.PrincipalID, &rec.TokenID, &rec.ParentTokenID,
+		&rec.ExecutionID, &rec.PrincipalID, &rec.TokenID, &rec.ParentTokenID, &rec.GrantID, &rec.Transport,
 		&rec.ScopeFingerprint, &rec.Operation, &rec.OperationKind, &rec.OperationVersion,
 		&rec.ServiceID, &rec.ServiceSlug, &rec.IdempotencyKeyHash, &rec.RequestHash,
 		&rec.CanonicalInput, &rec.RequestSelector, &rec.RequestPagination, &rec.ReadHandleHash,
-		&rec.Status, &rec.StatusCode, &rec.OutputJSON, &rec.BucketID, &rec.AuthConnectionID,
-		&errorCode, &errorMessage, &rec.ErrorRetryable, &rec.Attempt,
+		&rec.Status, &rec.StatusCode, &rec.OutputJSON, &rec.ActionRequired, &rec.BucketID, &rec.AuthConnectionID,
+		&errorCode, &errorMessage, &rec.ErrorRetryable, &rec.Attempt, &rec.ProviderLatencyMs,
 		&rec.CreatedAt, &rec.UpdatedAt, &rec.CompletedAt, &rec.ExpiresAt,
 		&dbNow,
 	)

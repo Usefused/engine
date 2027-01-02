@@ -62,6 +62,7 @@ type serviceContractHashInput struct {
 
 type serviceContractEndpointRow struct {
 	EndpointID     uuid.UUID       `json:"endpoint_id"`
+	Surface        string          `json:"surface"`
 	Name           string          `json:"name"`
 	Method         string          `json:"method"`
 	Path           string          `json:"path"`
@@ -140,6 +141,62 @@ type ServiceContractMetadataBatchStore interface {
 	ListServiceContractMetadata(ctx context.Context, refs []ServiceContractMetadataRef) (map[ServiceContractMetadataRef]*fusedobject.ServiceMetadata, error)
 }
 
+// ServiceContractSurfaceEndpointStore exposes surface-scoped operation lookup ("", "mcp", or "a2a")
+// so multi-surface services can expose identical operation names across REST/GraphQL, MCP, and A2A without collisions.
+type ServiceContractSurfaceEndpointStore interface {
+	GetServiceContractEndpointBySurfaceAndName(ctx context.Context, serviceID, serviceVersionID uuid.UUID, surface, endpointName string) (*fusedobject.Endpoint, error)
+}
+
+// EndpointOperationSurface returns the canonical runtime surface segment ("mcp", "a2a", or "" for primary contracts) for ep.
+func EndpointOperationSurface(ep fusedobject.Endpoint) string {
+	// Classify secondary MCP and A2A surfaces strictly by canonical provider_protocol.
+	switch strings.ToLower(strings.TrimSpace(ep.ProviderProtocol)) {
+	case "mcp":
+		return "mcp"
+	case "a2a":
+		return "a2a"
+	default:
+		return ""
+	}
+}
+
+// LookupServiceContractEndpointBySurface resolves one contract endpoint matching both surface ("", "mcp", or "a2a")
+// and endpointName, preferring O(1) surface-indexed lookup when supported and falling back to a surface-filtered scan on mocks.
+func LookupServiceContractEndpointBySurface(
+	ctx context.Context,
+	contractStore ServiceContractSnapshotStore,
+	serviceID, serviceVersionID uuid.UUID,
+	surface, endpointName string,
+) (*fusedobject.Endpoint, error) {
+	normSurface := strings.ToLower(strings.TrimSpace(surface))
+	// Prefer O(1) surface-indexed lookup whenever the backing store implements ServiceContractSurfaceEndpointStore.
+	if surfaceStore, ok := contractStore.(ServiceContractSurfaceEndpointStore); ok {
+		return surfaceStore.GetServiceContractEndpointBySurfaceAndName(ctx, serviceID, serviceVersionID, normSurface, endpointName)
+	}
+	ep, err := contractStore.GetServiceContractEndpointByName(ctx, serviceID, serviceVersionID, endpointName)
+	// Return matched endpoint only when its surface matches the caller's requested surface.
+	if err == nil && ep != nil && EndpointOperationSurface(*ep) == normSurface {
+		return ep, nil
+	}
+	// Propagate genuine storage errors distinct from surface mismatches or missing rows.
+	if err != nil && !errors.Is(err, ErrServiceContractEndpointNotFound) {
+		return nil, err
+	}
+	// Scan ListServiceContractOperations when a non-SQL store holds colliding names across surfaces.
+	allOps, listErr := contractStore.ListServiceContractOperations(ctx, serviceID, serviceVersionID)
+	// Propagate unexpected list failures fail-closed while treating missing snapshots as not found.
+	if listErr != nil && !errors.Is(listErr, ErrServiceContractSnapshotNotFound) {
+		return nil, listErr
+	}
+	for i := range allOps {
+		// Admit only an exact match on both canonical operation name and surface.
+		if allOps[i].Name == endpointName && EndpointOperationSurface(allOps[i]) == normSurface {
+			matched := allOps[i]
+			return &matched, nil
+		}
+	}
+	return nil, ErrServiceContractEndpointNotFound
+}
 // ServiceContractEndpointSelectionBatchStore exposes only the set-based
 // operation projection needed by read-only app initialization callers.
 type ServiceContractEndpointSelectionBatchStore interface {
@@ -323,14 +380,15 @@ func validateServiceContractSnapshotIdentity(snapshot ServiceContractSnapshot) e
 func validateServiceContractChildIdentity(endpoints []fusedobject.Endpoint, webhooks []fusedobject.Webhook) error {
 	endpointIDs := make(map[uuid.UUID]struct{}, len(endpoints))
 	endpointNames := make(map[string]struct{}, len(endpoints))
-	// One bounded pass mirrors both endpoint primary and selector uniqueness constraints.
+	// One bounded pass mirrors both endpoint primary and (surface, name) selector uniqueness constraints.
 	for _, endpoint := range endpoints {
 		// Missing or repeated endpoint IDs cannot identify one executable row.
 		if endpoint.ID == uuid.Nil || duplicateServiceContractUUID(endpointIDs, endpoint.ID) {
 			return fmt.Errorf("service contract endpoint %q has an invalid or duplicate id", endpoint.Name)
 		}
-		// Operation names are immutable runtime selectors and must remain unique within a version.
-		if duplicateServiceContractName(endpointNames, endpoint.Name) {
+		surfaceKey := EndpointOperationSurface(endpoint) + ":" + endpoint.Name
+		// Operation names are immutable runtime selectors and must remain unique within each surface on a version.
+		if endpoint.Name == "" || duplicateServiceContractName(endpointNames, surfaceKey) {
 			return fmt.Errorf("service contract endpoint name %q is duplicated", endpoint.Name)
 		}
 	}
@@ -393,7 +451,7 @@ func prepareServiceContractEndpointRows(endpoints []fusedobject.Endpoint) ([]ser
 			stableKey = &trimmed
 		}
 		rows = append(rows, serviceContractEndpointRow{
-			EndpointID: endpoint.ID, Name: endpoint.Name, Method: endpoint.Method,
+			EndpointID: endpoint.ID, Surface: EndpointOperationSurface(endpoint), Name: endpoint.Name, Method: endpoint.Method,
 			Path: endpoint.Path, NormalizedPath: endpoint.NormalizedPath, StableKey: stableKey, OperationJSON: payload,
 		})
 	}
@@ -451,12 +509,12 @@ func replaceServiceContractEndpoints(ctx context.Context, tx pgx.Tx, snapshotID 
 		`DELETE FROM fused_service_contract_endpoints WHERE snapshot_id = $1`,
 		`
 			INSERT INTO fused_service_contract_endpoints (
-				snapshot_id, endpoint_id, name, method, path, normalized_path, stable_key, operation_json
+				snapshot_id, endpoint_id, surface, name, method, path, normalized_path, stable_key, operation_json
 			)
-			SELECT $1, records.endpoint_id, records.name, records.method,
+			SELECT $1, records.endpoint_id, COALESCE(records.surface, ''), records.name, records.method,
 			       records.path, records.normalized_path, records.stable_key, records.operation_json
 			FROM jsonb_to_recordset($2::jsonb) AS records(
-				endpoint_id uuid, name text, method text, path text,
+				endpoint_id uuid, surface text, name text, method text, path text,
 				normalized_path text, stable_key text, operation_json jsonb
 			)`,
 		rows,
@@ -632,23 +690,62 @@ func collectServiceContractMetadata(rows serviceContractMetadataRows, result map
 	return result, rows.Err()
 }
 
-// GetServiceContractEndpointByName loads one validated operation definition from a local snapshot.
+// GetServiceContractEndpointByName loads one validated primary-surface operation definition from a local snapshot,
+// falling back to an unambiguous secondary-surface match when only one surface defines endpointName.
 func (s *postgresStore) GetServiceContractEndpointByName(ctx context.Context, serviceID, serviceVersionID uuid.UUID, endpointName string) (*fusedobject.Endpoint, error) {
+	ep, err := s.GetServiceContractEndpointBySurfaceAndName(ctx, serviceID, serviceVersionID, "", endpointName)
+	// Return primary-surface matches and real storage/snapshot errors immediately.
+	if err == nil || !errors.Is(err, ErrServiceContractEndpointNotFound) {
+		return ep, err
+	}
+	_, payload, fallbackErr := s.queryValidatedServiceContractPayload(ctx, `
+		SELECT snapshots.contract_version, snapshots.required_capabilities,
+		       (SELECT endpoints.operation_json
+		        FROM fused_service_contract_endpoints endpoints
+		        WHERE endpoints.snapshot_id = snapshots.id
+		          AND endpoints.name = $3
+		        ORDER BY endpoints.surface ASC
+		        LIMIT 1)
+		FROM fused_service_contract_snapshots snapshots
+		WHERE snapshots.service_id = $1
+		  AND snapshots.service_version_id = $2`,
+		serviceID, serviceVersionID, endpointName,
+	)
+	// Propagate snapshot lookup or contract-compatibility errors before inspecting the fallback payload.
+	if fallbackErr != nil {
+		return nil, fallbackErr
+	}
+	// Return ErrServiceContractEndpointNotFound when no surface defines endpointName.
+	if payload == nil {
+		return nil, ErrServiceContractEndpointNotFound
+	}
+	var endpoint fusedobject.Endpoint
+	// Reject corrupted endpoint JSON before returning it to legacy callers.
+	if err := json.Unmarshal(payload, &endpoint); err != nil {
+		return nil, fmt.Errorf("decode service contract endpoint: %w", err)
+	}
+	return &endpoint, nil
+}
+
+// GetServiceContractEndpointBySurfaceAndName loads one validated operation definition scoped strictly to surface ("", "mcp", or "a2a").
+func (s *postgresStore) GetServiceContractEndpointBySurfaceAndName(ctx context.Context, serviceID, serviceVersionID uuid.UUID, surface, endpointName string) (*fusedobject.Endpoint, error) {
+	normSurface := strings.ToLower(strings.TrimSpace(surface))
 	_, payload, err := s.queryValidatedServiceContractPayload(ctx, `
 		SELECT snapshots.contract_version, snapshots.required_capabilities, endpoints.operation_json
 		FROM fused_service_contract_snapshots snapshots
 		LEFT JOIN fused_service_contract_endpoints endpoints
 		  ON endpoints.snapshot_id = snapshots.id
-		 AND endpoints.name = $3
+		 AND endpoints.surface = $3
+		 AND endpoints.name = $4
 		WHERE snapshots.service_id = $1
 		  AND snapshots.service_version_id = $2`,
-		serviceID, serviceVersionID, endpointName,
+		serviceID, serviceVersionID, normSurface, endpointName,
 	)
 	// Propagate snapshot lookup or contract-compatibility errors before inspecting the joined endpoint.
 	if err != nil {
 		return nil, err
 	}
-	// A nil left-joined operation payload distinguishes an unknown endpoint from a missing snapshot.
+	// A nil left-joined operation payload distinguishes an unknown endpoint on this surface from a missing snapshot.
 	if payload == nil {
 		return nil, ErrServiceContractEndpointNotFound
 	}

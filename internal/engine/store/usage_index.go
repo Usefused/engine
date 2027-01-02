@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -46,6 +47,7 @@ func WorkspaceSDKServiceImpacts(ctx context.Context, configStore ConfigRepositor
 type WorkspaceSDKSelectionMatch struct {
 	ConfigKey string
 	Selection models.SDKSelection
+	CreatedAt time.Time
 }
 
 // WorkspaceSDKSelectionsByServiceVersion builds the service-version usage index
@@ -96,7 +98,11 @@ func workspaceSDKSelectionsFromScopes(scopes map[uuid.UUID]*AppRuntime, configKe
 			for _, configKey := range configKeys[appID] {
 				out[selection.ServiceID][selection.ServiceVersionID] = append(
 					out[selection.ServiceID][selection.ServiceVersionID],
-					WorkspaceSDKSelectionMatch{ConfigKey: configKey, Selection: selection},
+					WorkspaceSDKSelectionMatch{
+						ConfigKey: configKey,
+						Selection: selection,
+						CreatedAt: scope.CreatedAt,
+					},
 				)
 			}
 		}

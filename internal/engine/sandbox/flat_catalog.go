@@ -14,6 +14,7 @@ import (
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/messaging"
+	"github.com/Usefused/engine/internal/shared/models"
 	"github.com/google/uuid"
 )
 
@@ -83,6 +84,8 @@ type TokenExecutionSelector struct {
 	AuthName    string `json:"auth_name,omitempty"`
 	ResourceID  string `json:"resource_id,omitempty"`
 	Environment string `json:"environment,omitempty"`
+	// ReturnURL optionally tells Engine where to redirect the user's browser if an in-band OAuth connect link is minted.
+	ReturnURL string `json:"return_url,omitempty"`
 }
 
 // CapabilityEntryRequest carries one authorized app:fn invocation into the QuickJS/WASM capability executor.
@@ -197,6 +200,7 @@ type flatCatalogAppFamilyStore interface {
 type FlatCatalogResolver struct {
 	workspaceStore flatCatalogWorkspaceStore
 	contractStore  store.ServiceContractSnapshotStore
+	mcpCatalogs    store.MCPCatalogStore
 	policyStore    store.WorkspaceExecutionPolicyStore
 	webhookBatch   store.ServiceContractWebhookSelectionBatchStore
 	webhookRepo    store.BucketWebhookRepository
@@ -241,6 +245,10 @@ func NewFlatCatalogResolver(s store.Store, accountID uuid.UUID) *FlatCatalogReso
 	if bundleStore, ok := s.(store.UnifiedAppBundleStore); ok {
 		resolver.bundles = bundleStore
 	}
+	// Wire bucket-scoped MCP catalog lookups when supported by the backing store.
+	if mcpStore, ok := s.(store.MCPCatalogStore); ok {
+		resolver.mcpCatalogs = mcpStore
+	}
 	return resolver
 }
 
@@ -263,7 +271,20 @@ func NewFlatCatalogResolverWithSources(
 	if ps, ok := workspace.(store.WorkspaceExecutionPolicyStore); ok {
 		resolver.policyStore = ps
 	}
+	// Auto-wire bucket-scoped MCP catalog lookup when the injected workspace source also implements it.
+	if mc, ok := workspace.(store.MCPCatalogStore); ok {
+		resolver.mcpCatalogs = mc
+	}
 	return resolver
+}
+
+// WithMCPCatalogStore attaches an optional bucket-scoped MCP catalog store to the resolver.
+func (r *FlatCatalogResolver) WithMCPCatalogStore(mc store.MCPCatalogStore) *FlatCatalogResolver {
+	// Guard against nil receiver so fluent chaining stays safe.
+	if r != nil {
+		r.mcpCatalogs = mc
+	}
+	return r
 }
 
 // WithExecutionPolicyStore attaches an optional workspace execution policy override store to the resolver.
@@ -275,7 +296,12 @@ func (r *FlatCatalogResolver) WithExecutionPolicyStore(ps store.WorkspaceExecuti
 	return r
 }
 
-// ParseFlatOperation validates and canonicalizes one concrete "<target>:<activity>" identifier (rejecting wildcards and version suffixes).
+// formatServiceOperationKey formats `<baseTarget>:<activity>` for primary contracts and `<baseTarget>/<surface>:<activity>` for MCP/A2A.
+func formatServiceOperationKey(baseTarget, surface, activity string) string {
+	return auth.FormatOperationTarget(baseTarget, surface) + ":" + activity
+}
+
+// ParseFlatOperation validates and canonicalizes one concrete "<target>[/mcp|/a2a]:<activity>" identifier (rejecting wildcards and version suffixes).
 func ParseFlatOperation(raw string) (target, activity, canonical string, err error) {
 	trimmed := strings.TrimSpace(raw)
 	rawTarget, rawActivity, hasColon := strings.Cut(trimmed, ":")
@@ -284,8 +310,8 @@ func ParseFlatOperation(raw string) (target, activity, canonical string, err err
 		return "", "", "", ErrFlatCatalogOperationInvalid
 	}
 	target = strings.ToLower(rawTarget)
-	// Reject version pin suffixes or malformed target slugs; pins belong strictly in token.VersionPins.
-	if !isValidFlatTarget(target) {
+	// Reject version pin suffixes, unknown surfaces, or malformed target slugs; pins belong strictly in token.VersionPins.
+	if !auth.IsValidOperationTarget(target) {
 		return "", "", "", ErrFlatCatalogOperationInvalid
 	}
 	// Concrete calls never admit wildcards or malformed activity names.
@@ -295,8 +321,8 @@ func ParseFlatOperation(raw string) (target, activity, canonical string, err err
 	return target, rawActivity, target + ":" + rawActivity, nil
 }
 
-// ResolveOperation resolves one canonical "<target>:<activity>" against active workspace services
-// and public capability App entries while respecting token.VersionPins and failing closed on any mismatch.
+// ResolveOperation resolves one canonical "<target>[/mcp|/a2a]:<activity>" against active workspace services
+// and public capability App entries while respecting token.VersionPins and failing closed on any surface or pin mismatch.
 func (r *FlatCatalogResolver) ResolveOperation(
 	ctx context.Context,
 	identity auth.ExecutionTokenIdentity,
@@ -315,30 +341,47 @@ func (r *FlatCatalogResolver) ResolveOperation(
 	if !identity.AllowsOperation(canonical) {
 		return ResolvedFlatOperation{}, ErrTokenOperationForbidden
 	}
+	baseTarget, surface, hasSurface, ok := auth.SplitOperationTarget(target)
+	// Reject malformed surface splits fail-closed.
+	if !ok {
+		return ResolvedFlatOperation{}, ErrFlatCatalogOperationInvalid
+	}
 
-	serviceMatch, serviceFound, serviceErr := r.resolveServiceTarget(ctx, target)
+	serviceMatch, serviceFound, serviceErr := r.resolveServiceTarget(ctx, baseTarget)
 	// Propagate storage or ambiguity errors immediately rather than falling through to apps.
 	if serviceErr != nil {
 		return ResolvedFlatOperation{}, serviceErr
 	}
-	appMatch, appFound, appErr := r.resolveAppTarget(ctx, target)
+	appMatch, appFound, appErr := r.resolveAppTarget(ctx, baseTarget)
 	// Propagate app lookup errors immediately so corrupted state never silently shadows a service.
 	if appErr != nil {
 		return ResolvedFlatOperation{}, appErr
 	}
-	// Fail closed when both a workspace service and a capability app claim the same target slug.
+	// Fail closed when both a workspace service and a capability app claim the same base target slug.
 	if serviceFound && appFound {
 		return ResolvedFlatOperation{}, ErrFlatCatalogTargetAmbiguous
 	}
 
-	pin := strings.TrimSpace(identity.VersionPins[target])
-	// Dispatch target lookup strictly to the unique matched kind (service or capability app).
+	pin, pinErr := lookupTokenVersionPin(identity.VersionPins, baseTarget)
+	// Fail closed if mixed-case duplicate version pins on the token disagree for baseTarget.
+	if pinErr != nil {
+		return ResolvedFlatOperation{}, pinErr
+	}
+	// Secondary surfaces (/mcp and /a2a) apply strictly to workspace services, never Capability Apps.
+	if hasSurface {
+		// Reject /mcp or /a2a operation selectors targeting a Capability App or unknown service fail-closed.
+		if !serviceFound {
+			return ResolvedFlatOperation{}, ErrFlatCatalogOperationNotFound
+		}
+		return r.resolveServiceOperation(ctx, serviceMatch, baseTarget, surface, activity, canonical, pin, identity)
+	}
+	// Dispatch unqualified target lookup strictly to the unique matched kind (service primary contract or capability app).
 	if serviceFound {
-		return r.resolveServiceOperation(ctx, serviceMatch, target, activity, canonical, pin)
+		return r.resolveServiceOperation(ctx, serviceMatch, baseTarget, "", activity, canonical, pin, identity)
 	}
 	// Resolve public manifest entries when the target uniquely matches a deployed capability App.
 	if appFound {
-		return r.resolveAppOperation(appMatch, target, activity, canonical, pin)
+		return r.resolveAppOperation(appMatch, baseTarget, activity, canonical, pin)
 	}
 	return ResolvedFlatOperation{}, ErrFlatCatalogOperationNotFound
 }
@@ -479,33 +522,34 @@ func (r *FlatCatalogResolver) projectServiceOperations(
 	if r.contractStore == nil {
 		return nil, nil
 	}
-	endpoints, err := r.contractStore.ListServiceContractOperations(ctx, svc.ServiceID, version.ServiceVersionID)
-	// Missing snapshot yields zero operations rather than guessing from unverified sources.
-	if errors.Is(err, store.ErrServiceContractSnapshotNotFound) {
-		return nil, nil
+	metadata, metaErr := r.contractStore.GetServiceContractMetadata(ctx, svc.ServiceID, version.ServiceVersionID)
+	// Allow minimal test fixtures without stored metadata rows to project operations while propagating real store errors.
+	if metaErr != nil && !errors.Is(metaErr, store.ErrServiceContractSnapshotNotFound) {
+		return nil, fmt.Errorf("load service contract metadata: %w", metaErr)
 	}
-	// Propagate unexpected contract read failures rather than serving an incomplete catalog.
+	endpoints, err := r.loadEffectiveServiceEndpoints(ctx, svc, target, version, metadata, identity)
+	// Propagate unexpected contract or bucket catalog read failures rather than serving an incomplete catalog.
 	if err != nil {
-		return nil, fmt.Errorf("list service contract operations: %w", err)
+		return nil, err
 	}
 
 	out := make([]CatalogOperationDescriptor, 0, len(endpoints))
 	for _, ep := range endpoints {
-		opKey := target + ":" + ep.Name
+		opKey := formatServiceOperationKey(target, store.EndpointOperationSurface(ep), ep.Name)
 		// Enforce the token's exact allowlist so ungranted or private operations never appear in /v1/catalog.
 		if !identity.AllowsOperation(opKey) {
 			continue
 		}
-		inputSchema, inputOptional := buildEndpointInputSchema(ep)
+		inputSchema, inputOptional := buildEndpointInputSchema(metadata, ep)
 		out = append(out, CatalogOperationDescriptor{
 			Operation:     opKey,
 			Kind:          string(FlatCatalogKindService),
 			Target:        target,
 			Version:       version.Version,
 			Description:   strings.TrimSpace(ep.Description),
-			Idempotency:   defaultServiceIdempotency(ep.Method),
+			Idempotency:   defaultServiceIdempotency(ep),
 			InputSchema:   inputSchema,
-			OutputSchema:  buildEndpointOutputSchema(ep),
+			OutputSchema:  buildEndpointOutputSchema(metadata, ep),
 			InputOptional: inputOptional,
 		})
 	}
@@ -811,11 +855,118 @@ func (r *FlatCatalogResolver) resolveAppTarget(ctx context.Context, target strin
 	return matchCapabilityAppByTarget(apps, target)
 }
 
-// resolveServiceOperation loads the pinned service version metadata and exact contract endpoint.
+// loadBucketMCPCatalog loads the approved bucket-scoped MCP catalog snapshot for the token's bound service bucket, if any.
+func (r *FlatCatalogResolver) loadBucketMCPCatalog(
+	ctx context.Context,
+	svc store.WorkspaceService,
+	target string,
+	serviceVersionID uuid.UUID,
+	identity auth.ExecutionTokenIdentity,
+) (*store.MCPCatalogSnapshot, error) {
+	// Skip lookup when no bucket MCP catalog store is configured.
+	if r.mcpCatalogs == nil {
+		return nil, nil
+	}
+	bucketID, err := ResolveTokenServiceBucket(identity, normalizeRawServiceSlug(svc.ServiceSlug, target), svc.ServiceID)
+	// Tokens without a bound bucket (or with invalid bucket bindings) cannot resolve a bucket-scoped MCP catalog.
+	if err != nil || bucketID == uuid.Nil {
+		return nil, nil
+	}
+	snap, err := r.mcpCatalogs.GetMCPCatalog(ctx, store.MCPCatalogScope{
+		BucketID:  bucketID,
+		ServiceID: svc.ServiceID,
+		VersionID: serviceVersionID,
+	})
+	// Propagate store read failures fail-closed rather than silently serving stale baseline contracts.
+	if err != nil {
+		return nil, fmt.Errorf("load bucket MCP catalog: %w", err)
+	}
+	return snap, nil
+}
+
+// loadEffectiveServiceEndpoints loads baseline contract operations and overlays any approved bucket-scoped MCP catalog.
+func (r *FlatCatalogResolver) loadEffectiveServiceEndpoints(
+	ctx context.Context,
+	svc store.WorkspaceService,
+	target string,
+	version store.WorkspaceServiceVersion,
+	metadata *fusedobject.ServiceMetadata,
+	identity auth.ExecutionTokenIdentity,
+) ([]fusedobject.Endpoint, error) {
+	endpoints, err := r.contractStore.ListServiceContractOperations(ctx, svc.ServiceID, version.ServiceVersionID)
+	snapshotMissing := errors.Is(err, store.ErrServiceContractSnapshotNotFound)
+	// Propagate unexpected contract read failures immediately.
+	if err != nil && !snapshotMissing {
+		return nil, fmt.Errorf("list service contract operations: %w", err)
+	}
+	snap, snapErr := r.loadBucketMCPCatalog(ctx, svc, target, version.ServiceVersionID, identity)
+	// Propagate bucket catalog read errors fail-closed.
+	if snapErr != nil {
+		return nil, snapErr
+	}
+	// Missing contract snapshot with no bucket MCP catalog yields zero operations cleanly.
+	if snapshotMissing && snap == nil {
+		return nil, nil
+	}
+	// When an endpoint-only ("deferred") MCP service has not yet synced a bucket catalog, project explicitly
+	// named token allowlist operations so search_docs, /v1/catalog, and grant sync expose pre-connect OAuth tools.
+	if snap == nil && metadata != nil && strings.TrimSpace(metadata.DeferredMCPURL) != "" {
+		return appendDeferredAllowedMCPEndpoints(version.ServiceVersionID, version.Version, target, metadata, endpoints, identity.AllowedOperations), nil
+	}
+	return mergeBucketMCPCatalogEndpoints(version.ServiceVersionID, version.Version, metadata, endpoints, snap), nil
+}
+
+// appendDeferredAllowedMCPEndpoints appends deterministic deferred MCP tool descriptors for concrete `<target>/mcp:<op>`
+// entries explicitly granted on an unsynced endpoint-only MCP service so agents can discover and trigger OAuth connect.
+func appendDeferredAllowedMCPEndpoints(
+	versionID uuid.UUID,
+	versionName, target string,
+	metadata *fusedobject.ServiceMetadata,
+	existing []fusedobject.Endpoint,
+	allowedOps []string,
+) []fusedobject.Endpoint {
+	existingMCPNames := make(map[string]bool, len(existing))
+	for _, ep := range existing {
+		// Track only already-declared /mcp operations so primary REST/GraphQL endpoints with the same name never suppress deferred MCP tools.
+		if ep.Name != "" && store.EndpointOperationSurface(ep) == auth.OperationSurfaceMCP {
+			existingMCPNames[ep.Name] = true
+		}
+	}
+	var pending []string
+	seen := make(map[string]bool)
+	for _, rawOp := range allowedOps {
+		opTarget, activity, _, err := ParseFlatOperation(rawOp)
+		// Ignore wildcards or malformed selectors before splitting target and surface.
+		if err != nil {
+			continue
+		}
+		baseTarget, surface, _, ok := auth.SplitOperationTarget(opTarget)
+		// Admit only concrete `<target>/mcp:<tool>` entries not yet present on the /mcp surface.
+		if !ok || baseTarget != target || surface != auth.OperationSurfaceMCP || existingMCPNames[activity] || seen[activity] {
+			continue
+		}
+		seen[activity] = true
+		pending = append(pending, activity)
+	}
+	// Return baseline endpoints unchanged when the token names no concrete deferred MCP tools.
+	if len(pending) == 0 {
+		return existing
+	}
+	sort.Strings(pending)
+	out := make([]fusedobject.Endpoint, 0, len(existing)+len(pending))
+	out = append(out, existing...)
+	for _, activity := range pending {
+		out = append(out, synthesizeDeferredMCPToolEndpoint(versionID, versionName, metadata, activity))
+	}
+	return out
+}
+
+// resolveServiceOperation loads the pinned service version metadata and exact surface-matched contract endpoint.
 func (r *FlatCatalogResolver) resolveServiceOperation(
 	ctx context.Context,
 	svc store.WorkspaceService,
-	target, activity, canonical, pin string,
+	baseTarget, surface, activity, canonical, pin string,
+	identity auth.ExecutionTokenIdentity,
 ) (ResolvedFlatOperation, error) {
 	// Require contract snapshot persistence before dispatching native service operations.
 	if r.contractStore == nil {
@@ -835,6 +986,9 @@ func (r *FlatCatalogResolver) resolveServiceOperation(
 	if err != nil {
 		return ResolvedFlatOperation{}, fmt.Errorf("load service contract metadata: %w", err)
 	}
+	originalBaseURL := strings.TrimRight(strings.TrimSpace(metadata.BaseURL), "/")
+	originalHasServers := len(metadata.Servers) > 0
+	var hasWorkspaceBaseURLOverride bool
 	// Overlay workspace-local execution policy overrides (including after_hooks) fail-closed so PII hooks are never bypassed.
 	if r.policyStore != nil && metadata != nil {
 		override, policyErr := r.policyStore.GetEffectiveWorkspaceExecutionPolicyOverride(ctx, svc.ServiceID, version.ServiceVersionID)
@@ -842,33 +996,85 @@ func (r *FlatCatalogResolver) resolveServiceOperation(
 		if policyErr != nil {
 			return ResolvedFlatOperation{}, fmt.Errorf("load workspace execution policy override: %w", policyErr)
 		}
+		hasWorkspaceBaseURLOverride = override != nil && override.BaseURL != nil && strings.TrimSpace(*override.BaseURL) != ""
 		metadata = mergeExecutionPolicyOverride(metadata, override)
 	}
-	endpoint, err := r.contractStore.GetServiceContractEndpointByName(ctx, svc.ServiceID, version.ServiceVersionID, activity)
-	// Unknown endpoints fail closed without fuzzy matching or Registry fallbacks.
-	if errors.Is(err, store.ErrServiceContractEndpointNotFound) || endpoint == nil {
-		return ResolvedFlatOperation{}, ErrFlatCatalogOperationNotFound
+	var endpoint *fusedobject.Endpoint
+	bucketSnap, snapErr := r.loadBucketMCPCatalog(ctx, svc, baseTarget, version.ServiceVersionID, identity)
+	// Abort resolution if the bucket-scoped MCP catalog store returned an unexpected error.
+	if snapErr != nil {
+		return ResolvedFlatOperation{}, snapErr
 	}
-	// Propagate endpoint query failures fail-closed.
-	if err != nil {
-		return ResolvedFlatOperation{}, fmt.Errorf("load service contract endpoint: %w", err)
+	// When the token's bound bucket has an approved MCP catalog, resolve strictly from the bucket-merged endpoint set
+	// so both bucket-added tools and bucket-omitted baseline MCP tools stay consistent with ProjectCatalog.
+	if bucketSnap != nil {
+		existing, listErr := r.contractStore.ListServiceContractOperations(ctx, svc.ServiceID, version.ServiceVersionID)
+		// Propagate unexpected contract read failures while permitting zero-endpoint snapshots.
+		if listErr != nil && !errors.Is(listErr, store.ErrServiceContractSnapshotNotFound) {
+			return ResolvedFlatOperation{}, fmt.Errorf("list service contract operations: %w", listErr)
+		}
+		effective := mergeBucketMCPCatalogEndpoints(version.ServiceVersionID, version.Version, metadata, existing, bucketSnap)
+		for i := range effective {
+			// Match both exact operation name and requested surface ("", "mcp", or "a2a") within the bucket's effective endpoints.
+			if effective[i].Name == activity && store.EndpointOperationSurface(effective[i]) == surface {
+				matched := effective[i]
+				endpoint = &matched
+				break
+			}
+		}
+		// Reject operations absent from the bucket's effective catalog or called on the wrong surface fail-closed.
+		if endpoint == nil {
+			return ResolvedFlatOperation{}, ErrFlatCatalogOperationNotFound
+		}
+	} else {
+		var epErr error
+		endpoint, epErr = store.LookupServiceContractEndpointBySurface(ctx, r.contractStore, svc.ServiceID, version.ServiceVersionID, surface, activity)
+		// Allow endpoint-only ("deferred") MCP services whose bucket has not yet synced a catalog to resolve admitted
+		// `/mcp:<tool>` calls on demand so first-time end-user OAuth calls return action_required connect links cleanly.
+		if surface == auth.OperationSurfaceMCP && errors.Is(epErr, store.ErrServiceContractEndpointNotFound) && metadata != nil && strings.TrimSpace(metadata.DeferredMCPURL) != "" {
+			synthesized := synthesizeDeferredMCPToolEndpoint(version.ServiceVersionID, version.Version, metadata, activity)
+			endpoint = &synthesized
+			epErr = nil
+		}
+		// Unknown endpoints or wrong-surface calls fail closed without fuzzy matching or Registry fallbacks.
+		if errors.Is(epErr, store.ErrServiceContractEndpointNotFound) || endpoint == nil {
+			return ResolvedFlatOperation{}, ErrFlatCatalogOperationNotFound
+		}
+		// Propagate endpoint query failures fail-closed.
+		if epErr != nil {
+			return ResolvedFlatOperation{}, fmt.Errorf("load service contract endpoint: %w", epErr)
+		}
+	}
+	// Clear operation-scoped server defaults when a workspace policy overrides the service BaseURL, except for
+	// attached MCP/A2A surfaces on a multi-surface service whose surface URL differs from the primary endpoint origin.
+	if hasWorkspaceBaseURLOverride && len(endpoint.OperationServers) > 0 {
+		opServerURL := strings.TrimRight(strings.TrimSpace(endpoint.OperationServers[0].URL), "/")
+		proto := strings.ToLower(strings.TrimSpace(endpoint.ProviderProtocol))
+		isAttachedSecondarySurface := (proto == "mcp" || proto == "a2a") &&
+			((originalBaseURL != "" && originalBaseURL != opServerURL) || (originalBaseURL == "" && originalHasServers))
+		// Preserve attached MCP/A2A surface URLs while letting standalone services and primary endpoints honor baseUrl overrides.
+		if !isAttachedSecondarySurface {
+			epCopy := *endpoint
+			epCopy.OperationServers = nil
+			endpoint = &epCopy
+		}
 	}
 
-	inputSchema, inputOptional := buildEndpointInputSchema(*endpoint)
+	inputSchema, inputOptional := buildEndpointInputSchema(metadata, *endpoint)
 	return ResolvedFlatOperation{
 		Operation:        canonical,
 		Kind:             FlatCatalogKindService,
-		Target:           target,
+		Target:           baseTarget,
 		Activity:         activity,
 		Version:          version.Version,
 		Description:      strings.TrimSpace(endpoint.Description),
-		Idempotency:      defaultServiceIdempotency(endpoint.Method),
+		Idempotency:      defaultServiceIdempotency(*endpoint),
 		InputSchema:      inputSchema,
-		OutputSchema:     buildEndpointOutputSchema(*endpoint),
+		OutputSchema:     buildEndpointOutputSchema(metadata, *endpoint),
 		InputOptional:    inputOptional,
 		ServiceID:        svc.ServiceID,
 		ServiceVersionID: version.ServiceVersionID,
-		ServiceSlug:      normalizeRawServiceSlug(svc.ServiceSlug, target),
+		ServiceSlug:      normalizeRawServiceSlug(svc.ServiceSlug, baseTarget),
 		ServiceMetadata:  metadata,
 		Endpoint:         endpoint,
 	}, nil
@@ -1281,6 +1487,12 @@ func compareVersionPreference(vA string, tsA time.Time, idA string, vB string, t
 	return idA > idB
 }
 
+// ParsePublicCapabilityManifest extracts ONLY public capability entries from a sealed App manifest.
+// Internal/private operations (selectedOperations, entry.operations, visibility=private/internal) are NEVER exposed.
+func ParsePublicCapabilityManifest(raw json.RawMessage) ([]CapabilityAppEntry, error) {
+	return parsePublicCapabilityManifest(raw)
+}
+
 // parsePublicCapabilityManifest extracts ONLY public capability entries from a sealed App manifest.
 // Internal/private operations (selectedOperations, entry.operations, visibility=private/internal) are NEVER exposed.
 func parsePublicCapabilityManifest(raw json.RawMessage) ([]CapabilityAppEntry, error) {
@@ -1526,10 +1738,25 @@ func normalizeIdempotencyMode(raw string) string {
 	}
 }
 
-// defaultServiceIdempotency classifies safe read methods as "off" and mutating HTTP methods as "on".
-func defaultServiceIdempotency(method string) string {
+// defaultServiceIdempotency classifies safe read-only HTTP verbs, GraphQL queries, MCP prompts/resources,
+// and A2A getTask operations as "off", while mutating operations default to "on".
+func defaultServiceIdempotency(ep fusedobject.Endpoint) string {
+	proto := strings.ToLower(strings.TrimSpace(ep.ProviderProtocol))
+	kind := strings.ToLower(strings.TrimSpace(ep.OperationKind))
+	// Read-only GraphQL queries do not require caller idempotency keys despite using HTTP POST on the wire.
+	if proto == models.ProviderProtocolGraphQL && kind == models.OperationKindQuery {
+		return "off"
+	}
+	// Read-only MCP prompts and resources do not mutate upstream state despite using POST on MCP Streamable HTTP.
+	if proto == models.ProviderProtocolMCP && (kind == models.OperationKindPrompt || kind == models.OperationKindResource) {
+		return "off"
+	}
+	// Read-only A2A task inspections default idempotency to "off" across both HTTP+JSON GET and JSON-RPC POST bindings.
+	if proto == models.ProviderProtocolA2A && strings.TrimSpace(ep.StableKey) == "a2a:action:getTask" {
+		return "off"
+	}
 	// Safe read-only HTTP verbs do not require caller idempotency keys; mutating verbs enable idempotency.
-	switch strings.ToUpper(strings.TrimSpace(method)) {
+	switch strings.ToUpper(strings.TrimSpace(ep.Method)) {
 	case "GET", "HEAD", "OPTIONS":
 		return "off"
 	default:
@@ -1537,10 +1764,14 @@ func defaultServiceIdempotency(method string) string {
 	}
 }
 
-// buildEndpointInputSchema projects a service endpoint's parameters and request body into one flat JSON Schema object.
-func buildEndpointInputSchema(ep fusedobject.Endpoint) (map[string]any, *bool) {
+// buildEndpointInputSchema projects a service endpoint's parameters and request body into one flat JSON Schema object,
+// flattening unnamed object request bodies and attaching transitive $defs from metadata.SchemaDefinitions when referenced.
+func buildEndpointInputSchema(metadata *fusedobject.ServiceMetadata, ep fusedobject.Endpoint) (map[string]any, *bool) {
 	properties := make(map[string]any, len(ep.Parameters)+1)
-	required := make([]string, 0, len(ep.Parameters)+1)
+	requiredSet := make(map[string]struct{}, len(ep.Parameters)+1)
+	var preservedAdditionalProps any
+	hasPreservedAdditionalProps := false
+	var localDefs map[string]any
 
 	for _, param := range ep.Parameters {
 		name := strings.TrimSpace(param.Name)
@@ -1559,31 +1790,67 @@ func buildEndpointInputSchema(ep fusedobject.Endpoint) (map[string]any, *bool) {
 		properties[name] = propSchema
 		// Mark required path/query/header parameters in the flat input schema.
 		if param.Required {
-			required = append(required, name)
+			requiredSet[name] = struct{}{}
 		}
 	}
 
-	// Attach the primary request body contract under its payload parameter name (defaulting to "body").
+	// Project the primary request body contract so flat-catalog input matches Dispatcher parameter admission.
 	if ep.RequestContent != nil && len(ep.RequestContent.Representations) > 0 {
 		bodyKey := strings.TrimSpace(ep.RequestContent.PayloadParameter)
-		// Default unnamed request payloads to "body" matching Dispatcher parameter extraction.
-		if bodyKey == "" {
-			bodyKey = "body"
-		}
 		rep := selectPrimaryRequestRepresentation(ep.RequestContent)
 		bodySchema := schemaFromContract(rep.Schema)
-		// Supply a generic object schema when the request representation omitted a detailed schema.
-		if bodySchema == nil {
-			bodySchema = map[string]any{"type": "object"}
-		}
-		properties[bodyKey] = bodySchema
-		// Include bodyKey in required properties only when the request contract mandates a payload.
-		if ep.RequestContent.Required {
-			required = append(required, bodyKey)
+		// Explicitly named payload parameters always wrap their schema under bodyKey.
+		if bodyKey != "" {
+			// Supply a generic object schema when an explicitly named payload representation omitted a schema.
+			if bodySchema == nil {
+				bodySchema = map[string]any{"type": "object"}
+			}
+			properties[bodyKey] = bodySchema
+			// Require bodyKey only when the request contract mandates a payload.
+			if ep.RequestContent.Required {
+				requiredSet[bodyKey] = struct{}{}
+			}
+		} else if rep.Schema != nil && bodySchema != nil {
+			// Retain any local $defs declared on the body root before flattening its top-level properties.
+			if defs, ok := bodySchema["$defs"].(map[string]any); ok && len(defs) > 0 {
+				localDefs = defs
+			}
+			effectiveBody := resolveFlattenableBodySchema(bodySchema, localDefs, metadata)
+			// Flatten object request bodies into top-level properties matching Dispatcher and fused-cli sync;
+			// wrap non-object payloads (arrays, primitives) under "body".
+			if isObjectJSONSchema(effectiveBody) {
+				// Merge declared body properties without shadowing explicit path/query/header/cookie parameters.
+				if bodyProps, ok := effectiveBody["properties"].(map[string]any); ok {
+					for propName, propVal := range bodyProps {
+						if _, exists := properties[propName]; !exists {
+							properties[propName] = propVal
+						}
+					}
+				}
+				// Merge required body property names only when the request body itself is required.
+				if ep.RequestContent.Required {
+					for _, reqName := range extractSchemaRequiredNames(effectiveBody["required"]) {
+						requiredSet[reqName] = struct{}{}
+					}
+				}
+				// Preserve explicit additionalProperties constraints when the operation has no separate parameters.
+				if len(ep.Parameters) == 0 {
+					if addl, exists := effectiveBody["additionalProperties"]; exists {
+						preservedAdditionalProps = addl
+						hasPreservedAdditionalProps = true
+					}
+				}
+			} else {
+				properties["body"] = bodySchema
+				// Mark "body" required only when the non-object payload contract is required.
+				if ep.RequestContent.Required {
+					requiredSet["body"] = struct{}{}
+				}
+			}
 		}
 	}
 
-	sort.Strings(required)
+	required := sortedMapKeys(requiredSet)
 	schema := map[string]any{
 		"type":       "object",
 		"properties": properties,
@@ -1592,12 +1859,26 @@ func buildEndpointInputSchema(ep fusedobject.Endpoint) (map[string]any, *bool) {
 	if len(required) > 0 {
 		schema["required"] = required
 	}
+	// Preserve free-form or closed-object additionalProperties on parameterless body operations.
+	if hasPreservedAdditionalProps {
+		schema["additionalProperties"] = preservedAdditionalProps
+	}
+	// Carry forward local $defs from a flattened body schema before resolving shared definitions.
+	if len(localDefs) > 0 {
+		copiedDefs := make(map[string]any, len(localDefs))
+		for k, v := range localDefs {
+			copiedDefs[k] = v
+		}
+		schema["$defs"] = copiedDefs
+	}
+	attachSharedSchemaDefinitions(schema, metadata)
 	optional := len(required) == 0
 	return schema, &optional
 }
 
-// buildEndpointOutputSchema extracts the primary 2xx JSON response schema for one service endpoint.
-func buildEndpointOutputSchema(ep fusedobject.Endpoint) map[string]any {
+// buildEndpointOutputSchema extracts the primary 2xx JSON response schema for one service endpoint
+// and attaches transitive shared $defs from metadata.SchemaDefinitions when referenced.
+func buildEndpointOutputSchema(metadata *fusedobject.ServiceMetadata, ep fusedobject.Endpoint) map[string]any {
 	// Return nil when the endpoint declares no response contracts.
 	if len(ep.Responses) == 0 {
 		return nil
@@ -1608,6 +1889,7 @@ func buildEndpointOutputSchema(ep fusedobject.Endpoint) map[string]any {
 		if resp, ok := ep.Responses[status]; ok {
 			// Return the first preferred response carrying a valid schema object.
 			if schema := responseJSONSchema(resp); schema != nil {
+				attachSharedSchemaDefinitions(schema, metadata)
 				return schema
 			}
 		}
@@ -1624,10 +1906,207 @@ func buildEndpointOutputSchema(ep fusedobject.Endpoint) map[string]any {
 	for _, status := range statuses {
 		// Return the first remaining 2xx response declaring a schema object.
 		if schema := responseJSONSchema(ep.Responses[status]); schema != nil {
+			attachSharedSchemaDefinitions(schema, metadata)
 			return schema
 		}
 	}
 	return nil
+}
+
+// isObjectJSONSchema reports whether a decoded JSON Schema map describes an object schema eligible for input flattening.
+func isObjectJSONSchema(schema map[string]any) bool {
+	// Nil schemas cannot provide object properties to flatten.
+	if schema == nil {
+		return false
+	}
+	// Explicit type=="object" always identifies an object schema even with zero declared properties.
+	if typ, ok := schema["type"].(string); ok && typ == "object" {
+		return true
+	}
+	// Schemas declaring "properties" or "additionalProperties" without a conflicting scalar/array type are object schemas.
+	if typ, hasType := schema["type"].(string); hasType && typ != "" && typ != "object" {
+		return false
+	}
+	if _, hasProps := schema["properties"]; hasProps {
+		return true
+	}
+	_, hasAddl := schema["additionalProperties"]
+	return hasAddl
+}
+
+// resolveFlattenableBodySchema follows root "#/$defs/<Name>" references so $ref-backed request body objects
+// flatten identically to inline object schemas and match Dispatcher's requestBodyDeclaration.
+func resolveFlattenableBodySchema(bodySchema map[string]any, localDefs map[string]any, metadata *fusedobject.ServiceMetadata) map[string]any {
+	current := bodySchema
+	visited := make(map[string]bool)
+	for current != nil && !isObjectJSONSchema(current) {
+		ref, ok := current["$ref"].(string)
+		// Stop traversal when the current root is not a #/$defs/ reference or has an explicit non-object type.
+		if !ok || !strings.HasPrefix(ref, "#/$defs/") {
+			return bodySchema
+		}
+		defName := extractSharedDefName(ref)
+		// Guard against malformed tokens or cyclic root $ref chains.
+		if defName == "" || visited[defName] {
+			return bodySchema
+		}
+		visited[defName] = true
+		// Prefer local $defs on the body document before consulting service-wide SchemaDefinitions.
+		if localTarget, ok := localDefs[defName].(map[string]any); ok && localTarget != nil {
+			current = localTarget
+			continue
+		}
+		// Stop when service-wide SchemaDefinitions cannot resolve the referenced type.
+		if metadata == nil || len(metadata.SchemaDefinitions) == 0 {
+			return bodySchema
+		}
+		defContract, exists := metadata.SchemaDefinitions[defName]
+		// Preserve the original schema unchanged when the referenced definition is absent.
+		if !exists {
+			return bodySchema
+		}
+		current = schemaFromContract(&defContract)
+	}
+	// Return the resolved object schema when found, otherwise keep the original root schema.
+	if isObjectJSONSchema(current) {
+		return current
+	}
+	return bodySchema
+}
+
+// extractSchemaRequiredNames normalizes JSON Schema "required" lists from either []string or []any.
+func extractSchemaRequiredNames(raw any) []string {
+	// Handle both Go-projected []string and JSON-unmarshaled []any slices cleanly.
+	switch list := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if str, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(str); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// attachSharedSchemaDefinitions transitively attaches referenced metadata.SchemaDefinitions onto schema["$defs"]
+// whenever schema contains any "$ref" targeting "#/$defs/...".
+func attachSharedSchemaDefinitions(schema map[string]any, metadata *fusedobject.ServiceMetadata) {
+	// Skip work when either the schema or the service's shared definition dictionary is empty.
+	if schema == nil || metadata == nil || len(metadata.SchemaDefinitions) == 0 {
+		return
+	}
+	queue := collectSharedDefRefs(schema)
+	// Avoid attaching an empty or unused "$defs" block when the schema makes zero "#/$defs/" references.
+	if len(queue) == 0 {
+		return
+	}
+	defsMap := make(map[string]any)
+	// Preserve any local "$defs" entries already present on the schema root.
+	if existing, ok := schema["$defs"].(map[string]any); ok {
+		for k, v := range existing {
+			defsMap[k] = v
+		}
+	}
+	visited := make(map[string]bool, len(queue))
+	added := false
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		// Visit each definition name at most once so recursive schemas terminate cleanly.
+		if name == "" || visited[name] {
+			continue
+		}
+		visited[name] = true
+		// Local definitions keep precedence while still being scanned for transitive shared references.
+		if localDef, exists := defsMap[name]; exists {
+			queue = append(queue, collectSharedDefRefs(localDef)...)
+			continue
+		}
+		defContract, exists := metadata.SchemaDefinitions[name]
+		// Ignore unknown definition names without inventing placeholder schemas.
+		if !exists {
+			continue
+		}
+		defValue := decodeSharedSchemaDefinition(&defContract)
+		// Skip empty or unparseable definition contracts defensively.
+		if defValue == nil {
+			continue
+		}
+		defsMap[name] = defValue
+		added = true
+		queue = append(queue, collectSharedDefRefs(defValue)...)
+	}
+	// Attach "$defs" whenever shared definitions were resolved or local definitions already existed.
+	if added || len(defsMap) > 0 {
+		schema["$defs"] = defsMap
+	}
+}
+
+// decodeSharedSchemaDefinition decodes a shared SchemaContract into a JSON Schema map (or boolean schema) from Raw or Projection.
+func decodeSharedSchemaDefinition(contract *fusedobject.SchemaContract) any {
+	// Prefer object schema decoding through schemaFromContract first.
+	if obj := schemaFromContract(contract); obj != nil {
+		return obj
+	}
+	// Support valid boolean JSON Schemas (true/false) in shared dictionaries when present in Raw.
+	if contract != nil && len(contract.Raw) > 0 {
+		var b bool
+		if json.Unmarshal(contract.Raw, &b) == nil {
+			return b
+		}
+	}
+	return nil
+}
+
+// collectSharedDefRefs recursively finds all "#/$defs/<Name>" target names referenced inside a JSON Schema value.
+func collectSharedDefRefs(node any) []string {
+	var refs []string
+	// Traverse JSON Schema objects and arrays while ignoring scalar values.
+	switch typed := node.(type) {
+	case map[string]any:
+		// Extract the referenced shared definition name whenever "$ref" targets "#/$defs/...".
+		if refStr, ok := typed["$ref"].(string); ok && strings.HasPrefix(refStr, "#/$defs/") {
+			if name := extractSharedDefName(refStr); name != "" {
+				refs = append(refs, name)
+			}
+		}
+		for _, child := range typed {
+			refs = append(refs, collectSharedDefRefs(child)...)
+		}
+	case []any:
+		for _, item := range typed {
+			refs = append(refs, collectSharedDefRefs(item)...)
+		}
+	}
+	return refs
+}
+
+// extractSharedDefName extracts and RFC-6901-unescapes the top-level definition key from a "#/$defs/<Name>[/...]" pointer.
+func extractSharedDefName(ref string) string {
+	// Accept only local shared-definition pointers.
+	if !strings.HasPrefix(ref, "#/$defs/") {
+		return ""
+	}
+	rest := strings.TrimPrefix(ref, "#/$defs/")
+	token, _, _ := strings.Cut(rest, "/")
+	// Empty definition tokens cannot identify a dictionary entry.
+	if token == "" {
+		return ""
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(token, "~1", "/"), "~0", "~")
 }
 
 // buildWebhookPayloadSchema extracts a JSON Schema object describing a webhook event payload.
@@ -1800,17 +2279,13 @@ func normalizeRawServiceSlug(serviceSlug, fallbackTarget string) string {
 	return fallbackTarget
 }
 
-// collectFlatOperationTargets extracts normalized target slugs from a token's AllowedOperations list.
+// collectFlatOperationTargets extracts normalized base service/app target slugs from a token's AllowedOperations list.
 func collectFlatOperationTargets(ops []string) map[string]struct{} {
 	targets := make(map[string]struct{}, len(ops))
 	for _, op := range ops {
-		// Parse "<target>:<activity>" entries while ignoring malformed strings safely.
-		if target, _, ok := strings.Cut(strings.TrimSpace(op), ":"); ok {
-			norm := strings.ToLower(target)
-			// Admit only syntactically valid flat-catalog target slugs.
-			if isValidFlatTarget(norm) {
-				targets[norm] = struct{}{}
-			}
+		// Admit only syntactically valid base service or app target slugs (stripping any /mcp or /a2a surface).
+		if baseTarget, ok := auth.BaseTargetFromOperation(op); ok {
+			targets[baseTarget] = struct{}{}
 		}
 	}
 	return targets
@@ -1830,37 +2305,6 @@ func collectFlatEventServiceTargets(events []string) map[string]struct{} {
 		}
 	}
 	return targets
-}
-
-// splitFlatTargetAndPin splits `<slug>[@<pin>]` or `@<provider>/<slug>[@<pin>]` without confusing
-// the leading `@` of a provider-scoped target for an inline version pin delimiter.
-func splitFlatTargetAndPin(rawTarget string) (rawBase, inlinePin string, hasPin, ok bool) {
-	// Provider-scoped targets start with `@<provider>/<slug>`, so an inline version `@` may appear only after `/`.
-	if strings.HasPrefix(rawTarget, "@") {
-		slashIdx := strings.IndexByte(rawTarget, '/')
-		// Reject missing `/`, empty provider segment, or extra `@` before `/` fail-closed.
-		if slashIdx <= 1 || strings.Contains(rawTarget[1:slashIdx], "@") {
-			return "", "", false, false
-		}
-		afterSlash := rawTarget[slashIdx+1:]
-		// Split optional `@<pin>` suffix strictly after the provider/slug `/` delimiter.
-		if atOffset := strings.IndexByte(afterSlash, '@'); atOffset >= 0 {
-			splitAt := slashIdx + 1 + atOffset
-			pin := rawTarget[splitAt+1:]
-			// Reject extra `@` delimiters inside the inline version pin suffix.
-			if strings.Contains(pin, "@") {
-				return "", "", false, false
-			}
-			return rawTarget[:splitAt], pin, true, true
-		}
-		return rawTarget, "", false, true
-	}
-	// Plain targets split optional `@<pin>` on the first `@` while rejecting extra `@` characters.
-	rawBase, inlinePin, hasPin = strings.Cut(rawTarget, "@")
-	if hasPin && strings.Contains(inlinePin, "@") {
-		return "", "", false, false
-	}
-	return rawBase, inlinePin, hasPin, true
 }
 
 // isValidFlatTarget validates lowercase flat-catalog target slugs (plain or `@<provider>/<slug>`)

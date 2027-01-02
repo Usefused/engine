@@ -54,8 +54,6 @@ dockers:
     extra_files:
       - engine.yaml
       - entrypoint.sh
-      # Docker build contexts must include the version-matched worker deployment bundle.
-      - deploy/unified-app-workers
       - runtime/execution/package.json
       - runtime/execution/package-lock.json
       - runtime/execution/tsconfig.json
@@ -78,8 +76,6 @@ dockers:
     extra_files:
       - engine.yaml
       - entrypoint.sh
-      # Docker build contexts must include the version-matched worker deployment bundle.
-      - deploy/unified-app-workers
       - runtime/execution/package.json
       - runtime/execution/package-lock.json
       - runtime/execution/tsconfig.json
@@ -105,8 +101,6 @@ dockers:
     extra_files:
       - engine.yaml
       - entrypoint.sh
-      # Docker build contexts must include the version-matched worker deployment bundle.
-      - deploy/unified-app-workers
       - runtime/execution/package.json
       - runtime/execution/package-lock.json
       - runtime/execution/tsconfig.json
@@ -130,8 +124,6 @@ dockers:
     extra_files:
       - engine.yaml
       - entrypoint.sh
-      # Docker build contexts must include the version-matched worker deployment bundle.
-      - deploy/unified-app-workers
       - runtime/execution/package.json
       - runtime/execution/package-lock.json
       - runtime/execution/tsconfig.json
@@ -163,16 +155,12 @@ docker_manifests:
 
 archives:
   - id: fused-engine-archive
-    # Linux bundles its required sandbox worker; other platforms ship only the Engine.
-    allow_different_binary_count: true
     ids:
       - fused-engine
-    # Preserve normal release notices and ship the same deployment bundle as the image.
     files:
       - LICENSE*
       - README*
       - CHANGELOG*
-      - deploy/unified-app-workers/*
     formats:
       - tar.gz
     name_template: >-
@@ -187,16 +175,12 @@ archives:
         formats:
           - zip
   - id: fused-engine-headless-archive
-    # The headless Linux package needs the same worker beside its Engine binary.
-    allow_different_binary_count: true
     ids:
       - fused-engine-headless
-    # Preserve normal release notices and ship the same deployment bundle as the image.
     files:
       - LICENSE*
       - README*
       - CHANGELOG*
-      - deploy/unified-app-workers/*
     formats:
       - tar.gz
     name_template: >-

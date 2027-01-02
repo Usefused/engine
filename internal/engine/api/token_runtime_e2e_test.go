@@ -664,9 +664,18 @@ func TestFusedV1TokenRuntimeEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("unmarshal native receipt: %v", err)
 	}
 	if nativeReceipt.Status != runtimeStatusCompleted || nativeReceipt.Kind != string(sandbox.FlatCatalogKindService) ||
-		nativeReceipt.BucketID == nil || *nativeReceipt.BucketID != billingProdBucketID ||
 		!strings.Contains(string(nativeReceipt.Output), `"id":"inv_100"`) {
 		t.Fatalf("step 5 unexpected native receipt: %+v output=%s", nativeReceipt, nativeReceipt.Output)
+	}
+	// Verify internal control-plane identifiers are never exposed on runtime execution responses.
+	var nativeRaw map[string]any
+	if err := json.Unmarshal(body, &nativeRaw); err != nil {
+		t.Fatalf("unmarshal native receipt raw JSON: %v", err)
+	}
+	for _, hiddenField := range []string{"bucket_id", "grant_id", "token_id", "parent_token_id", "auth_connection_id"} {
+		if _, leaked := nativeRaw[hiddenField]; leaked {
+			t.Fatalf("step 5 native receipt leaked internal field %q: %s", hiddenField, body)
+		}
 	}
 	// Confirm native service execution bypassed QuickJS WASM completely.
 	if fakeAcme.getHits.Load() != 1 || tokenCapability.CacheStats().Compiles != 0 {
@@ -691,8 +700,18 @@ func TestFusedV1TokenRuntimeEndToEndLifecycle(t *testing.T) {
 		t.Fatalf("unmarshal capability receipt: %v", err)
 	}
 	if capReceipt.Status != runtimeStatusCompleted || capReceipt.Kind != string(sandbox.FlatCatalogKindApp) ||
-		capReceipt.ReadHandle == "" || capReceipt.BucketID == nil || *capReceipt.BucketID != billingProdBucketID {
+		capReceipt.ReadHandle == "" {
 		t.Fatalf("step 6 unexpected capability receipt metadata: %+v", capReceipt)
+	}
+	// Verify internal control-plane identifiers are never exposed on capability execution responses.
+	var capRaw map[string]any
+	if err := json.Unmarshal(body, &capRaw); err != nil {
+		t.Fatalf("unmarshal capability receipt raw JSON: %v", err)
+	}
+	for _, hiddenField := range []string{"bucket_id", "grant_id", "token_id", "parent_token_id", "auth_connection_id"} {
+		if _, leaked := capRaw[hiddenField]; leaked {
+			t.Fatalf("step 6 capability receipt leaked internal field %q: %s", hiddenField, body)
+		}
 	}
 	var refundOut map[string]any
 	if err := json.Unmarshal(capReceipt.Output, &refundOut); err != nil {

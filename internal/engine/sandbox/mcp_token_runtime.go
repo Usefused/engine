@@ -2,8 +2,12 @@ package sandbox
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync"
@@ -63,6 +67,25 @@ type purgedMCPSession struct {
 	sessionID string
 }
 
+// MCPActionRequired captures secret-free end-user remediation metadata (such as an in-band OAuth connect URL)
+// returned inside MCP tools/call responses when an operation requires user authorization before continuing.
+type MCPActionRequired struct {
+	Type         string `json:"type"`
+	Reason       string `json:"reason"`
+	Service      string `json:"service"`
+	AuthName     string `json:"auth_name,omitempty"`
+	AuthorizeURL string `json:"authorize_url"`
+	ExpiresAt    string `json:"expires_at"`
+}
+
+// MCPConnectActionMinter mints an in-band OAuth connect link when an MCP tool call hits a missing/expired connection.
+type MCPConnectActionMinter func(
+	ctx context.Context,
+	execErr error,
+	fallbackServiceSlug string,
+	selector TokenExecutionSelector,
+) (*MCPActionRequired, bool)
+
 // TokenMCPHandler serves the single workspace Streamable HTTP JSON-RPC endpoint at POST /mcp.
 // It authenticates strictly via Execution Tokens, shares TokenRuntimeExecutor and TokenQuotaLimiter
 // with POST /v1/execute, and terminates active parent+child sessions immediately on revocation or expiry.
@@ -73,9 +96,11 @@ type TokenMCPHandler struct {
 	maxSessions int
 	idleTimeout time.Duration
 
-	mu       sync.RWMutex
-	sessions map[string]*tokenMCPSession
-	piiVault *PIIVault
+	mu                sync.RWMutex
+	sessions          map[string]*tokenMCPSession
+	piiVault          *PIIVault
+	executionRequests store.ExecutionRequestRepository
+	connectMinter     MCPConnectActionMinter
 }
 
 // NewTokenMCPHandler constructs a production workspace POST /mcp handler using the system clock.
@@ -131,6 +156,30 @@ func (h *TokenMCPHandler) SetPIIVault(vault *PIIVault) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.piiVault = vault
+}
+
+// SetExecutionRequests attaches durable execution-request storage so every MCP tools/call execution
+// records an inspectable execution log row (without leaking bucket or grant IDs to the LLM caller).
+func (h *TokenMCPHandler) SetExecutionRequests(repo store.ExecutionRequestRepository) {
+	// Guard against nil receivers defensively.
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.executionRequests = repo
+}
+
+// SetConnectActionMinter attaches an in-band OAuth connect link minter so MCP tool calls that require
+// end-user authorization return a structured action_required link the agent can present to the user.
+func (h *TokenMCPHandler) SetConnectActionMinter(minter MCPConnectActionMinter) {
+	// Guard against nil receivers defensively.
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.connectMinter = minter
 }
 
 // purgeVaultSessions removes every terminated MCP session's ephemeral PII tokens outside the handler lock.
@@ -655,7 +704,7 @@ func (h *TokenMCPHandler) handleToolsCall(
 	// Dispatch strictly to the two supported flat-catalog MCP tools.
 	switch strings.TrimSpace(params.Name) {
 	case "search_docs":
-		h.handleSearchDocs(ctx, w, identity, request.ID, params.Arguments)
+		h.handleSearchDocs(ctx, w, r, identity, request.ID, params.Arguments)
 	case "execute":
 		h.handleExecuteTool(ctx, w, r, identity, sessionID, request.ID, params.Arguments)
 	default:
@@ -664,14 +713,34 @@ func (h *TokenMCPHandler) handleToolsCall(
 }
 
 // handleSearchDocs charges shared parent+child quota and searches ONLY the bearer token's allowed
-// flat-catalog operations (never private internal ops).
+// flat-catalog operations (never private internal ops), narrowing OAuth MCP tools for the caller's X-Fused-End-User-Ref.
 func (h *TokenMCPHandler) handleSearchDocs(
 	ctx context.Context,
 	w http.ResponseWriter,
+	r *http.Request,
 	identity auth.ExecutionTokenIdentity,
 	requestID json.RawMessage,
 	arguments map[string]any,
 ) {
+	// Reject model-supplied end-user identity arguments on search_docs just like execute so LLMs cannot probe other users.
+	for k := range arguments {
+		if isForbiddenMCPIdentityKey(k) {
+			writeTokenMCPError(w, requestID, mcpRPCInvalidParams, "end-user selectors must be passed via X-Fused-End-User-Ref / X-Fused-Resource-ID HTTP headers", http.StatusBadRequest)
+			return
+		}
+	}
+	var selector TokenExecutionSelector
+	// Extract and validate optional host-supplied X-Fused-* selector headers when an HTTP request is present.
+	if r != nil {
+		var selErr error
+		selector, selErr = ExtractHeaderTokenSelector(r.Header, identity)
+		// Reject duplicate, malformed, or control-character X-Fused-* headers fail-closed.
+		if selErr != nil {
+			writeTokenMCPError(w, requestID, mcpRPCInvalidParams, selErr.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
 	query, _ := arguments["query"].(string)
 	targetFilter, _ := arguments["target"].(string)
 	kindFilter, _ := arguments["kind"].(string)
@@ -696,7 +765,7 @@ func (h *TokenMCPHandler) handleSearchDocs(
 	}
 	defer release()
 
-	catalog, err := h.executor.Catalog(ctx, identity)
+	catalog, err := h.executor.CatalogWithSelector(ctx, identity, selector)
 	// Return service unavailable on catalog read errors without leaking store details.
 	if err != nil {
 		writeTokenMCPErrorData(w, requestID, mcpRPCUnavailableStatus, "catalog_unavailable", http.StatusServiceUnavailable, map[string]any{"code": "catalog_unavailable"})
@@ -709,8 +778,8 @@ func (h *TokenMCPHandler) handleSearchDocs(
 
 	matched := make([]CatalogOperationDescriptor, 0, len(catalog.Operations))
 	for _, op := range catalog.Operations {
-		// Apply exact target filter when specified.
-		if normTarget != "" && strings.ToLower(op.Target) != normTarget {
+		// Apply target filter against either the base target slug ("github-mcp") or surface-qualified prefix ("github-mcp/mcp").
+		if normTarget != "" && strings.ToLower(op.Target) != normTarget && !strings.HasPrefix(strings.ToLower(op.Operation), normTarget+":") {
 			continue
 		}
 		// Apply exact kind ("service" | "app") filter when specified.
@@ -793,6 +862,8 @@ func (h *TokenMCPHandler) handleExecuteTool(
 		return
 	}
 
+	startedAt := h.now().UTC()
+	executionID := uuid.New()
 	res, execErr := h.executor.Execute(ctx, TokenExecuteRequest{
 		Identity:       identity,
 		Operation:      operation,
@@ -800,15 +871,47 @@ func (h *TokenMCPHandler) handleExecuteTool(
 		Selector:       selector,
 		Pagination:     pagination,
 		IdempotencyKey: idempotencyKey,
-		ExecutionID:    uuid.New(),
+		ExecutionID:    executionID,
 		Transport:      auth.ExecutionTransportMCP,
 		SessionID:      sessionID,
 	})
-	// Route admission denials (403/429/404/400) and runtime errors through bounded MCP error mapping.
+	// Route admission denials (403/429/404/400), in-band OAuth action_required links, and runtime errors cleanly.
 	if execErr != nil {
+		// When end-user OAuth authorization is required, mint a one-time connect URL in-band so the agent can ask the user to connect and retry.
+		if action, ok := h.tryMintMCPConnectAction(ctx, execErr, operation, res, selector); ok && action != nil {
+			h.recordMCPExecutionLog(ctx, executionID, identity, operation, input, selector, pagination, res, execErr, action, startedAt)
+			msg := "End-user OAuth authorization is required for " + action.Service + ". Ask the user to open this link to connect their account, then retry: " + action.AuthorizeURL
+			if action.Reason == "reconnect_required" {
+				msg = "End-user OAuth re-authorization is required for " + action.Service + ". Ask the user to open this link to reconnect their account, then retry: " + action.AuthorizeURL
+			}
+			writeTokenMCPResult(w, requestID, map[string]any{
+				"isError": true,
+				"content": []map[string]any{
+					{"type": "text", "text": msg},
+				},
+				"structuredContent": map[string]any{
+					"execution_id": executionID.String(),
+					"operation":    firstNonEmptyMCPString(res.Operation, operation),
+					"kind":         firstNonEmptyMCPString(string(res.Kind), store.ExecutionRequestKindService),
+					"status":       store.ExecutionRequestStatusActionRequired,
+					"error": map[string]any{
+						"code":      action.Reason,
+						"message":   msg,
+						"retryable": true,
+					},
+					"action_required": action,
+				},
+			})
+			return
+		}
+		// Record post-dispatch MCP failures when execution reached a resolved operation so operators can inspect them.
+		if res.Operation != "" {
+			h.recordMCPExecutionLog(ctx, executionID, identity, operation, input, selector, pagination, res, execErr, nil, startedAt)
+		}
 		h.writeMCPExecuteError(w, requestID, execErr)
 		return
 	}
+	h.recordMCPExecutionLog(ctx, executionID, identity, operation, input, selector, pagination, res, nil, nil, startedAt)
 
 	var decodedOutput any
 	// Decode canonical JSON output for structuredContent while preserving raw JSON text for content[0].text.
@@ -825,11 +928,183 @@ func (h *TokenMCPHandler) handleExecuteTool(
 			{"type": "text", "text": textBody},
 		},
 		"structuredContent": map[string]any{
-			"operation": res.Operation,
-			"kind":      string(res.Kind),
-			"output":    decodedOutput,
+			"execution_id": executionID.String(),
+			"operation":    res.Operation,
+			"kind":         string(res.Kind),
+			"status":       store.ExecutionRequestStatusCompleted,
+			"output":       decodedOutput,
 		},
 	})
+}
+
+// tryMintMCPConnectAction invokes the optional connect-action minter when an MCP call fails due to missing/expired OAuth.
+func (h *TokenMCPHandler) tryMintMCPConnectAction(
+	ctx context.Context,
+	execErr error,
+	rawOperation string,
+	res TokenExecuteResult,
+	selector TokenExecutionSelector,
+) (*MCPActionRequired, bool) {
+	// Skip when handler or minter is unconfigured.
+	if h == nil || execErr == nil {
+		return nil, false
+	}
+	h.mu.RLock()
+	minter := h.connectMinter
+	h.mu.RUnlock()
+	if minter == nil {
+		return nil, false
+	}
+	opName := firstNonEmptyMCPString(res.Operation, rawOperation)
+	fallbackSlug, ok := auth.BaseTargetFromOperation(opName)
+	// Fall back to the pre-colon prefix when opName is not a canonical flat-catalog identifier.
+	if !ok {
+		fallbackSlug, _, _ = strings.Cut(opName, ":")
+	}
+	return minter(ctx, execErr, fallbackSlug, selector)
+}
+
+// firstNonEmptyMCPString returns primary when non-blank, otherwise fallback.
+func firstNonEmptyMCPString(primary, fallback string) string {
+	// Prefer resolved executor metadata over raw caller arguments when present.
+	if strings.TrimSpace(primary) != "" {
+		return strings.TrimSpace(primary)
+	}
+	return strings.TrimSpace(fallback)
+}
+
+// recordMCPExecutionLog persists one settled MCP tools/call execution record to durable storage so
+// operators can inspect attribution (bucket, grant, token) and gated full payloads via `fused-cli logs <execution-id>`.
+func (h *TokenMCPHandler) recordMCPExecutionLog(
+	ctx context.Context,
+	executionID uuid.UUID,
+	identity auth.ExecutionTokenIdentity,
+	rawOperation string,
+	input map[string]any,
+	selector TokenExecutionSelector,
+	pagination *engine.PaginationIntent,
+	res TokenExecuteResult,
+	execErr error,
+	actionRequired *MCPActionRequired,
+	startedAt time.Time,
+) {
+	// Skip persistence cleanly when no execution-request repository is wired (for example in isolated unit tests).
+	if h == nil {
+		return
+	}
+	h.mu.RLock()
+	repo := h.executionRequests
+	h.mu.RUnlock()
+	if repo == nil || executionID == uuid.Nil {
+		return
+	}
+
+	opName := strings.TrimSpace(res.Operation)
+	// Fall back to the requested operation name if the executor returned an error before setting res.Operation.
+	if opName == "" {
+		opName = strings.TrimSpace(rawOperation)
+	}
+	opKind := string(res.Kind)
+	// Default operation kind cleanly when an error result omitted it.
+	if opKind != store.ExecutionRequestKindService && opKind != store.ExecutionRequestKindApp {
+		opKind = store.ExecutionRequestKindService
+	}
+	serviceSlug := ""
+	// Extract the base service slug prefix (stripping any /mcp or /a2a surface) for native service operations.
+	if opKind == store.ExecutionRequestKindService {
+		// Normalize surface-qualified operation prefixes back to their owning service slug for analytics and audit logs.
+		if baseSlug, ok := auth.BaseTargetFromOperation(opName); ok {
+			serviceSlug = baseSlug
+		} else {
+			serviceSlug, _, _ = strings.Cut(opName, ":")
+		}
+	}
+
+	canonicalInput, marshalErr := json.Marshal(input)
+	// Fall back to empty JSON object when input was nil or could not be marshaled.
+	if marshalErr != nil || len(canonicalInput) == 0 || string(canonicalInput) == "null" {
+		canonicalInput = []byte("{}")
+	}
+	var selectorBytes []byte
+	// Persist optional selector JSON only when at least one selector field was supplied.
+	if selector != (TokenExecutionSelector{}) {
+		selectorBytes, _ = json.Marshal(selector)
+	}
+	var paginationBytes []byte
+	// Persist optional pagination JSON only when pagination controls were supplied.
+	if pagination != nil {
+		paginationBytes, _ = json.Marshal(pagination)
+	}
+
+	scopeSum := sha256.Sum256([]byte("mcp:" + identity.PrincipalID.String() + ":" + identity.TokenID.String() + ":" + opName))
+	reqSum := sha256.Sum256(append([]byte(opName+":"), canonicalInput...))
+	var randBuf [32]byte
+	_, _ = rand.Read(randBuf[:])
+	readHandleSum := sha256.Sum256(randBuf[:])
+
+	status := store.ExecutionRequestStatusCompleted
+	statusCode := res.StatusCode
+	errorCode := ""
+	errorMessage := ""
+	var actionRequiredBytes []byte
+	// Record action_required status when an in-band OAuth connect link was returned to the MCP agent.
+	if actionRequired != nil {
+		status = store.ExecutionRequestStatusActionRequired
+		statusCode = http.StatusConflict
+		errorCode = actionRequired.Reason
+		errorMessage = "End-user OAuth authorization required for " + actionRequired.Service
+		actionRequiredBytes, _ = json.Marshal(actionRequired)
+	} else if execErr != nil {
+		status = store.ExecutionRequestStatusFailed
+		errorCode = "execution_failed"
+		errorMessage = execErr.Error()
+		// Default failed HTTP status code when the upstream call did not produce one.
+		if statusCode <= 0 {
+			statusCode = http.StatusBadGateway
+		}
+	} else if statusCode <= 0 {
+		statusCode = http.StatusOK
+	}
+
+	completedAt := h.now().UTC()
+	record := store.ExecutionRequestRecord{
+		ExecutionID:       executionID,
+		PrincipalID:       identity.PrincipalID,
+		TokenID:           identity.TokenID,
+		ParentTokenID:     identity.ParentTokenID,
+		GrantID:           identity.GrantID,
+		Transport:         string(auth.ExecutionTransportMCP),
+		ScopeFingerprint:  hex.EncodeToString(scopeSum[:]),
+		Operation:         opName,
+		OperationKind:     opKind,
+		OperationVersion:  res.Version,
+		ServiceSlug:       serviceSlug,
+		RequestHash:       hex.EncodeToString(reqSum[:]),
+		CanonicalInput:    canonicalInput,
+		RequestSelector:   selectorBytes,
+		RequestPagination: paginationBytes,
+		ReadHandleHash:    hex.EncodeToString(readHandleSum[:]),
+		Status:            status,
+		StatusCode:        statusCode,
+		OutputJSON:        res.Output,
+		ActionRequired:    actionRequiredBytes,
+		BucketID:          res.BucketID,
+		AuthConnectionID:  res.AuthConnectionID,
+		ErrorCode:         errorCode,
+		ErrorMessage:      errorMessage,
+		Attempt:           1,
+		ProviderLatencyMs: res.ProviderLatencyMs,
+		CreatedAt:         startedAt.UTC(),
+		UpdatedAt:         completedAt,
+		CompletedAt:       &completedAt,
+	}
+
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	// Log only a sanitized error code if post-execution audit persistence fails; never disrupt the MCP response.
+	if err := repo.RecordCompleted(writeCtx, record); err != nil {
+		slog.WarnContext(writeCtx, "Failed to record completed MCP execution log", slog.String("error_code", "mcp_execution_log_record_failed"))
+	}
 }
 
 // writeMCPExecuteError maps execution admission and runtime failures onto bounded secret-free MCP responses.
@@ -1212,12 +1487,14 @@ func extractMCPSelectorFromRequest(
 		}
 	}
 
-	headerEndUserRef, headerResourceID, err := extractTokenMCPHeaderSelectors(headers)
+	headerEndUserRef, headerResourceID, headerReturnURL, err := extractTokenMCPHeaderSelectors(headers)
 	// Always validate X-Fused-* headers (duplicate, uuid.Nil, control chars) even on fixed tokens.
 	if err != nil {
 		return TokenExecutionSelector{}, err
 	}
-	// Strip caller-supplied header selectors unconditionally when the token uses fixed bindings.
+	// Preserve host-supplied return URL even on fixed tokens so reconnect_required flows can redirect back cleanly.
+	sel.ReturnURL = headerReturnURL
+	// Strip caller-supplied identity header selectors unconditionally when the token uses fixed bindings.
 	if bindingMode == store.ExecutionTokenBindingFixed {
 		return sel, nil
 	}
@@ -1237,25 +1514,47 @@ func isForbiddenMCPIdentityKey(key string) bool {
 	}
 }
 
-// extractTokenMCPHeaderSelectors strictly validates optional X-Fused-End-User-Ref and X-Fused-Resource-ID headers,
-// rejecting duplicates, control characters, oversized refs, malformed UUIDs, and uuid.Nil.
-func extractTokenMCPHeaderSelectors(headers http.Header) (endUserRef string, resourceID string, err error) {
+// ExtractHeaderTokenSelector validates optional X-Fused-End-User-Ref, X-Fused-Resource-ID, and X-Fused-Return-URL
+// HTTP headers, rejecting caller end-user overrides on verified actor tokens and stripping them on fixed tokens.
+func ExtractHeaderTokenSelector(headers http.Header, identity auth.ExecutionTokenIdentity) (TokenExecutionSelector, error) {
+	headerEndUserRef, headerResourceID, headerReturnURL, err := extractTokenMCPHeaderSelectors(headers)
+	// Always validate X-Fused-* headers (duplicates, uuid.Nil, control chars) even on fixed tokens.
+	if err != nil {
+		return TokenExecutionSelector{}, err
+	}
+	// Verified end-user actor tokens never accept runtime caller end_user_ref header overrides.
+	if strings.TrimSpace(identity.VerifiedActorFingerprint) != "" && strings.TrimSpace(headerEndUserRef) != "" {
+		return TokenExecutionSelector{}, ErrTokenSelectorInvalid
+	}
+	sel := TokenExecutionSelector{ReturnURL: headerReturnURL}
+	// Strip caller-supplied identity header selectors unconditionally when the token uses fixed bindings.
+	if identity.BindingMode == store.ExecutionTokenBindingFixed {
+		return sel, nil
+	}
+	sel.EndUserRef = headerEndUserRef
+	sel.ResourceID = headerResourceID
+	return sel, nil
+}
+
+// extractTokenMCPHeaderSelectors strictly validates optional X-Fused-End-User-Ref, X-Fused-Resource-ID,
+// and X-Fused-Return-URL headers, rejecting duplicates, control characters, oversized values, malformed UUIDs, and uuid.Nil.
+func extractTokenMCPHeaderSelectors(headers http.Header) (endUserRef string, resourceID string, returnURL string, err error) {
 	endUserValues := headers.Values("X-Fused-End-User-Ref")
 	// Reject ambiguous duplicate end-user headers fail-closed.
 	if len(endUserValues) > 1 {
-		return "", "", errors.New("duplicate X-Fused-End-User-Ref header")
+		return "", "", "", errors.New("duplicate X-Fused-End-User-Ref header")
 	}
 	// Validate present X-Fused-End-User-Ref header against control-character and byte-length ceilings.
 	if len(endUserValues) == 1 {
 		raw := endUserValues[0]
 		// Reject raw control bytes before trimming so header injection fails closed.
 		if containsControlChars(raw) {
-			return "", "", errors.New("X-Fused-End-User-Ref contains invalid control characters")
+			return "", "", "", errors.New("X-Fused-End-User-Ref contains invalid control characters")
 		}
 		trimmed := strings.TrimSpace(raw)
 		// Enforce Engine's 255-byte ceiling on connected-user references.
 		if len(trimmed) > maxTokenEndUserRefBytes {
-			return "", "", errors.New("X-Fused-End-User-Ref is too long")
+			return "", "", "", errors.New("X-Fused-End-User-Ref is too long")
 		}
 		endUserRef = trimmed
 	}
@@ -1263,14 +1562,14 @@ func extractTokenMCPHeaderSelectors(headers http.Header) (endUserRef string, res
 	resValues := headers.Values("X-Fused-Resource-ID")
 	// Reject ambiguous duplicate resource headers fail-closed.
 	if len(resValues) > 1 {
-		return "", "", errors.New("duplicate X-Fused-Resource-ID header")
+		return "", "", "", errors.New("duplicate X-Fused-Resource-ID header")
 	}
 	// Validate present X-Fused-Resource-ID strictly as a non-nil Engine UUID.
 	if len(resValues) == 1 {
 		raw := resValues[0]
 		// Reject raw control bytes before UUID parsing.
 		if containsControlChars(raw) {
-			return "", "", errors.New("X-Fused-Resource-ID contains invalid control characters")
+			return "", "", "", errors.New("X-Fused-Resource-ID contains invalid control characters")
 		}
 		trimmed := strings.TrimSpace(raw)
 		// Require strict non-nil UUID grammar when a resource selector is supplied.
@@ -1278,12 +1577,27 @@ func extractTokenMCPHeaderSelectors(headers http.Header) (endUserRef string, res
 			parsed, parseErr := uuid.Parse(trimmed)
 			// Reject invalid UUIDs and the zero UUID fail-closed.
 			if parseErr != nil || parsed == uuid.Nil {
-				return "", "", errors.New("X-Fused-Resource-ID must be a valid non-nil UUID")
+				return "", "", "", errors.New("X-Fused-Resource-ID must be a valid non-nil UUID")
 			}
 			resourceID = parsed.String()
 		}
 	}
-	return endUserRef, resourceID, nil
+
+	returnValues := headers.Values("X-Fused-Return-URL")
+	// Reject ambiguous duplicate return URL headers fail-closed.
+	if len(returnValues) > 1 {
+		return "", "", "", errors.New("duplicate X-Fused-Return-URL header")
+	}
+	// Validate optional host-controlled X-Fused-Return-URL header for in-band OAuth redirects.
+	if len(returnValues) == 1 {
+		raw := returnValues[0]
+		// Reject raw control characters or oversized return URLs before trimming.
+		if containsControlChars(raw) || len(strings.TrimSpace(raw)) > 2048 {
+			return "", "", "", errors.New("X-Fused-Return-URL is invalid")
+		}
+		returnURL = strings.TrimSpace(raw)
+	}
+	return endUserRef, resourceID, returnURL, nil
 }
 
 // extractMCPIdempotencyKey validates optional Idempotency-Key HTTP headers and arguments.idempotency_key,

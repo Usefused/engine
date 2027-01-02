@@ -19,7 +19,7 @@ Engine scopes deduplication strictly by:
 
 ## Async Execution, Polling & Reruns
 
-Use `Prefer: respond-async` and/or `Prefer: wait=0..30` on `POST /v1/execute` for long-running operations. Engine returns a durable `RuntimeExecutionReceipt` containing `execution_id`, `status` (`queued`, `pending`, `running`, `completed`, `failed`, `indeterminate`), and a caller-held `read_handle`:
+Use `Prefer: respond-async` and/or `Prefer: wait=0..30` on `POST /v1/execute` for long-running operations. Engine returns a durable `RuntimeExecutionReceipt` containing `execution_id`, `status` (`queued`, `pending`, `running`, `completed`, `action_required`, `failed`, `indeterminate`), and a caller-held `read_handle`:
 
 ```http
 GET /v1/executions/{execution_id}
@@ -37,9 +37,9 @@ Prefer: wait=10
 
 - **Read-handle protection:** Engine stores only the SHA-256 hash of `read_handle` alongside `principal_id`. Polling or rerunning an execution requires both a valid Execution Token matching `principal_id` and the matching `X-Execution-Read-Handle`.
 - **Runtime SDK support:**
-  - TypeScript (`@fused/runtime`): `fused.executeRaw(...)`, `fused.executions.get(id, { readHandle })`, `fused.executions.rerun(id, { readHandle })`
-  - Python (`fused-runtime`): `fused.execute_raw(...)`, `fused.executions.get(id, read_handle=...)`, `fused.executions.rerun(id, read_handle=...)`
-  - Go (`github.com/Usefused/fused-go`): `fused.ExecuteRaw[In, Out](...)`, `fused.GetExecution[Out](...)`, `fused.RerunExecution[Out](...)`
+  - TypeScript (`@fused/runtime`): `fused.call(...)`, `fused.executions.get(id, { readHandle })`, `fused.executions.rerun(id, { readHandle })`
+  - Python (`fused-runtime`): `fused.call(...)`, `fused.executions.get(id, read_handle=...)`, `fused.executions.rerun(id, read_handle=...)`
+  - Go (`github.com/Usefused/fused-go`): `fused.Call[In, Out](...)`, `fused.GetExecution[Out](...)`, `fused.RerunExecution[Out](...)`
 
 ## Uncertain (`indeterminate`) Outcomes
 

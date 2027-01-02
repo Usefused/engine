@@ -109,7 +109,6 @@ function AppNameCell({ app, archived }: { app: AppCatalogueItem; archived: boole
       <div className="flex min-w-0 flex-wrap items-center gap-2 md:flex-nowrap">
         {/* Mobile names wrap; the native hover tooltip reveals truncated desktop names. */}
         <span title={app.name} className="block w-full min-w-0 whitespace-normal [overflow-wrap:anywhere] font-medium leading-5 text-slate-900 md:w-auto md:truncate md:font-semibold">{app.name}</span>
-        <span className="rounded bg-violet-100 px-2 py-0.5 text-[10px] font-bold uppercase text-violet-700">Unified App</span>
       </div>
       {/* Archive rows describe deleted logical identities; live empty families remain eligible for explicit deletion. */}
       {archived ? (
@@ -342,7 +341,7 @@ function AppCatalogueEmpty({ state, query, canCreate }: { state: AppCatalogueSta
           ? "Deleted apps appear here after their final version is deactivated and their family is removed."
           : query
           ? "No apps match your search."
-          : "Create a Unified App to compose approved services into reusable capability functions."}
+          : "Create a Fused App to compose approved services into reusable functions."}
       </p>
       {/* Keep creation available directly from the empty state when permitted. */}
       {!archived && !query && canCreate && (
@@ -489,7 +488,7 @@ function AppsCatalogueHeader({
     canCreate && <CreateAppMenu appearance="catalogue" />
   }>
     {/* Template discovery remains gated by catalogue read permission. */}
-    {canBrowseTemplates && <Link className="inline-block text-sm font-medium text-[var(--brand-violet)] hover:underline" to="/integrations/unified-apps/templates">Browse Unified App templates</Link>}
+    {canBrowseTemplates && <Link className="inline-block text-sm font-medium text-[var(--brand-violet)] hover:underline" to="/integrations/unified-apps/templates">Browse App templates</Link>}
     {/* Bulk lifecycle controls appear only for the user's current selection; deactivated rows still expose bulk deletion. */}
     {selectedCount > 0 && (
       <div className="flex flex-wrap items-center justify-end gap-2">

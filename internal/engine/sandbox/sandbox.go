@@ -265,8 +265,44 @@ func selectedConnectedResourceSource(credentials map[string]any) string {
 	return "connection_resource"
 }
 
-// serviceForRuntimeEnvironment resolves the effective service base URL and environment metadata for dispatch.
-func serviceForRuntimeEnvironment(metadata *fusedobject.ServiceMetadata, environment string, credentials map[string]any, values []store.BucketValue) (*models.Service, RuntimeEnvironmentResolution, error) {
+// serviceForRuntimeEnvironment resolves the effective service base URL and environment metadata for dispatch,
+// permitting an empty service-level BaseURL when operation-level servers supply the concrete target URL.
+func serviceForRuntimeEnvironment(
+	metadata *fusedobject.ServiceMetadata,
+	environment string,
+	credentials map[string]any,
+	values []store.BucketValue,
+	operationServers ...fusedobject.Servers,
+) (*models.Service, RuntimeEnvironmentResolution, error) {
+	// Defer origin resolution to applyOperationRuntimeServer when service-level BaseURL and Servers are empty
+	// but the target endpoint declares operation-scoped servers (e.g. multi-surface or standalone MCP/A2A).
+	if metadata != nil && strings.TrimSpace(metadata.BaseURL) == "" && len(runtimeServers(metadata)) == 0 &&
+		len(operationServers) > 0 && len(operationRuntimeServers(operationServers[0])) > 0 {
+		// Still honor forced connection-resource base_url bindings ahead of operation servers.
+		if forcedRuntimeBaseURL(values) != "" {
+			resolution, err := resolveRuntimeServerTemplate(metadata, RuntimeEnvironmentResolution{}, credentials, values)
+			if err != nil {
+				return nil, RuntimeEnvironmentResolution{}, err
+			}
+			srv := fusedToService(metadata)
+			srv.BaseURL = resolution.BaseURL
+			srv.ServiceBaseURL = resolution.BaseURL
+			srv.ServerSource = "connection_resource"
+			return srv, resolution, nil
+		}
+		opServers := operationRuntimeServers(operationServers[0])
+		selected := strings.TrimSpace(environment)
+		// Validate explicit caller environment selectors against named operation servers so unknown names still fail closed.
+		if selected != "" {
+			if _, err := namedRuntimeEnvironment(metadata, opServers, selected); err != nil {
+				return nil, RuntimeEnvironmentResolution{}, err
+			}
+		}
+		srv := fusedToService(metadata)
+		srv.ServerSource = "service"
+		return srv, RuntimeEnvironmentResolution{Environment: selected, Source: "operation"}, nil
+	}
+
 	resolution, err := resolveRuntimeEnvironment(metadata, environment)
 	if err != nil {
 		return nil, RuntimeEnvironmentResolution{}, err

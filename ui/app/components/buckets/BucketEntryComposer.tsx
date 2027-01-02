@@ -326,14 +326,14 @@ function BucketSecretOptions({ kind, authType, secret, bucketSecret, setSecret, 
 
 /**
  * Maps the internal entry-kind literal to the display wording used in the Add
- * dropdown ("Service Auth" / "Secret" / "Env") so the Save button's
+ * dropdown ("Service Auth" / "Secret" / "Value") so the Save button's
  * accessible name matches what the user picked, instead of leaking the raw
  * "bucket_secret" kind literal into assistive text.
  */
 function composerKindLabel(kind: BucketEntryKind): string {
   if (kind === "secret") return "service auth";
   if (kind === "bucket_secret") return "secret";
-  return "env value";
+  return "value";
 }
 
 /** A credential or stored value always targets one selected service. */

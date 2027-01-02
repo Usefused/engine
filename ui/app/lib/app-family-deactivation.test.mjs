@@ -221,7 +221,7 @@ test("pruneSelectedFamilyIds preserves surviving deactivated rows and drops dele
 test("all Fused app detail views and the shared catalogue wire permission-gated deletion and persistent family selection", () => {
   const menu = readFileSync(new URL("../components/apps/AppHeaderActionsMenu.tsx", import.meta.url), "utf8");
   const unifiedDetail = readFileSync(new URL("../routes/integrations.unified-apps.$id.tsx", import.meta.url), "utf8");
-  const catalogue = readFileSync(new URL("../routes/integrations.sdks._index.tsx", import.meta.url), "utf8");
+  const catalogue = readFileSync(new URL("../routes/integrations.apps._index.tsx", import.meta.url), "utf8");
 
   // Shared overflow menu hides itself when the actor has no actions and gates Delete app on canDelete.
   assert.match(menu, /if \(links\.length === 0 && !showDelete\) return null/);

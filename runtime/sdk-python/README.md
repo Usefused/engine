@@ -24,14 +24,21 @@ with create_fused(
     engine_url=os.environ["FUSED_ENGINE_URL"],
     auth=oidc(grant="checkout-backend"),
 ) as fused:
-    invoice = fused.call("acme-billing:getInvoice", {"invoiceId": "inv_123"})
-    refund = fused.call(
-        "billing-ops:refundInvoice",
-        {"invoiceId": invoice["id"], "reason": "duplicate_charge"},
-        selector={"end_user_ref": "cust_42", "auth_name": "acme_oauth"},
-        pagination={"max_pages": 3},
-        wait_seconds=10,
-    )
+    invoice_res = fused.call("acme-billing:getInvoice", {"invoiceId": "inv_123"})
+    if invoice_res.status == "completed":
+        refund_res = fused.call(
+            "billing-ops:refundInvoice",
+            {"invoiceId": invoice_res.output["id"], "reason": "duplicate_charge"},
+            selector={
+                "end_user_ref": "cust_42",
+                "auth_name": "acme_oauth",
+                "return_url": "https://app.example/oauth/done",
+            },
+            pagination={"max_pages": 3},
+            wait_seconds=10,
+        )
+        if refund_res.status == "action_required" and refund_res.action_required:
+            print("Connect user:", refund_res.action_required.authorize_url)
 ```
 
 ### Asynchronous client (`create_async_fused`)
@@ -54,7 +61,9 @@ async with create_async_fused(
         },
     ),
 ) as fused:
-    invoice = await fused.call("acme-billing:getInvoice", {"invoiceId": "inv_123"})
+    invoice_res = await fused.call("acme-billing:getInvoice", {"invoiceId": "inv_123"})
+    if invoice_res.status == "completed":
+        print(invoice_res.output)
 ```
 
 ### Built-in Assertion Adapters
@@ -129,10 +138,10 @@ substitute = fused.tokens.create_substitute(
 )
 ```
 
-### Durable receipts, reruns & catalog discovery
+### Durable receipts, reruns, end-user OAuth connect & catalog discovery
 
 ```python
-pending = fused.execute_raw(
+pending = fused.call(
     "billing-ops:refundInvoice",
     {"invoiceId": "inv_123", "reason": "duplicate_charge"},
     async_mode=True,
@@ -140,6 +149,13 @@ pending = fused.execute_raw(
 )
 latest = fused.executions.get(pending.execution_id, read_handle=pending.read_handle)
 rerun = fused.executions.rerun(pending.execution_id, read_handle=pending.read_handle)
+
+# Optional explicit OAuth status check and connect session start
+status = fused.connect.status({"service": "github", "end_user_ref": "user_42"})
+if not status.connected:
+    started = fused.connect.start({"service": "github", "end_user_ref": "user_42", "return_url": "https://app.example/done"})
+    print(started.authorize_url)
+
 catalog = fused.catalog()
 ```
 

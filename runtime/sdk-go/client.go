@@ -37,6 +37,10 @@ const (
 	maxTokenBytes           = 8192
 	maxOperationLength      = 512
 	maxSelectorLength       = 512
+	maxReturnURLLength      = 2048
+	maxErrorMessageLength   = 512
+	maxConnectScopes        = 128
+	maxResourceInputEntries = 64
 	maxIdempotencyKeyLength = 256
 	maxExecutionIDLength    = 128
 	maxSubstituteNameLength = 256
@@ -66,6 +70,7 @@ type Client struct {
 	httpClient       *http.Client
 	executions       ExecutionsClient
 	tokens           TokensClient
+	connect          ConnectClient
 }
 
 // ExecutionsClient exposes durable execution inspection and replay operations scoped to the token.
@@ -75,6 +80,11 @@ type ExecutionsClient struct {
 
 // TokensClient exposes depth-1 substitute token derivation available to delegable root tokens.
 type TokensClient struct {
+	client *Client
+}
+
+// ConnectClient exposes runtime end-user OAuth connect session creation and readiness checks.
+type ConnectClient struct {
 	client *Client
 }
 
@@ -156,6 +166,7 @@ func newClientWithClock(cfg Config, nowFn func() time.Time) (*Client, error) {
 	}
 	client.executions = ExecutionsClient{client: client}
 	client.tokens = TokensClient{client: client}
+	client.connect = ConnectClient{client: client}
 	return client, nil
 }
 
@@ -204,6 +215,15 @@ func (c *Client) Tokens() *TokensClient {
 	return &c.tokens
 }
 
+// Connect returns the runtime end-user OAuth connect session and readiness sub-client.
+func (c *Client) Connect() *ConnectClient {
+	// Guard against nil clients so callers receive an explicit error on method invocation rather than a panic.
+	if c == nil {
+		return &ConnectClient{}
+	}
+	return &c.connect
+}
+
 // MintToken mints a one-off narrowed token using the client's OIDC assertion without mutating its cached token.
 func (c *Client) MintToken(ctx context.Context, req MintTokenRequest, opts ...RequestOption) (MintedToken, error) {
 	var zero MintedToken
@@ -223,24 +243,8 @@ func (c *Client) MintToken(ctx context.Context, req MintTokenRequest, opts ...Re
 	return c.auth.mint(ctx, req, cfg)
 }
 
-// Call executes a flat-catalog operation via POST /v1/execute and decodes its completed output into Out.
-func Call[In, Out any](ctx context.Context, c *Client, operation string, input In, opts ...CallOption) (Out, error) {
-	var zero Out
-	httpStatus, receipt, err := executeRawEnvelope(ctx, c, operation, input, opts...)
-	// Propagate validation, transport, or envelope parsing errors directly.
-	if err != nil {
-		return zero, err
-	}
-	rawOutput, hasOutput, err := unwrapExecutionOutput(receipt, httpStatus)
-	// Fail closed on pending, indeterminate, failed, cancelled, or error-bearing receipts.
-	if err != nil {
-		return zero, err
-	}
-	return decodeOutputInto[Out](rawOutput, hasOutput, httpStatus, receipt.ExecutionID)
-}
-
-// ExecuteRaw executes a flat-catalog operation via POST /v1/execute and returns the full typed ExecutionReceipt.
-func ExecuteRaw[In, Out any](ctx context.Context, c *Client, operation string, input In, opts ...CallOption) (ExecutionReceipt[Out], error) {
+// Call executes a flat-catalog operation via POST /v1/execute and returns the full typed ExecutionReceipt[Out].
+func Call[In, Out any](ctx context.Context, c *Client, operation string, input In, opts ...CallOption) (ExecutionReceipt[Out], error) {
 	var zero ExecutionReceipt[Out]
 	httpStatus, rawReceipt, err := executeRawEnvelope(ctx, c, operation, input, opts...)
 	// Propagate validation, transport, or envelope parsing errors directly.
@@ -272,23 +276,14 @@ func RerunExecution[Out any](ctx context.Context, c *Client, executionID string,
 	return convertReceiptOutput[Out](rawReceipt, httpStatus)
 }
 
-// CallRaw executes a flat-catalog operation dynamically and returns the raw JSON output bytes.
-func (c *Client) CallRaw(ctx context.Context, operation string, input any, opts ...CallOption) (json.RawMessage, error) {
-	httpStatus, receipt, err := executeRawEnvelope(ctx, c, operation, input, opts...)
+// CallRaw executes a flat-catalog operation dynamically and returns the full ExecutionReceipt[json.RawMessage].
+func (c *Client) CallRaw(ctx context.Context, operation string, input any, opts ...CallOption) (ExecutionReceipt[json.RawMessage], error) {
+	_, receipt, err := executeRawEnvelope(ctx, c, operation, input, opts...)
 	// Propagate validation, transport, or envelope parsing errors directly.
 	if err != nil {
-		return nil, err
+		return ExecutionReceipt[json.RawMessage]{}, err
 	}
-	rawOutput, hasOutput, err := unwrapExecutionOutput(receipt, httpStatus)
-	// Fail closed on pending, indeterminate, failed, cancelled, or error-bearing receipts.
-	if err != nil {
-		return nil, err
-	}
-	// Return nil when Engine omitted the output field on a completed receipt.
-	if !hasOutput {
-		return nil, nil
-	}
-	return append(json.RawMessage(nil), rawOutput...), nil
+	return receipt, nil
 }
 
 // Catalog fetches the token-filtered flat-catalog operations and webhook events from GET /v1/catalog.
@@ -358,6 +353,64 @@ func (t *TokensClient) CreateSubstitute(ctx context.Context, req CreateSubstitut
 		return zero, err
 	}
 	return parseSubstituteTokenResponse(envelope.payload, envelope.status)
+}
+
+// Start creates an end-user OAuth connect session via POST /v1/connect/sessions scoped to the presenting token.
+func (cc *ConnectClient) Start(ctx context.Context, req ConnectStartRequest, opts ...RequestOption) (ConnectStartResponse, error) {
+	var zero ConnectStartResponse
+	// Guard against nil sub-client receivers cleanly.
+	if cc == nil {
+		return zero, errors.New("Fused client is required")
+	}
+	// Guard against nil parent clients or nil contexts before validating payloads.
+	if err := validateClientAndContext(cc.client, ctx); err != nil {
+		return zero, err
+	}
+	cfg := applyRequestOptions(opts)
+	// Surface option errors before serialization.
+	if cfg.optionErr != nil {
+		return zero, cfg.optionErr
+	}
+	body, err := serializeConnectStartRequest(req)
+	// Reject invalid connect request fields locally before sending.
+	if err != nil {
+		return zero, err
+	}
+	envelope, err := cc.client.sendJSONRequest(ctx, http.MethodPost, "/v1/connect/sessions", body, nil, cfg)
+	// Propagate transport or HTTP errors directly.
+	if err != nil {
+		return zero, err
+	}
+	return parseConnectStartResponse(envelope.payload, envelope.status)
+}
+
+// Status checks whether an end-user reference currently has an active OAuth connection via GET /v1/connect/status.
+func (cc *ConnectClient) Status(ctx context.Context, req ConnectStatusRequest, opts ...RequestOption) (ConnectStatusResponse, error) {
+	var zero ConnectStatusResponse
+	// Guard against nil sub-client receivers cleanly.
+	if cc == nil {
+		return zero, errors.New("Fused client is required")
+	}
+	// Guard against nil parent clients or nil contexts before building query paths.
+	if err := validateClientAndContext(cc.client, ctx); err != nil {
+		return zero, err
+	}
+	cfg := applyRequestOptions(opts)
+	// Surface option errors before dispatching.
+	if cfg.optionErr != nil {
+		return zero, cfg.optionErr
+	}
+	path, err := buildConnectStatusPath(req)
+	// Reject invalid connect status query parameters locally.
+	if err != nil {
+		return zero, err
+	}
+	envelope, err := cc.client.sendJSONRequest(ctx, http.MethodGet, path, nil, nil, cfg)
+	// Propagate transport or HTTP errors directly.
+	if err != nil {
+		return zero, err
+	}
+	return parseConnectStatusResponse(envelope.payload, envelope.status)
 }
 
 // newPooledHTTPTransport clones http.DefaultTransport with an explicit per-host idle keep-alive ceiling
@@ -666,25 +719,30 @@ func serializeSelector(selector *Selector) (map[string]string, error) {
 	if selector == nil {
 		return nil, nil
 	}
-	pairs := [][2]string{
-		{"end_user_ref", selector.EndUserRef},
-		{"auth_type", selector.AuthType},
-		{"auth_name", selector.AuthName},
-		{"resource_id", selector.ResourceID},
-		{"environment", selector.Environment},
+	fields := []struct {
+		key    string
+		value  string
+		maxLen int
+	}{
+		{"end_user_ref", selector.EndUserRef, maxSelectorLength},
+		{"auth_type", selector.AuthType, maxSelectorLength},
+		{"auth_name", selector.AuthName, maxSelectorLength},
+		{"resource_id", selector.ResourceID, maxSelectorLength},
+		{"environment", selector.Environment, maxSelectorLength},
+		{"return_url", selector.ReturnURL, maxReturnURLLength},
 	}
-	wire := make(map[string]string, len(pairs))
-	for _, pair := range pairs {
+	wire := make(map[string]string, len(fields))
+	for _, field := range fields {
 		// Validate each non-empty selector field while ignoring unset fields.
-		if pair[1] == "" {
+		if field.value == "" {
 			continue
 		}
-		valid, err := validateBoundedString(pair[1], maxSelectorLength, "selector", false)
+		valid, err := validateBoundedString(field.value, field.maxLen, "selector", false)
 		// Reject control characters or overly long selector values locally.
 		if err != nil {
 			return nil, err
 		}
-		wire[pair[0]] = valid
+		wire[field.key] = valid
 	}
 	// Omit empty selector objects so Engine treats the call as using default bindings.
 	if len(wire) == 0 {
@@ -1618,7 +1676,43 @@ func readOptionalStringMap(
 	return out, nil
 }
 
-// parseReceiptErrorDetail parses and sanitizes an embedded receipt error object without copying diagnostic text.
+// sanitizeReceiptMessage strips ASCII control characters and caps receipt error explanations to bounded length.
+func sanitizeReceiptMessage(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		// Replace control bytes with single spaces so receipt messages stay single-line safe.
+		if ch < 0x20 || ch == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteByte(ch)
+		}
+	}
+	cleaned := strings.TrimSpace(b.String())
+	// Enforce bounded length ceiling on human-readable receipt messages.
+	if len(cleaned) > maxErrorMessageLength {
+		cleaned = cleaned[:maxErrorMessageLength]
+	}
+	return cleaned
+}
+
+// isSafeHTTPURL reports whether candidate is a bounded absolute http:// or https:// URL.
+func isSafeHTTPURL(candidate string) bool {
+	// Reject empty or excessively long authorization links fail-closed.
+	if candidate == "" || len(candidate) > maxReturnURLLength*2 {
+		return false
+	}
+	parsed, err := url.Parse(candidate)
+	// Restrict browser authorization links strictly to http and https schemes with a concrete host.
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	return scheme == "http" || scheme == "https"
+}
+
+// parseReceiptErrorDetail parses and sanitizes an embedded receipt error object with bounded code and message.
 func parseReceiptErrorDetail(
 	source map[string]json.RawMessage,
 	status int,
@@ -1637,11 +1731,51 @@ func parseReceiptErrorDetail(
 	code := sanitizeErrorCode(readOptionalString(errorObj, "code", ""), CodeExecutionFailed)
 	return &ExecutionErrorDetail{
 		Code:      code,
+		Message:   sanitizeReceiptMessage(readOptionalString(errorObj, "message", "")),
 		Retryable: readOptionalBoolPtr(errorObj, "retryable", ""),
 	}, nil
 }
 
-// parseExecutionReceipt validates and normalizes an Engine ExecutionReceipt envelope.
+// parseActionRequired parses and validates an in-band action_required payload attached to a receipt.
+func parseActionRequired(
+	source map[string]json.RawMessage,
+	status int,
+	executionID string,
+) (*ExecutionActionRequired, error) {
+	raw, exists := source["actionRequired"]
+	// Accept Engine's snake_case wire field when camelCase is absent.
+	if !exists {
+		raw, exists = source["action_required"]
+	}
+	// Absent or explicit null action_required means no end-user remediation is required.
+	if !exists || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, nil
+	}
+	obj, ok := decodeStrictJSONObject(raw)
+	// Fail closed when action_required is not a plain JSON object.
+	if !ok {
+		return nil, newRuntimeError(CodeResponseInvalid, status, false, executionID)
+	}
+	actionType := readOptionalString(obj, "type", "")
+	reason := readOptionalString(obj, "reason", "")
+	service := readOptionalString(obj, "service", "")
+	authorizeURL := readOptionalString(obj, "authorizeUrl", "authorize_url")
+	expiresAt := readOptionalString(obj, "expiresAt", "expires_at")
+	// Require complete remediation metadata and an http(s) authorize_url (blocking javascript:/data: links).
+	if actionType == "" || reason == "" || service == "" || authorizeURL == "" || expiresAt == "" || !isSafeHTTPURL(authorizeURL) {
+		return nil, newRuntimeError(CodeResponseInvalid, status, false, executionID)
+	}
+	return &ExecutionActionRequired{
+		Type:         actionType,
+		Reason:       reason,
+		Service:      service,
+		AuthName:     readOptionalString(obj, "authName", "auth_name"),
+		AuthorizeURL: authorizeURL,
+		ExpiresAt:    expiresAt,
+	}, nil
+}
+
+// parseExecutionReceipt validates and normalizes an Engine ExecutionReceipt envelope fail-closed.
 func parseExecutionReceipt(payload map[string]json.RawMessage, status int) (ExecutionReceipt[json.RawMessage], error) {
 	var zero ExecutionReceipt[json.RawMessage]
 	executionID := readOptionalString(payload, "executionId", "execution_id")
@@ -1650,10 +1784,64 @@ func parseExecutionReceipt(payload map[string]json.RawMessage, status int) (Exec
 	if executionID == "" || !safeExecutionIDPattern.MatchString(executionID) || receiptStatus == "" {
 		return zero, newRuntimeError(CodeResponseInvalid, status, false, "")
 	}
+	statusCode := readOptionalIntPtr(payload, "statusCode", "status_code")
+	actionRequired, err := parseActionRequired(payload, status, executionID)
+	// Fail closed if the receipt's embedded action_required payload is malformed or unsafe.
+	if err != nil {
+		return zero, err
+	}
 	errorDetail, err := parseReceiptErrorDetail(payload, status, executionID)
 	// Fail closed if the receipt's embedded error field is malformed.
 	if err != nil {
 		return zero, err
+	}
+
+	// Enforce strict lifecycle status invariants so callers can safely switch on receipt.Status.
+	switch receiptStatus {
+	case StatusSucceeded, StatusCompleted:
+		// Never treat a receipt carrying an error object as successful regardless of status text.
+		if errorDetail != nil {
+			errStatus := 500
+			if statusCode != nil {
+				errStatus = *statusCode
+			} else if status >= 400 {
+				errStatus = status
+			}
+			retryable := errorDetail.Retryable != nil && *errorDetail.Retryable
+			return zero, newRuntimeError(errorDetail.Code, errStatus, retryable, executionID)
+		}
+	case StatusActionRequired:
+		// Action-required receipts must include validated remediation metadata (including a safe authorize_url).
+		if actionRequired == nil {
+			return zero, newRuntimeError(CodeResponseInvalid, status, false, executionID)
+		}
+	case StatusQueued, StatusPending, StatusRunning:
+		// Non-terminal receipts must not carry contradictory terminal error payloads.
+		if errorDetail != nil {
+			errStatus := 500
+			if statusCode != nil {
+				errStatus = *statusCode
+			} else if status >= 400 {
+				errStatus = status
+			}
+			retryable := errorDetail.Retryable != nil && *errorDetail.Retryable
+			return zero, newRuntimeError(errorDetail.Code, errStatus, retryable, executionID)
+		}
+	case StatusFailed, StatusCancelled, StatusIndeterminate:
+		// Guarantee terminal unsuccessful receipts always carry a bounded ExecutionErrorDetail.
+		if errorDetail == nil {
+			defaultCode := CodeExecutionFailed
+			if receiptStatus == StatusCancelled {
+				defaultCode = CodeExecutionCancelled
+			} else if receiptStatus == StatusIndeterminate {
+				defaultCode = CodeExecutionIndeterminate
+			}
+			retryableFalse := false
+			errorDetail = &ExecutionErrorDetail{Code: defaultCode, Retryable: &retryableFalse}
+		}
+	default:
+		// Fail closed on unrecognized lifecycle states rather than returning an ambiguous receipt.
+		return zero, newRuntimeError(CodeResponseInvalid, status, false, executionID)
 	}
 
 	receipt := ExecutionReceipt[json.RawMessage]{
@@ -1661,7 +1849,8 @@ func parseExecutionReceipt(payload map[string]json.RawMessage, status int) (Exec
 		Operation:        readOptionalString(payload, "operation", ""),
 		Kind:             readOptionalString(payload, "kind", ""),
 		Status:           receiptStatus,
-		StatusCode:       readOptionalIntPtr(payload, "statusCode", "status_code"),
+		StatusCode:       statusCode,
+		ActionRequired:   actionRequired,
 		Error:            errorDetail,
 		ReadHandle:       readOptionalString(payload, "readHandle", "read_handle"),
 		BucketID:         readOptionalString(payload, "bucketId", "bucket_id"),
@@ -1685,56 +1874,143 @@ func parseExecutionReceipt(payload map[string]json.RawMessage, status int) (Exec
 	return receipt, nil
 }
 
-// unwrapExecutionOutput enforces terminal success invariants for Call and CallRaw.
-func unwrapExecutionOutput(
-	receipt ExecutionReceipt[json.RawMessage],
-	httpStatus int,
-) (json.RawMessage, bool, error) {
-	// Never treat a receipt carrying an error object as successful regardless of status text.
-	if receipt.Error != nil {
-		errStatus := 500
-		// Prefer explicit receipt statusCode, falling back to non-2xx HTTP status or 500.
-		if receipt.StatusCode != nil {
-			errStatus = *receipt.StatusCode
-		} else if httpStatus >= 400 {
-			errStatus = httpStatus
-		}
-		retryable := false
-		// Preserve explicit retryability from the embedded receipt error when present.
-		if receipt.Error.Retryable != nil {
-			retryable = *receipt.Error.Retryable
-		}
-		return nil, false, newRuntimeError(receipt.Error.Code, errStatus, retryable, receipt.ExecutionID)
+// serializeConnectStartRequest validates and marshals POST /v1/connect/sessions into snake_case wire JSON.
+func serializeConnectStartRequest(req ConnectStartRequest) ([]byte, error) {
+	service, err := validateBoundedString(req.Service, maxOperationLength, "connect service", true)
+	// Require a bounded, whitespace-free target service identifier.
+	if err != nil {
+		return nil, err
 	}
+	endUserRef, err := validateBoundedString(req.EndUserRef, maxSelectorLength, "connect end_user_ref", false)
+	// Require a bounded end_user_ref value.
+	if err != nil {
+		return nil, err
+	}
+	wire := map[string]any{
+		"service":      service,
+		"end_user_ref": endUserRef,
+	}
+	// Forward optional auth_type when supplied.
+	if req.AuthType != "" {
+		valid, err := validateBoundedString(req.AuthType, maxSelectorLength, "connect auth_type", false)
+		if err != nil {
+			return nil, err
+		}
+		wire["auth_type"] = valid
+	}
+	// Forward optional auth_name when disambiguating multi-auth services.
+	if req.AuthName != "" {
+		valid, err := validateBoundedString(req.AuthName, maxSelectorLength, "connect auth_name", false)
+		if err != nil {
+			return nil, err
+		}
+		wire["auth_name"] = valid
+	}
+	// Forward optional browser return_url up to 2048 bytes.
+	if req.ReturnURL != "" {
+		valid, err := validateBoundedString(req.ReturnURL, maxReturnURLLength, "connect return_url", false)
+		if err != nil {
+			return nil, err
+		}
+		wire["return_url"] = valid
+	}
+	// Validate optional OAuth scopes list locally before hitting Engine.
+	if len(req.Scopes) > 0 {
+		if len(req.Scopes) > maxConnectScopes {
+			return nil, errors.New("Invalid Fused connect scopes")
+		}
+		scopes := make([]string, 0, len(req.Scopes))
+		for _, scope := range req.Scopes {
+			valid, err := validateBoundedString(scope, maxSelectorLength, "connect scope", false)
+			if err != nil {
+				return nil, err
+			}
+			scopes = append(scopes, valid)
+		}
+		wire["scopes"] = scopes
+	}
+	// Validate optional resource_input map locally before hitting Engine.
+	if len(req.ResourceInput) > 0 {
+		if len(req.ResourceInput) > maxResourceInputEntries {
+			return nil, errors.New("Invalid Fused connect resource_input")
+		}
+		cleanInput := make(map[string]string, len(req.ResourceInput))
+		for k, v := range req.ResourceInput {
+			validKey, err := validateBoundedString(k, maxSelectorLength, "connect resource_input key", false)
+			if err != nil {
+				return nil, err
+			}
+			validVal, err := validateBoundedString(v, maxSelectorLength, "connect resource_input value", false)
+			if err != nil {
+				return nil, err
+			}
+			cleanInput[validKey] = validVal
+		}
+		wire["resource_input"] = cleanInput
+	}
+	return json.Marshal(wire)
+}
 
-	// Route each Engine lifecycle status explicitly, failing closed on any unrecognized state.
-	switch receipt.Status {
-	case "succeeded", "completed":
-		return receipt.Output, receipt.HasOutput, nil
-	case "queued", "pending", "running":
-		return nil, false, newRuntimeError(CodeExecutionPending, 202, true, receipt.ExecutionID)
-	case "indeterminate":
-		status := 500
-		// Preserve upstream statusCode metadata when reported on indeterminate outcomes.
-		if receipt.StatusCode != nil {
-			status = *receipt.StatusCode
-		}
-		return nil, false, newRuntimeError(CodeExecutionIndeterminate, status, false, receipt.ExecutionID)
-	case "failed", "cancelled":
-		code := CodeExecutionFailed
-		// Distinguish explicit cancellation from generic execution failure.
-		if receipt.Status == "cancelled" {
-			code = CodeExecutionCancelled
-		}
-		status := 500
-		// Preserve upstream statusCode metadata when reported on terminal failures.
-		if receipt.StatusCode != nil {
-			status = *receipt.StatusCode
-		}
-		return nil, false, newRuntimeError(code, status, false, receipt.ExecutionID)
-	default:
-		return nil, false, newRuntimeError(CodeResponseInvalid, httpStatus, false, receipt.ExecutionID)
+// parseConnectStartResponse validates a POST /v1/connect/sessions response payload.
+func parseConnectStartResponse(payload map[string]json.RawMessage, status int) (ConnectStartResponse, error) {
+	var zero ConnectStartResponse
+	service := readOptionalString(payload, "service", "")
+	authorizeURL := readOptionalString(payload, "authorizeUrl", "authorize_url")
+	expiresAt := readOptionalString(payload, "expiresAt", "expires_at")
+	// Every valid connect start response must include service, a safe http(s) authorize_url, and expires_at.
+	if service == "" || authorizeURL == "" || expiresAt == "" || !isSafeHTTPURL(authorizeURL) {
+		return zero, newRuntimeError(CodeResponseInvalid, status, false, "")
 	}
+	return ConnectStartResponse{
+		Service:      service,
+		AuthName:     readOptionalString(payload, "authName", "auth_name"),
+		AuthorizeURL: authorizeURL,
+		ExpiresAt:    expiresAt,
+	}, nil
+}
+
+// buildConnectStatusPath validates parameters and builds the GET /v1/connect/status query path.
+func buildConnectStatusPath(req ConnectStatusRequest) (string, error) {
+	service, err := validateBoundedString(req.Service, maxOperationLength, "connect service", true)
+	if err != nil {
+		return "", err
+	}
+	endUserRef, err := validateBoundedString(req.EndUserRef, maxSelectorLength, "connect end_user_ref", false)
+	if err != nil {
+		return "", err
+	}
+	params := url.Values{}
+	params.Set("service", service)
+	params.Set("end_user_ref", endUserRef)
+	// Include optional auth_name filter when inspecting one specific auth scheme.
+	if req.AuthName != "" {
+		validAuth, err := validateBoundedString(req.AuthName, maxSelectorLength, "connect auth_name", false)
+		if err != nil {
+			return "", err
+		}
+		params.Set("auth_name", validAuth)
+	}
+	return "/v1/connect/status?" + params.Encode(), nil
+}
+
+// parseConnectStatusResponse validates a GET /v1/connect/status response payload.
+func parseConnectStatusResponse(payload map[string]json.RawMessage, status int) (ConnectStatusResponse, error) {
+	var zero ConnectStatusResponse
+	service := readOptionalString(payload, "service", "")
+	endUserRef := readOptionalString(payload, "endUserRef", "end_user_ref")
+	connected := readOptionalBoolPtr(payload, "connected", "")
+	connStatus := readOptionalString(payload, "status", "")
+	// Every valid connect status response must carry service, end_user_ref, boolean connected, and status string.
+	if service == "" || endUserRef == "" || connected == nil || connStatus == "" {
+		return zero, newRuntimeError(CodeResponseInvalid, status, false, "")
+	}
+	return ConnectStatusResponse{
+		Service:    service,
+		EndUserRef: endUserRef,
+		Connected:  *connected,
+		Status:     connStatus,
+		AuthName:   readOptionalString(payload, "authName", "auth_name"),
+	}, nil
 }
 
 // decodeOutputInto unmarshals validated receipt output bytes into the caller's target type Out.
@@ -1774,6 +2050,7 @@ func convertReceiptOutput[Out any](
 		StatusCode:       raw.StatusCode,
 		Output:           decodedOut,
 		HasOutput:        raw.HasOutput,
+		ActionRequired:   raw.ActionRequired,
 		Error:            raw.Error,
 		ReadHandle:       raw.ReadHandle,
 		BucketID:         raw.BucketID,

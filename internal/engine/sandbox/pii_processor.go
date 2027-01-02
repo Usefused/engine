@@ -535,7 +535,7 @@ func dispatchPIIPluginStage(
 		return nil, nil
 	}
 
-	resolved, err := resolvePIIPluginServiceOperation(ctx, catalog, targetSlug, versionPin, operation, identity.VersionPins)
+	resolved, err := resolvePIIPluginServiceOperation(ctx, catalog, targetSlug, versionPin, operation, identity)
 	// Fail closed when the target workspace plugin service, pinned version, or operation cannot be resolved.
 	if err != nil {
 		return nil, err
@@ -604,7 +604,7 @@ func resolvePIIPluginServiceOperation(
 	ctx context.Context,
 	catalog *FlatCatalogResolver,
 	targetSlug, hookPin, operation string,
-	tokenVersionPins map[string]string,
+	identity auth.ExecutionTokenIdentity,
 ) (ResolvedFlatOperation, error) {
 	// Fail closed when catalog resolution is unavailable.
 	if catalog == nil {
@@ -613,7 +613,7 @@ func resolvePIIPluginServiceOperation(
 	effectivePin := strings.TrimSpace(hookPin)
 	// Fall back to a token-level version pin only when the hook itself did not pin a service version.
 	if effectivePin == "" {
-		tokenPin, err := lookupTokenVersionPin(tokenVersionPins, targetSlug)
+		tokenPin, err := lookupTokenVersionPin(identity.VersionPins, targetSlug)
 		// Reject conflicting mixed-case duplicate version pins fail-closed.
 		if err != nil {
 			return ResolvedFlatOperation{}, err
@@ -639,7 +639,8 @@ func resolvePIIPluginServiceOperation(
 	if !svcFound {
 		return ResolvedFlatOperation{}, ErrFlatCatalogOperationNotFound
 	}
-	return catalog.resolveServiceOperation(ctx, svc, targetSlug, operation, targetSlug+":"+operation, effectivePin)
+	// Resolve PII plugins strictly on the primary API surface ("") because after-hooks target HTTP endpoints.
+	return catalog.resolveServiceOperation(ctx, svc, targetSlug, "", operation, targetSlug+":"+operation, effectivePin, identity)
 }
 
 // wrapPluginRequestBody wraps pluginBody under Endpoint.RequestContent.PayloadParameter when declared.

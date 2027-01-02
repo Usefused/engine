@@ -76,6 +76,7 @@ class RuntimeSelector:
     auth_name: str | None = None
     resource_id: str | None = None
     environment: str | None = None
+    return_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -87,15 +88,28 @@ class RuntimePaginationOptions:
 
 @dataclass(frozen=True)
 class ExecutionErrorDetail:
-    """Bounded, sanitized error detail attached to a failed execution receipt."""
+    """Bounded, sanitized error detail attached to a failed or action_required execution receipt."""
 
     code: str
+    message: str | None = None
     retryable: bool | None = None
 
 
 @dataclass(frozen=True)
+class ExecutionActionRequired:
+    """Actionable end-user remediation metadata (such as an in-band OAuth link) on action_required receipts."""
+
+    type: str
+    reason: str
+    service: str
+    authorize_url: str
+    expires_at: str
+    auth_name: str | None = None
+
+
+@dataclass(frozen=True)
 class ExecutionReceipt(Generic[T]):
-    """Full execution receipt envelope returned by execute_raw, executions.get, and executions.rerun."""
+    """Full execution receipt envelope returned by call, executions.get, and executions.rerun."""
 
     execution_id: str
     status: ExecutionStatus
@@ -103,6 +117,7 @@ class ExecutionReceipt(Generic[T]):
     kind: str | None = None
     status_code: int | None = None
     output: T | None = None
+    action_required: ExecutionActionRequired | None = None
     error: ExecutionErrorDetail | None = None
     # Hide read_handle from repr/str so caller-held receipt handles never leak into logs, while keeping __eq__ intact.
     read_handle: str | None = field(default=None, repr=False)
@@ -115,6 +130,49 @@ class ExecutionReceipt(Generic[T]):
     attempt: int | None = None
     created_at: str | None = None
     completed_at: str | None = None
+
+
+@dataclass(frozen=True)
+class ConnectStartRequest:
+    """Request payload for starting an end-user OAuth connect session via POST /v1/connect/sessions."""
+
+    service: str
+    end_user_ref: str
+    auth_type: str | None = None
+    auth_name: str | None = None
+    return_url: str | None = None
+    scopes: Sequence[str] | None = None
+    resource_input: Mapping[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class ConnectStartResponse:
+    """Response returned by POST /v1/connect/sessions with a one-time browser authorization URL."""
+
+    service: str
+    authorize_url: str
+    expires_at: str
+    auth_name: str | None = None
+
+
+@dataclass(frozen=True)
+class ConnectStatusRequest:
+    """Parameters for checking end-user OAuth readiness via GET /v1/connect/status."""
+
+    service: str
+    end_user_ref: str
+    auth_name: str | None = None
+
+
+@dataclass(frozen=True)
+class ConnectStatusResponse:
+    """Response returned by GET /v1/connect/status."""
+
+    service: str
+    end_user_ref: str
+    connected: bool
+    status: str
+    auth_name: str | None = None
 
 
 @dataclass(frozen=True)

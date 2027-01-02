@@ -1,17 +1,29 @@
 // Pure inline autocomplete, query planning, and snippet insertion helpers for Fused v1 `fused.call("<service>:<operation>", ...)`.
 
+import {
+  detectEndpointOperationSurface,
+  formatSurfaceOperationCallId,
+  isOperationSurface,
+  stripOperationSurfaceSuffix,
+  type OperationSurface,
+} from "./mcp-catalog.ts";
+
+export type FusedCallOperationSurface = OperationSurface;
+
 export interface FusedCallSuggestion {
-  /** Canonical call identifier `<serviceSlug>:<operationName>`. */
+  /** Canonical call identifier `<serviceSlug>[/mcp|/a2a]:<operationName>`. */
   callId: string;
-  /** Bare lowercase flat-catalog service slug before `:`. */
+  /** Bare lowercase flat-catalog base service slug before any `/mcp` or `/a2a` surface suffix. */
   serviceSlug: string;
+  /** Optional secondary surface namespace ("mcp" or "a2a"); empty string or omitted for primary contracts. */
+  surface?: FusedCallOperationSurface;
   /** Human-readable service display name when available. */
   serviceName?: string;
   /** Optional provider-qualified reference (e.g. `@stripe/stripe`) for alias matching. */
   serviceRef?: string;
   /** Operation identifier after `:`. */
   operationName: string;
-  /** Optional HTTP verb badge (GET, POST, etc.). */
+  /** Optional HTTP verb or surface badge (GET, POST, MCP, A2A, etc.). */
   method?: string;
   /** Optional HTTP route path (e.g. `/v1/refunds`). */
   path?: string;
@@ -80,8 +92,46 @@ type CursorLexicalState =
   | { kind: "string"; quote: '"' | "'"; quoteStart: number }
   | { kind: "other" };
 
-const VALID_JS_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+export const VALID_JS_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const FUSED_CALL_PREFIX_PATTERN = /(?:^|[^A-Za-z0-9_$])fused\s*\.\s*call\s*(?:<[^;]*>\s*)?\(\s*$/;
+
+const METHOD_BADGE_CLASSES: Record<string, string> = {
+  GET: "bg-emerald-50 text-emerald-700",
+  POST: "bg-blue-50 text-blue-700",
+  PUT: "bg-amber-50 text-amber-700",
+  PATCH: "bg-amber-50 text-amber-700",
+  DELETE: "bg-red-50 text-red-700",
+  MCP: "bg-indigo-50 text-indigo-700",
+  A2A: "bg-purple-50 text-purple-700",
+};
+
+/** Formats `<slug>:<op>`, `<slug>/mcp:<op>`, or `<slug>/a2a:<action>` from one endpoint summary via shared surface rules. */
+export function formatFusedCallId(
+  serviceSlug: string,
+  endpoint: Parameters<typeof detectEndpointOperationSurface>[0] & { name: string },
+): { callId: string; surface: OperationSurface } {
+  const surface = detectEndpointOperationSurface(endpoint);
+  return { callId: formatSurfaceOperationCallId(serviceSlug, surface, endpoint.name), surface };
+}
+
+/** Extracts the effective surface ("mcp", "a2a", or "") carried by a FusedCallSuggestion. */
+function suggestionSurface(item: FusedCallSuggestion): OperationSurface {
+  // Prefer explicit surface metadata when populated.
+  if (item.surface && isOperationSurface(item.surface)) return item.surface;
+  const colonIndex = item.callId.indexOf(":");
+  // Derive surface from the prefix before `:` when constructing suggestions from raw call IDs.
+  return colonIndex > 0 ? stripOperationSurfaceSuffix(item.callId.slice(0, colonIndex)).surface : "";
+}
+
+/** Maps HTTP verb labels to compact semantic badge classes shared by inline completion and quick-insert lists. */
+export function fusedCallMethodBadgeClass(method?: string): string {
+  return METHOD_BADGE_CLASSES[(method ?? "").toUpperCase()] ?? "bg-slate-100 text-slate-600";
+}
+
+/** Checks whether pos starts a single-line (`//`) or block (`/*`) comment. */
+export function isCommentStart(source: string, pos: number): boolean {
+  return source[pos] === "/" && (source[pos + 1] === "/" || source[pos + 1] === "*");
+}
 
 /** Extracts the bare lowercase flat-catalog service slug (stripping optional `@publisher/` prefixes). */
 export function canonicalCallServiceSlug(raw: string): string {
@@ -173,7 +223,7 @@ function scoreBareServiceMatch(slugCandidates: string[], name: string, filter: s
 }
 
 /** Scores how closely one service target matches a lowercase service filter token (higher is better, 0 = no match). */
-function scoreServiceMatch(
+export function scoreServiceMatch(
   target: { serviceSlug: string; serviceName?: string; canonicalRef?: string },
   filter: string,
 ): number {
@@ -190,14 +240,16 @@ function scoreServiceMatch(
   return scoreBareServiceMatch([slug, ref, bareSlug], name, filter);
 }
 
-/** Plans service-scoped `searchEndpoints` requests for `<service>:` and `<service>:<op>` queries. */
+/** Plans service-scoped `searchEndpoints` requests for `<service>[/mcp|/a2a]:` and `<service>[/mcp|/a2a]:<op>` queries. */
 function planColonScopedRequests(
   services: FusedCallServiceTarget[],
   plan: FusedCallQueryPlan,
   maxServices: number,
 ): FusedCallSearchRequest[] {
+  // Match services on the base service filter after stripping any optional `/mcp` or `/a2a` surface suffix.
+  const { baseTarget: baseFilter } = stripOperationSurfaceSuffix(plan.serviceFilter);
   const scored = services
-    .map((service) => ({ service, score: scoreServiceMatch(service, plan.serviceFilter) }))
+    .map((service) => ({ service, score: scoreServiceMatch(service, baseFilter) }))
     .filter((entry) => entry.score > 0)
     .sort((left, right) => right.score - left.score || left.service.serviceSlug.localeCompare(right.service.serviceSlug));
   // Prefer exact slug matches (e.g. `stripe`) so sibling services like `stripe-legacy` do not add noise.
@@ -248,7 +300,7 @@ export function planFusedCallSearchRequests(
 }
 
 /** Advances past a line or block comment up to limit, reporting whether limit fell inside the comment. */
-function advanceComment(source: string, pos: number, limit: number): { next: number; inside: boolean } {
+export function advanceComment(source: string, pos: number, limit: number): { next: number; inside: boolean } {
   // Line comments terminate at the first newline or limit.
   if (source[pos + 1] === "/") {
     let end = pos + 2;
@@ -262,7 +314,7 @@ function advanceComment(source: string, pos: number, limit: number): { next: num
 }
 
 /** Advances through a single- or double-quoted string up to limit, reporting whether the string stayed open at limit. */
-function advanceQuotedString(source: string, pos: number, limit: number): { next: number; open: boolean } {
+export function advanceQuotedString(source: string, pos: number, limit: number): { next: number; open: boolean } {
   const quote = source[pos];
   let end = pos + 1;
   while (end < limit) {
@@ -279,7 +331,7 @@ function advanceQuotedString(source: string, pos: number, limit: number): { next
 }
 
 /** Advances through static template literal text up to closing backtick, `${`, or limit. */
-function advanceTemplateChunk(
+export function advanceTemplateChunk(
   source: string,
   pos: number,
   limit: number,
@@ -320,7 +372,7 @@ function stepLexicalCursor(
 ): number | CursorLexicalState {
   const ch = source[pos];
   // Comments suppress autocomplete completely when covering cursorIndex.
-  if (ch === "/" && (source[pos + 1] === "/" || source[pos + 1] === "*")) {
+  if (isCommentStart(source, pos)) {
     const result = advanceComment(source, pos, cursorIndex);
     return result.inside ? { kind: "other" } : result.next;
   }
@@ -374,13 +426,13 @@ function advanceTemplateBraceOrChar(
 }
 
 /** Strips comments from a prefix slice while preserving string literals so `"//"` stays intact. */
-function stripCommentsKeepingOffsets(prefix: string): string {
+export function stripCommentsKeepingOffsets(prefix: string): string {
   const chunks: string[] = [];
   let pos = 0;
   while (pos < prefix.length) {
     const ch = prefix[pos];
     // Replace comments with spaces while keeping line breaks aligned.
-    if (ch === "/" && (prefix[pos + 1] === "/" || prefix[pos + 1] === "*")) {
+    if (isCommentStart(prefix, pos)) {
       const result = advanceComment(prefix, pos, prefix.length);
       chunks.push(prefix.slice(pos, result.next).replace(/[^\r\n]/g, " "));
       pos = result.next;
@@ -400,7 +452,7 @@ function stripCommentsKeepingOffsets(prefix: string): string {
 }
 
 /** Skips forward past whitespace and comments to inspect the next structural token after a string literal. */
-function skipForwardTrivia(source: string, start: number): number {
+export function skipForwardTrivia(source: string, start: number): number {
   let pos = start;
   while (pos < source.length) {
     const ch = source[pos];
@@ -408,7 +460,7 @@ function skipForwardTrivia(source: string, start: number): number {
       pos++;
       continue;
     }
-    if (ch === "/" && (source[pos + 1] === "/" || source[pos + 1] === "*")) {
+    if (isCommentStart(source, pos)) {
       const result = advanceComment(source, pos, source.length);
       pos = result.next;
       continue;
@@ -493,7 +545,7 @@ export function detectFusedCallContext(
 }
 
 /** Checks whether needle characters appear in order inside haystack for lightweight fuzzy matching. */
-function isFuzzySubsequence(haystack: string, needle: string): boolean {
+export function isFuzzySubsequence(haystack: string, needle: string): boolean {
   let needleIndex = 0;
   for (let index = 0; index < haystack.length && needleIndex < needle.length; index++) {
     if (haystack[index] === needle[needleIndex]) needleIndex++;
@@ -501,12 +553,15 @@ function isFuzzySubsequence(haystack: string, needle: string): boolean {
   return needleIndex === needle.length;
 }
 
-/** Collects lowercase canonical callId plus optional provider-qualified `<serviceRef>:<op>` alias. */
+/** Collects lowercase canonical callId plus optional provider-qualified `<serviceRef>[/mcp|/a2a]:<op>` alias. */
 function suggestionCallIdCandidates(item: FusedCallSuggestion): string[] {
   const callId = item.callId.toLowerCase();
   const ref = item.serviceRef?.toLowerCase() ?? "";
-  // Include `<serviceRef>:<op>` alongside `callId` so scoped queries rank unambiguous bare suggestions cleanly.
-  return ref ? [callId, `${ref}:${item.operationName.toLowerCase()}`] : [callId];
+  const surf = suggestionSurface(item);
+  // Preserve secondary `/mcp` or `/a2a` surface on provider-qualified aliases so scoped queries rank accurately.
+  if (!ref) return [callId];
+  const refTarget = surf ? `${ref}/${surf}` : ref;
+  return [callId, `${refTarget}:${item.operationName.toLowerCase()}`];
 }
 
 /** Collects lowercase service identifier candidates (call slug, provider ref, and bare suffix) for term matching. */
@@ -543,11 +598,32 @@ function scoreTermMatch(item: FusedCallSuggestion, term: string): number {
   return hit ? hit[1] : 0;
 }
 
+/** Scores one post-colon operation term strictly against operation name, path, and description (never re-matching service slug chars). */
+function scoreOperationTermMatch(item: FusedCallSuggestion, term: string): number {
+  const op = item.operationName.toLowerCase();
+  const pathText = item.path?.toLowerCase() ?? "";
+  const descText = item.description?.toLowerCase() ?? "";
+  const rankedChecks: Array<[boolean, number]> = [
+    [op === term, 120],
+    [op.startsWith(term), 95],
+    [op.includes(term), 60],
+    [pathText.includes(term), 45],
+    [descText.includes(term), 35],
+    [term.length >= 2 && isFuzzySubsequence(op, term), 15],
+  ];
+  const hit = rankedChecks.find(([matched]) => matched);
+  return hit ? hit[1] : 0;
+}
+
 /** Sums scores across all whitespace-separated query terms, returning 0 if any term fails to match. */
-function scoreAllTerms(item: FusedCallSuggestion, terms: string[]): number {
+function scoreAllTerms(
+  item: FusedCallSuggestion,
+  terms: string[],
+  matcher: (candidate: FusedCallSuggestion, term: string) => number = scoreTermMatch,
+): number {
   let total = 0;
   for (const term of terms) {
-    const score = scoreTermMatch(item, term);
+    const score = matcher(item, term);
     // Every entered keyword must match so multi-word queries like `refund invoice` stay precise.
     if (score === 0) return 0;
     total += score;
@@ -596,23 +672,26 @@ function scoreFullCallIdBoost(item: FusedCallSuggestion, fullLower: string): num
   return 0;
 }
 
-/** Scores one suggestion against a colon-scoped `<service>:` or `<service>:<op>` query (0 excludes it). */
+/** Scores one suggestion against a colon-scoped `<service>[/mcp|/a2a]:` or `<service>[/mcp|/a2a]:<op>` query (0 excludes it). */
 function scoreColonScopedSuggestion(
   item: FusedCallSuggestion,
   serviceFilter: string,
   terms: string[],
   fullLower: string,
 ): number {
+  const { baseTarget: baseFilter, surface } = stripOperationSurfaceSuffix(serviceFilter);
   const svcScore = scoreServiceMatch(
     { serviceSlug: item.serviceSlug, serviceName: item.serviceName, canonicalRef: item.serviceRef },
-    serviceFilter,
+    baseFilter,
   );
   // Exclude items belonging to non-matching services whenever a service prefix was specified.
   if (svcScore === 0) return 0;
+  // Isolate strictly to the requested `/mcp` or `/a2a` surface when explicitly qualified before `:`.
+  if (surface && suggestionSurface(item) !== surface) return 0;
   let score = svcScore;
-  // Require all operation terms after `:` to match when present.
+  // Require all operation terms after `:` to match the operation name, path, or description (not the already-matched service slug).
   if (terms.length > 0) {
-    const termScore = scoreAllTerms(item, terms);
+    const termScore = scoreAllTerms(item, terms, scoreOperationTermMatch);
     // Drop non-matching operations within the scoped service.
     if (termScore === 0) return 0;
     score += termScore;

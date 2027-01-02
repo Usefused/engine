@@ -444,7 +444,7 @@ func (h *capabilityCatalogHost) CallCatalog(ctx context.Context, callReq executi
 		return nil, sanitizeHostBridgeError(err)
 	}
 
-	resolved, err := resolveManifestAuthorizedOperation(ctx, h.executor.catalog, target, activity, canonical, effectivePin)
+	resolved, err := resolveManifestAuthorizedOperation(ctx, h.executor.catalog, target, activity, canonical, effectivePin, h.identity)
 	// Abort when the manifest-declared target service or nested app entry cannot be resolved cleanly.
 	if err != nil {
 		h.recordDownstreamError(err)
@@ -671,17 +671,23 @@ func resolveManifestAuthorizedOperation(
 	ctx context.Context,
 	r *FlatCatalogResolver,
 	target, activity, canonical, pin string,
+	identity auth.ExecutionTokenIdentity,
 ) (ResolvedFlatOperation, error) {
 	// Reject calls when the catalog resolver is unconfigured.
 	if r == nil {
 		return ResolvedFlatOperation{}, ErrFlatCatalogUnavailable
 	}
-	serviceMatch, serviceFound, serviceErr := r.resolveServiceTarget(ctx, target)
+	baseTarget, surface, hasSurface, ok := auth.SplitOperationTarget(target)
+	// Reject malformed operation targets fail-closed before touching storage.
+	if !ok {
+		return ResolvedFlatOperation{}, ErrFlatCatalogOperationInvalid
+	}
+	serviceMatch, serviceFound, serviceErr := r.resolveServiceTarget(ctx, baseTarget)
 	// Propagate storage or service-alias ambiguity errors fail-closed.
 	if serviceErr != nil {
 		return ResolvedFlatOperation{}, serviceErr
 	}
-	appMatch, appFound, appErr := r.resolveAppTarget(ctx, target)
+	appMatch, appFound, appErr := r.resolveAppTarget(ctx, baseTarget)
 	// Propagate capability-app lookup errors immediately so corrupted state never shadows services.
 	if appErr != nil {
 		return ResolvedFlatOperation{}, appErr
@@ -690,13 +696,21 @@ func resolveManifestAuthorizedOperation(
 	if serviceFound && appFound {
 		return ResolvedFlatOperation{}, ErrFlatCatalogTargetAmbiguous
 	}
+	// Secondary /mcp and /a2a surfaces resolve strictly against workspace services, never Capability Apps.
+	if hasSurface {
+		// Fail closed if a /mcp or /a2a operation targets a Capability App or unknown service.
+		if !serviceFound {
+			return ResolvedFlatOperation{}, ErrFlatCatalogOperationNotFound
+		}
+		return r.resolveServiceOperation(ctx, serviceMatch, baseTarget, surface, activity, canonical, pin, identity)
+	}
 	// Resolve native service endpoint contract metadata when target uniquely identifies a service.
 	if serviceFound {
-		return r.resolveServiceOperation(ctx, serviceMatch, target, activity, canonical, pin)
+		return r.resolveServiceOperation(ctx, serviceMatch, baseTarget, "", activity, canonical, pin, identity)
 	}
 	// Resolve public capability entry when target uniquely identifies a deployed capability App.
 	if appFound {
-		return r.resolveAppOperation(appMatch, target, activity, canonical, pin)
+		return r.resolveAppOperation(appMatch, baseTarget, activity, canonical, pin)
 	}
 	return ResolvedFlatOperation{}, ErrFlatCatalogOperationNotFound
 }
@@ -771,7 +785,7 @@ func executeManifestAuthorizedNativeOperation(
 		}
 	}
 
-	srv, resolution, err := serviceForRuntimeEnvironment(metadata, req.Selector.Environment, credentials, bucketValues)
+	srv, resolution, err := serviceForRuntimeEnvironment(metadata, req.Selector.Environment, credentials, bucketValues, endpoint.OperationServers)
 	// Fail closed on invalid environment or SSRF-rejected server template variables.
 	if err != nil {
 		span.SetStatus(codes.Error, "environment_resolution_failed")
@@ -781,6 +795,11 @@ func executeManifestAuthorizedNativeOperation(
 	if _, err := applyOperationRuntimeServer(metadata, srv, obj, resolution, credentials, bucketValues); err != nil {
 		span.SetStatus(codes.Error, "operation_server_resolution_failed")
 		return TokenNativeExecutionResult{}, false, err
+	}
+	// Require a concrete resolved target base URL after both service and operation server layers run.
+	if strings.TrimSpace(srv.BaseURL) == "" {
+		span.SetStatus(codes.Error, "environment_resolution_failed")
+		return TokenNativeExecutionResult{}, false, &DefaultEnvironmentNotConfiguredError{Code: "default_environment_not_configured"}
 	}
 
 	params := paramsWithExecutionHeaders(req.Input, req.IdempotencyKey, "")
@@ -817,8 +836,8 @@ func executeManifestAuthorizedNativeOperation(
 	}, dispatched, nil
 }
 
-// parseCapabilityCatalogOperation parses "<target>[@<pin>]:<activity>" and reconciles any manifest pin
-// against the caller token's VersionPins[target] (case-insensitively), failing closed on syntax or pin conflicts.
+// parseCapabilityCatalogOperation parses "<target>[/mcp|/a2a][@<pin>]:<activity>" and reconciles any manifest pin
+// against the caller token's VersionPins[baseTarget] (case-insensitively), failing closed on syntax or pin conflicts.
 func parseCapabilityCatalogOperation(raw string, tokenPins map[string]string) (target, activity, canonical, effectivePin string, err error) {
 	rawTarget, rawActivity, hasColon := strings.Cut(strings.TrimSpace(raw), ":")
 	// Require canonical "<target>:<activity>" shape with a non-wildcard activity.
@@ -826,14 +845,15 @@ func parseCapabilityCatalogOperation(raw string, tokenPins map[string]string) (t
 		return "", "", "", "", ErrFlatCatalogOperationInvalid
 	}
 	// Split optional '@<pin>' BEFORE lowercasing (after '/' for scoped targets) so prerelease tag case stays intact.
-	rawBase, manifestPin, hasPin, splitOK := splitFlatTargetAndPin(rawTarget)
+	rawBase, manifestPin, hasPin, splitOK := auth.SplitCatalogTargetAndPin(rawTarget)
 	// Reject malformed scoped targets missing '/' or carrying extra '@' delimiters fail-closed.
 	if !splitOK {
 		return "", "", "", "", ErrFlatCatalogOperationInvalid
 	}
-	baseTarget := strings.ToLower(rawBase)
-	// Validate the plain or provider-scoped target slug before reconciling optional manifest and token pins.
-	if !isValidFlatTarget(baseTarget) {
+	opTarget := strings.ToLower(rawBase)
+	baseTarget, surface, _, validTarget := auth.SplitOperationTarget(opTarget)
+	// Validate the plain or provider-scoped target slug and optional /mcp or /a2a surface before reconciling pins.
+	if !validTarget {
 		return "", "", "", "", ErrFlatCatalogOperationInvalid
 	}
 	// Reject empty trailing '@' suffixes in manifest operation pins.
@@ -850,7 +870,8 @@ func parseCapabilityCatalogOperation(raw string, tokenPins map[string]string) (t
 	if err != nil {
 		return "", "", "", "", err
 	}
-	return baseTarget, rawActivity, baseTarget + ":" + rawActivity, resolvedPin, nil
+	canonicalTarget := auth.FormatOperationTarget(baseTarget, surface)
+	return canonicalTarget, rawActivity, canonicalTarget + ":" + rawActivity, resolvedPin, nil
 }
 
 // lookupTokenVersionPin matches target case-insensitively against tokenPins and fails closed on conflicting mixed-case keys.

@@ -101,7 +101,7 @@ export default function UnifiedAppDetails() {
     try {
       await api.sdks.deactivate(version.id);
       // Removing the viewed immutable resource requires leaving its now-invalid URL.
-      if (version.id === id) navigate("/integrations/sdks?type=unified_app");
+      if (version.id === id) navigate("/integrations/apps");
       else {
         setVersions((items) => items.filter((item) => item.id !== version.id));
         setTraffic(null);
@@ -119,8 +119,8 @@ export default function UnifiedAppDetails() {
     await deleteAppFamilyWithFeedback({
       familyId: app.app_family_id,
       name: app.name,
-      kindLabel: "Unified App",
-      redirectTo: "/integrations/sdks?type=unified_app",
+      kindLabel: "Fused App",
+      redirectTo: "/integrations/apps",
       listVersions: (familyId) => readUnifiedAppVersions(familyId).then((items) => items.map((item) => ({ app_id: item.id }))),
       deactivate: api.sdks.deactivate,
       archiveFamily: api.sdks.archiveFamily,
@@ -161,8 +161,8 @@ export default function UnifiedAppDetails() {
   }
 
   // Failed loading never fabricates an empty successful app or activity summary.
-  if (error) return <div className="space-y-4"><AppDetailBackLink to="/integrations/sdks?type=unified_app" /><p role="alert" className="text-red-700">{error}</p></div>;
-  if (!app) return <p role="status" className="flex items-center gap-2 text-slate-500"><Loader2 className="h-4 w-4 animate-spin" />Loading Unified App…</p>;
+  if (error) return <div className="space-y-4"><AppDetailBackLink to="/integrations/apps" /><p role="alert" className="text-red-700">{error}</p></div>;
+  if (!app) return <p role="status" className="flex items-center gap-2 text-slate-500"><Loader2 className="h-4 w-4 animate-spin" />Loading App…</p>;
   const canReadActivity = hasResourcePermission(access, "app.unified_app.read", "APP", app.app_family_id) && hasWorkspacePermission(access, "audit.read");
   const canManage = hasResourcePermission(access, "app.unified_app.manage", "APP", app.app_family_id);
   // Creating a successor Fused v1 App version requires both family management and workspace app creation authority.
@@ -172,10 +172,10 @@ export default function UnifiedAppDetails() {
   // Unknown or denied deep links resolve to Overview without mounting unauthorized consumers.
   const active = selectedUnifiedAppTab(tabs, params.get("tab"));
   return <div className="space-y-6">
-    <AppDetailBackLink to="/integrations/sdks" />
+    <AppDetailBackLink to="/integrations/apps" />
     {/* Family deletion and successor-version creation remain gated on exact management authority for this App family. */}
-    <AppDetailHeader kind="unified_app" name={app.name} summary={app.description} status={app.status} version={app.version} createdAt={app.created_at} action={canManage ? <div className="flex shrink-0 items-center gap-2"><UnifiedAppHeaderActions key={id} newVersionTo={newVersionTo} canDelete={canManage} deleting={deletingApp} onDelete={deleteApp} /></div> : undefined} />
-    <AppDetailTabs label="Unified App details" active={active} tabs={tabs} onChange={(tab) => setParams({ tab })} />
+    <AppDetailHeader name={app.name} summary={app.description} status={app.status} version={app.version} createdAt={app.created_at} action={canManage ? <div className="flex shrink-0 items-center gap-2"><UnifiedAppHeaderActions key={id} newVersionTo={newVersionTo} canDelete={canManage} deleting={deletingApp} onDelete={deleteApp} /></div> : undefined} />
+    <AppDetailTabs label="App details" active={active} tabs={tabs} onChange={(tab) => setParams({ tab })} />
     <UnifiedAppTabBody
       active={active}
       app={app}
@@ -237,7 +237,7 @@ function UnifiedAppTabBody({
       </div>
     );
   }
-  if (active === "analytics") return <AppActivityOverview key={id} appId={id} downloads={null} pendingDriftCount={0} hostedSource services={services} />;
+  if (active === "analytics") return <AppActivityOverview key={id} appId={id} services={services} />;
   if (active === "requests") return <AppRequestsPanel key={id} appId={id} consumerName={app.name} />;
   if (active === "changes") return <AppVersionSelect versions={versions} current={{ id, version: app.version, created_at: app.created_at }} activeId={traffic} busy={busy} canDelete={canManage} onSelect={onSelectVersion} onDelete={onDeleteVersion} actions={versionActions} />;
   return null;

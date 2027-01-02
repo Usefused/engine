@@ -57,8 +57,7 @@ test("resource permission checks honor exact bucket grants and workspace inherit
 test("credential and lifecycle surfaces gate protected queries and actions", () => {
   const buckets = source("../routes/integrations.buckets.tsx");
   const bucketQueries = source("./buckets.ts");
-  const apps = source("../routes/integrations.sdks._index.tsx");
-  const profile = source("../components/integration-details/WorkspaceConnectionProfileSection.tsx");
+  const apps = source("../routes/integrations.apps._index.tsx");
   const notifications = source("../components/notifications/NotificationList.tsx");
   const notificationActions = source("../components/notifications/notificationActions.ts");
   const builder = source("../components/apps/AppServiceBuilder.tsx");
@@ -69,8 +68,6 @@ test("credential and lifecycle surfaces gate protected queries and actions", () 
   assert.match(bucketQueries, /bucketSummaryPage/);
   assert.doesNotMatch(bucketQueries, /query \{\s*buckets \{/);
   assert.ok(apps.includes('hasResourcePermission(access, "app.unified_app.manage", "APP", app.app_family_id)'));
-  assert.match(profile, /if \(!canRead\)/);
-  assert.match(profile, /\{canManage && \(/);
   assert.match(notifications, /canMutateNotification\(item\.source, canUpdate\) && <NotificationActions/);
   assert.match(notificationActions, /canUpdate && source === "engine"/);
   assert.match(builder, /if \(!canReadServices\)/);
@@ -98,10 +95,10 @@ test("access routes gate reads before mounting data loaders and gate management 
 // Keep named navigation destinations discoverable only with the required access.
 test("restricted access navigation is permission-aware and direct denial is explicit", () => {
   const sidebar = source("../components/layout/IntegrationsSidebar.tsx");
-  const apps = source("../routes/integrations.sdks._index.tsx");
+  const apps = source("../routes/integrations.apps._index.tsx");
   const gate = source("../components/access/CurrentActorAccess.tsx");
   assert.match(sidebar, /label: "Access"/);
-  assert.match(sidebar, /label: "Bucket"/);
+  assert.match(sidebar, /label: "Buckets"/);
   assert.doesNotMatch(sidebar, /label: "Create app"/);
   assert.match(apps, /<CreateAppMenu/);
   assert.doesNotMatch(apps, /createTo|createLabel/);

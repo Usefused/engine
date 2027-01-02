@@ -77,14 +77,20 @@ func validateGraphQLOperationKey(key string) error {
 	}
 }
 
-// validateMCPOperationKey enforces mcp:tool:<name>.
+// validateMCPOperationKey enforces mcp:<tool|prompt|resource>:<name>.
 func validateMCPOperationKey(key string) error {
 	parts := strings.Split(key, ":")
-	// Only MCP tool identities with a single safe name segment are valid.
-	if len(parts) != 3 || parts[1] != "tool" || parts[2] == "" {
-		return errors.New("MCP stable operation key must match mcp:tool:<name>")
+	// MCP identities contain exactly three colon-delimited segments with a non-empty capability name.
+	if len(parts) != 3 || parts[2] == "" {
+		return errors.New("MCP stable operation key must match mcp:<tool|prompt|resource>:<name>")
 	}
-	return nil
+	// Restrict MCP stable operation keys to the three admitted runtime capability kinds.
+	switch parts[1] {
+	case "tool", "prompt", "resource":
+		return nil
+	default:
+		return errors.New("MCP stable operation key requires kind tool, prompt, or resource")
+	}
 }
 
 // validateA2AOperationKey enforces a2a:action:<sendMessage|getTask|cancelTask>.

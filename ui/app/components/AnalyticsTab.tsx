@@ -652,10 +652,10 @@ function PageButton({ label, disabled, onClick, icon: Icon }: { label: string; d
 
 /** Preserves exact app-version navigation for Fused App consumers. */
 function consumerDetailPath(consumer: ServiceConsumerEntry): string {
-  // Unified Apps own the dedicated detail and analytics route; fall back to the Apps catalogue otherwise.
+  // Fused Apps own the dedicated detail and analytics route; fall back to the Apps catalogue otherwise.
   if (consumer.kind === "unified_app") return `/integrations/unified-apps/${consumer.id}`;
-  return "/integrations/sdks";
+  return "/integrations/apps";
 }
 
 /** Converts the persisted hosted-source kind into the product's readable name. */
-function consumerTypeLabel(kind: ServiceConsumerEntry["kind"]): string { return kind === "unified_app" ? "Unified App" : kind.toUpperCase(); }
+function consumerTypeLabel(kind: ServiceConsumerEntry["kind"]): string { return kind === "unified_app" ? "Fused App" : kind.toUpperCase(); }

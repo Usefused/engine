@@ -48,19 +48,30 @@ func main() {
 		panic(err)
 	}
 
-	invoice, err := fused.Call[GetInvoiceInput, Invoice](
+	receipt, err := fused.Call[GetInvoiceInput, Invoice](
 		ctx,
 		client,
 		"acme-billing:getInvoice",
 		GetInvoiceInput{InvoiceID: "inv_123"},
-		fused.WithSelector(fused.Selector{EndUserRef: "cust_42", AuthName: "acme_oauth"}),
+		fused.WithSelector(fused.Selector{
+			EndUserRef: "cust_42",
+			AuthName:   "acme_oauth",
+			ReturnURL:  "https://app.example/oauth/done",
+		}),
 		fused.WithPagination(fused.Pagination{MaxPages: 3}),
 		fused.WithWaitSeconds(10),
 	)
 	if err != nil {
 		panic(err)
 	}
-	fmt.Printf("invoice %s: %s\n", invoice.ID, invoice.Status)
+	switch receipt.Status {
+	case fused.StatusCompleted, fused.StatusSucceeded:
+		fmt.Printf("invoice %s: %s\n", receipt.Output.ID, receipt.Output.Status)
+	case fused.StatusActionRequired:
+		fmt.Printf("connect user at: %s\n", receipt.ActionRequired.AuthorizeURL)
+	default:
+		fmt.Printf("status=%s err=%+v\n", receipt.Status, receipt.Error)
+	}
 }
 ```
 
@@ -136,11 +147,11 @@ sub, err := client.Tokens().CreateSubstitute(ctx, fused.CreateSubstituteTokenReq
 })
 ```
 
-### Durable receipts, dynamic calls & catalog discovery
+### Durable receipts, dynamic calls, OAuth connect & catalog discovery
 
 ```go
 // Async execution returning the full typed ExecutionReceipt
-receipt, err := fused.ExecuteRaw[RefundInput, RefundReceipt](
+receipt, err := fused.Call[RefundInput, RefundReceipt](
 	ctx,
 	client,
 	"billing-ops:refundInvoice",
@@ -153,8 +164,19 @@ receipt, err := fused.ExecuteRaw[RefundInput, RefundReceipt](
 latest, err := fused.GetExecution[RefundReceipt](ctx, client, receipt.ExecutionID, fused.WithReadHandle(receipt.ReadHandle))
 rerun, err := fused.RerunExecution[RefundReceipt](ctx, client, receipt.ExecutionID, fused.WithReadHandle(receipt.ReadHandle))
 
-// Dynamic raw JSON call and token-filtered catalog discovery
-rawOutput, err := client.CallRaw(ctx, "acme-billing:getInvoice", map[string]any{"invoiceId": "inv_123"})
+// Optional explicit end-user OAuth status check and connect session start
+connStatus, err := client.Connect().Status(ctx, fused.ConnectStatusRequest{Service: "github", EndUserRef: "user_42"})
+if err == nil && !connStatus.Connected {
+	started, _ := client.Connect().Start(ctx, fused.ConnectStartRequest{
+		Service:    "github",
+		EndUserRef: "user_42",
+		ReturnURL:  "https://app.example/integrations",
+	})
+	fmt.Println(started.AuthorizeURL)
+}
+
+// Dynamic raw JSON receipt call and token-filtered catalog discovery
+rawReceipt, err := client.CallRaw(ctx, "acme-billing:getInvoice", map[string]any{"invoiceId": "inv_123"})
 catalog, err := client.Catalog(ctx)
 ```
 

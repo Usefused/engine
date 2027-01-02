@@ -109,7 +109,13 @@ var engineGraphQLPolicy = graphQLAuthorizationPolicy{
 		"appExecutionAnalytics":       appArgumentPermissions("app_id", accesscontrol.PermissionAppRead, accesscontrol.PermissionAuditRead),
 		"engineExecutionAnalytics":    argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead, accesscontrol.PermissionAuditRead),
 		"workspaceExecutionAnalytics": permissions(accesscontrol.PermissionAuditRead),
-		"publicServiceInsights":       argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead, accesscontrol.PermissionAuditRead),
+		// Execution log metadata is gated by workspace audit.read; full request/response payload reveal
+		// additionally requires explicit execution.payload.read and is never reachable by delegated OAuth clients.
+		"executionLog":            permissions(accesscontrol.PermissionAuditRead),
+		"executionLogPayload":     excludeDelegatedClients(permissions(accesscontrol.PermissionAuditRead, accesscontrol.PermissionExecutionPayloadRead)),
+		"grantExecutionAnalytics": permissions(accesscontrol.PermissionAuditRead),
+		"grantExecutionLogs":      permissions(accesscontrol.PermissionAuditRead),
+		"publicServiceInsights": argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead, accesscontrol.PermissionAuditRead),
 		"serviceConsumers":            argumentPermissions(accesscontrol.ResourceService, "service_id", accesscontrol.PermissionServiceRead),
 		"workspaceNotifications":      permissions(accesscontrol.PermissionWorkspaceRead),
 		"bucketServicePage":           relatedCollectionPermissions(accesscontrol.ResourceBucket, "bucket_id", accesscontrol.PermissionBucketRead, accesscontrol.ResourceService, accesscontrol.PermissionServiceRead),

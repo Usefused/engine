@@ -34,17 +34,32 @@ const fused = createFused({
 });
 
 // Call native service operations ("service:op") and App functions ("app:fn")
-// using one uniform flat-catalog standard.
-const invoice = await fused.call('acme-billing:getInvoice', { invoiceId: 'inv_123' });
-const refund = await fused.call(
+// using one uniform flat-catalog standard returning a discriminated ExecutionReceipt.
+const invoiceRes = await fused.call('acme-billing:getInvoice', { invoiceId: 'inv_123' });
+if (invoiceRes.status !== 'completed') {
+  throw new Error(invoiceRes.error?.message ?? invoiceRes.status);
+}
+
+const refundRes = await fused.call(
   'billing-ops:refundInvoice',
-  { invoiceId: invoice.id, reason: 'duplicate_charge' },
+  { invoiceId: invoiceRes.output.id, reason: 'duplicate_charge' },
   {
-    selector: { endUserRef: 'cust_42', authName: 'acme_oauth' },
+    selector: {
+      endUserRef: 'cust_42',
+      authName: 'acme_oauth',
+      returnUrl: 'https://app.example/oauth/done',
+    },
     pagination: { maxPages: 3 },
     waitSeconds: 10,
   },
 );
+if (refundRes.status === 'action_required') {
+  // Send the end user to refundRes.actionRequired.authorizeUrl, then resume with fused.executions.rerun(...)
+} else if (refundRes.status === 'completed') {
+  console.log(refundRes.output);
+} else if (refundRes.status === 'failed') {
+  console.error(refundRes.error.code, refundRes.error.message);
+}
 ```
 
 ### Built-in Assertion Adapters
@@ -138,10 +153,10 @@ const substitute = await fused.tokens.createSubstitute({
 });
 ```
 
-### Durable receipts & reruns (`fused.executeRaw`, `fused.executions`)
+### Async receipts, reruns & end-user OAuth connect (`fused.executions`, `fused.connect`)
 
 ```ts
-const pending = await fused.executeRaw(
+const pending = await fused.call(
   'billing-ops:refundInvoice',
   { invoiceId: 'inv_123', reason: 'duplicate_charge' },
   { async: true, waitSeconds: 0 },
@@ -153,6 +168,17 @@ const latest = await fused.executions.get(pending.executionId, {
 const rerun = await fused.executions.rerun(pending.executionId, {
   readHandle: pending.readHandle,
 });
+
+// Optional explicit OAuth status check and connect session start (no bucket_id required)
+const connStatus = await fused.connect.status({ service: 'github', endUserRef: 'user_42' });
+if (!connStatus.connected) {
+  const { authorizeUrl } = await fused.connect.start({
+    service: 'github',
+    endUserRef: 'user_42',
+    returnUrl: 'https://app.example/integrations',
+  });
+  console.log(authorizeUrl);
+}
 
 const catalog = await fused.catalog();
 ```

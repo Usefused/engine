@@ -274,7 +274,7 @@ class OidcRuntimeTest(unittest.TestCase):
                 assertion=custom(lambda aud: (observed_audiences.append(aud) or "eyJ.wk-secret.sig")),
             )
             client = create_fused(f"{srv.origin}/", auth=simple_auth)
-            self.assertEqual(client.call("acme:ping", {}), {"ok": True})
+            self.assertEqual(client.call("acme:ping", {}).output, {"ok": True})
             self.assertEqual(observed_audiences[0], srv.origin)
             self.assertEqual(
                 exchange_bodies[0],
@@ -300,7 +300,7 @@ class OidcRuntimeTest(unittest.TestCase):
                 ),
             )
             narrow_client = create_fused(srv.origin, auth=narrow_auth)
-            self.assertEqual(narrow_client.call("acme:ping", {}), {"ok": True})
+            self.assertEqual(narrow_client.call("acme:ping", {}).output, {"ok": True})
             self.assertEqual(observed_audiences[1], "api://custom-aud")
             self.assertEqual(
                 exchange_bodies[1],
@@ -456,38 +456,38 @@ class OidcRuntimeTest(unittest.TestCase):
                 self.assertEqual(len(results), 40)
                 self.assertEqual(assertion_calls, 1)
                 self.assertEqual(exchange_calls, 1)
-                self.assertEqual(results[0]["auth"], "Bearer eyJ.sync-tok-1.sig")
+                self.assertEqual(results[0].output["auth"], "Bearer eyJ.sync-tok-1.sig")
 
                 # 2. Proactive window (ttl=300s => lead=60s, hard=10s; remaining=30s): returns cached token immediately and refreshes in background.
                 fake_now[0] += 270.0
                 fast_res = client.call("acme:ping", {})
-                self.assertEqual(fast_res["auth"], "Bearer eyJ.sync-tok-1.sig")
+                self.assertEqual(fast_res.output["auth"], "Bearer eyJ.sync-tok-1.sig")
                 self.assertTrue(bg_started.wait(timeout=1.0))
                 release_bg.set()
                 # Wait briefly for background thread to install sync-tok-2.
                 deadline_wait = time.time() + 1.0
                 while time.time() < deadline_wait:
-                    if client.call("acme:ping", {})["auth"] == "Bearer eyJ.sync-tok-2.sig":
+                    if client.call("acme:ping", {}).output["auth"] == "Bearer eyJ.sync-tok-2.sig":
                         break
                     time.sleep(0.01)
-                self.assertEqual(client.call("acme:ping", {})["auth"], "Bearer eyJ.sync-tok-2.sig")
+                self.assertEqual(client.call("acme:ping", {}).output["auth"], "Bearer eyJ.sync-tok-2.sig")
                 self.assertEqual(exchange_calls, 2)
 
                 # 3. Hard-floor expiry (remaining=5s <= 10s): blocks and refreshes synchronously to sync-tok-3.
                 fake_now[0] += 295.0
-                self.assertEqual(client.call("acme:ping", {})["auth"], "Bearer eyJ.sync-tok-3.sig")
+                self.assertEqual(client.call("acme:ping", {}).output["auth"], "Bearer eyJ.sync-tok-3.sig")
                 self.assertEqual(exchange_calls, 3)
 
                 # 4. One-off client.auth.mint() does NOT mutate cached sync-tok-3.
                 minted = client.auth.mint(allow=["acme:read"], transports=["mcp"], expires_in=120)
                 self.assertEqual(minted.access_token, "eyJ.sync-tok-4.sig")
-                self.assertEqual(client.call("acme:ping", {})["auth"], "Bearer eyJ.sync-tok-3.sig")
+                self.assertEqual(client.call("acme:ping", {}).output["auth"], "Bearer eyJ.sync-tok-3.sig")
                 self.assertEqual(exchange_calls, 4)
 
                 # 5. Bounded 1x 401 recovery across call, catalog, executions.get, executions.rerun, and stream_events.
                 with lock:
                     valid_tokens.clear()
-                self.assertEqual(client.call("acme:ping", {})["auth"], "Bearer eyJ.sync-tok-5.sig")
+                self.assertEqual(client.call("acme:ping", {}).output["auth"], "Bearer eyJ.sync-tok-5.sig")
                 with lock:
                     valid_tokens.clear()
                 client.catalog()
@@ -611,12 +611,12 @@ class OidcRuntimeTest(unittest.TestCase):
                 self.assertEqual(assertion_calls, 1)
                 self.assertEqual(actor_calls, 1)
                 self.assertEqual(exchange_calls, 1)
-                self.assertEqual(outputs[0]["auth"], "Bearer eyJ.async-tok-1.sig")
+                self.assertEqual(outputs[0].output["auth"], "Bearer eyJ.async-tok-1.sig")
 
                 # 2. Proactive refresh window returns cached token immediately and refreshes in background task.
                 fake_now[0] += 270.0
                 immediate = await client.call("acme:ping", {})
-                self.assertEqual(immediate["auth"], "Bearer eyJ.async-tok-1.sig")
+                self.assertEqual(immediate.output["auth"], "Bearer eyJ.async-tok-1.sig")
                 # Let background task invoke exchange #2 on worker thread.
                 for _ in range(50):
                     if bg_started.is_set():
@@ -626,22 +626,22 @@ class OidcRuntimeTest(unittest.TestCase):
                 release_bg.set()
                 for _ in range(50):
                     res = await client.call("acme:ping", {})
-                    if res["auth"] == "Bearer eyJ.async-tok-2.sig":
+                    if res.output["auth"] == "Bearer eyJ.async-tok-2.sig":
                         break
                     await asyncio.sleep(0.01)
-                self.assertEqual((await client.call("acme:ping", {}))["auth"], "Bearer eyJ.async-tok-2.sig")
+                self.assertEqual((await client.call("acme:ping", {})).output["auth"], "Bearer eyJ.async-tok-2.sig")
                 self.assertEqual(exchange_calls, 2)
 
                 # 3. One-off async auth.mint() does NOT mutate cached async-tok-2.
                 minted = await client.auth.mint(allow=["acme:read"], transports=["mcp"], expires_in=90)
                 self.assertEqual(minted.access_token, "eyJ.async-tok-3.sig")
-                self.assertEqual((await client.call("acme:ping", {}))["auth"], "Bearer eyJ.async-tok-2.sig")
+                self.assertEqual((await client.call("acme:ping", {})).output["auth"], "Bearer eyJ.async-tok-2.sig")
 
                 # 4. Async 1x 401 recovery on call and stream_events.
                 with lock:
                     valid_tokens.clear()
                 recovered = await client.call("acme:ping", {})
-                self.assertEqual(recovered["auth"], "Bearer eyJ.async-tok-4.sig")
+                self.assertEqual(recovered.output["auth"], "Bearer eyJ.async-tok-4.sig")
 
                 with lock:
                     valid_tokens.clear()
@@ -689,7 +689,7 @@ class OidcRuntimeTest(unittest.TestCase):
                 await first_task
             # Immediately invoke a fresh caller right after cancellation — must start attempt #2 and succeed.
             recovered_after_cancel = await cancel_client.call("acme:ping", {})
-            self.assertTrue(recovered_after_cancel["auth"].startswith("Bearer eyJ.async-tok-"))
+            self.assertTrue(recovered_after_cancel.output["auth"].startswith("Bearer eyJ.async-tok-"))
             self.assertEqual(cancel_attempts, 2)
 
         with mock.patch.object(sys.modules["fused_runtime.oidc"], "_monotonic_now", side_effect=lambda: fake_now[0]):
@@ -827,7 +827,7 @@ class OidcRuntimeTest(unittest.TestCase):
                 with MockEngineServer(cli_handler) as srv:
                     # Direct auth=cli_dev_auth(grant=..., binary_path=...) usage on loopback origin.
                     direct = create_fused(srv.origin, auth=cli_dev_auth(grant="checkout-dev", binary_path=cli_bin))
-                    self.assertEqual(direct.call("acme:ping", {}), {"cli": True})
+                    self.assertEqual(direct.call("acme:ping", {}).output, {"cli": True})
                     self.assertEqual(exchange_hits, 0)
 
                     # Wrapped oidc(grant=..., assertion=cli_dev_auth()) must also avoid double-exchange.
@@ -835,7 +835,7 @@ class OidcRuntimeTest(unittest.TestCase):
                         srv.origin,
                         auth=oidc(grant="checkout-dev", assertion=cli_dev_auth()),
                     )
-                    self.assertEqual(wrapped.call("acme:ping", {}), {"cli": True})
+                    self.assertEqual(wrapped.call("acme:ping", {}).output, {"cli": True})
                     self.assertEqual(exchange_hits, 0)
                     # Verify exact allowlisted argv (`grant mint <grant> --json`).
                     self.assertEqual(

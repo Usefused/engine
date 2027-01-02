@@ -1147,8 +1147,8 @@ func RevokeGrantServiceApprovalHandler(deps ExecutionGrantControlDeps) http.Hand
 	}
 }
 
-// DeveloperMintGrantTokenHandler mints a short-lived Ed25519 JWT for local development (`fused-cli auth mint --grant`)
-// when allow_developer_mint is enabled and the caller holds token.manage, owns the Grant, or belongs to owner_team_id.
+// DeveloperMintGrantTokenHandler mints a short-lived opaque runtime Execution Token ("fused-tok-...") for local development
+// (`fused-cli grant mint <grant>`) when allow_developer_mint is enabled and the caller holds token.manage, owns the Grant, or belongs to owner_team_id.
 func DeveloperMintGrantTokenHandler(deps ExecutionGrantControlDeps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, span := otel.Tracer("engine").Start(r.Context(), "engine.api.execution_grants.developer_mint")
@@ -1161,8 +1161,10 @@ func DeveloperMintGrantTokenHandler(deps ExecutionGrantControlDeps) http.Handler
 			return
 		}
 		grantStore := executionGrantStoreFrom(deps.Store)
-		if grantStore == nil || deps.KeyRing == nil {
-			writeControlAPIError(w, ctx, http.StatusServiceUnavailable, "token_mint_unavailable", "Execution Grant token minting is temporarily unavailable.", "Retry after Engine initializes its signing key ring.")
+		tokenRepo := executionTokenRepo(deps.Store)
+		// Fail closed when Grant storage or execution token storage is unavailable.
+		if grantStore == nil || tokenRepo == nil {
+			writeControlAPIError(w, ctx, http.StatusServiceUnavailable, "token_mint_unavailable", "Execution Grant token minting is temporarily unavailable.", "Retry after Engine storage recovers.")
 			return
 		}
 
@@ -1215,14 +1217,8 @@ func DeveloperMintGrantTokenHandler(deps ExecutionGrantControlDeps) http.Handler
 			}
 		}
 
-		issuer := CanonicalEngineIssuer(ctx, deps.PublicURL)
-		if issuer == "" {
-			writeControlAPIError(w, ctx, http.StatusServiceUnavailable, "engine_public_url_unconfigured", "Engine public URL is not configured for JWT minting.", "Configure FUSED_ENGINE_PUBLIC_URL.")
-			return
-		}
-
 		subjectDigest := sha256.Sum256([]byte(canonicalControlActorKey(actor)))
-		resp, status, errCode, errMsg := mintSignedJWTFromGrant(ctx, deps.Store, deps.KeyRing, issuer, *grant, mintGrantOptions{
+		resp, status, errCode, errMsg := mintOpaqueTokenFromGrant(ctx, deps.Store, *grant, mintGrantOptions{
 			Subject:          "dev:sha256:" + hex.EncodeToString(subjectDigest[:8]),
 			Name:             req.Name,
 			Allow:            req.Allow,
@@ -1235,6 +1231,8 @@ func DeveloperMintGrantTokenHandler(deps ExecutionGrantControlDeps) http.Handler
 			RateLimitRPM:     req.RateLimitRPM,
 			ConcurrencyLimit: req.ConcurrencyLimit,
 			EffectiveMaxTTL:  grant.MaxTTLSec,
+			IssuedBySubject:  optionalActorID(actor.SubjectID),
+			MintMode:         store.ExecutionTokenMintDeveloper,
 		}, time.Now().UTC())
 		if status != http.StatusOK {
 			writeRuntimeTokenError(w, status, errCode, errMsg)

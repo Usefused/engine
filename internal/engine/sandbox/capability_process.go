@@ -34,19 +34,11 @@ func capabilityWasmEngine() (*qjswasm.Engine, error) {
 		poolSize := max(runtime.GOMAXPROCS(0)*2, 8)
 		sharedWasmRuntime.engine, sharedWasmRuntime.err = qjswasm.NewEngine(context.Background(), poolSize)
 	})
-	// Surface initialization errors as unavailability so /health and API callers fail closed.
+	// Surface initialization errors as unavailability so API callers fail closed.
 	if sharedWasmRuntime.err != nil {
 		return nil, ErrCapabilityWorkerUnavailable
 	}
 	return sharedWasmRuntime.engine, nil
-}
-
-// IsCapabilityWorkerAvailable probes the real QuickJS WASM sandbox with a fixed, side-effect-free v1 capability declaration.
-func IsCapabilityWorkerAvailable(ctx context.Context) bool {
-	const probe = `globalThis.FusedExecutionManifest={schemaVersion:1,kind:"capability_app",app:{name:"health-probe",version:"1.0.0"},entries:{probe:{idempotency:"off",inputSchema:{type:"object"},outputSchema:{type:"object"},operations:[]}}};globalThis.FusedCapabilityApp={kind:"capability_app",entryNames:["probe"],invoke:async()=>"{}"};`
-	manifest, err := InspectCapabilityApp(ctx, []byte(probe))
-	// Availability requires real QuickJS WASM compilation and strict v1 capability manifest evaluation to succeed.
-	return err == nil && manifest.Kind == executionappvm.CapabilityAppKind && manifest.App.Name == "health-probe" && len(manifest.Entries) == 1
 }
 
 // CapabilityCallOrdinal returns the authored host-call order assigned by the QuickJS WASM host bridge.

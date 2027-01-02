@@ -1,3 +1,4 @@
+import { validateAllowOperationList, validateBaseCatalogTarget } from './catalog-target.js';
 import type { FusedAllowOperation, FusedCatalog, RuntimeTransport } from './runtime-types.js';
 
 /** Valid duration literal (for example `"10m"`, `"90s"`, `"1h"`) or whole-second number. */
@@ -422,7 +423,7 @@ function parseDurationString(raw: string, label: string): number {
   return total;
 }
 
-/** Validate a bounded list of non-empty scope strings (`allow` operations or `events`). */
+/** Validate a bounded list of non-empty scope strings (`events`). */
 function validateScopeList(raw: unknown, label: string): readonly string[] | undefined {
   // Absent scope lists are validated together with the companion list by the caller.
   if (raw === undefined) {
@@ -439,7 +440,7 @@ function validateScopeList(raw: unknown, label: string): readonly string[] | und
   return Object.freeze(out);
 }
 
-/** Validate an optional string-to-string record (`serviceBuckets`, `webhookBuckets`, `versionPins`). */
+/** Validate an optional base-target-keyed string map (`serviceBuckets`, `webhookBuckets`, `versionPins`). */
 function validateStringMap(raw: unknown, label: string): Readonly<Record<string, string>> | undefined {
   // Omit absent optional maps so serialized definitions stay compact.
   if (raw === undefined) {
@@ -456,7 +457,8 @@ function validateStringMap(raw: unknown, label: string): Readonly<Record<string,
   }
   const out: Record<string, string> = {};
   for (const [key, value] of entries) {
-    const validKey = validateBoundedText(key, MAX_OPERATION_LENGTH, `${label} key`, true);
+    // Pin and bucket maps stay keyed strictly on base targets without `/mcp` or `/a2a` surface suffixes.
+    const validKey = validateBaseCatalogTarget(key, `${label} target`);
     const validVal = validateBoundedText(value, MAX_OPERATION_LENGTH, `${label} value`, true);
     out[validKey] = validVal;
   }
@@ -1166,7 +1168,11 @@ export function grant<TCatalog = FusedCatalog>(
   }
   assertAllowedObjectKeys(config, ALLOWED_GRANT_CONFIG_KEYS, 'grant()');
 
-  const allow = validateScopeList(config.allow, 'grant allow');
+  // Freeze validated operation grants when declared; omission is checked alongside events below.
+  const allow =
+    config.allow === undefined
+      ? undefined
+      : Object.freeze(validateAllowOperationList(config.allow, 'grant allow', MAX_ALLOW_ENTRIES));
   const events = validateScopeList(config.events, 'grant events');
   // Fail closed when a Grant authorizes neither operations nor webhook events.
   if ((allow?.length ?? 0) === 0 && (events?.length ?? 0) === 0) {

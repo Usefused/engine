@@ -7,6 +7,7 @@ import {
 } from "@remix-run/react";
 import {
   AlertCircle,
+  ChevronRight,
   KeyRound,
   Plus,
   Search,
@@ -78,22 +79,38 @@ function pluralize(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
 
-/** Renders one Execution Grant summary row with status, scope counts, OIDC/static indicators, and approval shortcut. */
+/** Renders one clickable Execution Grant summary row that navigates directly into the Grant detail page. */
 function GrantListRow({ grant }: { grant: ExecutionGrant }) {
+  const navigate = useNavigate();
   const needsReview = hasPendingApproval(grant);
   const bindingCount = (grant.oidc_bindings ?? []).length;
   const transportsLabel = grant.allowed_transports.join(", ") || "none";
+  const detailPath = `/integrations/grants/${encodeURIComponent(grant.id)}`;
+
+  /** Navigates into the Grant detail view when activating the row with Enter or Space. */
+  function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    // Only trigger row navigation when the card itself (not a nested link) handles the keystroke.
+    if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+      e.preventDefault();
+      navigate(detailPath);
+    }
+  }
+
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-4 transition-colors hover:border-slate-300">
-      <div className="flex flex-wrap items-start justify-between gap-3">
+    <div
+      role="link"
+      tabIndex={0}
+      aria-label={`Open grant ${grant.name}`}
+      onClick={() => navigate(detailPath)}
+      onKeyDown={handleKeyDown}
+      className="group cursor-pointer rounded-xl border border-slate-200 bg-white p-4 transition-colors hover:border-slate-300 hover:bg-slate-50/60 focus:outline-none focus:ring-2 focus:ring-[var(--brand-violet)]"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
-            <Link
-              to={`/integrations/grants/${encodeURIComponent(grant.id)}`}
-              className="font-mono text-sm font-semibold text-slate-900 hover:text-[var(--brand-violet)] hover:underline"
-            >
+            <span className="font-mono text-sm font-semibold text-slate-900 group-hover:text-[var(--brand-violet)]">
               {grant.name}
-            </Link>
+            </span>
             <GrantStatusBadge status={grant.approval_status} />
             <span className="font-mono text-xs text-slate-400">
               rev {grant.grant_rev}
@@ -134,21 +151,20 @@ function GrantListRow({ grant }: { grant: ExecutionGrant }) {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           {needsReview && (
             <Link
-              to={`/integrations/grants/${encodeURIComponent(grant.id)}?tab=approvals`}
+              to={`${detailPath}?tab=approvals`}
+              onClick={(e) => e.stopPropagation()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
             >
               Review approval
             </Link>
           )}
-          <Link
-            to={`/integrations/grants/${encodeURIComponent(grant.id)}`}
-            className="inline-flex items-center rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            Inspect
-          </Link>
+          <ChevronRight
+            className="h-4 w-4 text-slate-400 transition-transform group-hover:translate-x-0.5 group-hover:text-slate-600"
+            aria-hidden="true"
+          />
         </div>
       </div>
     </div>

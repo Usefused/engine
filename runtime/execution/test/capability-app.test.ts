@@ -1613,3 +1613,87 @@ test("validateCatalogOperation and AST accept slash-separated operationIds and r
   assertAstRejects(wrapSingleEntry(`await fused.call("@fused-2/github:/leading", {});`), "invalid_operation");
   assertAstRejects(wrapSingleEntry(`await fused.call("@fused-2/github:trailing/", {});`), "invalid_operation");
 });
+
+// Verify surface-qualified `/mcp` and `/a2a` operations (with optional inline `@<version>` pins and `@<provider>/` scopes)
+// compile cleanly into the manifest's `operations` list while unknown surfaces and malformed targets fail closed.
+test("validateCatalogOperation, AST, and CLI compile surface-qualified MCP and A2A operations and reject unknown surfaces", async () => {
+  const validSurfaceOps = [
+    "stripe/mcp:get_stripe_account_info",
+    "stripe/mcp@1:get_stripe_account_info",
+    "stripe/mcp@1.0.0:get_stripe_account_info",
+    "@local/stripe/mcp:get_stripe_account_info",
+    "@local/stripe/mcp@1:get_stripe_account_info",
+    "@local/stripe/mcp@1.0.0:get_stripe_account_info",
+    "dispute-agent/a2a:sendMessage",
+    "dispute-agent/a2a@1.0.0:getTask",
+    "@org/dispute-agent/a2a:cancelTask",
+    "@org/dispute-agent/a2a@2:sendMessage",
+  ];
+  for (const op of validSurfaceOps) {
+    assert.equal(validateCatalogOperation(op), op);
+  }
+
+  const invalidSurfaceOps = [
+    "stripe/foo:bar",
+    "@local/stripe/foo:bar",
+    "stripe/mcp/extra:bar",
+    "@local/stripe/mcp/extra:bar",
+    "stripe@1.0.0/mcp:get_stripe_account_info",
+    "@local/stripe@1.0.0/mcp:get_stripe_account_info",
+    "stripe/mcp:*",
+    "dispute-agent/a2a:*",
+    "stripe/MCP:get_stripe_account_info",
+    "dispute-agent/A2A:sendMessage",
+    "stripe/:bar",
+    "/mcp:bar",
+    "@local/stripe/:bar",
+  ];
+  for (const op of invalidSurfaceOps) {
+    assert.throws(() => validateCatalogOperation(op), /Invalid Fused catalog/);
+  }
+
+  // Confirm static AST analysis and manifest round-trip emit surface-qualified MCP and A2A operations cleanly.
+  const surfaceSource = wrapSingleEntry(
+    [
+      `await fused.call("stripe/mcp:get_stripe_account_info", {});`,
+      `await fused.call("stripe/mcp@1.0.0:get_stripe_account_info", {});`,
+      `await fused.call("@local/stripe/mcp@1.0.0:get_stripe_account_info", {});`,
+      `await fused.call("dispute-agent/a2a:sendMessage", { message: { role: "user", parts: [] } });`,
+    ].join("\n"),
+  );
+  const analysis = analyzeCapabilityAppSource(surfaceSource, "surface-ops.ts");
+  assert.deepEqual(analysis.entries.run.operations, [
+    "@local/stripe/mcp@1.0.0:get_stripe_account_info",
+    "dispute-agent/a2a:sendMessage",
+    "stripe/mcp:get_stripe_account_info",
+    "stripe/mcp@1.0.0:get_stripe_account_info",
+  ]);
+
+  // Unknown surfaces and misordered pins must fail closed during AST analysis.
+  assertAstRejects(wrapSingleEntry(`await fused.call("stripe/foo:bar", {});`), "invalid_operation");
+  assertAstRejects(wrapSingleEntry(`await fused.call("@local/stripe/foo:bar", {});`), "invalid_operation");
+  assertAstRejects(wrapSingleEntry(`await fused.call("stripe@1.0.0/mcp:bar", {});`), "invalid_operation");
+
+  // Confirm full CLI compilation via `dist/src/cli.js` and bundle evaluation emit the exact surface-qualified manifest operations.
+  await withTempDir("fused-cap-surface-", async (dir) => {
+    const cliScript = path.resolve(__dirname, "../src/cli.js");
+    const entryFile = path.join(dir, "surface-ops.ts");
+    const outFile = path.join(dir, "bundle.js");
+    fs.writeFileSync(entryFile, surfaceSource);
+    execFileSync(process.execPath, [cliScript, "--entry", entryFile, "--out", outFile, "--bundle-only", "true"]);
+    const bundleCode = fs.readFileSync(outFile, "utf8");
+    const recordedDigest = JSON.parse(fs.readFileSync(outFile + ".digest.json", "utf8")).bundle_digest as string;
+    assert.match(recordedDigest, /^sha256:[0-9a-f]{64}$/);
+    const manifest = await inspectCapabilityBundle(bundleCode, async (code) => {
+      const sandbox: Record<string, unknown> = {};
+      vm.runInNewContext(code, sandbox, { timeout: 5000 });
+      return JSON.parse(JSON.stringify(sandbox.FusedExecutionManifest));
+    });
+    assert.deepEqual(manifest.entries.run.operations, [
+      "@local/stripe/mcp@1.0.0:get_stripe_account_info",
+      "dispute-agent/a2a:sendMessage",
+      "stripe/mcp:get_stripe_account_info",
+      "stripe/mcp@1.0.0:get_stripe_account_info",
+    ]);
+  });
+});

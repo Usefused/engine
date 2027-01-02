@@ -55,6 +55,38 @@ func newExecutionGrantTestStore(defaultBucket store.Bucket) *executionGrantTestS
 	}
 }
 
+// ExecutionTokens returns s itself so AuthorizeToken enforces live Grant status, revision fencing, and actor_mode invariants.
+func (s *executionGrantTestStore) ExecutionTokens() store.ExecutionTokenRepository {
+	return s
+}
+
+// AuthorizeToken mirrors PostgreSQL's single-JOIN lookup across child, parent, and backing Execution Grant rows.
+func (s *executionGrantTestStore) AuthorizeToken(ctx context.Context, tokenHash string) (*store.AuthorizedExecutionToken, error) {
+	authz, err := s.inMemoryExecutionTokenStore.AuthorizeToken(ctx, tokenHash)
+	// Unknown, revoked, or expired tokens fail closed identically to Postgres.
+	if err != nil {
+		return nil, err
+	}
+	// Enforce live Grant approval status, revision fence, and verified-actor requirement when backed by a Grant.
+	if authz.Token.GrantID != nil && *authz.Token.GrantID != uuid.Nil {
+		s.gmu.Lock()
+		grant, ok := s.grants[*authz.Token.GrantID]
+		s.gmu.Unlock()
+		if !ok || grant.ApprovalStatus != store.ExecutionGrantApproved || grant.RevokedAt != nil {
+			return nil, store.ErrExecutionTokenNotFound
+		}
+		if grant.ActorMode == store.ExecutionGrantActorRequired && strings.TrimSpace(authz.Token.VerifiedActorFingerprint) == "" {
+			return nil, store.ErrExecutionTokenNotFound
+		}
+		if authz.Token.GrantRev != nil && *authz.Token.GrantRev < grant.GrantRev {
+			return nil, store.ErrExecutionTokenNotFound
+		}
+		authz.GrantRateLimitRPM = grant.RateLimitRPM
+		authz.GrantConcurrencyLimit = grant.ConcurrencyLimit
+	}
+	return authz, nil
+}
+
 // CreateOIDCProvider stores a new OIDC provider enforcing unique name and issuer invariants.
 func (s *executionGrantTestStore) CreateOIDCProvider(_ context.Context, p store.OIDCProvider) (*store.OIDCProvider, error) {
 	s.gmu.Lock()
@@ -1130,20 +1162,12 @@ func TestExecutionGrantsOIDCExchangeTeamApprovalsAndInstantKill(t *testing.T) {
 		[]json.RawMessage{genKey.PublicKeyJWK},
 	)
 	jwksCache := oidcverify.NewJWKSCache(oidcverify.JWKSCacheOptions{})
-	grantCache := auth.NewGrantStateCache(testStore)
-	mintedValidator := auth.NewMintedJWTValidator(auth.MintedJWTValidatorOptions{
-		KeyRing:          keyRing,
-		GrantCache:       grantCache,
-		RevokedLoader:    testStore,
-		ExpectedIssuer:   engineOrigin,
-		ExpectedAudience: engineOrigin,
-	})
-	compositeValidator := auth.NewCompositeExecutionTokenValidator(nil, mintedValidator)
+	opaqueValidator := auth.NewExecutionTokenValidator(testStore.ExecutionTokens())
 
-	mcpHandler := sandbox.NewTokenMCPHandler(compositeValidator, nil)
+	mcpHandler := sandbox.NewTokenMCPHandler(opaqueValidator, nil)
 	sseHub := NewEventStreamHub()
 	sseHandler := &EventStreamHandler{hub: sseHub}
-	fanout := apptokeninvalidation.NewFanoutInvalidator(compositeValidator, mcpHandler, sseHandler)
+	fanout := apptokeninvalidation.NewFanoutInvalidator(opaqueValidator, mcpHandler, sseHandler)
 	broadcaster := apptokeninvalidation.NewExecutionGrantBroadcaster(fanout, nil)
 
 	router := chi.NewRouter()
@@ -1155,12 +1179,12 @@ func TestExecutionGrantsOIDCExchangeTeamApprovalsAndInstantKill(t *testing.T) {
 	MountTokenExchangeRoutes(router, TokenExchangeDeps{
 		Store:       testStore,
 		KeyRing:     keyRing,
-		Validator:   compositeValidator,
+		Validator:   opaqueValidator,
 		Invalidator: fanout,
 		JWKSCache:   jwksCache,
 		PublicURL:   engineOrigin,
 	})
-	MountExecutionTokenRuntimeRoutesWithSigner(router, testStore, compositeValidator, keyRing, engineOrigin)
+	MountExecutionTokenRuntimeRoutesWithSigner(router, testStore, opaqueValidator, keyRing, engineOrigin)
 
 	// 1. Public discovery advertises JWKS and RFC 8693 token_exchange_endpoint.
 	jwksRec := doJSONRequest(t, router, http.MethodGet, "/.well-known/jwks.json", nil, nil, "")
@@ -1312,9 +1336,12 @@ func TestExecutionGrantsOIDCExchangeTeamApprovalsAndInstantKill(t *testing.T) {
 	}
 	var formResp TokenExchangeResponse
 	_ = json.Unmarshal(formRec.Body.Bytes(), &formResp)
-	formID, err := compositeValidator.ValidateExecutionToken(context.Background(), formResp.AccessToken)
+	if !strings.HasPrefix(formResp.AccessToken, "fused-tok-") {
+		t.Fatalf("expected opaque fused-tok- credential from RFC 8693 exchange, got %q", formResp.AccessToken)
+	}
+	formID, err := opaqueValidator.ValidateExecutionToken(context.Background(), formResp.AccessToken)
 	if err != nil || !formID.AllowsOperation("acme-billing:getInvoice") || formID.AllowsOperation("acme-billing:refundInvoice") {
-		t.Fatalf("RFC 8693 exchanged JWT validation failed: err=%v ops=%v", err, formID.AllowedOperations)
+		t.Fatalf("RFC 8693 exchanged token validation failed: err=%v ops=%v", err, formID.AllowedOperations)
 	}
 
 	// Mode B JSON exchange rejecting widening allow -> 403 narrowing_violation!
@@ -1360,13 +1387,13 @@ func TestExecutionGrantsOIDCExchangeTeamApprovalsAndInstantKill(t *testing.T) {
 	var aliceResp, bobResp TokenExchangeResponse
 	_ = json.Unmarshal(aliceExRec.Body.Bytes(), &aliceResp)
 	_ = json.Unmarshal(bobExRec.Body.Bytes(), &bobResp)
-	aliceID, err := compositeValidator.ValidateExecutionToken(context.Background(), aliceResp.AccessToken)
+	aliceID, err := opaqueValidator.ValidateExecutionToken(context.Background(), aliceResp.AccessToken)
 	if err != nil {
-		t.Fatalf("validate Alice JWT: %v", err)
+		t.Fatalf("validate Alice token: %v", err)
 	}
-	bobID, err := compositeValidator.ValidateExecutionToken(context.Background(), bobResp.AccessToken)
+	bobID, err := opaqueValidator.ValidateExecutionToken(context.Background(), bobResp.AccessToken)
 	if err != nil {
-		t.Fatalf("validate Bob JWT: %v", err)
+		t.Fatalf("validate Bob token: %v", err)
 	}
 	if aliceID.VerifiedActorFingerprint == "" || aliceID.VerifiedActorFingerprint == bobID.VerifiedActorFingerprint {
 		t.Fatalf("expected distinct non-empty actor fingerprints: alice=%q bob=%q", aliceID.VerifiedActorFingerprint, bobID.VerifiedActorFingerprint)
@@ -1377,7 +1404,7 @@ func TestExecutionGrantsOIDCExchangeTeamApprovalsAndInstantKill(t *testing.T) {
 		t.Fatal("Alice and Bob actor_tokens collided on runtime scope_fingerprint")
 	}
 
-	// 6. Depth-1 minted Ed25519 JWT substitution via POST /v1/tokens/substitute (0 DB writes) + depth-2 blocked (403)!
+	// 6. Depth-1 opaque substitution via POST /v1/tokens/substitute + depth-2 blocked (403)!
 	subRec := doJSONRequest(t, router, http.MethodPost, "/v1/tokens/substitute", nil, map[string]any{
 		"name":       "sub-agent",
 		"allow":      []string{"acme-billing:getInvoice"},
@@ -1385,31 +1412,31 @@ func TestExecutionGrantsOIDCExchangeTeamApprovalsAndInstantKill(t *testing.T) {
 		"expires_in": 120,
 	}, aliceResp.AccessToken)
 	if subRec.Code != http.StatusCreated {
-		t.Fatalf("depth-1 minted substitute = %d %s", subRec.Code, subRec.Body.String())
+		t.Fatalf("depth-1 substitute = %d %s", subRec.Code, subRec.Body.String())
 	}
 	var subResp ExecutionTokenResponse
 	_ = json.Unmarshal(subRec.Body.Bytes(), &subResp)
-	if strings.Count(subResp.Token, ".") != 2 {
-		t.Fatalf("expected depth-1 Ed25519 JWT from minted parent, got %q", subResp.Token)
+	if !strings.HasPrefix(subResp.Token, "fused-sub-") {
+		t.Fatalf("expected depth-1 opaque fused-sub- token from minted parent, got %q", subResp.Token)
 	}
-	// Presenting depth-1 minted JWT to /v1/tokens/substitute MUST fail 403!
+	// Presenting depth-1 substitute token to /v1/tokens/substitute MUST fail 403!
 	depth2Rec := doJSONRequest(t, router, http.MethodPost, "/v1/tokens/substitute", nil, map[string]any{
 		"name": "grandchild", "allow": []string{"acme-billing:getInvoice"},
 	}, subResp.Token)
 	if depth2Rec.Code != http.StatusForbidden {
-		t.Fatalf("depth-2 minted substitute = %d, want 403", depth2Rec.Code)
+		t.Fatalf("depth-2 substitute = %d, want 403", depth2Rec.Code)
 	}
 
-	// 7. Graceful workload self-revoke via POST /v1/tokens/revoke kills the JWT immediately!
+	// 7. Graceful workload self-revoke via POST /v1/tokens/revoke kills the token immediately!
 	selfRevokeRec := doJSONRequest(t, router, http.MethodPost, "/v1/tokens/revoke", nil, nil, bobResp.AccessToken)
 	if selfRevokeRec.Code != http.StatusOK {
 		t.Fatalf("POST /v1/tokens/revoke = %d %s", selfRevokeRec.Code, selfRevokeRec.Body.String())
 	}
-	if _, err := compositeValidator.ValidateExecutionToken(context.Background(), bobResp.AccessToken); !errors.Is(err, auth.ErrExecutionTokenUnauthorized) {
-		t.Fatalf("self-revoked minted JWT unexpectedly succeeded: %v", err)
+	if _, err := opaqueValidator.ValidateExecutionToken(context.Background(), bobResp.AccessToken); !errors.Is(err, auth.ErrExecutionTokenUnauthorized) {
+		t.Fatalf("self-revoked token unexpectedly succeeded: %v", err)
 	}
 
-	// 8. Zero-secret local developer mint (POST /v1/grants/{id}/mint) works for owner_team_id member!
+	// 8. Local developer mint (POST /v1/grants/{id}/mint) mints a regular opaque fused-tok-... for owner_team_id member!
 	devMintRec := doJSONRequest(t, router, http.MethodPost, "/v1/grants/checkout-agent/mint", &devActor, map[string]any{
 		"allow":      []string{"acme-billing:getInvoice"},
 		"expires_in": 180,
@@ -1417,8 +1444,13 @@ func TestExecutionGrantsOIDCExchangeTeamApprovalsAndInstantKill(t *testing.T) {
 	if devMintRec.Code != http.StatusOK || devMintRec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("developer mint = %d cc=%q body=%s", devMintRec.Code, devMintRec.Header().Get("Cache-Control"), devMintRec.Body.String())
 	}
+	var devMintResp TokenExchangeResponse
+	_ = json.Unmarshal(devMintRec.Body.Bytes(), &devMintResp)
+	if !strings.HasPrefix(devMintResp.AccessToken, "fused-tok-") {
+		t.Fatalf("expected opaque fused-tok- credential from developer mint, got %q", devMintResp.AccessToken)
+	}
 
-	// 9. Register a live SSE stream under Alice's minted Grant JWT, then withdraw owning-team approval -> SYNCHRONOUS INSTANT KILL!
+	// 9. Register a live SSE stream under Alice's token, then tighten & withdraw owning-team approval -> SYNCHRONOUS INSTANT KILL!
 	_, sseCtx, unregisterSSE := sseHub.RegisterWithGrant(context.Background(), aliceID.TokenID, aliceID.ParentTokenID, aliceID.GrantID)
 	defer unregisterSSE()
 
@@ -1430,12 +1462,12 @@ func TestExecutionGrantsOIDCExchangeTeamApprovalsAndInstantKill(t *testing.T) {
 	if tightenRec.Code != http.StatusOK {
 		t.Fatalf("pure tightening PUT /v1/grants = %d %s", tightenRec.Code, tightenRec.Body.String())
 	}
-	// Pure tightening bumped grant_rev AND synchronously killed the old SSE stream & old minted JWT!
+	// Pure tightening bumped grant_rev AND synchronously killed the old SSE stream & old token!
 	if sseCtx.Err() == nil {
 		t.Fatal("expected pure Grant tightening to synchronously cancel live SSE stream on older grant_rev")
 	}
-	if _, err := compositeValidator.ValidateExecutionToken(context.Background(), aliceResp.AccessToken); !errors.Is(err, auth.ErrExecutionTokenUnauthorized) {
-		t.Fatal("expected old-rev Alice JWT to fail immediately after Grant tightening")
+	if _, err := opaqueValidator.ValidateExecutionToken(context.Background(), aliceResp.AccessToken); !errors.Is(err, auth.ErrExecutionTokenUnauthorized) {
+		t.Fatal("expected old-rev Alice token to fail immediately after Grant tightening")
 	}
 
 	// Now actor_mode is 'required': exchange omitting actor_token MUST return 400 actor_token_required!
@@ -1455,9 +1487,9 @@ func TestExecutionGrantsOIDCExchangeTeamApprovalsAndInstantKill(t *testing.T) {
 	}
 	var freshResp TokenExchangeResponse
 	_ = json.Unmarshal(freshExRec.Body.Bytes(), &freshResp)
-	freshID, err := compositeValidator.ValidateExecutionToken(context.Background(), freshResp.AccessToken)
+	freshID, err := opaqueValidator.ValidateExecutionToken(context.Background(), freshResp.AccessToken)
 	if err != nil {
-		t.Fatalf("validate fresh JWT: %v", err)
+		t.Fatalf("validate fresh token: %v", err)
 	}
 	_, liveSSE2, unregisterSSE2 := sseHub.RegisterWithGrant(context.Background(), freshID.TokenID, freshID.ParentTokenID, freshID.GrantID)
 	defer unregisterSSE2()
@@ -1468,11 +1500,11 @@ func TestExecutionGrantsOIDCExchangeTeamApprovalsAndInstantKill(t *testing.T) {
 	if teamRevokeRec.Code != http.StatusOK {
 		t.Fatalf("team approval revoke = %d %s", teamRevokeRec.Code, teamRevokeRec.Body.String())
 	}
-	// BEFORE returning 200, team approval revocation MUST have killed live SSE streams AND invalidated the minted JWT!
+	// BEFORE returning 200, team approval revocation MUST have killed live SSE streams AND invalidated the token!
 	if liveSSE2.Err() == nil {
 		t.Fatal("expected team approval revocation to synchronously cancel live SSE stream before HTTP 200")
 	}
-	if _, err := compositeValidator.ValidateExecutionToken(context.Background(), freshResp.AccessToken); !errors.Is(err, auth.ErrExecutionTokenUnauthorized) {
+	if _, err := opaqueValidator.ValidateExecutionToken(context.Background(), freshResp.AccessToken); !errors.Is(err, auth.ErrExecutionTokenUnauthorized) {
 		t.Fatal("expected fresh minted JWT to be rejected immediately after team approval revocation")
 	}
 }
@@ -1570,20 +1602,15 @@ func TestExecutionGrantsSecurityAuditRegressions(t *testing.T) {
 	}
 	keyRing := auth.NewStaticSigningKeyRing(genKey.KID, genKey.PrivateKey, map[string]ed25519.PublicKey{genKey.KID: genKey.PublicKey}, []json.RawMessage{genKey.PublicKeyJWK})
 	jwksCache := oidcverify.NewJWKSCache(oidcverify.JWKSCacheOptions{})
-	grantCache := auth.NewGrantStateCache(testStore)
-	mintedValidator := auth.NewMintedJWTValidator(auth.MintedJWTValidatorOptions{
-		KeyRing: keyRing, GrantCache: grantCache, RevokedLoader: testStore,
-		ExpectedIssuer: engineOrigin, ExpectedAudience: engineOrigin,
-	})
-	compositeValidator := auth.NewCompositeExecutionTokenValidator(nil, mintedValidator)
-	broadcaster := apptokeninvalidation.NewExecutionGrantBroadcaster(apptokeninvalidation.NewFanoutInvalidator(compositeValidator), nil)
+	opaqueValidator := auth.NewExecutionTokenValidator(testStore.ExecutionTokens())
+	broadcaster := apptokeninvalidation.NewExecutionGrantBroadcaster(apptokeninvalidation.NewFanoutInvalidator(opaqueValidator), nil)
 	oidcPub := &recordingOIDCPublisher{}
 
 	router := chi.NewRouter()
 	MountOIDCProviderControlRoutes(router, OIDCProviderControlDeps{Store: testStore, JWKSCache: jwksCache, Publisher: oidcPub, PublicURL: engineOrigin})
 	MountExecutionGrantControlRoutes(router, ExecutionGrantControlDeps{Store: testStore, KeyRing: keyRing, Broadcaster: broadcaster, PublicURL: engineOrigin})
-	MountTokenExchangeRoutes(router, TokenExchangeDeps{Store: testStore, KeyRing: keyRing, Validator: compositeValidator, Invalidator: compositeValidator, JWKSCache: jwksCache, PublicURL: engineOrigin})
-	MountExecutionTokenRuntimeRoutesWithSigner(router, testStore, compositeValidator, keyRing, engineOrigin)
+	MountTokenExchangeRoutes(router, TokenExchangeDeps{Store: testStore, KeyRing: keyRing, Validator: opaqueValidator, Invalidator: opaqueValidator, JWKSCache: jwksCache, PublicURL: engineOrigin})
+	MountExecutionTokenRuntimeRoutesWithSigner(router, testStore, opaqueValidator, keyRing, engineOrigin)
 
 	workloadIdP := startFakeOIDCIdP(t)
 	actorIdP := startFakeOIDCIdP(t)
@@ -1751,13 +1778,13 @@ func TestExecutionGrantsSecurityAuditRegressions(t *testing.T) {
 		t.Fatalf("B2 Vector A failed: auth_connection_id on actor-bound minted substitute = %d, want 403 (%s)", forgedConnSub.Code, forgedConnSub.Body.String())
 	}
 
-	// M4: Bucket override on depth-1 minted JWT substitute MUST fail closed with 400!
+	// M4: Bucket widening to a foreign bucket on a depth-1 substitute MUST fail closed with 403!
 	bucketOverrideSub := doJSONRequest(t, router, http.MethodPost, "/v1/tokens/substitute", nil, map[string]any{
 		"name": "bkt-sub", "allow": []string{"svc-a:read"},
-		"default_bucket_id": bucketA.ID.String(),
+		"default_bucket_id": uuid.NewString(),
 	}, validActResp.AccessToken)
-	if bucketOverrideSub.Code != http.StatusBadRequest {
-		t.Fatalf("M4 failed: bucket override on minted substitute = %d, want 400 (%s)", bucketOverrideSub.Code, bucketOverrideSub.Body.String())
+	if bucketOverrideSub.Code != http.StatusForbidden {
+		t.Fatalf("M4 failed: foreign bucket override on substitute = %d, want 403 (%s)", bucketOverrideSub.Code, bucketOverrideSub.Body.String())
 	}
 
 	// B6: isPureExecutionGrantNarrowing MUST reject stripping version pins or fixed bindings!

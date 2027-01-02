@@ -1272,6 +1272,7 @@ func cloneExecutionRequestRecord(src store.ExecutionRequestRecord) *store.Execut
 		copied.IdempotencyKeyHash = &v
 	}
 	copied.ParentTokenID = cloneOptionalUUID(src.ParentTokenID)
+	copied.GrantID = cloneOptionalUUID(src.GrantID)
 	copied.ServiceID = cloneOptionalUUID(src.ServiceID)
 	copied.BucketID = cloneOptionalUUID(src.BucketID)
 	copied.AuthConnectionID = cloneOptionalUUID(src.AuthConnectionID)
@@ -1336,6 +1337,22 @@ func (r *inMemoryExecutionRequestRepo) ReserveOrReplay(ctx context.Context, req 
 	return cloneExecutionRequestRecord(*stored), false, nil
 }
 
+// RecordCompleted stores a settled execution log entry directly without counting as a reservation or idempotency lock.
+func (r *inMemoryExecutionRequestRepo) RecordCompleted(ctx context.Context, req store.ExecutionRequestRecord) error {
+	// Mirror pgxpool behavior: cancelled contexts fail closed unless detached.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Ignore duplicate execution IDs identically to ON CONFLICT (execution_id) DO NOTHING.
+	if _, exists := r.byID[req.ExecutionID]; exists {
+		return nil
+	}
+	r.byID[req.ExecutionID] = cloneExecutionRequestRecord(req)
+	return nil
+}
+
 // MarkRunning transitions a queued record to running.
 func (r *inMemoryExecutionRequestRepo) MarkRunning(ctx context.Context, executionID uuid.UUID) error {
 	// Mirror pgxpool behavior by rejecting already-cancelled contexts.
@@ -1368,11 +1385,13 @@ func (r *inMemoryExecutionRequestRepo) Complete(ctx context.Context, executionID
 	rec.Status = terminal.Status
 	rec.StatusCode = terminal.StatusCode
 	rec.OutputJSON = append([]byte(nil), terminal.OutputJSON...)
+	rec.ActionRequired = append([]byte(nil), terminal.ActionRequired...)
 	rec.BucketID = cloneOptionalUUID(terminal.BucketID)
 	rec.AuthConnectionID = cloneOptionalUUID(terminal.AuthConnectionID)
 	rec.ErrorCode = terminal.ErrorCode
 	rec.ErrorMessage = terminal.ErrorMessage
 	rec.ErrorRetryable = terminal.ErrorRetryable
+	rec.ProviderLatencyMs = terminal.ProviderLatencyMs
 	completedAt := terminal.CompletedAt.UTC()
 	rec.CompletedAt = &completedAt
 	return cloneExecutionRequestRecord(*rec), nil
@@ -1979,7 +1998,7 @@ func TestRuntimeExecutionReceiptStoreCapacityEvictionProtectsActiveAndIndetermin
 	if err != nil {
 		t.Fatalf("reserve indet: %v", err)
 	}
-	receiptStore.Complete(context.Background(), indetID, runtimeStatusIndeterminate, 504, nil, nil, nil, &RuntimeExecutionErrorDetail{Code: "upstream_timeout", Message: "timeout"}, time.Now().UTC())
+	receiptStore.Complete(context.Background(), indetID, runtimeStatusIndeterminate, 504, nil, nil, nil, nil, &RuntimeExecutionErrorDetail{Code: "upstream_timeout", Message: "timeout"}, nil, time.Now().UTC())
 
 	// Entry 2: completed entry (eligible for capacity eviction).
 	compID := uuid.New()
@@ -1993,7 +2012,7 @@ func TestRuntimeExecutionReceiptStoreCapacityEvictionProtectsActiveAndIndetermin
 	if err != nil {
 		t.Fatalf("reserve comp: %v", err)
 	}
-	receiptStore.Complete(context.Background(), compID, runtimeStatusCompleted, 200, json.RawMessage(`{"ok":true}`), nil, nil, nil, time.Now().UTC())
+	receiptStore.Complete(context.Background(), compID, runtimeStatusCompleted, 200, json.RawMessage(`{"ok":true}`), nil, nil, nil, nil, nil, time.Now().UTC())
 
 	// Entry 3 triggers capacity eviction (cap == 2): compID must be evicted while indetID survives!
 	thirdID := uuid.New()

@@ -267,6 +267,16 @@ func UnifiedAppConfigApplyHandler(configStore store.ConfigRepository, s store.St
 			return
 		}
 
+		// Derive V3 service selections from the compiled manifest's AST-verified `entries[].operations`
+		// so connected services and operations are persisted on every newly applied Fused App version.
+		selectionsJSON := json.RawMessage(`[]`)
+		if derivedSelections, _, deriveErr := deriveCapabilityAppSelectionsFromManifest(ctx, s, bundle.Manifest); deriveErr == nil && len(derivedSelections) > 0 {
+			// Only replace the empty JSON array when serialization succeeds cleanly.
+			if encoded, marshalErr := json.Marshal(derivedSelections); marshalErr == nil && len(encoded) > 0 {
+				selectionsJSON = encoded
+			}
+		}
+
 		params := store.ApplyAppConfigPlanParams{
 			Plan: store.ApplyConfigPlanParams{
 				State: store.UpsertConfigStateParams{
@@ -290,7 +300,7 @@ func UnifiedAppConfigApplyHandler(configStore store.ConfigRepository, s store.St
 				AppID:              appID,
 				OwnerSubjectID:     planOwnerSubjectID(plan),
 				OwnerTeamID:        planOwnerTeamID(plan),
-				Selections:         json.RawMessage(`[]`),
+				Selections:         selectionsJSON,
 				ScopeSchemaVersion: models.AppScopeSchemaVersion,
 				Status:             store.AppStatusActive,
 				Kind:               store.AppKindUnifiedApp,

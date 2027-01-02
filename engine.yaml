@@ -31,11 +31,6 @@ nats:
   #   key_file: "/run/secrets/nats-client-key.pem"
   #   server_name: "nats.example.com"
 engine:
-  # Shared execution budget; increase concurrency for I/O-heavy workloads after measurement.
-  unified_apps:
-    max_concurrency: 1
-    queue_capacity: 256
-    queue_timeout_seconds: 5
   # Local dev override for Fused Cloud Registry (omit in production to use https://registry.usefused.com/graphql).
   cloud_registry_endpoint: "http://127.0.0.1:8090/graphql"
   # Optional Enterprise Local Registry URL; when set, internal specs and default lookups use Local Registry first.

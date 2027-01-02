@@ -62,12 +62,11 @@ func WorkspaceHandler(s store.Store, verifier ServiceVerifier, masterKey []byte,
 	r.Post("/services", addServiceHandler(s, verifier))
 	// Private webhook bodies stay under the authenticated workspace control namespace and exact receipt scope.
 	r.Get("/services/{service_id}/webhooks/{registration_id}/receipts/{event_id}/diagnostics", WebhookDiagnosticsHandler(s, masterKey))
-	// Imported catalogs remain private; mutations additionally require authoritative service ownership.
-	ownership, _ := verifier.(ServiceVisibilityResolver)
+	// Bucket-scoped MCP catalogs let each team sync factual capabilities using their bucket's credentials or OAuth connections.
 	catalogFetcher, _ := verifier.(registryMCPCatalogFetcher)
 	r.Get("/services/{id}/versions/{version_id}/mcp-catalog", GetMCPCatalogHandlerWithRegistry(s, catalogFetcher))
-	r.Post("/services/{id}/versions/{version_id}/mcp-catalog/discover", DiscoverMCPCatalogHandler(s, masterKey, ownership))
-	r.Post("/services/{id}/versions/{version_id}/mcp-catalog/apply", ApplyMCPCatalogHandler(s, ownership))
+	r.Post("/services/{id}/versions/{version_id}/mcp-catalog/discover", DiscoverMCPCatalogHandler(s, masterKey, catalogFetcher))
+	r.Post("/services/{id}/versions/{version_id}/mcp-catalog/apply", ApplyMCPCatalogHandler(s))
 	r.Post("/services/{id}/versions/{version_id}/refresh", RefreshServiceContractHandler(s, runtimeContractFetcher(verifier)))
 	r.Delete("/services/{id}", removeServiceHandler(s))
 

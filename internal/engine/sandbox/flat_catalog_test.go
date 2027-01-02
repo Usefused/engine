@@ -821,3 +821,240 @@ func TestFlatCatalogResolverScopedProviderTargets(t *testing.T) {
 		}
 	}
 }
+
+// TestFlatCatalogMultiSurfaceIsolationAndDeferredMCP verifies that OpenAPI, MCP, and A2A operations on one service
+// coexist without cross-surface prefixing (`svc:get_me`, `svc/mcp:get_me`, `svc/a2a:sendMessage`), wrong-surface calls
+// fail closed with ErrFlatCatalogOperationNotFound, and unsynced DeferredMCPURL projects/resolves `/mcp` tools without
+// masking unknown primary REST endpoints.
+func TestFlatCatalogMultiSurfaceIsolationAndDeferredMCP(t *testing.T) {
+	ctx := context.Background()
+	svcID, verID := uuid.New(), uuid.New()
+	deferredSvcID, deferredVerID := uuid.New(), uuid.New()
+	appFamilyID, appID := uuid.New(), uuid.New()
+
+	fixture := &stubFlatCatalogFixture{
+		services: []store.WorkspaceService{
+			{ServiceID: svcID, ServiceSlug: "@local/github-mcp", ServiceName: "GitHub Multi-Surface"},
+			{ServiceID: deferredSvcID, ServiceSlug: "@local/deferred-gh", ServiceName: "GitHub Deferred MCP"},
+		},
+		versions: map[uuid.UUID][]store.WorkspaceServiceVersion{
+			svcID:         {{ID: uuid.New(), ServiceID: svcID, Version: "1.0.0", ServiceVersionID: verID, Status: "active"}},
+			deferredSvcID: {{ID: uuid.New(), ServiceID: deferredSvcID, Version: "1.0.0", ServiceVersionID: deferredVerID, Status: "active"}},
+		},
+		metadata: map[uuid.UUID]*fusedobject.ServiceMetadata{
+			verID: {
+				ID:               svcID,
+				ServiceVersionID: verID,
+				Name:             "GitHub Multi-Surface",
+				BaseURL:          "https://api.github.test",
+			},
+			deferredVerID: {
+				ID:               deferredSvcID,
+				ServiceVersionID: deferredVerID,
+				Name:             "GitHub Deferred MCP",
+				BaseURL:          "https://api.github.test",
+				DeferredMCPURL:   "https://mcp.github.test/mcp",
+			},
+		},
+		endpoints: map[uuid.UUID][]fusedobject.Endpoint{
+			verID: {
+				{
+					ID:                   uuid.New(),
+					Name:                 "get_me",
+					Description:          "REST current user",
+					Method:               "GET",
+					Path:                 "/user",
+					NormalizedPath:       "/user",
+					ProviderProtocol:     "rest",
+					StableKey:            "rest:GET:/user",
+					SecurityRequirements: authrouting.Requirements{{}},
+				},
+				{
+					ID:                   uuid.New(),
+					Name:                 "get_rate_limit",
+					Description:          "REST rate limit",
+					Method:               "GET",
+					Path:                 "/rate_limit",
+					NormalizedPath:       "/rate_limit",
+					ProviderProtocol:     "rest",
+					StableKey:            "rest:GET:/rate_limit",
+					SecurityRequirements: authrouting.Requirements{{}},
+				},
+				{
+					ID:               uuid.New(),
+					Name:             "get_me",
+					Description:      "MCP current user tool",
+					Method:           "POST",
+					Path:             "/mcp/tools/get_me",
+					NormalizedPath:   "/mcp/tools/get_me",
+					ProviderProtocol: "mcp",
+					OperationKind:    "tool",
+					StableKey:        "mcp:tool:get_me",
+					OperationServers: fusedobject.Servers{{URL: "https://mcp.github.test/mcp", IsDefault: true}},
+					SecurityRequirements: authrouting.Requirements{{}},
+				},
+				{
+					ID:               uuid.New(),
+					Name:             "search_repositories",
+					Description:      "MCP repository search tool",
+					Method:           "POST",
+					Path:             "/mcp/tools/search_repositories",
+					NormalizedPath:   "/mcp/tools/search_repositories",
+					ProviderProtocol: "mcp",
+					OperationKind:    "tool",
+					StableKey:        "mcp:tool:search_repositories",
+					OperationServers: fusedobject.Servers{{URL: "https://mcp.github.test/mcp", IsDefault: true}},
+					SecurityRequirements: authrouting.Requirements{{}},
+				},
+				{
+					ID:                   uuid.New(),
+					Name:                 "sendMessage",
+					Description:          "A2A sendMessage action",
+					Method:               "POST",
+					Path:                 "/a2a/message/send",
+					NormalizedPath:       "/a2a/message/send",
+					ProviderProtocol:     "a2a",
+					StableKey:            "a2a:action:sendMessage",
+					OperationServers:     fusedobject.Servers{{URL: "https://agent.github.test/a2a", IsDefault: true}},
+					SecurityRequirements: authrouting.Requirements{{}},
+				},
+			},
+			deferredVerID: {
+				{
+					ID:                   uuid.New(),
+					Name:                 "get_me",
+					Description:          "REST current user",
+					Method:               "GET",
+					Path:                 "/user",
+					NormalizedPath:       "/user",
+					ProviderProtocol:     "rest",
+					StableKey:            "rest:GET:/user",
+					SecurityRequirements: authrouting.Requirements{{}},
+				},
+			},
+		},
+		apps: []CapabilityAppSnapshot{{
+			AppFamilyID: appFamilyID,
+			Slug:        "my-app",
+			Versions: []CapabilityAppVersionSnapshot{{
+				AppID:   appID,
+				Version: "1.0.0",
+				Status:  store.AppStatusActive,
+				Bundle: &store.UnifiedAppBundle{
+					Manifest: json.RawMessage(`{"schemaVersion":1,"kind":"capability_app","app":{"name":"my-app","version":"1.0.0"},"entries":{"run":{"idempotency":"off","inputSchema":{"type":"object"},"outputSchema":{"type":"object"},"operations":[]}}}`),
+				},
+			}},
+		}},
+	}
+
+	resolver := NewFlatCatalogResolverWithSources(fixture, fixture, fixture, fixture, fixture)
+
+	// 1. Base wildcard `github-mcp:*` projects all 3 surfaces with zero cross-surface `mcp_`/`a2a_` prefixing.
+	allSurfID := buildTestIdentity(t, store.ExecutionToken{
+		AllowedOperations: []string{"github-mcp:*", "my-app:*"},
+	})
+	allCat, err := resolver.ProjectCatalog(ctx, allSurfID)
+	// Multi-surface projection must succeed cleanly.
+	if err != nil {
+		t.Fatalf("ProjectCatalog(all surfaces) failed: %v", err)
+	}
+	gotOps := make([]string, 0, len(allCat.Operations))
+	for _, op := range allCat.Operations {
+		gotOps = append(gotOps, op.Operation)
+	}
+	wantOps := []string{
+		"github-mcp/a2a:sendMessage",
+		"github-mcp/mcp:get_me",
+		"github-mcp/mcp:search_repositories",
+		"github-mcp:get_me",
+		"github-mcp:get_rate_limit",
+		"my-app:run",
+	}
+	if len(gotOps) != len(wantOps) {
+		t.Fatalf("ProjectCatalog(all surfaces) ops = %v, want %v", gotOps, wantOps)
+	}
+	for i := range wantOps {
+		// Verify exact sorted flat-catalog operation identifiers across all three surfaces.
+		if gotOps[i] != wantOps[i] {
+			t.Fatalf("ProjectCatalog[%d] = %q, want %q (all=%v)", i, gotOps[i], wantOps[i], gotOps)
+		}
+	}
+
+	// 2. Surface-scoped wildcards project ONLY their matching surface.
+	mcpOnlyCat, err := resolver.ProjectCatalog(ctx, buildTestIdentity(t, store.ExecutionToken{
+		AllowedOperations: []string{"github-mcp/mcp:*"},
+	}))
+	if err != nil || len(mcpOnlyCat.Operations) != 2 || mcpOnlyCat.Operations[0].Operation != "github-mcp/mcp:get_me" || mcpOnlyCat.Operations[1].Operation != "github-mcp/mcp:search_repositories" {
+		t.Fatalf("ProjectCatalog(mcp only) = (%+v, %v)", mcpOnlyCat.Operations, err)
+	}
+	a2aOnlyCat, err := resolver.ProjectCatalog(ctx, buildTestIdentity(t, store.ExecutionToken{
+		AllowedOperations: []string{"github-mcp/a2a:*"},
+	}))
+	if err != nil || len(a2aOnlyCat.Operations) != 1 || a2aOnlyCat.Operations[0].Operation != "github-mcp/a2a:sendMessage" {
+		t.Fatalf("ProjectCatalog(a2a only) = (%+v, %v)", a2aOnlyCat.Operations, err)
+	}
+
+	// 3. ResolveOperation routes identical `get_me` names to the exact requested surface without collision.
+	restMe, err := resolver.ResolveOperation(ctx, allSurfID, "github-mcp:get_me")
+	if err != nil || restMe.Endpoint == nil || restMe.Endpoint.ProviderProtocol != "rest" || restMe.Endpoint.Path != "/user" {
+		t.Fatalf("ResolveOperation(REST get_me) = (%+v, %v)", restMe, err)
+	}
+	mcpMe, err := resolver.ResolveOperation(ctx, allSurfID, "github-mcp/mcp:get_me")
+	if err != nil || mcpMe.Endpoint == nil || mcpMe.Endpoint.ProviderProtocol != "mcp" || mcpMe.Endpoint.Path != "/mcp/tools/get_me" {
+		t.Fatalf("ResolveOperation(MCP get_me) = (%+v, %v)", mcpMe, err)
+	}
+	a2aSend, err := resolver.ResolveOperation(ctx, allSurfID, "github-mcp/a2a:sendMessage")
+	if err != nil || a2aSend.Endpoint == nil || a2aSend.Endpoint.ProviderProtocol != "a2a" {
+		t.Fatalf("ResolveOperation(A2A sendMessage) = (%+v, %v)", a2aSend, err)
+	}
+
+	// 4. Wrong-surface calls (including `/mcp` or `/a2a` on a Capability App) must fail closed with ErrFlatCatalogOperationNotFound.
+	for _, wrongSurfaceOp := range []string{
+		"github-mcp:search_repositories",
+		"github-mcp:sendMessage",
+		"github-mcp/mcp:get_rate_limit",
+		"github-mcp/a2a:get_me",
+		"my-app/mcp:run",
+		"my-app/a2a:run",
+	} {
+		if _, err := resolver.ResolveOperation(ctx, allSurfID, wrongSurfaceOp); !errors.Is(err, ErrFlatCatalogOperationNotFound) {
+			t.Fatalf("ResolveOperation(wrong surface %q) err = %v, want ErrFlatCatalogOperationNotFound", wrongSurfaceOp, err)
+		}
+	}
+	// Unknown surfaces fail closed at parse time with ErrFlatCatalogOperationInvalid.
+	if _, err := resolver.ResolveOperation(ctx, allSurfID, "github-mcp/foo:get_me"); !errors.Is(err, ErrFlatCatalogOperationInvalid) {
+		t.Fatalf("ResolveOperation(unknown surface) err = %v, want ErrFlatCatalogOperationInvalid", err)
+	}
+
+	// 5. Unsynced DeferredMCPURL projects and resolves `deferred-gh/mcp:get_me` alongside REST `deferred-gh:get_me`
+	//    while still rejecting unknown primary REST operations (`deferred-gh:unknown_op`).
+	deferredID := buildTestIdentity(t, store.ExecutionToken{
+		AllowedOperations: []string{
+			"deferred-gh:get_me",
+			"deferred-gh/mcp:get_me",
+			"deferred-gh:unknown_op",
+		},
+	})
+	deferredCat, err := resolver.ProjectCatalog(ctx, deferredID)
+	// Deferred MCP catalog projection must emit both REST get_me and deferred MCP get_me without inventing unknown REST ops.
+	if err != nil || len(deferredCat.Operations) != 2 ||
+		deferredCat.Operations[0].Operation != "deferred-gh/mcp:get_me" ||
+		deferredCat.Operations[1].Operation != "deferred-gh:get_me" {
+		t.Fatalf("ProjectCatalog(deferred MCP) = (%+v, %v)", deferredCat.Operations, err)
+	}
+	deferredMCPRes, err := resolver.ResolveOperation(ctx, deferredID, "deferred-gh/mcp:get_me")
+	// Deferred `/mcp` resolution must synthesize a callable MCP tool targeting DeferredMCPURL.
+	if err != nil || deferredMCPRes.Endpoint == nil || deferredMCPRes.Endpoint.ProviderProtocol != "mcp" ||
+		len(deferredMCPRes.Endpoint.OperationServers) != 1 || deferredMCPRes.Endpoint.OperationServers[0].URL != "https://mcp.github.test/mcp" {
+		t.Fatalf("ResolveOperation(deferred MCP get_me) = (%+v, %v)", deferredMCPRes, err)
+	}
+	deferredRESTRes, err := resolver.ResolveOperation(ctx, deferredID, "deferred-gh:get_me")
+	// Primary REST `get_me` on the same deferred service must still resolve to the OpenAPI endpoint.
+	if err != nil || deferredRESTRes.Endpoint == nil || deferredRESTRes.Endpoint.ProviderProtocol != "rest" {
+		t.Fatalf("ResolveOperation(deferred REST get_me) = (%+v, %v)", deferredRESTRes, err)
+	}
+	// Unknown primary REST operation on a deferred MCP service must still fail closed with ErrFlatCatalogOperationNotFound.
+	if _, err := resolver.ResolveOperation(ctx, deferredID, "deferred-gh:unknown_op"); !errors.Is(err, ErrFlatCatalogOperationNotFound) {
+		t.Fatalf("ResolveOperation(deferred unknown REST) err = %v, want ErrFlatCatalogOperationNotFound", err)
+	}
+}

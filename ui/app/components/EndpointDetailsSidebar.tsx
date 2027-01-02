@@ -11,7 +11,7 @@ import {
   type SchemaContract,
 } from "~/lib/api";
 import { stripLinks } from "~/lib/format";
-import { typescriptSDKCallExample } from "~/lib/sdk-code-example";
+import { runtimeCallExample } from "~/lib/sdk-code-example";
 import { webhookSchemaPending } from "~/lib/webhook-schema";
 
 interface ComponentReferenceScope {
@@ -91,6 +91,8 @@ function responseContractsMatch(responses: Record<string, ResponseContract> | un
 // operationDisplayType derives the badge from canonical protocol and response contracts.
 function operationDisplayType(endpoint: IntegrationObject): string {
   if (endpoint.isWebhook) return "Webhook";
+  if (endpoint.provider_protocol === "mcp") return "MCP";
+  if (endpoint.provider_protocol === "a2a") return "A2A";
   if (endpoint.provider_protocol === "graphql" || endpoint.graphql_query || endpoint.method === "GRAPHQL") return "GraphQL";
   if (responseContractsMatch(endpoint.responses, (response) => response.representations?.some((item) => item.media_type === "application/octet-stream") === true)) return "File Transfer";
   if (responseContractsMatch(endpoint.responses, (response) => response.representations?.some((item) => Boolean(item.sse)) === true)) return "Event Stream";
@@ -107,19 +109,16 @@ function OperationMetadata({ endpoint }: { endpoint: IntegrationObject }) {
     endpoint.normalized_path && ["Normalized path", endpoint.normalized_path],
     endpoint.stable_key && ["Stable key", endpoint.stable_key],
   ].filter(Boolean) as [string, string][];
-  const hasPolicy = Boolean(endpoint.pagination || endpoint.security_requirements?.length);
   // An empty technical disclosure provides no useful inspection target.
-  if (facts.length === 0 && !hasPolicy) return null;
-  return <OperationTechnicalDetails facts={facts}>
-      {/* Raw policy remains inspectable on demand rather than dominating the summary. */}
-      {hasPolicy && <OperationCodeExample label="Execution policy" language="JSON" code={JSON.stringify({ pagination: endpoint.pagination, security_requirements: endpoint.security_requirements }, null, 2)} copyLabel="Copy execution policy" />}
-  </OperationTechnicalDetails>;
+  if (facts.length === 0) return null;
+  return <OperationTechnicalDetails facts={facts} />;
 }
 
 export interface EndpointDetailsSidebarProps {
   selectedEndpoint: IntegrationObject;
   setSelectedEndpoint: (ep: IntegrationObject | null) => void;
-  srv: { id: string; name: string };
+  // Accept nullable canonical_ref from GraphQL Service payloads without forcing callers to coerce.
+  srv: { id: string; name: string; slug?: string; canonical_ref?: string | null };
   drift: DriftSnapshot[];
   driftAction: string | null;
   handleDismiss: (id: string) => void;
@@ -150,9 +149,11 @@ export default function EndpointDetailsSidebar({
   const responseSchemas = canonicalResponseSchemas(selectedEndpoint.responses);
   const endpointDrift = drift.filter((snapshot) => snapshot.integration_object_id === selectedEndpoint.id);
 
+  // Prefer canonical_ref or slug so code examples match exact flat-catalog target syntax.
+  const serviceRef = srv.canonical_ref || srv.slug || srv.name;
   return <OperationDetailsPanel label={`Operation ${selectedEndpoint.name}`} onClose={/** Dismiss without changing the selected service version. */ () => setSelectedEndpoint(null)} header={<EndpointSidebarHeader endpoint={selectedEndpoint} endpointType={endpointType} close={/** Header dismissal shares the panel lifecycle. */ () => setSelectedEndpoint(null)} />}>
     <EndpointDriftPanel snapshots={endpointDrift} driftAction={driftAction} handleDismiss={handleDismiss} handleApply={handleApply} />
-    <EndpointContractContent endpoint={selectedEndpoint} isLoading={isLoading} requestSchema={requestSchema} responseSchemas={responseSchemas} serviceId={srv.id} serviceName={srv.name} componentScope={componentScope} allowRemoteRefs={allowRemoteRefs} />
+    <EndpointContractContent endpoint={selectedEndpoint} isLoading={isLoading} requestSchema={requestSchema} responseSchemas={responseSchemas} serviceId={srv.id} serviceRef={serviceRef} componentScope={componentScope} allowRemoteRefs={allowRemoteRefs} />
   </OperationDetailsPanel>;
 }
 
@@ -239,20 +240,20 @@ function ContractValue({ label, value, className }: { label: string; value: unkn
 }
 
 // EndpointContractContent switches between loading and exact contract sections.
-function EndpointContractContent({ endpoint, isLoading, requestSchema, responseSchemas, serviceId, serviceName, componentScope, allowRemoteRefs }: {
+function EndpointContractContent({ endpoint, isLoading, requestSchema, responseSchemas, serviceId, serviceRef, componentScope, allowRemoteRefs }: {
   endpoint: IntegrationObject;
   isLoading: boolean;
   requestSchema?: JsonSchemaNode;
   responseSchemas: CanonicalResponseSchema[];
   serviceId: string;
-  serviceName: string;
+  serviceRef: string;
 } & ComponentReferenceScope) {
   // Defer contract presentation until the selected version has finished loading.
   if (isLoading) return <div className="flex min-h-[300px] flex-1 items-center justify-center text-slate-400"><Loader2 className="mr-3 h-8 w-8 animate-spin text-blue-500" />Loading endpoint details...</div>;
   return (
     <OperationDetailsBody>
       <EndpointSummary endpoint={endpoint} />
-      <GeneratedSDKExample endpoint={endpoint} serviceName={serviceName} requestSchema={requestSchema} />
+      <RuntimeSDKExample endpoint={endpoint} serviceRef={serviceRef} requestSchema={requestSchema} />
       {/* Missing parameter contracts stay empty rather than inventing fields. */}
       <OperationParameterTable parameters={endpoint.parameters ?? []} />
       <RequestSchemaSection endpoint={endpoint} schema={requestSchema} serviceId={serviceId} componentScope={componentScope} allowRemoteRefs={allowRemoteRefs} />
@@ -275,11 +276,10 @@ function EndpointSummary({ endpoint }: { endpoint: IntegrationObject }) {
   </OperationSummary>;
 }
 
-// GeneratedSDKExample displays the matching generated call or subscription
-// without exposing credentials or provider-derived examples.
-function GeneratedSDKExample({ endpoint, serviceName, requestSchema }: { endpoint: IntegrationObject; serviceName: string; requestSchema?: JsonSchemaNode }) {
-  const code = typescriptSDKCallExample(serviceName, endpoint, requestSchema);
-  return <OperationSection title="Use in an app"><OperationCodeExample label="Generated SDK example" language="TypeScript" code={code} copyLabel="Copy generated SDK example" /></OperationSection>;
+/** Displays the Fused v1 flat-catalog runtime call or event subscription snippet without embedding secrets. */
+function RuntimeSDKExample({ endpoint, serviceRef, requestSchema }: { endpoint: IntegrationObject; serviceRef: string; requestSchema?: JsonSchemaNode }) {
+  const code = runtimeCallExample(serviceRef, endpoint, requestSchema);
+  return <OperationSection title="Use with Fused Runtime"><OperationCodeExample label="Runtime SDK example" language="TypeScript" code={code} copyLabel="Copy runtime SDK example" /></OperationSection>;
 }
 
 // WebhookSchemaNotice explains the observation path without presenting an

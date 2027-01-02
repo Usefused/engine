@@ -45,9 +45,10 @@ const (
 	runtimeStatusQueued        = "queued"
 	runtimeStatusPending       = "pending"
 	runtimeStatusRunning       = "running"
-	runtimeStatusCompleted     = "completed"
-	runtimeStatusFailed        = "failed"
-	runtimeStatusIndeterminate = "indeterminate"
+	runtimeStatusCompleted      = "completed"
+	runtimeStatusFailed         = "failed"
+	runtimeStatusIndeterminate  = "indeterminate"
+	runtimeStatusActionRequired = "action_required"
 )
 
 var (
@@ -78,6 +79,9 @@ type RuntimeExecutionErrorDetail struct {
 
 // RuntimeExecutionReceipt is the canonical execution envelope returned by POST /v1/execute,
 // GET /v1/executions/{id}, and POST /v1/executions/{id}/rerun, matching runtime-types.ts.
+// Internal control-plane attribution fields (BucketID, TokenID, ParentTokenID, AuthConnectionID)
+// are retained in memory and durable storage for operator log lookup (`fused-cli logs <execution-id>`)
+// without leaking control-plane identifiers on every runtime or LLM response.
 type RuntimeExecutionReceipt struct {
 	ExecutionID      uuid.UUID                    `json:"execution_id"`
 	Operation        string                       `json:"operation"`
@@ -85,12 +89,13 @@ type RuntimeExecutionReceipt struct {
 	Status           string                       `json:"status"`
 	StatusCode       int                          `json:"status_code,omitempty"`
 	Output           json.RawMessage              `json:"output,omitempty"`
+	ActionRequired   *RuntimeActionRequired       `json:"action_required,omitempty"`
 	Error            *RuntimeExecutionErrorDetail `json:"error,omitempty"`
 	ReadHandle       string                       `json:"read_handle,omitempty"`
-	BucketID         *uuid.UUID                   `json:"bucket_id,omitempty"`
-	TokenID          uuid.UUID                    `json:"token_id"`
-	ParentTokenID    *uuid.UUID                   `json:"parent_token_id"`
-	AuthConnectionID *uuid.UUID                   `json:"auth_connection_id,omitempty"`
+	BucketID         *uuid.UUID                   `json:"-"`
+	TokenID          uuid.UUID                    `json:"-"`
+	ParentTokenID    *uuid.UUID                   `json:"-"`
+	AuthConnectionID *uuid.UUID                   `json:"-"`
 	IdempotencyKey   string                       `json:"idempotency_key,omitempty"`
 	Replayed         bool                         `json:"replayed,omitempty"`
 	Attempt          int                          `json:"attempt,omitempty"`
@@ -102,6 +107,9 @@ type RuntimeExecutionReceipt struct {
 // PostgreSQL execution request storage (for cross-replica Idempotency-Key deduplication and async polling).
 type RuntimeReceiptStore interface {
 	ReserveOrReplay(ctx context.Context, entry *storedRuntimeExecution) (*RuntimeExecutionReceipt, bool, error)
+	// RecordCompleted persists one already-settled execution log record (such as an unkeyed synchronous native read)
+	// so every execution_id remains inspectable via control-plane logs without adding pre-dispatch reservation overhead.
+	RecordCompleted(ctx context.Context, entry *storedRuntimeExecution)
 	Delete(ctx context.Context, executionID uuid.UUID)
 	ReleaseIdempotency(ctx context.Context, executionID uuid.UUID)
 	MarkRunning(ctx context.Context, executionID uuid.UUID)
@@ -111,9 +119,11 @@ type RuntimeReceiptStore interface {
 		status string,
 		statusCode int,
 		output json.RawMessage,
+		actionRequired *RuntimeActionRequired,
 		bucketID *uuid.UUID,
 		authConnID *uuid.UUID,
 		errDetail *RuntimeExecutionErrorDetail,
+		providerLatencyMs *int,
 		completedAt time.Time,
 	) (RuntimeExecutionReceipt, bool)
 	GetForPrincipal(ctx context.Context, executionID uuid.UUID, identity auth.ExecutionTokenIdentity, readHandleHash string) (*storedRuntimeExecution, error)
@@ -128,6 +138,7 @@ type TokenRuntimeHandlerDeps struct {
 	Validator auth.ExecutionTokenValidator
 	Executor  *sandbox.TokenRuntimeExecutor
 	Receipts  RuntimeReceiptStore
+	Connect   *RuntimeConnectService
 	Now       func() time.Time
 }
 
@@ -145,6 +156,8 @@ type runtimeIdempotencyKey struct {
 type storedRuntimeExecution struct {
 	receipt             RuntimeExecutionReceipt
 	principalID         uuid.UUID
+	grantID             *uuid.UUID
+	transport           string
 	scopeFingerprint    string
 	readHandleHash      string
 	resolvedKind        sandbox.FlatCatalogKind
@@ -156,6 +169,7 @@ type storedRuntimeExecution struct {
 	requestInput        map[string]any
 	requestSelector     sandbox.TokenExecutionSelector
 	requestPagination   *engine.PaginationIntent
+	providerLatencyMs   *int
 	orderElem           *list.Element
 	done                chan struct{}
 	expiresAt           time.Time
@@ -289,6 +303,36 @@ func (s *RuntimeExecutionReceiptStore) ReserveOrReplay(
 	return nil, false, nil
 }
 
+// RecordCompleted stores a settled execution log entry in memory without registering an idempotency key.
+func (s *RuntimeExecutionReceiptStore) RecordCompleted(_ context.Context, entry *storedRuntimeExecution) {
+	// Ignore nil entries defensively.
+	if s == nil || entry == nil || entry.receipt.ExecutionID == uuid.Nil {
+		return
+	}
+	now := s.now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.evictExpiredLocked(now)
+	// Never overwrite an already-recorded execution ID.
+	if _, exists := s.byID[entry.receipt.ExecutionID]; exists {
+		return
+	}
+	// Preserve memory bounds when adding completed ephemeral log entries.
+	for len(s.byID) >= s.maxEntries && s.order.Len() > 0 {
+		front := s.order.Front()
+		candID, _ := front.Value.(uuid.UUID)
+		rec, exists := s.byID[candID]
+		// Stop before evicting protected fences.
+		if exists && isProtectedRuntimeFenceStatus(rec.receipt.Status) {
+			break
+		}
+		s.deleteReceiptLocked(candID)
+	}
+	entry.expiresAt = now.Add(s.ttl)
+	entry.orderElem = s.order.PushBack(entry.receipt.ExecutionID)
+	s.byID[entry.receipt.ExecutionID] = entry
+}
+
 // Delete removes an aborted pre-execution reservation in O(1) with zero tombstones while
 // refusing to delete already-settled terminal receipts or indeterminate fences.
 func (s *RuntimeExecutionReceiptStore) Delete(_ context.Context, executionID uuid.UUID) {
@@ -341,9 +385,11 @@ func (s *RuntimeExecutionReceiptStore) Complete(
 	status string,
 	statusCode int,
 	output json.RawMessage,
+	actionRequired *RuntimeActionRequired,
 	bucketID *uuid.UUID,
 	authConnID *uuid.UUID,
 	errDetail *RuntimeExecutionErrorDetail,
+	providerLatencyMs *int,
 	completedAt time.Time,
 ) (RuntimeExecutionReceipt, bool) {
 	s.mu.Lock()
@@ -356,9 +402,11 @@ func (s *RuntimeExecutionReceiptStore) Complete(
 	rec.receipt.Status = status
 	rec.receipt.StatusCode = statusCode
 	rec.receipt.Output = cloneRawJSON(output)
+	rec.receipt.ActionRequired = cloneActionRequired(actionRequired)
 	rec.receipt.BucketID = cloneOptionalUUID(bucketID)
 	rec.receipt.AuthConnectionID = cloneOptionalUUID(authConnID)
 	rec.receipt.Error = cloneErrorDetail(errDetail)
+	rec.providerLatencyMs = providerLatencyMs
 	rec.receipt.CompletedAt = completedAt.UTC().Format(time.RFC3339Nano)
 	// Signal any bounded Prefer: wait=N waiters once the terminal state is committed.
 	if rec.done != nil {
@@ -556,6 +604,8 @@ func (s *PostgresRuntimeReceiptStore) ReserveOrReplay(
 		PrincipalID:        entry.principalID,
 		TokenID:            entry.receipt.TokenID,
 		ParentTokenID:      cloneOptionalUUID(entry.receipt.ParentTokenID),
+		GrantID:            cloneOptionalUUID(entry.grantID),
+		Transport:          entry.transport,
 		ScopeFingerprint:   entry.scopeFingerprint,
 		Operation:          entry.receipt.Operation,
 		OperationKind:      string(entry.resolvedKind),
@@ -588,6 +638,90 @@ func (s *PostgresRuntimeReceiptStore) ReserveOrReplay(
 		return &projected, true, nil
 	}
 	return nil, false, nil
+}
+
+// RecordCompleted persists one already-settled execution log record to PostgreSQL using a detached
+// bounded context so unkeyed synchronous native reads remain inspectable via `fused-cli logs <execution-id>`.
+func (s *PostgresRuntimeReceiptStore) RecordCompleted(ctx context.Context, entry *storedRuntimeExecution) {
+	// Guard against uninitialized store references or empty entries.
+	if s == nil || s.repo == nil || entry == nil || entry.receipt.ExecutionID == uuid.Nil {
+		return
+	}
+	selectorBytes, err := marshalOptionalRuntimeSelector(entry.requestSelector)
+	// Drop unserializable selector metadata rather than failing the completed caller response.
+	if err != nil {
+		selectorBytes = nil
+	}
+	paginationBytes, err := marshalOptionalRuntimePagination(entry.requestPagination)
+	// Drop unserializable pagination metadata rather than failing the completed caller response.
+	if err != nil {
+		paginationBytes = nil
+	}
+	var serviceID *uuid.UUID
+	// Persist canonical service UUID on native operations when resolved.
+	if entry.resolvedServiceID != uuid.Nil {
+		copied := entry.resolvedServiceID
+		serviceID = &copied
+	}
+	createdAt, parseCreatedErr := time.Parse(time.RFC3339Nano, entry.receipt.CreatedAt)
+	// Fall back to current UTC time when CreatedAt was omitted or malformed.
+	if parseCreatedErr != nil || createdAt.IsZero() {
+		createdAt = s.now().UTC()
+	}
+	completedAt := s.now().UTC()
+	// Preserve exact terminal completion timestamp when present on the receipt.
+	if entry.receipt.CompletedAt != "" {
+		if parsed, parseErr := time.Parse(time.RFC3339Nano, entry.receipt.CompletedAt); parseErr == nil && !parsed.IsZero() {
+			completedAt = parsed.UTC()
+		}
+	}
+	actionBytes, _ := marshalOptionalActionRequired(entry.receipt.ActionRequired)
+	record := store.ExecutionRequestRecord{
+		ExecutionID:       entry.receipt.ExecutionID,
+		PrincipalID:       entry.principalID,
+		TokenID:           entry.receipt.TokenID,
+		ParentTokenID:     cloneOptionalUUID(entry.receipt.ParentTokenID),
+		GrantID:           cloneOptionalUUID(entry.grantID),
+		Transport:         entry.transport,
+		ScopeFingerprint:  entry.scopeFingerprint,
+		Operation:         entry.receipt.Operation,
+		OperationKind:     string(entry.resolvedKind),
+		OperationVersion:  entry.resolvedVersion,
+		ServiceID:         serviceID,
+		ServiceSlug:       entry.resolvedServiceSlug,
+		RequestHash:       entry.requestHash,
+		CanonicalInput:    append([]byte(nil), entry.canonicalInput...),
+		RequestSelector:   selectorBytes,
+		RequestPagination: paginationBytes,
+		ReadHandleHash:    entry.readHandleHash,
+		Status:            entry.receipt.Status,
+		StatusCode:        entry.receipt.StatusCode,
+		OutputJSON:        cloneRawJSON(entry.receipt.Output),
+		ActionRequired:    actionBytes,
+		BucketID:          cloneOptionalUUID(entry.receipt.BucketID),
+		AuthConnectionID:  cloneOptionalUUID(entry.receipt.AuthConnectionID),
+		Attempt:           entry.receipt.Attempt,
+		ProviderLatencyMs: entry.providerLatencyMs,
+		CreatedAt:         createdAt.UTC(),
+		UpdatedAt:         completedAt,
+		CompletedAt:       &completedAt,
+		ExpiresAt:         completedAt.Add(s.ttl),
+	}
+	// Persist classified error metadata without storing provider secrets.
+	if entry.receipt.Error != nil {
+		record.ErrorCode = entry.receipt.Error.Code
+		record.ErrorMessage = entry.receipt.Error.Message
+		// Copy explicit retryable flag when present on the error detail.
+		if entry.receipt.Error.Retryable != nil {
+			record.ErrorRetryable = *entry.receipt.Error.Retryable
+		}
+	}
+	writeCtx, cancel := detachedReceiptWriteContext(ctx)
+	defer cancel()
+	// Log only a sanitized error code if post-execution audit logging fails; never fail the caller response.
+	if err := s.repo.RecordCompleted(writeCtx, record); err != nil {
+		slog.WarnContext(writeCtx, "Failed to record completed execution log", slog.String("error_code", "execution_log_record_failed"))
+	}
 }
 
 // Delete cleans up a pre-dispatch reservation from PostgreSQL using a detached bounded context
@@ -640,22 +774,27 @@ func (s *PostgresRuntimeReceiptStore) Complete(
 	status string,
 	statusCode int,
 	output json.RawMessage,
+	actionRequired *RuntimeActionRequired,
 	bucketID *uuid.UUID,
 	authConnID *uuid.UUID,
 	errDetail *RuntimeExecutionErrorDetail,
+	providerLatencyMs *int,
 	completedAt time.Time,
 ) (RuntimeExecutionReceipt, bool) {
 	// Guard against uninitialized store references.
 	if s == nil || s.repo == nil {
 		return RuntimeExecutionReceipt{}, false
 	}
+	actionBytes, _ := marshalOptionalActionRequired(actionRequired)
 	terminal := store.ExecutionRequestTerminalState{
-		Status:           status,
-		StatusCode:       statusCode,
-		OutputJSON:       cloneRawJSON(output),
-		BucketID:         cloneOptionalUUID(bucketID),
-		AuthConnectionID: cloneOptionalUUID(authConnID),
-		CompletedAt:      completedAt.UTC(),
+		Status:            status,
+		StatusCode:        statusCode,
+		OutputJSON:        cloneRawJSON(output),
+		ActionRequired:    actionBytes,
+		BucketID:          cloneOptionalUUID(bucketID),
+		AuthConnectionID:  cloneOptionalUUID(authConnID),
+		ProviderLatencyMs: providerLatencyMs,
+		CompletedAt:       completedAt.UTC(),
 	}
 	// Project optional error details without persisting any provider secrets.
 	if errDetail != nil {
@@ -722,9 +861,14 @@ func (s *PostgresRuntimeReceiptStore) GetForPrincipal(
 		serviceID = *rec.ServiceID
 	}
 	serviceSlug := rec.ServiceSlug
-	// Recover service slug from canonical "<service>:<op>" when omitted on service rows.
+	// Recover base service slug from canonical "<service>[/<surface>]:<op>" when omitted on service rows.
 	if serviceSlug == "" && rec.OperationKind == store.ExecutionRequestKindService {
-		serviceSlug, _, _ = strings.Cut(rec.Operation, ":")
+		// Strip any /mcp or /a2a surface suffix so scope fingerprints match the owning workspace service.
+		if baseSlug, ok := auth.BaseTargetFromOperation(rec.Operation); ok {
+			serviceSlug = baseSlug
+		} else {
+			serviceSlug, _, _ = strings.Cut(rec.Operation, ":")
+		}
 	}
 	callerScope, scopeErr := computeRuntimeScopeFingerprint(identity, sandbox.FlatCatalogKind(rec.OperationKind), serviceSlug, serviceID)
 	// Enforce exact bucket and fixed-binding scope equality in constant time across replicas.
@@ -798,6 +942,7 @@ func runtimeReceiptFromStoreRecord(rec store.ExecutionRequestRecord) RuntimeExec
 		Status:           rec.Status,
 		StatusCode:       rec.StatusCode,
 		Output:           cloneRawJSON(rec.OutputJSON),
+		ActionRequired:   unmarshalOptionalActionRequired(rec.ActionRequired),
 		BucketID:         cloneOptionalUUID(rec.BucketID),
 		TokenID:          rec.TokenID,
 		ParentTokenID:    cloneOptionalUUID(rec.ParentTokenID),
@@ -845,6 +990,7 @@ type TokenRuntimeHandler struct {
 	validator   auth.ExecutionTokenValidator
 	executor    *sandbox.TokenRuntimeExecutor
 	receipts    RuntimeReceiptStore
+	connect     *RuntimeConnectService
 	now         func() time.Time
 	shutdownCtx context.Context
 	shutdownFn  context.CancelFunc
@@ -871,6 +1017,7 @@ func NewTokenRuntimeHandler(deps TokenRuntimeHandlerDeps) *TokenRuntimeHandler {
 		validator:   deps.Validator,
 		executor:    deps.Executor,
 		receipts:    receipts,
+		connect:     deps.Connect,
 		now:         nowFn,
 		shutdownCtx: shutdownCtx,
 		shutdownFn:  shutdownFn,
@@ -1039,7 +1186,14 @@ func (h *TokenRuntimeHandler) handleCatalog(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	catalog, err := h.executor.Catalog(ctx, identity)
+	selector, selErr := sandbox.ExtractHeaderTokenSelector(r.Header, identity)
+	// Reject malformed, duplicate, verified-actor-conflicting, or control-character X-Fused-* selector headers fail-closed.
+	if selErr != nil {
+		writeRuntimeExecuteError(w, http.StatusBadRequest, "invalid_selector", selErr.Error(), false)
+		return
+	}
+
+	catalog, err := h.executor.CatalogWithSelector(ctx, identity, selector)
 	// Return 503 without leaking store diagnostics when catalog projection fails.
 	if err != nil {
 		span.SetStatus(codes.Error, "catalog_failed")
@@ -1241,7 +1395,7 @@ func (h *TokenRuntimeHandler) executeWithReceipt(
 		resolved.Idempotency == "off" &&
 		idempotencyKey == "" &&
 		!prefer.respondAsync {
-		h.executeEphemeralSyncNative(ctx, w, span, identity, resolved, input, selector, pagination, attempt)
+		h.executeEphemeralSyncNative(ctx, w, span, identity, resolved, scopeFingerprint, canonicalInput, requestHash, input, selector, pagination, attempt)
 		return
 	}
 
@@ -1272,6 +1426,8 @@ func (h *TokenRuntimeHandler) executeWithReceipt(
 			CreatedAt:      now.Format(time.RFC3339Nano),
 		},
 		principalID:         identity.PrincipalID,
+		grantID:             cloneOptionalUUID(identity.GrantID),
+		transport:           string(auth.ExecutionTransportRuntime),
 		scopeFingerprint:    scopeFingerprint,
 		readHandleHash:      readHandleHash,
 		resolvedKind:        resolved.Kind,
@@ -1338,7 +1494,7 @@ func (h *TokenRuntimeHandler) executeWithReceipt(
 		return
 	}
 
-	receipt := h.finalizeReceipt(ctx, entry.receipt, res, execErr)
+	receipt := h.finalizeReceipt(ctx, entry.receipt, resolved.ServiceSlug, selector, res, execErr)
 	// Echo caller-supplied Idempotency-Key on the creation response without storing plaintext keys in PostgreSQL.
 	if receipt.IdempotencyKey == "" {
 		receipt.IdempotencyKey = idempotencyKey
@@ -1357,7 +1513,8 @@ func (h *TokenRuntimeHandler) executeWithReceipt(
 }
 
 // executeEphemeralSyncNative dispatches an unkeyed synchronous native read directly in Go without
-// writing to durable receipt storage, returning a fresh receipt envelope on completion.
+// pre-dispatch reservation overhead, persists a completed execution log row for operator lookup,
+// and returns a fresh receipt envelope on completion.
 func (h *TokenRuntimeHandler) executeEphemeralSyncNative(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -1367,6 +1524,9 @@ func (h *TokenRuntimeHandler) executeEphemeralSyncNative(
 	},
 	identity auth.ExecutionTokenIdentity,
 	resolved sandbox.ResolvedFlatOperation,
+	scopeFingerprint string,
+	canonicalInput []byte,
+	requestHash string,
 	input map[string]any,
 	selector sandbox.TokenExecutionSelector,
 	pagination *engine.PaginationIntent,
@@ -1400,7 +1560,32 @@ func (h *TokenRuntimeHandler) executeEphemeralSyncNative(
 		Attempt:       attempt,
 		CreatedAt:     createdAt.Format(time.RFC3339Nano),
 	}
-	receipt := buildTerminalRuntimeReceipt(ctx, base, res, execErr, h.now().UTC())
+	receipt := h.buildReceiptWithInBandConnect(ctx, base, resolved.ServiceSlug, selector, res, execErr, h.now().UTC())
+	// Mint a read handle: return it when action_required so the caller can resume via POST /v1/executions/{id}/rerun after OAuth,
+	// and discard the plaintext handle on ordinary ephemeral reads so they remain loggable without enabling runtime GET polling.
+	if readHandle, readHandleHash, handleErr := mintRuntimeReadHandle(); handleErr == nil && h.receipts != nil {
+		if receipt.Status == runtimeStatusActionRequired {
+			receipt.ReadHandle = readHandle
+		}
+		h.receipts.RecordCompleted(ctx, &storedRuntimeExecution{
+			receipt:             receipt,
+			principalID:         identity.PrincipalID,
+			grantID:             cloneOptionalUUID(identity.GrantID),
+			transport:           string(auth.ExecutionTransportRuntime),
+			scopeFingerprint:    scopeFingerprint,
+			readHandleHash:      readHandleHash,
+			resolvedKind:        resolved.Kind,
+			resolvedVersion:     resolved.Version,
+			resolvedServiceSlug: resolved.ServiceSlug,
+			resolvedServiceID:   resolved.ServiceID,
+			requestHash:         requestHash,
+			canonicalInput:      append([]byte(nil), canonicalInput...),
+			requestInput:        cloneAnyMap(input),
+			requestSelector:     selector,
+			requestPagination:   clonePaginationIntent(pagination),
+			providerLatencyMs:   res.ProviderLatencyMs,
+		})
+	}
 	span.SetAttributes(
 		attribute.String("execution.id", receipt.ExecutionID.String()),
 		attribute.String("execution.status", receipt.Status),
@@ -1452,7 +1637,7 @@ func (h *TokenRuntimeHandler) runExecutionAsync(
 		if isRuntimePreDispatchError(execErr) {
 			h.receipts.ReleaseIdempotency(bgCtx, executionID)
 		}
-		h.finalizeReceipt(bgCtx, baseReceipt, res, execErr)
+		h.finalizeReceipt(bgCtx, baseReceipt, resolved.ServiceSlug, execReq.Selector, res, execErr)
 	}()
 
 	// Wait up to waitSeconds when the caller requested a bounded synchronous grace period.
@@ -1489,24 +1674,34 @@ func (h *TokenRuntimeHandler) runExecutionAsync(
 	writeRESTExecutionJSON(w, statusCode, snapshot)
 }
 
-// finalizeReceipt persists the terminal execution result or classified post-dispatch failure onto the receipt store.
+// finalizeReceipt persists the terminal execution result (including in-band OAuth action_required links)
+// onto the receipt store and releases any Idempotency-Key fence on action_required so callers can retry cleanly after OAuth.
 func (h *TokenRuntimeHandler) finalizeReceipt(
 	ctx context.Context,
 	base RuntimeExecutionReceipt,
+	serviceSlug string,
+	selector sandbox.TokenExecutionSelector,
 	res sandbox.TokenExecuteResult,
 	execErr error,
 ) RuntimeExecutionReceipt {
 	completedAt := h.now().UTC()
-	projected := buildTerminalRuntimeReceipt(ctx, base, res, execErr, completedAt)
+	projected := h.buildReceiptWithInBandConnect(ctx, base, serviceSlug, selector, res, execErr, completedAt)
+	// When OAuth action_required halted execution before upstream dispatch, detach any Idempotency-Key
+	// so the caller can either retry the original keyed call OR call POST /v1/executions/{id}/rerun after connecting.
+	if projected.Status == runtimeStatusActionRequired {
+		h.receipts.ReleaseIdempotency(ctx, base.ExecutionID)
+	}
 	receipt, ok := h.receipts.Complete(
 		ctx,
 		base.ExecutionID,
 		projected.Status,
 		projected.StatusCode,
 		projected.Output,
+		projected.ActionRequired,
 		projected.BucketID,
 		projected.AuthConnectionID,
 		projected.Error,
+		res.ProviderLatencyMs,
 		completedAt,
 	)
 	// Fall back to the in-memory projected receipt if durable completion encountered a transient write error.
@@ -1514,6 +1709,43 @@ func (h *TokenRuntimeHandler) finalizeReceipt(
 		return projected
 	}
 	return receipt
+}
+
+// buildReceiptWithInBandConnect upgrades ConnectionRequiredError and ReconnectRequiredError failures
+// into status="action_required" with a one-time OAuth authorize_url whenever runtime connect is wired and end_user_ref is present.
+func (h *TokenRuntimeHandler) buildReceiptWithInBandConnect(
+	ctx context.Context,
+	base RuntimeExecutionReceipt,
+	serviceSlug string,
+	selector sandbox.TokenExecutionSelector,
+	res sandbox.TokenExecuteResult,
+	execErr error,
+	completedAt time.Time,
+) RuntimeExecutionReceipt {
+	projected := buildTerminalRuntimeReceipt(ctx, base, res, execErr, completedAt)
+	// Only attempt in-band OAuth connect link generation on missing/revoked OAuth errors when RuntimeConnectService is wired.
+	if execErr == nil || h == nil || h.connect == nil {
+		return projected
+	}
+	action, ok := h.connect.MintActionForExecutionError(ctx, execErr, serviceSlug, selector.AuthType, selector.AuthName, selector.ReturnURL)
+	if !ok || action == nil {
+		return projected
+	}
+	retryTrue := true
+	msg := "End-user OAuth authorization is required before this operation can run. Open action_required.authorize_url, then retry or rerun this execution."
+	// Distinguish re-authorization of an expired/revoked connection from initial connection setup.
+	if action.Reason == "reconnect_required" {
+		msg = "End-user OAuth re-authorization is required before this operation can run. Open action_required.authorize_url, then retry or rerun this execution."
+	}
+	projected.Status = runtimeStatusActionRequired
+	projected.StatusCode = http.StatusConflict
+	projected.ActionRequired = action
+	projected.Error = &RuntimeExecutionErrorDetail{
+		Code:      action.Reason,
+		Message:   msg,
+		Retryable: &retryTrue,
+	}
+	return projected
 }
 
 // buildTerminalRuntimeReceipt constructs the canonical terminal RuntimeExecutionReceipt for both durable and ephemeral paths.
@@ -2210,9 +2442,9 @@ func isProtectedRuntimeFenceStatus(status string) bool {
 
 // isTerminalRuntimeStatus reports whether a receipt lifecycle status has settled permanently.
 func isTerminalRuntimeStatus(status string) bool {
-	// Only completed, failed, and indeterminate outcomes are permanent terminal states.
+	// Completed, failed, indeterminate, and action_required outcomes are settled terminal states eligible for rerun/expiry.
 	switch status {
-	case runtimeStatusCompleted, runtimeStatusFailed, runtimeStatusIndeterminate:
+	case runtimeStatusCompleted, runtimeStatusFailed, runtimeStatusIndeterminate, runtimeStatusActionRequired:
 		return true
 	default:
 		return false
@@ -2235,11 +2467,44 @@ func recordRuntimeTokenSpanAttrs(span interface{ SetAttributes(...attribute.KeyV
 // cloneRuntimeReceipt deep-copies mutable fields of a RuntimeExecutionReceipt.
 func cloneRuntimeReceipt(src RuntimeExecutionReceipt) RuntimeExecutionReceipt {
 	src.Output = cloneRawJSON(src.Output)
+	src.ActionRequired = cloneActionRequired(src.ActionRequired)
 	src.Error = cloneErrorDetail(src.Error)
 	src.BucketID = cloneOptionalUUID(src.BucketID)
 	src.ParentTokenID = cloneOptionalUUID(src.ParentTokenID)
 	src.AuthConnectionID = cloneOptionalUUID(src.AuthConnectionID)
 	return src
+}
+
+// cloneActionRequired deep-copies an optional RuntimeActionRequired pointer.
+func cloneActionRequired(src *RuntimeActionRequired) *RuntimeActionRequired {
+	// Preserve nil pointers when no end-user action is required.
+	if src == nil {
+		return nil
+	}
+	copied := *src
+	return &copied
+}
+
+// marshalOptionalActionRequired encodes an optional RuntimeActionRequired payload to JSONB bytes.
+func marshalOptionalActionRequired(action *RuntimeActionRequired) ([]byte, error) {
+	// Omit JSONB column when no action_required payload is attached.
+	if action == nil {
+		return nil, nil
+	}
+	return json.Marshal(action)
+}
+
+// unmarshalOptionalActionRequired decodes persisted action_required JSONB bytes back into RuntimeActionRequired.
+func unmarshalOptionalActionRequired(raw []byte) *RuntimeActionRequired {
+	// Return nil cleanly when no action_required metadata was stored.
+	if len(raw) == 0 {
+		return nil
+	}
+	var out RuntimeActionRequired
+	if err := json.Unmarshal(raw, &out); err != nil || out.Type == "" {
+		return nil
+	}
+	return &out
 }
 
 // cloneRawJSON copies raw JSON bytes defensively.

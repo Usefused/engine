@@ -445,17 +445,44 @@ func splitCatalogTargetAndVersion(target string) (base, version string, hasVersi
 	return base, version, hasVersion, true
 }
 
-// isValidCatalogTargetBase validates a plain (`<slug>`) or provider-scoped (`@<provider>/<slug>`) target base.
+// isValidCatalogOperationSurface reports whether s names one of Fused's closed-set secondary operation surfaces ("mcp" or "a2a").
+func isValidCatalogOperationSurface(s string) bool {
+	return s == "mcp" || s == "a2a"
+}
+
+// isValidCatalogTargetBase validates a plain (`<slug>[/mcp|/a2a]`) or provider-scoped (`@<provider>/<slug>[/mcp|/a2a]`) target base.
 func isValidCatalogTargetBase(base string) bool {
 	// Bound target slug length and forbid double hyphens or path-traversal dot segments.
 	if len(base) == 0 || len(base) > maxCatalogTargetSlugChars || strings.Contains(base, "--") || strings.Contains(base, "..") {
 		return false
 	}
-	// Apply scoped `@<provider>/<slug>` rules for `@`-prefixed targets and plain slug rules otherwise.
+	// Apply scoped `@<provider>/<slug>[/mcp|/a2a]` rules for `@`-prefixed targets.
 	if strings.HasPrefix(base, "@") {
-		return scopedCatalogTargetPattern.MatchString(base)
+		firstSlash := strings.IndexByte(base, '/')
+		// Require a non-empty provider segment before the first '/' and at least one character after it.
+		if firstSlash <= 1 || firstSlash >= len(base)-1 {
+			return false
+		}
+		rest := base[firstSlash+1:]
+		slug, surf, hasSecondSlash := strings.Cut(rest, "/")
+		// Without a second '/', validate the `@<provider>/<slug>` target directly.
+		if !hasSecondSlash {
+			return scopedCatalogTargetPattern.MatchString(base)
+		}
+		// Secondary surfaces on scoped targets require a non-empty slug and closed-set "mcp" or "a2a" surface.
+		if slug == "" || !isValidCatalogOperationSurface(surf) {
+			return false
+		}
+		return scopedCatalogTargetPattern.MatchString(base[:firstSlash+1+len(slug)])
 	}
-	return plainCatalogTargetPattern.MatchString(base)
+	// Plain targets admit either `<slug>` or `<slug>/mcp` / `<slug>/a2a`.
+	slug, surf, hasSlash := strings.Cut(base, "/")
+	// Unqualified plain targets validate against the plain slug pattern directly.
+	if !hasSlash {
+		return plainCatalogTargetPattern.MatchString(base)
+	}
+	// Qualified plain targets require a valid plain slug and a closed-set "mcp" or "a2a" surface.
+	return isValidCatalogOperationSurface(surf) && plainCatalogTargetPattern.MatchString(slug)
 }
 
 // isValidCatalogTarget validates a plain or scoped catalog target with optional bounded `@<version>` suffix.

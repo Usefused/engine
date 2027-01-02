@@ -2,16 +2,21 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import { Loader2, Plus, Search, X } from "lucide-react";
 import { TypeScriptEditor, type TypeScriptEditorHandle } from "~/components/code/TypeScriptEditor";
 import { api, type ActivatedService } from "~/lib/api";
+import { readAgentContracts } from "~/lib/fused-agent-contracts";
 import { searchServiceEndpoints } from "~/hooks/useEndpointSearch";
 import type { UnifiedServicePin } from "~/lib/unified-app-contract";
 import {
   assignCanonicalCallServiceSlugs,
   canonicalCallServiceSlug,
   filterFusedCallSuggestions,
+  formatFusedCallId,
+  fusedCallMethodBadgeClass,
   planFusedCallSearchRequests,
   type FusedCallServiceTarget,
   type FusedCallSuggestion,
 } from "~/lib/fused-call-autocomplete";
+import type { FusedCallParamSuggestion } from "~/lib/fused-call-param-autocomplete";
+import { loadFusedCallOperationParams, resolveCallOperationTarget } from "~/lib/fused-call-param-contracts";
 
 const MAX_CACHE_ENTRIES = 100;
 const SEARCH_DEBOUNCE_MS = 180;
@@ -89,14 +94,44 @@ function pinToCallSuggestions(
   if (!serviceSlug) return [];
   const serviceName = target?.serviceName || serviceSlug;
   const serviceRef = target?.canonicalRef || alias;
-  return pin.operations.filter(Boolean).map((operationName) => ({
-    callId: `${serviceSlug}:${operationName}`,
-    serviceSlug,
-    serviceName,
-    serviceRef,
-    operationName,
-    selected: true,
-  }));
+  return pin.operations.filter(Boolean).map((rawOperation) => {
+    // Support both bare primary operation names and explicit `/mcp:<op>` / `/a2a:<action>` pins.
+    if (rawOperation.startsWith("mcp:") || rawOperation.startsWith("/mcp:")) {
+      const op = rawOperation.slice(rawOperation.indexOf(":") + 1);
+      return {
+        callId: `${serviceSlug}/mcp:${op}`,
+        serviceSlug,
+        surface: "mcp",
+        serviceName,
+        serviceRef,
+        operationName: op,
+        method: "MCP",
+        selected: true,
+      };
+    }
+    if (rawOperation.startsWith("a2a:") || rawOperation.startsWith("/a2a:")) {
+      const op = rawOperation.slice(rawOperation.indexOf(":") + 1);
+      return {
+        callId: `${serviceSlug}/a2a:${op}`,
+        serviceSlug,
+        surface: "a2a",
+        serviceName,
+        serviceRef,
+        operationName: op,
+        method: "A2A",
+        selected: true,
+      };
+    }
+    return {
+      callId: `${serviceSlug}:${rawOperation}`,
+      serviceSlug,
+      surface: "",
+      serviceName,
+      serviceRef,
+      operationName: rawOperation,
+      selected: true,
+    };
+  });
 }
 
 /** Projects operations already chosen in Config into immediate high-priority autocomplete candidates. */
@@ -131,23 +166,6 @@ function writeBoundedCache(
     if (oldest !== undefined) cache.delete(oldest);
   }
   cache.set(key, value);
-}
-
-/** Maps HTTP verb labels to compact semantic badges inside quick-search operation rows. */
-function quickMethodBadge(method?: string): string {
-  switch ((method ?? "").toUpperCase()) {
-    case "GET":
-      return "bg-emerald-50 text-emerald-700";
-    case "POST":
-      return "bg-blue-50 text-blue-700";
-    case "PUT":
-    case "PATCH":
-      return "bg-amber-50 text-amber-700";
-    case "DELETE":
-      return "bg-red-50 text-red-700";
-    default:
-      return "bg-slate-100 text-slate-600";
-  }
 }
 
 /** Loads enabled workspace operations and runs debounced server-side searchEndpoints lookups for inline and quick-insert UX. */
@@ -220,17 +238,24 @@ function useWorkspaceCallOperations(selectedServices?: Record<string, UnifiedSer
           // Reuse cached pages so repeated keystrokes and backspacing avoid redundant Registry queries.
           if (existing) return existing;
           const endpoints = await searchServiceEndpoints(req.service.serviceId, req.service.version, req.q, 20, 0);
-          const mapped: FusedCallSuggestion[] = endpoints.map((endpoint) => ({
-            callId: `${req.service.serviceSlug}:${endpoint.name}`,
-            serviceSlug: req.service.serviceSlug,
-            serviceName: req.service.serviceName,
-            serviceRef: req.service.canonicalRef,
-            operationName: endpoint.name,
-            method: endpoint.method,
-            path: endpoint.path,
-            description: endpoint.description,
-            deprecated: Boolean(endpoint.deprecated),
-          }));
+          const mapped: FusedCallSuggestion[] = endpoints.map((endpoint) => {
+            const { callId, surface } = formatFusedCallId(req.service.serviceSlug, endpoint);
+            // Display crisp MCP or A2A badges for secondary surfaces while preserving HTTP verbs for primary APIs.
+            const badgeMethod =
+              surface === "mcp" ? "MCP" : surface === "a2a" ? "A2A" : endpoint.method;
+            return {
+              callId,
+              serviceSlug: req.service.serviceSlug,
+              surface,
+              serviceName: req.service.serviceName,
+              serviceRef: req.service.canonicalRef,
+              operationName: endpoint.name,
+              method: badgeMethod,
+              path: endpoint.path,
+              description: endpoint.description,
+              deprecated: Boolean(endpoint.deprecated),
+            };
+          });
           writeBoundedCache(cacheRef.current, cacheKey, mapped);
           return mapped;
         }),
@@ -264,6 +289,68 @@ function useWorkspaceCallOperations(selectedServices?: Record<string, UnifiedSer
   };
 }
 
+/** Caches and loads exact operation input parameters on demand when the cursor enters `fused.call("<id>", { ... })`. */
+function useOperationParamLoader(
+  workspaceServices: FusedCallServiceTarget[],
+  selectedServices?: Record<string, UnifiedServicePin>,
+) {
+  const [paramsByCallId, setParamsByCallId] = useState<Record<string, FusedCallParamSuggestion[]>>({});
+  const [loadingCount, setLoadingCount] = useState(0);
+  const servicesRef = useRef(workspaceServices);
+  servicesRef.current = workspaceServices;
+  const selectedRef = useRef(selectedServices);
+  selectedRef.current = selectedServices;
+  const cacheRef = useRef<Map<string, FusedCallParamSuggestion[]>>(new Map());
+  const inFlightRef = useRef<Set<string>>(new Set());
+  const pendingCallIdRef = useRef<string | null>(null);
+
+  /** Loads and caches flat input parameters for one `<service>:<operation>` target, deduping concurrent reads. */
+  const requestCallParams = useCallback((rawCallId: string) => {
+    const normalizedKey = rawCallId.trim().toLowerCase();
+    if (!normalizedKey) return;
+    const services = servicesRef.current;
+    // Defer lookup until workspaceServices finishes hydrating on initial page load.
+    if (services.length === 0) {
+      pendingCallIdRef.current = rawCallId;
+      return;
+    }
+    const target = resolveCallOperationTarget(rawCallId, services, selectedRef.current);
+    if (!target) return;
+    const cacheKey = `${target.serviceId}:${target.version}:${target.operationName}`;
+    const cached = cacheRef.current.get(cacheKey);
+    if (cached) {
+      setParamsByCallId((prev) => (prev[normalizedKey] === cached ? prev : { ...prev, [normalizedKey]: cached }));
+      return;
+    }
+    // Skip duplicate in-flight fetches while the first contract read is still pending.
+    if (inFlightRef.current.has(cacheKey)) return;
+    inFlightRef.current.add(cacheKey);
+    setLoadingCount((count) => count + 1);
+    void loadFusedCallOperationParams(rawCallId, services, selectedRef.current, readAgentContracts)
+      .then((params) => {
+        cacheRef.current.set(cacheKey, params);
+        setParamsByCallId((prev) => ({ ...prev, [normalizedKey]: params }));
+      })
+      .catch(() => {
+        // Leave editing usable even if Registry is temporarily unreachable for a specific operation.
+      })
+      .finally(() => {
+        inFlightRef.current.delete(cacheKey);
+        setLoadingCount((count) => Math.max(0, count - 1));
+      });
+  }, []);
+
+  // Resume any parameter request made before workspace services finished hydrating on mount.
+  useEffect(() => {
+    if (workspaceServices.length === 0 || !pendingCallIdRef.current) return;
+    const queued = pendingCallIdRef.current;
+    pendingCallIdRef.current = null;
+    requestCallParams(queued);
+  }, [workspaceServices, requestCallParams]);
+
+  return { paramsByCallId, loadingParams: loadingCount > 0, requestCallParams };
+}
+
 /** Keeps Fused v1 App code in one lightweight TypeScript editor with inline `fused.call("` autocomplete and quick-insert. */
 export function UnifiedAppCodeEditor({ source, disabled, onSource, selectedServices }: UnifiedAppCodeEditorProps) {
   // The initial source remains the comparison baseline for later edits in this editor session.
@@ -276,6 +363,8 @@ export function UnifiedAppCodeEditor({ source, disabled, onSource, selectedServi
 
   const { workspaceServices, pickerSuggestions, allSuggestions, searching, searchOperations } =
     useWorkspaceCallOperations(selectedServices);
+  const { paramsByCallId, loadingParams, requestCallParams } =
+    useOperationParamLoader(workspaceServices, selectedServices);
 
   // Trigger server-backed operation search as the user types or opens the quick-insert bar.
   useEffect(() => {
@@ -433,7 +522,7 @@ export function UnifiedAppCodeEditor({ source, disabled, onSource, selectedServi
                       </div>
                       <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
                         {item.method && (
-                          <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${quickMethodBadge(item.method)}`}>
+                          <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase ${fusedCallMethodBadgeClass(item.method)}`}>
                             {item.method}
                           </span>
                         )}
@@ -469,6 +558,9 @@ export function UnifiedAppCodeEditor({ source, disabled, onSource, selectedServi
         callCompletions={allSuggestions}
         onSearchCallCompletions={searchOperations}
         loadingCompletions={searching}
+        callParamsByCallId={paramsByCallId}
+        onRequestCallParams={requestCallParams}
+        loadingCallParams={loadingParams}
         editorHandleRef={editorHandleRef}
       />
     </section>

@@ -29,8 +29,8 @@ openssl rand -base64 32
 2. Paste the contents of [docker-compose.yml](docker-compose.yml) and save.
 3. Set `FUSED_LICENSE_KEY` and `FUSED_ENCRYPTION_KEY` in **Environment Variables**, then click **Deploy**.
 
-## Optional: gRPC & Unified App Workers
+## Optional: gRPC & Production Notes
 
-- **gRPC (`50051`)**: To allow generated SDKs to connect over gRPC, expose port `50051` through Coolify's TCP proxy or a TLS-terminating load balancer and set `FUSED_ENGINE_PUBLIC_GRPC_URL`.
-- **Unified Apps**: Unified Apps run in Engine's embedded QuickJS WebAssembly sandbox under Docker's default seccomp profile—no custom `seccomp.json` or AppArmor profile is needed. Set `FUSED_UNIFIED_APP_WORKER_REQUIRED=true` if you want `/health` to enforce sandbox readiness.
+- **gRPC (`50051`)**: To allow Fused Bridge to connect over gRPC, expose port `50051` through Coolify's TCP proxy or a TLS-terminating load balancer and set `FUSED_ENGINE_PUBLIC_GRPC_URL`.
+- **Fused Apps**: Fused Apps run in Engine's embedded QuickJS WebAssembly sandbox under Docker's default seccomp profile—no custom `seccomp.json`, AppArmor profile, or separate worker service is needed.
 - **Backups**: Always back up both the `fused-postgres-data` volume and your `FUSED_ENCRYPTION_KEY` together.

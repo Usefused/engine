@@ -86,28 +86,9 @@ Every `POST /v1/execute`, `GET /v1/executions/{execution_id}`, and `POST /v1/exe
 
 `GET /v1/catalog` returns only the flat-catalog operations and inbound webhook events authorized for the presenting bearer token (with `input_schema`, `output_schema`, `idempotency`, and `transports`). For zero-secret local type generation without minting a runtime token, run `fused-cli sync --grant <name>` using your CLI login session.
 
-## App Sandbox & Engine-Wide Admission
+## App Sandbox Isolation
 
 Authored TypeScript Apps (`fused/apps/*.ts`) execute inside a capability-empty WebAssembly linear-memory sandbox (`wazero` + `quickjs-ng`) across Linux, macOS, and Windows with zero WASI filesystem, network, or environment imports:
 
 - **Per-family bytecode caching & per-call isolation:** Engine compiles each immutable bundle once at load time and creates a fresh QuickJS runtime and realm per invocation (64 MiB JS heap cap, 96 MiB WASM linear memory ceiling, 384 KiB call-stack cap, 30s execution deadline). Credentials and authorization remain strictly outside WASM memory.
-- **Health readiness:** `/health` reports `unified_app_worker_ready` from a live sandbox probe; set `FUSED_UNIFIED_APP_WORKER_REQUIRED=true` to return HTTP `503` if the sandbox probe fails.
-- **Engine-wide admission budget:** All App executions share one bounded admission controller per Engine replica, configurable via `engine.yaml` or environment variables:
-
-```yaml
-engine:
-  unified_apps:
-    max_concurrency: 1
-    max_worker_concurrency: 4
-    queue_capacity: 256
-    queue_timeout_seconds: 5
-```
-
-| Setting | Default | Allowed range |
-| --- | --- | --- |
-| `FUSED_UNIFIED_APP_MAX_CONCURRENCY` | `max(1, GOMAXPROCS - 1)` | 1–1024 |
-| `FUSED_UNIFIED_APP_MAX_WORKER_CONCURRENCY` | 4 per family | 1–1024 |
-| `FUSED_UNIFIED_APP_QUEUE_CAPACITY` | 256 waiting requests | 1–65536 |
-| `FUSED_UNIFIED_APP_QUEUE_TIMEOUT_SECONDS` | 5 seconds | 1–300 |
-
-Admission exhaustion returns terminal failure codes `execution_capacity_exceeded` (queue full) or `execution_queue_timeout` (wait expired) without starting authored code or provider calls. OpenTelemetry exports `engine.unified_app.admission.wait` and `engine.unified_app.admission.requests` with bounded outcome labels (`admitted`, `full`, `timeout`, `cancelled`).
+- **Startup enforcement & Grant quotas:** Engine initializes its bounded in-process WASM runtime pool at startup (failing fast if initialization ever fails) and enforces per-Grant `rateLimitRpm` and `concurrencyLimit` ceilings before starting authored code or provider calls.

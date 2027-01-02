@@ -17,6 +17,9 @@ type ReconnectRequiredError struct {
 	EndUserRef   string `json:"end_user_ref"`
 	ConnectionID string `json:"connection_id"`
 	Reason       string `json:"reason"`
+	// AuthType and AuthName are retained inside Engine so in-band reconnect sessions target the exact OAuth scheme.
+	AuthType string `json:"-"`
+	AuthName string `json:"-"`
 }
 
 // Error keeps logs readable while the JSON encoder carries the structured
@@ -35,5 +38,7 @@ func newReconnectRequiredError(conn *store.AuthConnection, reason string) *Recon
 		EndUserRef:   conn.EndUserRef,
 		ConnectionID: conn.ID.String(),
 		Reason:       reason,
+		AuthType:     conn.AuthType,
+		AuthName:     conn.AuthName,
 	}
 }

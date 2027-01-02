@@ -6,10 +6,12 @@ import {
   canonicalCallServiceSlug,
   detectFusedCallContext,
   filterFusedCallSuggestions,
+  formatFusedCallId,
   insertFusedCallSnippetAtCursor,
   parseFusedCallQuery,
   planFusedCallSearchRequests,
 } from "./fused-call-autocomplete.ts";
+import { resolveCallOperationTarget, splitCallIdTarget } from "./fused-call-param-contracts.ts";
 
 const sampleServices = [
   { serviceId: "svc-stripe", serviceSlug: "stripe", serviceName: "Stripe", canonicalRef: "@stripe/stripe", version: "2024-06" },
@@ -387,4 +389,64 @@ test("assignCanonicalCallServiceSlugs disambiguates bare vs scoped slugs and pre
     filterFusedCallSuggestions(suggestions, "@acme/billing:").map((item) => item.callId),
     ["@acme/billing:getInvoice"],
   );
+});
+
+// Surface-qualified MCP and A2A autocomplete formats `<slug>/mcp:<op>` and `<slug>/a2a:<action>`, filters cleanly, and resolves param contracts.
+test("surface-qualified MCP and A2A autocomplete planning, filtering, formatting, and param resolution", () => {
+  assert.deepEqual(formatFusedCallId("github-mcp", { name: "get_me", path: "/user" }), {
+    callId: "github-mcp:get_me",
+    surface: "",
+  });
+  assert.deepEqual(formatFusedCallId("github-mcp", { name: "get_me", path: "/mcp/tools/get_me" }), {
+    callId: "github-mcp/mcp:get_me",
+    surface: "mcp",
+  });
+  assert.deepEqual(formatFusedCallId("dispute-agent", { name: "sendMessage", path: "/message:send" }), {
+    callId: "dispute-agent/a2a:sendMessage",
+    surface: "a2a",
+  });
+
+  const multiServices = [
+    { serviceId: "svc-gh", serviceSlug: "github-mcp", serviceName: "GitHub MCP", canonicalRef: "@local/github-mcp", version: "1.0.0" },
+    { serviceId: "svc-a2a", serviceSlug: "dispute-agent", serviceName: "Dispute Agent", canonicalRef: "@local/dispute-agent", version: "1.0.0" },
+  ];
+  assert.deepEqual(
+    planFusedCallSearchRequests(multiServices, "github-mcp/mcp:get").map((r) => [r.service.serviceSlug, r.q]),
+    [["github-mcp", "get"]],
+  );
+  assert.deepEqual(
+    planFusedCallSearchRequests(multiServices, "@local/github-mcp/mcp:").map((r) => [r.service.serviceSlug, r.q]),
+    [["github-mcp", ""]],
+  );
+  assert.deepEqual(
+    planFusedCallSearchRequests(multiServices, "dispute-agent/a2a:send").map((r) => [r.service.serviceSlug, r.q]),
+    [["dispute-agent", "send"]],
+  );
+
+  const multiSuggestions = [
+    { callId: "github-mcp:get_me", serviceSlug: "github-mcp", surface: "", serviceRef: "@local/github-mcp", operationName: "get_me", method: "GET", path: "/user" },
+    { callId: "github-mcp/mcp:get_me", serviceSlug: "github-mcp", surface: "mcp", serviceRef: "@local/github-mcp", operationName: "get_me", method: "MCP", path: "/mcp/tools/get_me" },
+    { callId: "github-mcp/mcp:search_repositories", serviceSlug: "github-mcp", surface: "mcp", serviceRef: "@local/github-mcp", operationName: "search_repositories", method: "MCP", path: "/mcp/tools/search_repositories" },
+    { callId: "dispute-agent/a2a:sendMessage", serviceSlug: "dispute-agent", surface: "a2a", serviceRef: "@local/dispute-agent", operationName: "sendMessage", method: "A2A", path: "/message:send" },
+  ];
+
+  // Unqualified `"github-mcp:"` shows both REST and MCP surfaces; `"github-mcp/mcp:"` isolates strictly to MCP.
+  assert.equal(filterFusedCallSuggestions(multiSuggestions, "github-mcp:").length, 3);
+  assert.deepEqual(
+    filterFusedCallSuggestions(multiSuggestions, "github-mcp/mcp:").map((item) => item.callId),
+    ["github-mcp/mcp:get_me", "github-mcp/mcp:search_repositories"],
+  );
+  assert.deepEqual(
+    filterFusedCallSuggestions(multiSuggestions, "@local/github-mcp/mcp:get").map((item) => item.callId),
+    ["github-mcp/mcp:get_me"],
+  );
+  assert.deepEqual(
+    filterFusedCallSuggestions(multiSuggestions, "dispute-agent/a2a:").map((item) => item.callId),
+    ["dispute-agent/a2a:sendMessage"],
+  );
+
+  // Parameter contract lookup strips `/mcp` and `/a2a` cleanly to locate the base workspace service.
+  assert.deepEqual(splitCallIdTarget("github-mcp/mcp:get_me"), { serviceToken: "github-mcp", operationName: "get_me" });
+  assert.equal(resolveCallOperationTarget("github-mcp/mcp:get_me", multiServices)?.serviceId, "svc-gh");
+  assert.equal(resolveCallOperationTarget("dispute-agent/a2a:sendMessage", multiServices)?.serviceId, "svc-a2a");
 });

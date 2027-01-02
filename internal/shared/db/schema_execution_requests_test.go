@@ -28,7 +28,7 @@ func TestExecutionRequestSchemaQueriesDefinesTablesConstraintsAndIndexes(t *test
 		"request_selector   jsonb",
 		"request_pagination jsonb",
 		"read_handle_hash   text NOT NULL",
-		"status             text NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'indeterminate'))",
+		"status             text NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'indeterminate', 'action_required'))",
 		"status_code        integer NOT NULL DEFAULT 200",
 		"output_json        bytea",
 		"error_code         text",
@@ -62,7 +62,8 @@ func TestExecutionRequestSchemaQueriesDefinesTablesConstraintsAndIndexes(t *test
 		"WHERE idempotency_key_hash IS NOT NULL",
 		"CREATE INDEX IF NOT EXISTS idx_fused_execution_requests_expires",
 		"ON fused_execution_requests(expires_at)",
-		"WHERE status IN ('completed', 'failed')",
+		"WHERE status IN ('completed', 'failed', 'action_required')",
+		"ADD COLUMN IF NOT EXISTS provider_latency_ms integer",
 		"CREATE INDEX IF NOT EXISTS idx_fused_trigger_deliveries_created_at",
 	})
 

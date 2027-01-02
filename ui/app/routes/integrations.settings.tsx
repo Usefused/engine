@@ -19,13 +19,10 @@ import { ManagedAuthCard } from "~/components/settings/ManagedAuthCard";
 import { SettingsLayout, settingsSection } from "~/components/settings/SettingsLayout";
 import { SettingsDisclosureCard } from "~/components/settings/SettingsDisclosureCard";
 
-// readEngineEndpoints resolves the operator's public Engine addresses from the browser runtime.
-function readEngineEndpoints() {
+// readEngineURL resolves the operator's public Engine HTTP origin from the browser runtime.
+function readEngineURL(): string {
   const runtime = window.__FUSED_ENV || {};
-  return {
-    http: runtime.ENGINE_PUBLIC_URL || window.location.origin,
-    grpc: runtime.ENGINE_PUBLIC_GRPC_URL || "",
-  };
+  return runtime.ENGINE_PUBLIC_URL || window.location.origin;
 }
 
 // displayEndpoint returns the configured address or its existing empty-state label.
@@ -46,10 +43,7 @@ export default function SettingsPage() {
   const [regenerating, setRegenerating] = useState(false);
   const [newKey, setNewKey] = useState<string | null>(null);
   const [showRegenConfirm, setShowRegenConfirm] = useState(false);
-  const [engineEndpoints, setEngineEndpoints] = useState({
-    http: "",
-    grpc: "",
-  });
+  const [engineURL, setEngineURL] = useState("");
 
   useEffect(() => {
     api
@@ -64,7 +58,7 @@ export default function SettingsPage() {
 
   useEffect(() => {
     // Browser runtime configuration is unavailable during server rendering.
-    setEngineEndpoints(readEngineEndpoints());
+    setEngineURL(readEngineURL());
   }, []);
 
   // copyEndpoint lets clients reuse the operator-configured endpoint without retyping it.
@@ -116,61 +110,29 @@ export default function SettingsPage() {
       <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden">
         <div className="p-6">
           <h2 className="text-lg font-semibold text-slate-900">
-            Fused Endpoints
+            Fused Engine URL
           </h2>
-          <p className="text-sm text-slate-500 mb-6">
-            Use the Fused URL for the dashboard and HTTP API. Generated SDKs
-            connect to the separate gRPC URL.
+          <p className="text-sm text-slate-500 mb-4">
+            Single URL for the dashboard, CLI, runtime execution, MCP, and event streams.
           </p>
 
-          <div className="space-y-5">
-            <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">
-                Fused Admin URL
-              </label>
-              <div className="flex items-center gap-2">
-                <code className="flex-1 block px-3 py-2 bg-slate-50 border border-slate-200 rounded-md text-sm text-slate-800 break-all">
-                  {displayEndpoint(engineEndpoints.http, "Loading...")}
-                </code>
-                <button
-                  type="button"
-                  data-track="copy_engine_url"
-                  disabled={!engineEndpoints.http}
-                  onClick={() =>
-                    copyEndpoint(engineEndpoints.http, "Fused URL")
-                  }
-                  className="px-3 py-2 bg-white border border-slate-300 text-slate-700 text-sm font-medium rounded-md hover:bg-slate-50 disabled:opacity-50 transition-colors"
-                >
-                  Copy
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-700 mb-1">
-                Fused gRPC URL
-              </label>
-              <div className="flex items-center gap-2">
-                <code className="flex-1 block px-3 py-2 bg-slate-50 border border-slate-200 rounded-md text-sm text-slate-800 break-all">
-                  {displayEndpoint(
-                    engineEndpoints.grpc,
-                    "Not configured by your workspace administrator",
-                  )}
-                </code>
-                <button
-                  type="button"
-                  data-track="copy_engine_grpc_url"
-                  disabled={!engineEndpoints.grpc}
-                  onClick={() => copyEndpoint(engineEndpoints.grpc, "gRPC URL")}
-                  className="px-3 py-2 bg-white border border-slate-300 text-slate-700 text-sm font-medium rounded-md hover:bg-slate-50 disabled:opacity-50 transition-colors"
-                >
-                  Copy
-                </button>
-              </div>
-              <p className="mt-2 text-xs text-slate-500">
-                Set <code className="font-mono">FUSED_ENGINE_GRPC_URL</code> to
-                this value in applications using a generated SDK.
-              </p>
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">
+              Engine URL
+            </label>
+            <div className="flex items-center gap-2">
+              <code className="flex-1 block px-3 py-2 bg-slate-50 border border-slate-200 rounded-md text-sm text-slate-800 break-all">
+                {displayEndpoint(engineURL, "Loading...")}
+              </code>
+              <button
+                type="button"
+                data-track="copy_engine_url"
+                disabled={!engineURL}
+                onClick={() => copyEndpoint(engineURL, "Engine URL")}
+                className="px-3 py-2 bg-white border border-slate-300 text-slate-700 text-sm font-medium rounded-md hover:bg-slate-50 disabled:opacity-50 transition-colors"
+              >
+                Copy
+              </button>
             </div>
           </div>
         </div>
@@ -241,21 +203,9 @@ export default function SettingsPage() {
         )}
       </SettingsDisclosureCard>
 
-      </div>
-      </section>
-
-      {/* Each section keeps its own forms and permission checks unchanged while hidden. */}
-      <section aria-label="Connection branding settings" hidden={activeTab !== "branding"}>
-        <ConnectBrandingCard defaultExpanded />
-      </section>
-      <section aria-label="Managed auth settings" hidden={activeTab !== "managed-auth"}>
-        <div className="min-w-0 w-full"><ManagedAuthCard /></div>
-      </section>
-      <section aria-label="API key settings" hidden={activeTab !== "api-key"}>
-      <div className="min-w-0 w-full">
       <SettingsDisclosureCard
         id="api-key-management-settings"
-        defaultExpanded
+        defaultExpanded={false}
         title="API Key Management"
         description={
           <>
@@ -333,7 +283,16 @@ export default function SettingsPage() {
           </div>
         )}
       </SettingsDisclosureCard>
+
       </div>
+      </section>
+
+      {/* Group provider connection branding and Managed Auth enrollment under one Connections section. */}
+      <section aria-label="Connection settings" hidden={activeTab !== "connections"}>
+        <div className="min-w-0 w-full space-y-6">
+          <ConnectBrandingCard defaultExpanded />
+          <ManagedAuthCard />
+        </div>
       </section>
     </SettingsLayout>
   );

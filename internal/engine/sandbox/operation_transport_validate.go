@@ -3,6 +3,7 @@ package sandbox
 import (
 	"errors"
 	"mime"
+	"net/url"
 	"regexp"
 	"strings"
 
@@ -43,6 +44,7 @@ func validateOperationMethod(method string) error {
 	return nil
 }
 
+// validateOperationWireContract validates operation servers, parameters, path placeholders, and media schemas.
 func validateOperationWireContract(endpoint fusedobject.Endpoint) error {
 	if err := validateOperationServers(endpoint.OperationServers); err != nil {
 		return err
@@ -50,10 +52,104 @@ func validateOperationWireContract(endpoint fusedobject.Endpoint) error {
 	if err := validateRuntimeParameters(endpoint.Parameters); err != nil {
 		return err
 	}
+	// MCP synthetic resource/template paths encode upstream MCP URIs rather than HTTP request paths.
+	if endpoint.ProviderProtocol == models.ProviderProtocolMCP && endpoint.OperationKind == models.OperationKindResource {
+		if err := validateMCPResourcePathParameters(endpoint.Path, endpoint.Parameters); err != nil {
+			return err
+		}
+		return validateEndpointMediaContracts(endpoint)
+	}
 	if err := validateRuntimePathParameters(endpoint.Path, endpoint.Parameters); err != nil {
 		return err
 	}
 	return validateEndpointMediaContracts(endpoint)
+}
+
+// validateMCPResourcePathParameters validates percent-encoded MCP resource and resource-template synthetic paths,
+// supporting both RequestContent-backed template arguments and optional path-located parameter declarations.
+func validateMCPResourcePathParameters(path string, parameters fusedobject.Parameters) error {
+	declared := make(map[string]struct{})
+	for _, parameter := range parameters {
+		// Collect any explicitly declared path parameters so they must match template placeholders when present.
+		if strings.EqualFold(parameter.In, "path") {
+			declared[parameter.Name] = struct{}{}
+		}
+	}
+	// Static MCP resources must unescape to a non-empty URI and declare zero path parameters.
+	if strings.HasPrefix(path, "/mcp/resources/") {
+		unescaped, err := url.PathUnescape(strings.TrimPrefix(path, "/mcp/resources/"))
+		// Reject malformed percent-encoding or empty static MCP resource URIs.
+		if err != nil || strings.TrimSpace(unescaped) == "" {
+			return errors.New("runtime MCP resource path is invalid")
+		}
+		// Static MCP resource URIs do not accept path parameter substitutions.
+		if len(declared) != 0 {
+			return errors.New("runtime path parameter has no placeholder")
+		}
+		return nil
+	}
+	// Parameterized MCP resource templates must unescape to a non-empty URI template with balanced placeholders.
+	if strings.HasPrefix(path, "/mcp/resource-templates/") {
+		tpl, err := url.PathUnescape(strings.TrimPrefix(path, "/mcp/resource-templates/"))
+		// Reject malformed percent-encoding or empty MCP resource templates.
+		if err != nil || strings.TrimSpace(tpl) == "" {
+			return errors.New("runtime MCP resource template path is invalid")
+		}
+		vars, parseErr := extractMCPTemplateVariables(tpl)
+		// Reject unbalanced braces or empty "{}" / "{+}" placeholders at contract admission time.
+		if parseErr != nil {
+			return parseErr
+		}
+		// When template variables are modeled in RequestContent (zero path params), no path parameter check is needed.
+		if len(declared) == 0 {
+			return nil
+		}
+		for _, v := range vars {
+			if _, ok := declared[v]; !ok {
+				return errors.New("runtime path placeholder is undeclared")
+			}
+			delete(declared, v)
+		}
+		// Every declared path parameter must correspond to at least one placeholder in the unescaped template.
+		if len(declared) != 0 {
+			return errors.New("runtime path parameter has no placeholder")
+		}
+		return nil
+	}
+	return errors.New("runtime MCP resource path is invalid")
+}
+
+// extractMCPTemplateVariables parses "{var}" and "{+var}" placeholders from an MCP resource URI template.
+func extractMCPTemplateVariables(tpl string) ([]string, error) {
+	var vars []string
+	for i := 0; i < len(tpl); i++ {
+		// Reject stray closing braces outside a placeholder expression.
+		if tpl[i] == '}' {
+			return nil, errors.New("runtime MCP resource template has unmatched closing brace")
+		}
+		// Advance past literal non-placeholder characters.
+		if tpl[i] != '{' {
+			continue
+		}
+		closeOff := strings.IndexByte(tpl[i+1:], '}')
+		// Reject unclosed opening braces.
+		if closeOff < 0 {
+			return nil, errors.New("runtime MCP resource template has unclosed placeholder")
+		}
+		expr := tpl[i+1 : i+1+closeOff]
+		// Reject nested opening braces inside an expression.
+		if strings.ContainsRune(expr, '{') {
+			return nil, errors.New("runtime MCP resource template has nested brace")
+		}
+		varName := strings.TrimPrefix(expr, "+")
+		// Require a non-empty variable name without whitespace or control characters.
+		if strings.TrimSpace(varName) == "" || varName != strings.TrimSpace(varName) {
+			return nil, errors.New("runtime MCP resource template placeholder is empty")
+		}
+		vars = append(vars, varName)
+		i += closeOff + 1
+	}
+	return vars, nil
 }
 
 // validateRuntimePathParameters enforces a one-to-one declaration mapping so no
@@ -83,19 +179,74 @@ func validateRuntimePathParameters(path string, parameters fusedobject.Parameter
 	return nil
 }
 
+// validateProviderProtocolContract verifies that each endpoint's provider protocol,
+// operation kind, and stable operation key satisfy the exact wire invariants for its protocol family.
 func validateProviderProtocolContract(endpoint fusedobject.Endpoint) error {
+	// Dispatch protocol-specific structural checks so incompatible fields cannot cross protocol boundaries.
 	switch endpoint.ProviderProtocol {
 	case models.ProviderProtocolREST:
+		// REST operations must never carry GraphQL query documents or non-REST operation kinds.
 		if endpoint.GraphQLQuery != nil || endpoint.OperationKind != "" {
 			return errors.New("runtime REST operation has GraphQL semantics")
 		}
 		return nil
 	case models.ProviderProtocolGraphQL:
+		// GraphQL operations require a non-empty query document for envelope serialization.
 		if endpoint.GraphQLQuery == nil || strings.TrimSpace(*endpoint.GraphQLQuery) == "" {
 			return errors.New("runtime GraphQL operation query is missing")
 		}
+		// Only query and mutation GraphQL operations are executable at runtime.
 		if endpoint.OperationKind != models.OperationKindQuery && endpoint.OperationKind != models.OperationKindMutation {
 			return errors.New("runtime GraphQL operation kind is invalid")
+		}
+		return nil
+	case models.ProviderProtocolMCP:
+		// MCP operations never carry GraphQL query documents.
+		if endpoint.GraphQLQuery != nil {
+			return errors.New("runtime MCP operation kind is invalid")
+		}
+		// Every MCP endpoint requires a valid canonical mcp:<kind>:<name> stable operation key.
+		if fusedobject.ValidateStableOperationKey(endpoint.StableKey) != nil {
+			return errors.New("runtime MCP stable operation key is invalid")
+		}
+		// Enforce exact alignment between OperationKind, StableKey prefix, and resource synthetic path namespace.
+		switch endpoint.OperationKind {
+		case models.OperationKindTool:
+			// MCP tools must carry an mcp:tool:<name> stable key.
+			if !strings.HasPrefix(endpoint.StableKey, "mcp:tool:") {
+				return errors.New("runtime MCP stable operation key is invalid")
+			}
+		case models.OperationKindPrompt:
+			// MCP prompts must carry an mcp:prompt:<name> stable key.
+			if !strings.HasPrefix(endpoint.StableKey, "mcp:prompt:") {
+				return errors.New("runtime MCP stable operation key is invalid")
+			}
+		case models.OperationKindResource:
+			// MCP resources must carry an mcp:resource:<name> stable key and a /mcp/resources/ or /mcp/resource-templates/ path.
+			if !strings.HasPrefix(endpoint.StableKey, "mcp:resource:") {
+				return errors.New("runtime MCP stable operation key is invalid")
+			}
+			// Require a non-empty suffix under either static resources or parameterized resource templates.
+			if (!strings.HasPrefix(endpoint.Path, "/mcp/resources/") || len(endpoint.Path) <= len("/mcp/resources/")) &&
+				(!strings.HasPrefix(endpoint.Path, "/mcp/resource-templates/") || len(endpoint.Path) <= len("/mcp/resource-templates/")) {
+				return errors.New("runtime MCP resource path is invalid")
+			}
+		default:
+			return errors.New("runtime MCP operation kind is invalid")
+		}
+		return nil
+	case models.ProviderProtocolA2A:
+		// A2A operations must declare protocol action semantics without GraphQL query documents.
+		if endpoint.GraphQLQuery != nil || endpoint.OperationKind != models.OperationKindAction {
+			return errors.New("runtime A2A operation kind is invalid")
+		}
+		// Require one of the closed canonical A2A action stable keys (sendMessage, getTask, cancelTask).
+		if !strings.HasPrefix(endpoint.StableKey, "a2a:action:") || fusedobject.ValidateStableOperationKey(endpoint.StableKey) != nil {
+			return errors.New("runtime A2A stable operation key is invalid")
+		}
+		// Admit only canonical A2A HTTP+JSON paths and A2A v1.0 / v0.3 JSON-RPC synthetic paths.
+		if !isValidA2AOperationPath(endpoint.Path) {
+			return errors.New("runtime A2A operation path is invalid")
 		}
 		return nil
 	default:
@@ -352,3 +503,16 @@ var runtimeParameterStyles = map[string]map[string]bool{
 }
 
 func boolValue(value *bool) bool { return value != nil && *value }
+
+// isValidA2AOperationPath admits canonical A2A HTTP+JSON paths and A2A v1.0 / v0.3 JSON-RPC synthetic paths.
+func isValidA2AOperationPath(path string) bool {
+	// Match only the closed set of supported A2A HTTP+JSON and JSON-RPC binding paths.
+	switch path {
+	case "/message:send", "/tasks/{id}", "/tasks/{id}:cancel",
+		"/a2a/jsonrpc/SendMessage", "/a2a/jsonrpc/GetTask", "/a2a/jsonrpc/CancelTask",
+		"/a2a/jsonrpc-v0/sendMessage", "/a2a/jsonrpc-v0/getTask", "/a2a/jsonrpc-v0/cancelTask":
+		return true
+	default:
+		return false
+	}
+}

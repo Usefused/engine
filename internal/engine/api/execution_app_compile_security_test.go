@@ -11,12 +11,12 @@ import (
 	"github.com/Usefused/engine/internal/engine/sandbox"
 )
 
-// requireCompileIsolation requires the QuickJS WASM sandbox before running compiler integration checks.
+// requireCompileIsolation verifies the embedded QuickJS WASM sandbox initializes before running compiler integration checks.
 func requireCompileIsolation(t *testing.T) {
 	t.Helper()
-	// Verify QuickJS WASM inspection is available on this host.
-	if !sandbox.IsCapabilityWorkerAvailable(context.Background()) {
-		t.Skip("isolated execution worker is unavailable on this host")
+	// Fail immediately if the embedded QuickJS WASM runtime cannot initialize.
+	if _, err := sandbox.SharedCapabilityWasmEngine(); err != nil {
+		t.Fatalf("embedded QuickJS WASM runtime is unavailable: %v", err)
 	}
 }
 

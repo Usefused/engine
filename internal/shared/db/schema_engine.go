@@ -789,21 +789,31 @@ func engineSchemaQueries() []string {
 		`CREATE INDEX IF NOT EXISTS idx_fused_workspace_service_versions_latest
 		ON fused_workspace_service_versions(service_id, enabled_at DESC, id DESC);`,
 
-		// Imported MCP catalogs are private actor-owned attachments; they never mutate Registry execution contracts.
-		`CREATE TABLE IF NOT EXISTS fused_service_mcp_catalogs (
-            service_id uuid NOT NULL, service_version_id uuid NOT NULL, subject_id uuid NOT NULL,
+		// Drop retired actor-scoped MCP catalog prototype tables before ensuring bucket-scoped catalog tables exist.
+		`DROP TABLE IF EXISTS fused_service_mcp_catalog_revisions;`,
+		`DROP TABLE IF EXISTS fused_service_mcp_catalogs;`,
+		// Bucket-scoped MCP catalogs store factual capability snapshots discovered with a specific bucket's secret or OAuth connection.
+		`CREATE TABLE IF NOT EXISTS fused_bucket_mcp_catalogs (
+            bucket_id uuid NOT NULL REFERENCES fused_buckets(id) ON DELETE CASCADE,
+            service_id uuid NOT NULL,
+            service_version_id uuid NOT NULL,
             current_id uuid,
-            PRIMARY KEY(service_id,service_version_id,subject_id),
+            PRIMARY KEY(bucket_id,service_id,service_version_id),
             FOREIGN KEY(service_id,service_version_id) REFERENCES fused_workspace_service_versions(service_id,service_version_id) ON DELETE CASCADE
         );`,
-		// A server-owned preview becomes an immutable approved revision; only approval metadata changes.
-		`CREATE TABLE IF NOT EXISTS fused_service_mcp_catalog_revisions (
-            id uuid PRIMARY KEY, service_id uuid NOT NULL, service_version_id uuid NOT NULL, subject_id uuid NOT NULL,
-            base_id uuid, bucket_id uuid, payload jsonb NOT NULL CHECK(jsonb_typeof(payload)='object'),
-            expires_at timestamptz NOT NULL, applied_at timestamptz,
-            FOREIGN KEY(service_id,service_version_id,subject_id) REFERENCES fused_service_mcp_catalogs(service_id,service_version_id,subject_id) ON DELETE CASCADE
+		// Immutable server-owned previews become approved bucket revisions upon atomic promotion.
+		`CREATE TABLE IF NOT EXISTS fused_bucket_mcp_catalog_revisions (
+            id uuid PRIMARY KEY,
+            bucket_id uuid NOT NULL,
+            service_id uuid NOT NULL,
+            service_version_id uuid NOT NULL,
+            base_id uuid,
+            payload jsonb NOT NULL CHECK(jsonb_typeof(payload)='object'),
+            expires_at timestamptz NOT NULL,
+            applied_at timestamptz,
+            FOREIGN KEY(bucket_id,service_id,service_version_id) REFERENCES fused_bucket_mcp_catalogs(bucket_id,service_id,service_version_id) ON DELETE CASCADE
         );`,
-		`CREATE INDEX IF NOT EXISTS idx_fused_service_mcp_catalog_revisions_scope ON fused_service_mcp_catalog_revisions(service_id,service_version_id,subject_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_fused_bucket_mcp_catalog_revisions_scope ON fused_bucket_mcp_catalog_revisions(bucket_id,service_id,service_version_id);`,
 
 		// Activated runtime contract snapshots are Engine-local copies of the
 		// Registry's GraphQL projection for one exact service version. They are
@@ -845,6 +855,7 @@ func engineSchemaQueries() []string {
 		`CREATE TABLE IF NOT EXISTS fused_service_contract_endpoints (
 			snapshot_id     uuid NOT NULL REFERENCES fused_service_contract_snapshots(id) ON DELETE CASCADE,
 			endpoint_id     uuid NOT NULL,
+			surface         text NOT NULL DEFAULT '',
 			name            text NOT NULL,
 			method          text NOT NULL DEFAULT '',
 			path            text NOT NULL DEFAULT '',
@@ -852,18 +863,25 @@ func engineSchemaQueries() []string {
 			stable_key      text,
 			operation_json  jsonb NOT NULL,
 			PRIMARY KEY (snapshot_id, endpoint_id),
-			UNIQUE (snapshot_id, name)
+			UNIQUE (snapshot_id, surface, name)
 		);`,
-		// Existing Engines add stable_key in place and backfill from operation_json safely across concurrent boots.
+		// Existing Engines add stable_key and surface in place, drop the legacy surface-unaware name constraint, and backfill safely across concurrent boots.
 		`DO $$
 		BEGIN
-			-- Serialize column convergence across concurrent Engine startups.
+			-- Serialize column and uniqueness convergence across concurrent Engine startups.
 			LOCK TABLE fused_service_contract_endpoints IN SHARE ROW EXCLUSIVE MODE;
 			ALTER TABLE fused_service_contract_endpoints ADD COLUMN IF NOT EXISTS stable_key text;
 			UPDATE fused_service_contract_endpoints
 			SET stable_key = NULLIF(operation_json->>'stable_key', '')
 			WHERE stable_key IS NULL AND operation_json ? 'stable_key' AND operation_json->>'stable_key' <> '';
+			ALTER TABLE fused_service_contract_endpoints ADD COLUMN IF NOT EXISTS surface text NOT NULL DEFAULT '';
+			UPDATE fused_service_contract_endpoints
+			SET surface = lower(operation_json->>'provider_protocol')
+			WHERE surface = '' AND lower(COALESCE(operation_json->>'provider_protocol', '')) IN ('mcp', 'a2a');
+			ALTER TABLE fused_service_contract_endpoints DROP CONSTRAINT IF EXISTS fused_service_contract_endpoints_snapshot_id_name_key;
 		END $$;`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_fused_contract_endpoints_surface_name
+		ON fused_service_contract_endpoints(snapshot_id, surface, name);`,
 		`CREATE INDEX IF NOT EXISTS idx_fused_service_contract_endpoints_stable_key
 		ON fused_service_contract_endpoints(stable_key)
 		WHERE stable_key IS NOT NULL;`,

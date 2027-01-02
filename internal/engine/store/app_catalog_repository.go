@@ -126,12 +126,16 @@ func (s *postgresStore) ListAuthorizedAppsByFamily(ctx context.Context, accountI
 	return scanAppCatalogItems(rows)
 }
 
-// ListAuthorizedAppServiceSummaries counts absent or JSON-null physical lists as empty for imported-only apps.
+// ListAuthorizedAppServiceSummaries counts absent or JSON-null physical lists as empty for imported-only apps
+// and uses the greater of endpoint_ids or semantic operation_names so Capability App selections report accurate counts.
 func (s *postgresStore) ListAuthorizedAppServiceSummaries(ctx context.Context, accountID, appID uuid.UUID, scope accesscontrol.AuthorizedScope) ([]AppServiceSummary, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT service.service_id, COALESCE(service.service_slug, ''), COALESCE(service.service_name, ''),
 		       COALESCE(version.version, ''), COALESCE((selection->>'select_all')::boolean, false),
-		       jsonb_array_length(COALESCE(NULLIF(selection->'endpoint_ids', 'null'::jsonb), '[]'::jsonb)),
+		       GREATEST(
+		         jsonb_array_length(COALESCE(NULLIF(selection->'endpoint_ids', 'null'::jsonb), '[]'::jsonb)),
+		         jsonb_array_length(COALESCE(NULLIF(selection->'operation_names', 'null'::jsonb), '[]'::jsonb))
+		       ),
 		       jsonb_array_length(COALESCE(NULLIF(selection->'webhook_ids', 'null'::jsonb), '[]'::jsonb))
 		FROM fused_apps app
 		CROSS JOIN LATERAL jsonb_array_elements(app.selections) selection

@@ -355,7 +355,8 @@ export function validateEntryName(name: unknown): string {
   return name;
 }
 
-// Split a plain (`<slug>[@ver]`) or scoped (`@<provider>/<slug>[@ver]`) catalog target into base target and optional version pin.
+// Split a plain (`<slug>[/mcp|/a2a][@ver]`) or scoped (`@<provider>/<slug>[/mcp|/a2a][@ver]`) catalog target
+// into its base target (including optional surface) and optional version pin.
 function splitCatalogTargetVersion(target: string): { readonly base: string; readonly version?: string } | undefined {
   // Provider-scoped targets start with `@<provider>/<slug>`, so an optional version `@` may appear only after `/`.
   if (target.startsWith("@")) {
@@ -366,7 +367,7 @@ function splitCatalogTargetVersion(target: string): { readonly base: string; rea
       return undefined;
     }
     const versionAt = target.indexOf("@", slashIdx + 1);
-    // Omit version when no `@` suffix follows the scoped slug segment.
+    // Omit version when no `@` suffix follows the scoped slug or surface segment.
     if (versionAt === -1) {
       return { base: target };
     }
@@ -380,16 +381,56 @@ function splitCatalogTargetVersion(target: string): { readonly base: string; rea
   return { base: target.slice(0, versionAt), version: target.slice(versionAt + 1) };
 }
 
-// Validate the base portion of a catalog target (`<slug>` or `@<provider>/<slug>`) without version suffixes.
+// Report whether a trailing surface segment names one of Fused's closed-set secondary surfaces ("mcp" or "a2a").
+function isValidCatalogOperationSurface(surface: string): boolean {
+  return surface === "mcp" || surface === "a2a";
+}
+
+// Validate a provider-scoped target base (`@<provider>/<slug>` with optional `/mcp` or `/a2a` surface).
+function isValidScopedCatalogTargetBase(base: string): boolean {
+  const firstSlash = base.indexOf("/");
+  // Require a non-empty provider before `/` and at least one character after it.
+  if (firstSlash <= 1 || firstSlash >= base.length - 1) {
+    return false;
+  }
+  const rest = base.slice(firstSlash + 1);
+  const secondSlash = rest.indexOf("/");
+  // Without a second `/`, validate the primary `@<provider>/<slug>` target directly.
+  if (secondSlash === -1) {
+    return SCOPED_CATALOG_TARGET_PATTERN.test(base);
+  }
+  const slug = rest.slice(0, secondSlash);
+  const surface = rest.slice(secondSlash + 1);
+  // Secondary surfaces on scoped targets require a non-empty slug and exact closed-set "mcp" or "a2a" suffix.
+  if (slug.length === 0 || !isValidCatalogOperationSurface(surface)) {
+    return false;
+  }
+  return SCOPED_CATALOG_TARGET_PATTERN.test(base.slice(0, firstSlash + 1 + slug.length));
+}
+
+// Validate a plain target base (`<slug>` with optional `/mcp` or `/a2a` surface).
+function isValidPlainCatalogTargetBase(base: string): boolean {
+  const slashIdx = base.indexOf("/");
+  // Unqualified plain targets validate against the plain slug pattern directly.
+  if (slashIdx === -1) {
+    return PLAIN_CATALOG_TARGET_PATTERN.test(base);
+  }
+  const slug = base.slice(0, slashIdx);
+  const surface = base.slice(slashIdx + 1);
+  // Qualified plain targets admit only `<slug>/mcp` or `<slug>/a2a` (rejecting extra slashes or unknown surfaces).
+  return isValidCatalogOperationSurface(surface) && PLAIN_CATALOG_TARGET_PATTERN.test(slug);
+}
+
+// Validate the base portion of a catalog target (`<slug>[/mcp|/a2a]` or `@<provider>/<slug>[/mcp|/a2a]`) without version suffixes.
 function isValidCatalogTargetBase(base: string): boolean {
   // Bound base target length and forbid consecutive hyphens or path-traversal dot segments.
   if (base.length === 0 || base.length > MAX_CATALOG_TARGET_SLUG_CHARS || base.includes("--") || base.includes("..")) {
     return false;
   }
-  // Enforce scoped `@<provider>/<slug>` grammar for `@`-prefixed targets and plain slug grammar otherwise.
+  // Delegate to scoped or plain surface-aware base target validators.
   return base.startsWith("@")
-    ? SCOPED_CATALOG_TARGET_PATTERN.test(base)
-    : PLAIN_CATALOG_TARGET_PATTERN.test(base);
+    ? isValidScopedCatalogTargetBase(base)
+    : isValidPlainCatalogTargetBase(base);
 }
 
 // Validate an optional inline `@<version>` suffix on a catalog target.

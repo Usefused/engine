@@ -216,52 +216,90 @@ func (c *NATSClient) InitStream(streamName string, subjects []string) error {
 	return nil
 }
 
+const (
+	tokenQuotaStateTTL      = 10 * time.Minute
+	tokenQuotaMaxValueSize  = 64 * 1024
+)
+
 // InitProviderRateLimitBucket provisions the compacted, replicated state used
 // on the provider execution path. A bounded TTL prevents abandoned service
 // versions from accumulating forever; PostgreSQL can conservatively recover a
 // scope if it is used again after expiry.
 func (c *NATSClient) InitProviderRateLimitBucket() (nats.KeyValue, error) {
+	return c.initCompactedKVBucket(
+		ProviderRateLimitBucket,
+		"Fused provider rate-limit coordination state",
+		ProviderRateLimitKVStream(),
+		"provider rate-limit",
+		providerRateLimitStateTTL,
+		providerRateLimitMaxValueSize,
+	)
+}
+
+// InitTokenQuotaBucket provisions the compacted, replicated JetStream KV bucket coordinating
+// [token, parent, grant] RPM and concurrency limits across horizontal Engine replicas.
+func (c *NATSClient) InitTokenQuotaBucket() (nats.KeyValue, error) {
+	return c.initCompactedKVBucket(
+		TokenQuotaBucket,
+		"Fused execution token and grant quota state",
+		TokenQuotaKVStream(),
+		"token quota",
+		tokenQuotaStateTTL,
+		tokenQuotaMaxValueSize,
+	)
+}
+
+// initCompactedKVBucket idempotently creates or reconciles one Engine-owned compacted JetStream KV bucket.
+func (c *NATSClient) initCompactedKVBucket(
+	bucket, description, streamName, label string,
+	ttl time.Duration,
+	maxValueSize int32,
+) (nats.KeyValue, error) {
+	// Require an initialized JetStream context before provisioning or reconciling KV buckets.
 	if c == nil || c.JS == nil {
 		return nil, errors.New("JetStream client is required")
 	}
-	if existing, err := c.JS.KeyValue(ProviderRateLimitBucket); err == nil {
-		return existing, c.reconcileProviderRateLimitBucket()
+	// Reconcile durability and retention limits whenever the KV bucket already exists.
+	if existing, err := c.JS.KeyValue(bucket); err == nil {
+		return existing, c.reconcileCompactedKVBucket(streamName, label, ttl, maxValueSize)
 	}
 	config := &nats.KeyValueConfig{
-		Bucket: ProviderRateLimitBucket, Description: "Fused provider rate-limit coordination state",
-		History: 1, TTL: providerRateLimitStateTTL, MaxValueSize: providerRateLimitMaxValueSize, Storage: nats.FileStorage,
+		Bucket: bucket, Description: description,
+		History: 1, TTL: ttl, MaxValueSize: maxValueSize, Storage: nats.FileStorage,
 		Replicas: providerRateLimitReplicas(), Compression: true,
 	}
 	created, createErr := c.JS.CreateKeyValue(config)
+	// Return newly provisioned KV handle immediately on success.
 	if createErr == nil {
 		return created, nil
 	}
-	// Another Engine may have won the create race. Loading the now-existing
-	// bucket distinguishes that benign case from a real provisioning failure.
-	existing, loadErr := c.JS.KeyValue(ProviderRateLimitBucket)
+	// Another Engine may have won the create race; loading the now-existing bucket distinguishes that benign case.
+	existing, loadErr := c.JS.KeyValue(bucket)
 	if loadErr == nil {
 		return existing, nil
 	}
-	return nil, fmt.Errorf("create provider rate-limit JetStream KV: %w", createErr)
+	return nil, fmt.Errorf("create %s JetStream KV: %w", label, createErr)
 }
 
-func (c *NATSClient) reconcileProviderRateLimitBucket() error {
-	info, err := c.JS.StreamInfo(ProviderRateLimitKVStream())
+// reconcileCompactedKVBucket converges durability and bounded-retention settings on an existing compacted KV stream.
+func (c *NATSClient) reconcileCompactedKVBucket(streamName, label string, ttl time.Duration, maxValueSize int32) error {
+	info, err := c.JS.StreamInfo(streamName)
+	// Fail closed if stream metadata cannot be inspected before converging settings.
 	if err != nil {
-		return fmt.Errorf("inspect provider rate-limit JetStream KV: %w", err)
+		return fmt.Errorf("inspect %s JetStream KV: %w", label, err)
 	}
 	desiredReplicas := providerRateLimitReplicas()
-	if info.Config.Replicas == desiredReplicas && info.Config.MaxAge == providerRateLimitStateTTL && info.Config.MaxMsgSize == providerRateLimitMaxValueSize {
+	// Skip UpdateStream when replicas, retention TTL, and max message size already match.
+	if info.Config.Replicas == desiredReplicas && info.Config.MaxAge == ttl && info.Config.MaxMsgSize == maxValueSize {
 		return nil
 	}
-	// Preserve the KV stream's subjects and compaction flags while converging
-	// only the durability and bounded-retention settings owned by Engine.
+	// Preserve the KV stream's subjects and compaction flags while converging only Engine-owned durability settings.
 	config := info.Config
 	config.Replicas = desiredReplicas
-	config.MaxAge = providerRateLimitStateTTL
-	config.MaxMsgSize = providerRateLimitMaxValueSize
+	config.MaxAge = ttl
+	config.MaxMsgSize = maxValueSize
 	if _, err := c.JS.UpdateStream(&config); err != nil {
-		return fmt.Errorf("update provider rate-limit JetStream KV: %w", err)
+		return fmt.Errorf("update %s JetStream KV: %w", label, err)
 	}
 	return nil
 }

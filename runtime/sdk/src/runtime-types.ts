@@ -82,6 +82,8 @@ export interface RuntimeSelector {
   authName?: string;
   resourceId?: string;
   environment?: string;
+  /** Optional browser return URL when Engine generates an in-band OAuth connect link. */
+  returnUrl?: string;
 }
 
 /** Provider-neutral pagination ceiling forwarded to Engine's policy-bounded paginator. */
@@ -113,7 +115,7 @@ export interface FusedRuntimeOptions {
   fetch?: typeof fetch;
 }
 
-/** Per-invocation controls for `fused.call` and `fused.executeRaw`. */
+/** Per-invocation controls for `fused.call`. */
 export interface CallOptions extends RuntimeRequestOptions {
   /** Explicit caller idempotency key; auto-generated via `crypto.randomUUID()` when omitted unless `idempotency` is `false`. */
   idempotencyKey?: string;
@@ -159,23 +161,31 @@ export type ExecutionStatus =
   | 'failed'
   | 'cancelled'
   | 'indeterminate'
-  | (string & {});
+  | 'action_required';
 
-/** Bounded, sanitized error detail attached to a failed execution receipt. */
+/** Bounded, sanitized error detail attached to a failed or action_required execution receipt. */
 export interface ExecutionErrorDetail {
   readonly code: string;
+  readonly message?: string;
   readonly retryable?: boolean;
 }
 
-/** Full execution receipt envelope returned by `executeRaw`, `executions.get`, and `executions.rerun`. */
-export interface ExecutionReceipt<T = unknown> {
+/** Actionable end-user remediation metadata (such as an in-band OAuth connect link) attached to `action_required` receipts. */
+export interface ExecutionActionRequired {
+  readonly type: 'oauth_connect' | (string & {});
+  readonly reason: 'connection_required' | 'reconnect_required' | (string & {});
+  readonly service: string;
+  readonly authName?: string;
+  readonly authorizeUrl: string;
+  readonly expiresAt: string;
+}
+
+/** Shared durable metadata fields present across every `ExecutionReceipt` status variant. */
+export interface ExecutionReceiptBase {
   readonly executionId: string;
   readonly operation?: string;
   readonly kind?: 'service' | 'app' | (string & {});
-  readonly status: ExecutionStatus;
   readonly statusCode?: number;
-  readonly output?: T;
-  readonly error?: ExecutionErrorDetail;
   readonly readHandle?: string;
   readonly bucketId?: string;
   readonly tokenId?: string;
@@ -187,6 +197,50 @@ export interface ExecutionReceipt<T = unknown> {
   readonly createdAt?: string;
   readonly completedAt?: string;
 }
+
+/** Terminal successful execution receipt carrying the validated operation `output`. */
+export interface CompletedExecutionReceipt<T = unknown> extends ExecutionReceiptBase {
+  readonly status: 'completed' | 'succeeded';
+  readonly output: T;
+  readonly actionRequired?: undefined;
+  readonly error?: undefined;
+}
+
+/** Actionable execution receipt requesting end-user remediation (such as completing OAuth) before retrying or rerunning. */
+export interface ActionRequiredExecutionReceipt extends ExecutionReceiptBase {
+  readonly status: 'action_required';
+  readonly output?: undefined;
+  readonly actionRequired: ExecutionActionRequired;
+  readonly error?: ExecutionErrorDetail;
+}
+
+/** Non-terminal execution receipt returned for asynchronous or in-progress executions. */
+export interface PendingExecutionReceipt extends ExecutionReceiptBase {
+  readonly status: 'queued' | 'pending' | 'running';
+  readonly output?: undefined;
+  readonly actionRequired?: undefined;
+  readonly error?: undefined;
+}
+
+/** Terminal unsuccessful execution receipt carrying a bounded, sanitized `error` reason. */
+export interface FailedExecutionReceipt extends ExecutionReceiptBase {
+  readonly status: 'failed' | 'cancelled' | 'indeterminate';
+  readonly output?: undefined;
+  readonly actionRequired?: undefined;
+  readonly error: ExecutionErrorDetail;
+}
+
+/**
+ * Discriminated execution receipt envelope returned by `fused.call`, `executions.get`, and `executions.rerun`.
+ *
+ * Narrow on `receipt.status` to access typed `output` (`'completed' | 'succeeded'`),
+ * `actionRequired` (`'action_required'`), or `error` (`'failed' | 'cancelled' | 'indeterminate'`).
+ */
+export type ExecutionReceipt<T = unknown> =
+  | CompletedExecutionReceipt<T>
+  | ActionRequiredExecutionReceipt
+  | PendingExecutionReceipt
+  | FailedExecutionReceipt;
 
 /** Generic JSON Schema object returned by `GET /v1/catalog`. */
 export type JsonSchema = Record<string, unknown>;
@@ -433,6 +487,49 @@ export interface FusedExecutionsClient {
   rerun<T = unknown>(executionId: string, options?: ExecutionRerunOptions): Promise<ExecutionReceipt<T>>;
 }
 
+/** Request payload for starting an end-user OAuth connect session via `POST /v1/connect/sessions`. */
+export interface ConnectStartRequest {
+  readonly service: string;
+  readonly endUserRef: string;
+  readonly authType?: string;
+  readonly authName?: string;
+  readonly returnUrl?: string;
+  readonly scopes?: readonly string[];
+  readonly resourceInput?: Readonly<Record<string, string>>;
+}
+
+/** Response returned by `POST /v1/connect/sessions` with the one-time browser authorization URL. */
+export interface ConnectStartResponse {
+  readonly service: string;
+  readonly authName?: string;
+  readonly authorizeUrl: string;
+  readonly expiresAt: string;
+}
+
+/** Request parameters for checking end-user OAuth readiness via `GET /v1/connect/status`. */
+export interface ConnectStatusRequest {
+  readonly service: string;
+  readonly endUserRef: string;
+  readonly authName?: string;
+}
+
+/** Response returned by `GET /v1/connect/status`. */
+export interface ConnectStatusResponse {
+  readonly service: string;
+  readonly endUserRef: string;
+  readonly connected: boolean;
+  readonly status: 'connected' | 'not_connected' | 'reconnect_required' | (string & {});
+  readonly authName?: string;
+}
+
+/** Runtime end-user OAuth connect helpers attached to `fused.connect`. */
+export interface FusedConnectClient {
+  /** Start an end-user OAuth connect session scoped strictly to the presenting Execution Token's bound bucket. */
+  start(request: ConnectStartRequest, options?: RuntimeRequestOptions): Promise<ConnectStartResponse>;
+  /** Check whether an end-user reference currently has an active OAuth connection for a service. */
+  status(request: ConnectStatusRequest, options?: RuntimeRequestOptions): Promise<ConnectStatusResponse>;
+}
+
 /** Token delegation operations available only to explicitly delegable root Execution Tokens. */
 export interface FusedTokensClient<TCatalog = FusedCatalog> {
   createSubstitute(
@@ -443,23 +540,12 @@ export interface FusedTokensClient<TCatalog = FusedCatalog> {
 
 /** Universal zero-dependency HTTP client for Fused Engine's single runtime surface. */
 export interface FusedClient<TCatalog = FusedCatalog> {
-  /** Execute a flat-catalog operation and return its validated output payload. */
+  /** Execute a flat-catalog operation and return its discriminated `ExecutionReceipt` status envelope. */
   call<TOperation extends FusedOperationName<TCatalog>>(
     operation: TOperation,
     ...args: FusedCallArgs<TCatalog, TOperation>
-  ): Promise<FusedOperationOutput<TOperation, TCatalog>>;
-  call<TOutput = unknown, TInput = unknown>(
-    operation: FusedDynamicOperationName<TCatalog>,
-    input?: TInput,
-    options?: CallOptions,
-  ): Promise<TOutput>;
-
-  /** Execute a flat-catalog operation and return the full durable execution receipt envelope. */
-  executeRaw<TOperation extends FusedOperationName<TCatalog>>(
-    operation: TOperation,
-    ...args: FusedCallArgs<TCatalog, TOperation>
   ): Promise<ExecutionReceipt<FusedOperationOutput<TOperation, TCatalog>>>;
-  executeRaw<TOutput = unknown, TInput = unknown>(
+  call<TOutput = unknown, TInput = unknown>(
     operation: FusedDynamicOperationName<TCatalog>,
     input?: TInput,
     options?: CallOptions,
@@ -485,4 +571,7 @@ export interface FusedClient<TCatalog = FusedCatalog> {
 
   /** One-off OIDC token minting helpers. */
   readonly auth: FusedAuthClient<TCatalog>;
+
+  /** End-user OAuth connect session and connection-status helpers. */
+  readonly connect: FusedConnectClient;
 }

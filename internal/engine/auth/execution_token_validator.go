@@ -101,13 +101,21 @@ func (id ExecutionTokenIdentity) AllowsOperation(operation string) bool {
 	if err != nil {
 		return false
 	}
-	// Fast-path exact match before checking target-level wildcard grants.
+	// Fast-path exact match before checking surface and base-service wildcard grants.
 	if _, ok := id.allowedOpsExact[normalized]; ok {
 		return true
 	}
 	target, _, _ := strings.Cut(normalized, ":")
-	_, wild := id.allowedOpWildcards[target]
-	return wild
+	// Direct target or surface wildcard match (e.g. "stripe:*" for primary ops, or "stripe/mcp:*" for MCP ops).
+	if _, wild := id.allowedOpWildcards[target]; wild {
+		return true
+	}
+	// A base-service wildcard ("stripe:*") also authorizes surface-qualified "/mcp" and "/a2a" operations on that service.
+	if baseTarget, _, hasSurface, ok := SplitOperationTarget(target); ok && hasSurface {
+		_, baseWild := id.allowedOpWildcards[baseTarget]
+		return baseWild
+	}
+	return false
 }
 
 // AllowsEvent reports whether the identity grants the requested flat-catalog webhook event.
@@ -132,6 +140,23 @@ func (id ExecutionTokenIdentity) AllowsTransport(transport string) bool {
 	return ok
 }
 
+// tightestQuotaCeiling returns a defensive copy of the smallest positive quota ceiling across token, parent, and Grant limits.
+func tightestQuotaCeiling(limits ...*int) *int {
+	var minVal *int
+	for _, limit := range limits {
+		// Ignore unset or non-positive entries so absent per-token overrides never mask an active parent or Grant ceiling.
+		if limit == nil || *limit <= 0 {
+			continue
+		}
+		// Keep the tightest positive ceiling found across all tiers.
+		if minVal == nil || *limit < *minVal {
+			copied := *limit
+			minVal = &copied
+		}
+	}
+	return minVal
+}
+
 // ToExecutionToken projects the validated identity back into a store.ExecutionToken for narrowing checks.
 func (id ExecutionTokenIdentity) ToExecutionToken() store.ExecutionToken {
 	cloned := cloneExecutionTokenIdentity(id)
@@ -142,26 +167,28 @@ func (id ExecutionTokenIdentity) ToExecutionToken() store.ExecutionToken {
 		grantRev = &revCopy
 	}
 	return store.ExecutionToken{
-		ID:                cloned.TokenID,
-		Name:              cloned.Name,
-		PolicyID:          cloned.PolicyID,
-		GrantID:           cloned.GrantID,
-		GrantRev:          grantRev,
-		ParentTokenID:     cloned.ParentTokenID,
-		PrincipalID:       cloned.PrincipalID,
-		DefaultBucketID:   cloned.DefaultBucketID,
-		ServiceBuckets:    cloned.ServiceBuckets,
-		WebhookBuckets:    cloned.WebhookBuckets,
-		AllowedOperations: cloned.AllowedOperations,
-		VersionPins:       cloned.VersionPins,
-		AllowedEvents:     cloned.AllowedEvents,
-		AllowedTransports: cloned.AllowedTransports,
-		BindingMode:       cloned.BindingMode,
-		CanDelegate:       cloned.CanDelegate,
-		MaxChildTTLSec:    cloned.MaxChildTTLSec,
-		RateLimitRPM:      cloned.RateLimitRPM,
-		ConcurrencyLimit:  cloned.ConcurrencyLimit,
-		ExpiresAt:         cloned.ExpiresAt,
+		ID:                       cloned.TokenID,
+		Name:                     cloned.Name,
+		PolicyID:                 cloned.PolicyID,
+		GrantID:                  cloned.GrantID,
+		GrantRev:                 grantRev,
+		ParentTokenID:            cloned.ParentTokenID,
+		PrincipalID:              cloned.PrincipalID,
+		DefaultBucketID:          cloned.DefaultBucketID,
+		ServiceBuckets:           cloned.ServiceBuckets,
+		WebhookBuckets:           cloned.WebhookBuckets,
+		AllowedOperations:        cloned.AllowedOperations,
+		VersionPins:              cloned.VersionPins,
+		AllowedEvents:            cloned.AllowedEvents,
+		AllowedTransports:        cloned.AllowedTransports,
+		BindingMode:              cloned.BindingMode,
+		VerifiedActorFingerprint: cloned.VerifiedActorFingerprint,
+		CanDelegate:              cloned.CanDelegate,
+		MaxChildTTLSec:           cloned.MaxChildTTLSec,
+		// Fold effective token, parent, and Grant ceilings so substitute narrowing rejects widening a Grant-only cap.
+		RateLimitRPM:     tightestQuotaCeiling(cloned.RateLimitRPM, cloned.ParentRateLimitRPM, cloned.GrantRateLimitRPM),
+		ConcurrencyLimit: tightestQuotaCeiling(cloned.ConcurrencyLimit, cloned.ParentConcurrencyLimit, cloned.GrantConcurrencyLimit),
+		ExpiresAt:        cloned.ExpiresAt,
 	}
 }
 
@@ -631,24 +658,30 @@ func buildExecutionTokenIdentity(authz *store.AuthorizedExecutionToken) Executio
 	if tok.GrantRev != nil {
 		grantRev = *tok.GrantRev
 	}
+	bindingMode := tok.BindingMode
+	// Verified end-user actor tokens unconditionally lock runtime routing to fixed mode so callers cannot inject end_user_ref dynamically.
+	if strings.TrimSpace(tok.VerifiedActorFingerprint) != "" {
+		bindingMode = store.ExecutionTokenBindingFixed
+	}
 	id := ExecutionTokenIdentity{
-		TokenID:                tok.ID,
-		ParentTokenID:          cloneUUIDPtr(tok.ParentTokenID),
-		PrincipalID:            tok.PrincipalID,
-		PolicyID:               cloneUUIDPtr(tok.PolicyID),
-		GrantID:                cloneUUIDPtr(tok.GrantID),
-		GrantRev:               grantRev,
-		GrantRateLimitRPM:      cloneIntPtr(authz.GrantRateLimitRPM),
-		GrantConcurrencyLimit:  cloneIntPtr(authz.GrantConcurrencyLimit),
-		Name:                   tok.Name,
-		DefaultBucketID:        cloneUUIDPtr(tok.DefaultBucketID),
-		ServiceBuckets:         cloneUUIDMap(tok.ServiceBuckets),
-		WebhookBuckets:         cloneUUIDMap(tok.WebhookBuckets),
-		AllowedOperations:      append([]string(nil), tok.AllowedOperations...),
-		VersionPins:            cloneStringMap(tok.VersionPins),
-		AllowedEvents:          append([]string(nil), tok.AllowedEvents...),
-		AllowedTransports:      append([]string(nil), tok.AllowedTransports...),
-		BindingMode:            tok.BindingMode,
+		TokenID:                  tok.ID,
+		ParentTokenID:            cloneUUIDPtr(tok.ParentTokenID),
+		PrincipalID:              tok.PrincipalID,
+		PolicyID:                 cloneUUIDPtr(tok.PolicyID),
+		GrantID:                  cloneUUIDPtr(tok.GrantID),
+		GrantRev:                 grantRev,
+		GrantRateLimitRPM:        cloneIntPtr(authz.GrantRateLimitRPM),
+		GrantConcurrencyLimit:    cloneIntPtr(authz.GrantConcurrencyLimit),
+		VerifiedActorFingerprint: strings.TrimSpace(tok.VerifiedActorFingerprint),
+		Name:                     tok.Name,
+		DefaultBucketID:          cloneUUIDPtr(tok.DefaultBucketID),
+		ServiceBuckets:           cloneUUIDMap(tok.ServiceBuckets),
+		WebhookBuckets:           cloneUUIDMap(tok.WebhookBuckets),
+		AllowedOperations:        append([]string(nil), tok.AllowedOperations...),
+		VersionPins:              cloneStringMap(tok.VersionPins),
+		AllowedEvents:            append([]string(nil), tok.AllowedEvents...),
+		AllowedTransports:        append([]string(nil), tok.AllowedTransports...),
+		BindingMode:              bindingMode,
 		Bindings:               cloneTokenBindings(authz.Bindings),
 		CanDelegate:            tok.CanDelegate,
 		MaxChildTTLSec:         cloneIntPtr(tok.MaxChildTTLSec),

@@ -780,7 +780,9 @@ func (r *secretResolver) usableAuthConnection(ctx context.Context, bucketID, ser
 	}
 	// Absence is a reconnect action, not an authorization fallback to another credential.
 	if conn == nil {
-		return nil, newConnectionRequiredError(bucketID.String(), serviceID.String(), endUserRef)
+		connErr := newConnectionRequiredError(bucketID.String(), serviceID.String(), endUserRef)
+		connErr.AuthName = authName
+		return nil, connErr
 	}
 	return r.ensureUsableAuthConnection(ctx, conn)
 }

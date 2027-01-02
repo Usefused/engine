@@ -13,6 +13,9 @@ const (
 	// latest value is the live quota authority; PostgreSQL consumes revisions
 	// only as an eventual projection.
 	ProviderRateLimitBucket = "FUSED_PROVIDER_RATE_LIMITS"
+	// TokenQuotaBucket is a compacted JetStream KV stream coordinating execution token,
+	// parent token, and Grant RPM + concurrency limits across Engine replicas.
+	TokenQuotaBucket = "FUSED_TOKEN_QUOTAS"
 
 	FusedEngineSessionWildcard       = "fused_engine.session.>"
 	EngineExecutionEventsSubject     = "engine.execution.events.v1"
@@ -40,6 +43,11 @@ func ProviderRateLimitKVStream() string {
 
 func ProviderRateLimitKVSubject() string {
 	return "$KV." + ProviderRateLimitBucket + ".>"
+}
+
+// TokenQuotaKVStream returns the underlying JetStream stream name backing TokenQuotaBucket.
+func TokenQuotaKVStream() string {
+	return "KV_" + TokenQuotaBucket
 }
 
 // FusedEngineStreamSubjects returns every subject retained by the shared internal Engine stream.

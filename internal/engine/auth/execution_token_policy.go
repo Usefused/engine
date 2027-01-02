@@ -27,6 +27,11 @@ const (
 	// ExecutionTransportWebhooks permits inbound webhook event stream subscriptions.
 	ExecutionTransportWebhooks = "webhooks"
 
+	// OperationSurfaceMCP identifies the surface-qualified `<service>/mcp:<operation>` namespace.
+	OperationSurfaceMCP = "mcp"
+	// OperationSurfaceA2A identifies the surface-qualified `<service>/a2a:<action>` namespace.
+	OperationSurfaceA2A = "a2a"
+
 	executionTokenSecretBytes = 32
 )
 
@@ -121,7 +126,7 @@ func hasInlineVersionPin(target string) bool {
 	return strings.Contains(target, "@")
 }
 
-// normalizeFlatOperation validates one "<target>:<activity>" or "@<provider>/<slug>:<activity>" flat-catalog entry.
+// normalizeFlatOperation validates one "<target>[/mcp|/a2a]:<activity>" or "@<provider>/<slug>[/mcp|/a2a]:<activity>" flat-catalog entry.
 func normalizeFlatOperation(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	target, activity, hasColon := strings.Cut(trimmed, ":")
@@ -134,15 +139,156 @@ func normalizeFlatOperation(raw string) (string, error) {
 	if hasInlineVersionPin(lowerTarget) {
 		return "", fmt.Errorf("%w: version pins must be declared in version_pins", ErrInvalidTokenPolicy)
 	}
-	// Validate plain or provider-scoped target slug grammar fail-closed.
-	if !isValidCatalogTarget(lowerTarget) {
+	baseTarget, surface, _, ok := SplitOperationTarget(lowerTarget)
+	// Validate plain or provider-scoped target slug and optional closed-set /mcp or /a2a surface fail-closed.
+	if !ok {
 		return "", fmt.Errorf("%w: invalid operation target", ErrInvalidTokenPolicy)
 	}
 	// Activity must be either exact "*" target wildcard or a valid activity identifier.
 	if activity != "*" && !isValidCatalogActivity(activity) {
 		return "", fmt.Errorf("%w: invalid operation activity", ErrInvalidTokenPolicy)
 	}
-	return lowerTarget + ":" + activity, nil
+	return FormatOperationTarget(baseTarget, surface) + ":" + activity, nil
+}
+
+// IsValidOperationSurface reports whether s names one of Fused's closed-set secondary operation surfaces ("mcp" or "a2a").
+func IsValidOperationSurface(s string) bool {
+	return s == OperationSurfaceMCP || s == OperationSurfaceA2A
+}
+
+// FormatOperationTarget reconstructs the canonical lowercase operation target from a validated base target and optional surface.
+func FormatOperationTarget(baseTarget, surface string) string {
+	// Primary API contracts and Capability Apps omit a surface suffix.
+	if surface == "" {
+		return baseTarget
+	}
+	return baseTarget + "/" + surface
+}
+
+// splitQualifiedCatalogTarget splits a plain or `@<provider>/<slug>` target with an optional trailing `/<subtarget>` segment
+// (such as a closed-set operation surface or a named webhook), validating both segments fail-closed.
+func splitQualifiedCatalogTarget(
+	raw string,
+	rejectInlineAt bool,
+	validSubtarget func(string) bool,
+) (baseTarget, subtarget string, hasSubtarget, ok bool) {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	// Reject empty inputs and disallowed inline '@' version pins fail-closed.
+	if lower == "" || (rejectInlineAt && hasInlineVersionPin(lower)) {
+		return "", "", false, false
+	}
+	// Provider-scoped targets reserve the first '/' for `@<provider>/<slug>` and admit at most one trailing subtarget segment.
+	if strings.HasPrefix(lower, "@") {
+		firstSlash := strings.IndexByte(lower, '/')
+		// Require a non-empty provider segment before the first '/' and at least one character after it.
+		if firstSlash <= 1 || firstSlash >= len(lower)-1 {
+			return "", "", false, false
+		}
+		slug, sub, hasSecondSlash := strings.Cut(lower[firstSlash+1:], "/")
+		// Without a second '/', the full string is an unqualified `@<provider>/<slug>` target.
+		if !hasSecondSlash {
+			// Reject malformed scoped targets fail-closed.
+			if !isValidCatalogTarget(lower) {
+				return "", "", false, false
+			}
+			return lower, "", false, true
+		}
+		// Trailing subtargets require a non-empty slug and must satisfy the caller's closed-set or identifier predicate.
+		if slug == "" || !validSubtarget(sub) {
+			return "", "", false, false
+		}
+		svc := lower[:firstSlash+1+len(slug)]
+		// Validate the extracted `@<provider>/<slug>` base target before admitting the subtarget.
+		if !isValidCatalogTarget(svc) {
+			return "", "", false, false
+		}
+		return svc, sub, true, true
+	}
+	// Plain targets admit zero slashes (`<slug>`) or one trailing subtarget slash (`<slug>/<subtarget>`).
+	svc, sub, hasSlash := strings.Cut(lower, "/")
+	// Base target slug is mandatory and must conform to plain catalog target grammar.
+	if !isValidPlainCatalogTarget(svc) {
+		return "", "", false, false
+	}
+	// Unqualified targets address the base service or app directly.
+	if !hasSlash {
+		return svc, "", false, true
+	}
+	// Validate the trailing subtarget against the caller's predicate (rejecting extra slashes or unknown values).
+	if !validSubtarget(sub) {
+		return "", "", false, false
+	}
+	return svc, sub, true, true
+}
+
+// SplitCatalogTargetAndPin splits `<slug>[/<surface>][@<pin>]` or `@<provider>/<slug>[/<surface>][@<pin>]`
+// without confusing the leading `@` of a provider-scoped target for an inline version pin delimiter.
+func SplitCatalogTargetAndPin(rawTarget string) (rawBase, inlinePin string, hasPin, ok bool) {
+	// Provider-scoped targets start with `@<provider>/<slug>`, so an inline version `@` may appear only after `/`.
+	if strings.HasPrefix(rawTarget, "@") {
+		slashIdx := strings.IndexByte(rawTarget, '/')
+		// Reject missing `/`, empty provider segment, or extra `@` before `/` fail-closed.
+		if slashIdx <= 1 || strings.Contains(rawTarget[1:slashIdx], "@") {
+			return "", "", false, false
+		}
+		afterSlash := rawTarget[slashIdx+1:]
+		// Split optional `@<pin>` suffix strictly after the provider/slug `/` delimiter.
+		if atOffset := strings.IndexByte(afterSlash, '@'); atOffset >= 0 {
+			splitAt := slashIdx + 1 + atOffset
+			pin := rawTarget[splitAt+1:]
+			// Reject extra `@` delimiters inside the inline version pin suffix.
+			if strings.Contains(pin, "@") {
+				return "", "", false, false
+			}
+			return rawTarget[:splitAt], pin, true, true
+		}
+		return rawTarget, "", false, true
+	}
+	// Plain targets split optional `@<pin>` on the first `@` while rejecting extra `@` characters.
+	rawBase, inlinePin, hasPin = strings.Cut(rawTarget, "@")
+	// Reject extra `@` delimiters inside the inline version pin suffix.
+	if hasPin && strings.Contains(inlinePin, "@") {
+		return "", "", false, false
+	}
+	return rawBase, inlinePin, hasPin, true
+}
+
+// BaseTargetFromOperation extracts the canonical lowercase base target (`<slug>` or `@<provider>/<slug>`)
+// from a `<target>[/mcp|/a2a][@<pin>]:<activity>` flat-catalog operation string.
+func BaseTargetFromOperation(rawOp string) (string, bool) {
+	rawTarget, _, hasColon := strings.Cut(strings.TrimSpace(rawOp), ":")
+	// Require a ':' delimiter and non-empty target prefix before stripping optional pins or surfaces.
+	if !hasColon || rawTarget == "" {
+		return "", false
+	}
+	rawBase, _, _, splitOK := SplitCatalogTargetAndPin(rawTarget)
+	// Reject malformed scoped targets or duplicate '@' pin markers fail-closed.
+	if !splitOK {
+		return "", false
+	}
+	baseTarget, _, _, valid := SplitOperationTarget(rawBase)
+	// Return only syntactically valid plain or provider-scoped base targets.
+	if !valid {
+		return "", false
+	}
+	return baseTarget, true
+}
+
+// SplitOperationTarget parses a catalog operation target (`<slug>`, `<slug>/mcp`, `<slug>/a2a`,
+// `@<provider>/<slug>`, `@<provider>/<slug>/mcp`, or `@<provider>/<slug>/a2a`) into its validated
+// lowercase base target and optional closed-set surface ("mcp" or "a2a"), failing closed on unknown surfaces.
+func SplitOperationTarget(target string) (baseTarget, surface string, hasSurface, ok bool) {
+	return splitQualifiedCatalogTarget(target, true, IsValidOperationSurface)
+}
+
+// IsValidOperationTarget reports whether s is a canonical lowercase operation target with optional `/mcp` or `/a2a` surface.
+func IsValidOperationTarget(s string) bool {
+	// Require already-canonical lowercase trimmed spelling so callers reject unnormalized target keys.
+	if s == "" || s != strings.ToLower(strings.TrimSpace(s)) {
+		return false
+	}
+	_, _, _, ok := SplitOperationTarget(s)
+	return ok
 }
 
 // NormalizeAllowedEvents validates and canonicalizes flat-catalog event grants ("svc:event" or "svc/hook:event").
@@ -187,50 +333,7 @@ func normalizeFlatEvent(raw string) (string, error) {
 // `@<provider>/<slug>`, or `@<provider>/<slug>/<webhook_name>`) into validated lowercase service
 // and optional named-webhook segments, rejecting extra slashes or malformed targets fail-closed.
 func SplitEventSource(source string) (serviceTarget, hookName string, hasHook, ok bool) {
-	lower := strings.ToLower(strings.TrimSpace(source))
-	// Provider-scoped event sources reserve the first '/' for `@<provider>/<slug>` and admit at most one webhook '/'.
-	if strings.HasPrefix(lower, "@") {
-		firstSlash := strings.IndexByte(lower, '/')
-		// Require a non-empty provider segment before the first '/' and at least one character after it.
-		if firstSlash <= 1 || firstSlash >= len(lower)-1 {
-			return "", "", false, false
-		}
-		rest := lower[firstSlash+1:]
-		slug, hook, hasSecondSlash := strings.Cut(rest, "/")
-		// Without a second '/', the full string is an unqualified `@<provider>/<slug>` service target.
-		if !hasSecondSlash {
-			// Reject malformed scoped service targets before accepting the source.
-			if !isValidCatalogTarget(lower) {
-				return "", "", false, false
-			}
-			return lower, "", false, true
-		}
-		// Named webhooks on scoped services reject empty segments, third slashes, and non-plain hook names.
-		if slug == "" || hook == "" || strings.Contains(hook, "/") || !isValidPlainCatalogTarget(hook) {
-			return "", "", false, false
-		}
-		svc := lower[:firstSlash+1+len(slug)]
-		// Validate the `@<provider>/<slug>` prefix before accepting the named webhook.
-		if !isValidCatalogTarget(svc) {
-			return "", "", false, false
-		}
-		return svc, hook, true, true
-	}
-	// Plain event sources admit zero slashes (`<service>`) or one slash (`<service>/<webhook_name>`).
-	svc, hook, hasSlash := strings.Cut(lower, "/")
-	// Service slug is mandatory and must conform to plain catalog target rules.
-	if !isValidPlainCatalogTarget(svc) {
-		return "", "", false, false
-	}
-	// Unqualified event selectors refer to the service directly.
-	if !hasSlash {
-		return svc, "", false, true
-	}
-	// Named-webhook disambiguation permits exactly one slash and a valid plain webhook name.
-	if hook == "" || strings.Contains(hook, "/") || !isValidPlainCatalogTarget(hook) {
-		return "", "", false, false
-	}
-	return svc, hook, true, true
+	return splitQualifiedCatalogTarget(source, false, isValidPlainCatalogTarget)
 }
 
 // normalizeEventSource parses `<service>`, `<service>/<webhook_name>`, `@<provider>/<slug>`,
@@ -885,18 +988,29 @@ func narrowOptionalCeiling(parentLimit, childLimit *int) (*int, error) {
 	return &copied, nil
 }
 
-// operationAuthorizedByParent returns true if parentOps grants op either directly or via "<target>:*".
-// Explicit parent entries can never expand to a child "<target>:*" wildcard.
+// operationAuthorizedByParent returns true if parentOps grants op directly, via matching "<target>:*",
+// or via a base-service "<service>:*" wildcard when op targets "<service>/mcp:*" or "<service>/a2a:*".
+// Explicit parent entries and surface-specific wildcards ("<service>/mcp:*") can never widen to "<service>:*".
 func operationAuthorizedByParent(parentOps []string, op string) bool {
 	target, _, ok := strings.Cut(op, ":")
 	// Malformed operations fail closed.
 	if !ok {
 		return false
 	}
+	baseTarget, _, hasSurface, valid := SplitOperationTarget(target)
+	// Reject invalid operation targets fail-closed during narrowing evaluation.
+	if !valid {
+		return false
+	}
 	targetWild := target + ":*"
+	baseWild := baseTarget + ":*"
 	for _, p := range parentOps {
-		// Exact match or parent target wildcard covering any explicit or wildcard child entry.
+		// Exact match or same-target wildcard covers any matching explicit or wildcard child entry.
 		if p == op || p == targetWild {
+			return true
+		}
+		// A base-service wildcard ("<service>:*") covers narrowed surface entries ("<service>/mcp:*", "<service>/a2a:*").
+		if hasSurface && p == baseWild {
 			return true
 		}
 	}
@@ -1069,12 +1183,13 @@ func collectCatalogTargets(ops, events []string) map[string]struct{} {
 	return targets
 }
 
-// collectOperationTargets extracts target slugs from normalized "<target>:<activity>" entries.
+// collectOperationTargets extracts base service/app target slugs from normalized "<target>[/<surface>]:<activity>" entries.
 func collectOperationTargets(ops []string) map[string]struct{} {
 	targets := make(map[string]struct{}, len(ops))
 	for _, op := range ops {
-		if target, _, ok := strings.Cut(op, ":"); ok && target != "" {
-			targets[target] = struct{}{}
+		// Retain only syntactically valid base service or app targets so version_pins and service_buckets stay keyed on base targets.
+		if baseTarget, ok := BaseTargetFromOperation(op); ok {
+			targets[baseTarget] = struct{}{}
 		}
 	}
 	return targets

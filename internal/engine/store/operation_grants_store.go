@@ -879,7 +879,12 @@ WITH target_grant AS (
 	SELECT DISTINCT gs.account_id, gs.team_id, gs.subject_id, gs.service_id,
 		gs.stable_operation_key, gs.service_version_id, gs.slug_candidate,
 		snap.version AS service_version,
-		ep.name AS endpoint_name
+		ep.name AS endpoint_name,
+		CASE
+			WHEN lower(COALESCE(ep.operation_json->>'provider_protocol', '')) IN ('mcp', 'a2a')
+				THEN lower(ep.operation_json->>'provider_protocol')
+			ELSE ''
+		END AS endpoint_surface
 	FROM grant_slugs gs
 	JOIN fused_service_contract_snapshots snap ON snap.service_id = gs.service_id
 	JOIN fused_service_contract_endpoints ep ON ep.snapshot_id = snap.id
@@ -920,8 +925,25 @@ WITH target_grant AS (
 			OR (eg.owner_team_id IS NULL AND eg.owner_subject_id IS NULL)
 		))
 	)
-	AND lower(regexp_replace(split_part(op_ref, ':', 1), '^(.+)@[^@/]+$', '\1')) = mo.slug_candidate
-	AND (split_part(op_ref, ':', 2) = mo.endpoint_name OR split_part(op_ref, ':', 2) = '*')
+	AND (
+		(
+			split_part(op_ref, ':', 2) = '*'
+			AND (
+				lower(regexp_replace(split_part(op_ref, ':', 1), '^(.+)@[^@/]+$', '\1')) = mo.slug_candidate
+				OR (
+					mo.endpoint_surface <> ''
+					AND lower(regexp_replace(split_part(op_ref, ':', 1), '^(.+)@[^@/]+$', '\1')) = mo.slug_candidate || '/' || mo.endpoint_surface
+				)
+			)
+		)
+		OR (
+			split_part(op_ref, ':', 2) = mo.endpoint_name
+			AND lower(regexp_replace(split_part(op_ref, ':', 1), '^(.+)@[^@/]+$', '\1')) = CASE
+				WHEN mo.endpoint_surface = '' THEN mo.slug_candidate
+				ELSE mo.slug_candidate || '/' || mo.endpoint_surface
+			END
+		)
+	)
 	AND (
 		mo.service_version_id IS NULL
 		OR NOT (split_part(op_ref, ':', 1) ~ '^.+@[^@/]+$')
@@ -964,8 +986,25 @@ WITH target_grant AS (
 			OR (family.owner_team_id IS NULL AND family.owner_subject_id IS NULL)
 		))
 	)
-	AND lower(regexp_replace(split_part(op_ref, ':', 1), '^(.+)@[^@/]+$', '\1')) = mo.slug_candidate
-	AND (split_part(op_ref, ':', 2) = mo.endpoint_name OR split_part(op_ref, ':', 2) = '*')
+	AND (
+		(
+			split_part(op_ref, ':', 2) = '*'
+			AND (
+				lower(regexp_replace(split_part(op_ref, ':', 1), '^(.+)@[^@/]+$', '\1')) = mo.slug_candidate
+				OR (
+					mo.endpoint_surface <> ''
+					AND lower(regexp_replace(split_part(op_ref, ':', 1), '^(.+)@[^@/]+$', '\1')) = mo.slug_candidate || '/' || mo.endpoint_surface
+				)
+			)
+		)
+		OR (
+			split_part(op_ref, ':', 2) = mo.endpoint_name
+			AND lower(regexp_replace(split_part(op_ref, ':', 1), '^(.+)@[^@/]+$', '\1')) = CASE
+				WHEN mo.endpoint_surface = '' THEN mo.slug_candidate
+				ELSE mo.slug_candidate || '/' || mo.endpoint_surface
+			END
+		)
+	)
 	AND (
 		mo.service_version_id IS NULL
 		OR NOT (split_part(op_ref, ':', 1) ~ '^.+@[^@/]+$')

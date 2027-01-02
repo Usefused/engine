@@ -2,8 +2,20 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
+
+// loadAdmissionYAML exercises the real loader, including defaults and process overrides.
+func loadAdmissionYAML(t *testing.T, body string) (*Config, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "engine.yaml")
+	// Temporary configuration never contains credentials or alters a user's Engine configuration.
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return Load(path)
+}
 
 // isolateEnvironmentExport makes startup publication reversible and independent of the developer's shell.
 func isolateEnvironmentExport(t *testing.T) {
@@ -40,10 +52,6 @@ observability:
   service_name: custom-engine
   otel_target: localhost:4318
   traces_endpoint: http://traces:4318/v1/traces
-engine:
-  unified_apps:
-    max_concurrency: 2
-    max_worker_concurrency: 16
 `)
 	// Config inspection itself must remain free from process mutation.
 	if err != nil {
@@ -62,7 +70,7 @@ engine:
 		"FUSED_ENGINE_HTTP_PORT": "9010", "NATS_URL": "nats://localhost:4222", "FUSED_NATS_RATE_LIMIT_REPLICAS": "3",
 		"NATS_CREDS_FILE": "/run/secrets/nats.creds", "NATS_TLS_SERVER_NAME": "nats.example", "FUSED_ENGINE_ENVIRONMENT": "staging",
 		"OTEL_SERVICE_NAME": "custom-engine", "OTEL_EXPORTER_OTLP_ENDPOINT": "http://localhost:4318",
-		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://traces:4318/v1/traces", "FUSED_UNIFIED_APP_MAX_CONCURRENCY": "2", "FUSED_UNIFIED_APP_MAX_WORKER_CONCURRENCY": "16",
+		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "http://traces:4318/v1/traces",
 	} {
 		// Existing os.Getenv consumers must observe the exact declared deployment setting.
 		if got := os.Getenv(name); got != want {
@@ -70,7 +78,7 @@ engine:
 		}
 	}
 	// Defaults for omitted fields must not be injected into the process environment.
-	if os.Getenv("FUSED_ENGINE_GRPC_PORT") != "" || os.Getenv("FUSED_UNIFIED_APP_QUEUE_CAPACITY") != "" {
+	if os.Getenv("FUSED_ENGINE_GRPC_PORT") != "" {
 		t.Fatal("exported an undeclared YAML default")
 	}
 }

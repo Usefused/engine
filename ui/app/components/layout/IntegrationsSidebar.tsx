@@ -28,26 +28,26 @@ type SidebarItem = {
 const PUBLIC_NAV_ITEMS: SidebarItem[] = [
   {
     to: "/integrations",
-    label: "Integrations",
+    label: "Services",
     Icon: Layers,
-    // Services and Bridge installations share the integration source destination; A2A Agent Cards live inside each Service.
-    isActive: (pathname, search) => (pathname === "/integrations" && search.get("tab") !== "analytics") || pathname === "/integrations/bridges" || pathname.startsWith("/integrations/bridges/"),
+    // Keep the Services rail active on the services index without claiming legacy analytics query tabs.
+    isActive: (pathname, search) => pathname === "/integrations" && search.get("tab") !== "analytics",
   },
 ];
 
 const AUTH_NAV_ITEMS: SidebarItem[] = [
   {
-    to: "/integrations/sdks",
+    to: "/integrations/apps",
     label: "Apps",
     Icon: Boxes,
-    // Unified App detail and authoring routes belong to the shared Apps navigation destination.
-    isActive: (pathname) => pathname.startsWith("/integrations/sdks") || pathname.startsWith("/integrations/unified-apps"),
-    // Builders may create a Unified App before they have any app to read; template readers also enter via Apps.
+    // App list, template, authoring, and detail routes belong to the shared Apps rail destination.
+    isActive: (pathname) => pathname.startsWith("/integrations/apps") || pathname.startsWith("/integrations/unified-apps"),
+    // Builders may create an App before they have any app to read; template readers also enter via Apps.
     visible: (access) => hasAnyAppPermission(access, "read") || hasWorkspacePermission(access, "catalogue.read") || hasWorkspacePermission(access, "app.unified_app.create"),
   },
   {
     to: "/integrations/buckets",
-    label: "Bucket",
+    label: "Buckets",
     Icon: KeyRound,
     visible: (access) => hasAnyPermission(access, "bucket.read"),
   },
@@ -85,9 +85,9 @@ function sidebarDestination(item: SidebarItem, access: CurrentActorAccess | null
   if (item.label === "Access" && !hasWorkspacePermission(access, "access.read")) {
     return { ...item, to: "/integrations/access/authorized-apps" };
   }
-  // Access-only administrators enter advanced settings without hitting account-only data loaders.
+  // Access-only administrators enter OAuth Clients directly without hitting account-only data loaders.
   if (item.label === "Settings" && !hasWorkspacePermission(access, "account.read")) {
-    return { ...item, to: "/integrations/settings/advanced", isActive: /** Keep all advanced settings within Settings. */ (pathname) => pathname.startsWith("/integrations/settings") };
+    return { ...item, to: "/integrations/settings/oauth-clients", isActive: /** Keep all settings routes active within Settings. */ (pathname) => pathname.startsWith("/integrations/settings") };
   }
   return item;
 }

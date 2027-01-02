@@ -11,15 +11,13 @@ import { loginPathForLocation } from "~/lib/safe-navigation";
 const AUTHENTICATED_EXACT_ROUTES = new Set([
   "/integrations/buckets",
   "/integrations/activity",
-  "/integrations/sdks",
+  "/integrations/apps",
   "/integrations/settings",
-  "/integrations/bridges",
   "/integrations/grants",
 ]);
 
 const AUTHENTICATED_PREFIX_ROUTES = [
   "/integrations/settings/",
-  "/integrations/bridges/",
   "/integrations/grants/",
   "/integrations/unified-apps",
   "/integrations/access/",

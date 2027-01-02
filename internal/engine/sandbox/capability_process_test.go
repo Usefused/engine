@@ -23,11 +23,3 @@ func TestInspectCapabilityBundleInWasm(t *testing.T) {
 		t.Fatalf("wasm manifest = %s, parsed = %+v, err = %v", raw, parsed, err)
 	}
 }
-
-// TestCapabilityWorkerAvailable verifies the embedded QuickJS WASM sandbox probes ready out of the box.
-func TestCapabilityWorkerAvailable(t *testing.T) {
-	// Embedded QuickJS WASM must initialize without OS-specific confinement helpers.
-	if !IsCapabilityWorkerAvailable(context.Background()) {
-		t.Fatal("QuickJS WASM worker must be available")
-	}
-}

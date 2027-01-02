@@ -96,6 +96,17 @@ function createBuilderHarness(searchQuery) {
     "~/lib/unified-app-source-draft": sourceDraft,
     "~/lib/fused-call-autocomplete": autocomplete,
     "~/lib/app-builder": {
+      // Return deterministic workspace teams for owner-team autocomplete without network calls.
+      listAppOwningTeams: async (search = "") => {
+        const all = [
+          { id: "team-1", name: "Platform", slug: "platform" },
+          { id: "team-2", name: "Payments Core", slug: "payments" },
+        ];
+        const needle = String(search || "").trim().toLowerCase();
+        // Mirror Engine's case-insensitive substring matching on team name or slug.
+        const items = needle ? all.filter((team) => team.name.toLowerCase().includes(needle) || team.slug.toLowerCase().includes(needle)) : all;
+        return { items, total: items.length };
+      },
       // Record exact reviewed apply receipts without calling a live Engine.
       applyApp: async (kind, receipt) => {
         applied.push({ kind, input: builder.appApplyInput(receipt) });
@@ -165,6 +176,7 @@ function createBuilderHarness(searchQuery) {
     "~/components/apps/UnifiedAppBuilderLayout": "../components/apps/UnifiedAppBuilderLayout.tsx",
     "~/components/apps/UnifiedAppCodeEditor": "../components/apps/UnifiedAppCodeEditor.tsx",
     "~/components/apps/UnifiedAppCompileAction": "../components/apps/UnifiedAppCompileAction.tsx",
+    "~/components/apps/OwnerTeamAutocomplete": "../components/apps/OwnerTeamAutocomplete.tsx",
     "~/components/forms/FieldLabel": "../components/forms/FieldLabel.ts",
   };
 
@@ -309,7 +321,7 @@ test("compact builder retains edits, Fused v1 app() header sync, and strict plan
 
     // Deploying submits the exact reviewed plan_id, plan_revision, and source_hash without skip_token.
     await click([...document.querySelectorAll("button")].find((button) => button.textContent.includes("Validate and compile")));
-    await click([...document.querySelectorAll("button")].find((button) => button.textContent.includes("Deploy Unified App")));
+    await click([...document.querySelectorAll("button")].find((button) => button.textContent.includes("Deploy App")));
     assert.deepEqual(harness.applied, [{ kind: "unified-app", input: { plan_id: "plan-reviewed", plan_revision: 3, source_hash: "sha256:reviewed-3" } }]);
     assert.match(document.body.textContent, /Your Unified App is ready/);
   } finally {
@@ -357,4 +369,66 @@ test("Unified App details route wires permission-gated New version creation to t
   assert.match(detailsSource, /newVersionTo=\{newVersionTo\}/);
   assert.match(detailsSource, /\/integrations\/unified-apps\/new\?/);
   assert.match(headerActionsSource, /label: "New version"/);
+});
+
+/** Owner team combobox searches eligible teams, commits selected slugs into app() source, and shares FieldLabel alignment. */
+test("Owner team field provides searchable team autocomplete and aligns with sibling FieldLabel inputs", async () => {
+  const harness = createBuilderHarness("");
+  try {
+    await act(async () => harness.root.render(createElement(harness.CreateUnifiedApp)));
+
+    // Verify App name, Version, and Owner team all use FieldLabel's uniform min-h-7 header so inputs align horizontally.
+    const settingLabels = [...document.querySelectorAll('[aria-label="App settings"] label > span')].slice(0, 3);
+    assert.equal(settingLabels.length, 3);
+    for (const label of settingLabels) {
+      assert.match(label.className, /\bmin-h-7\b/, `label "${label.textContent}" should use FieldLabel min-h-7 height`);
+    }
+
+    const combobox = document.querySelector('[aria-label="App settings"] input[role="combobox"]');
+    assert.ok(combobox, "Owner team input should expose combobox semantics");
+    await act(async () => {
+      Simulate.focus(combobox);
+    });
+    // Flush the immediate listAppOwningTeams promise resolution triggered by focusing the combobox.
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const options = [...document.querySelectorAll('[role="listbox"] [role="option"]')];
+    assert.equal(options.length, 2, "Focusing Owner team should load eligible teams");
+    assert.match(options[0].textContent, /Platform/);
+    assert.match(options[1].textContent, /Payments Core/);
+
+    // Typing narrows suggestions immediately before picking a team option.
+    await act(async () => {
+      Simulate.change(combobox, { target: { value: "pay" } });
+    });
+    const narrowed = [...document.querySelectorAll('[role="listbox"] [role="option"]')];
+    assert.equal(narrowed.length, 1);
+    assert.match(narrowed[0].textContent, /payments/);
+
+    // Selecting via mouseDown commits the slug into both the input and app() TypeScript source.
+    await act(async () => {
+      Simulate.mouseDown(narrowed[0]);
+    });
+    assert.equal(combobox.value, "payments");
+    assert.equal(document.querySelector('[role="listbox"]'), null, "Dropdown closes after selecting a team");
+    const source = document.getElementById("unified-app-source");
+    assert.deepEqual(parseAppHeaderWithTS(source.value), {
+      name: "my-app",
+      version: "1.0.0",
+      ownerTeam: "payments",
+    });
+
+    // Clearing via the clear button removes ownerTeam from both input and source cleanly.
+    const clearButton = document.querySelector('button[aria-label="Clear owner team"]');
+    assert.ok(clearButton, "Clear button appears when an owner team is selected");
+    await act(async () => {
+      Simulate.mouseDown(clearButton);
+    });
+    assert.equal(combobox.value, "");
+    assert.deepEqual(parseAppHeaderWithTS(source.value), { name: "my-app", version: "1.0.0" });
+  } finally {
+    await harness.cleanup();
+  }
 });

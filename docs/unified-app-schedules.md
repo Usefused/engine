@@ -43,5 +43,5 @@ DELETE /v1/triggers/{trigger_id}
 
 - **Multi-replica safe:** Engine's built-in scheduler starts automatically (no separate cron daemon needed) and claims each occurrence in a single PostgreSQL transaction so horizontally scaled replicas never double-fire the same tick.
 - **Non-overlapping runs:** A recurring trigger does not overlap its previous in-flight run. Missed recurring ticks coalesce into one catch-up run before advancing to the next future tick.
-- **Live scope re-verification:** Before executing each scheduled run, Engine rechecks the active App version, Grant / token revocation status (`grant_rev`), bucket credentials, and shared Engine-wide admission capacity (`engine.unified_apps.max_concurrency`). Revoking the Grant or retiring the App immediately prevents future scheduled executions.
+- **Live scope re-verification:** Before executing each scheduled run, Engine rechecks the active App version, Grant / token revocation status (`grant_rev`), Grant quota limits, and bucket credentials. Revoking the Grant or retiring the App immediately prevents future scheduled executions.
 - **Uncertain outcomes:** Scheduled runs are never blindly retried on `indeterminate` failures so provider side effects are not duplicated. Inspect execution receipts and Activity logs before resuming or re-running.

@@ -4,23 +4,22 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const menuPath = fileURLToPath(import.meta.resolve("../components/apps/CreateAppMenu.tsx"));
-const cataloguePath = fileURLToPath(import.meta.resolve("../routes/integrations.sdks._index.tsx"));
+const cataloguePath = fileURLToPath(import.meta.resolve("../routes/integrations.apps._index.tsx"));
 
-// The menu contract exposes the Fused v1 Unified App creation destination without legacy SDK or per-app MCP routes.
-test("offers the Unified App creation option from one accessible create menu", async () => {
+// The create action links directly to Fused App creation without a redundant 1-item dropdown menu.
+test("links directly to Fused App creation without legacy dropdown indirection", async () => {
   const menu = await readFile(menuPath, "utf8");
 
-  assert.match(menu, /aria-haspopup="menu"/);
-  assert.match(menu, /role="menu"/);
+  assert.doesNotMatch(menu, /aria-haspopup="menu"/);
+  assert.doesNotMatch(menu, /role="menu"/);
   assert.match(menu, /service \? "Use in App" : "Create App"/);
-  assert.doesNotMatch(menu, />\s*Create app\s*</);
   assert.match(menu, /mode: "unified_app"/);
   assert.match(menu, /\/integrations\/unified-apps\/new/);
   assert.doesNotMatch(menu, /\/integrations\/builder\?tab=/);
 });
 
-// Empty and populated catalogues must expose the same creation choices and query app families server-side.
-test("reuses the create menu in populated and empty app catalogue states", async () => {
+// Empty and populated catalogues must expose the same creation link and query app families server-side.
+test("reuses the create action in populated and empty app catalogue states", async () => {
   const catalogue = await readFile(cataloguePath, "utf8");
   const occurrences = catalogue.match(/<CreateAppMenu/g) ?? [];
 

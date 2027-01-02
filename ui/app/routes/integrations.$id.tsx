@@ -100,7 +100,6 @@ import WebhooksTab from "~/components/WebhooksTab";
 import ActivityTab from "~/components/AnalyticsTab";
 import EndpointDetailsSidebar from "~/components/EndpointDetailsSidebar";
 import { VersionSelector } from "~/components/integration-details/VersionSelector";
-import { WorkspaceConnectionProfileSection } from "~/components/integration-details/WorkspaceConnectionProfileSection";
 import {
   Check,
   Copy,
@@ -812,8 +811,14 @@ function useIntegrationDetailModel() {
   } = useResourceLoader(serviceId, currentVersionEntry?.id);
 
   const [serviceImport, setServiceImport] = useState<"endpoints" | "webhooks" | null>(null);
+  const [mcpImportRequest, setMcpImportRequest] = useState(0);
+  const [agentImportRequest, setAgentImportRequest] = useState(0);
   // Changing service or version cannot carry an owner action into another destination.
-  useEffect(() => { setServiceImport(null); }, [serviceId, version]);
+  useEffect(() => {
+    setServiceImport(null);
+    setMcpImportRequest(0);
+    setAgentImportRequest(0);
+  }, [serviceId, version]);
   const activeTab = resolvedDetailTab(searchParams.get("tab"));
   const urlWPage = positivePage(searchParams.get("wPage"));
   const urlWStartDate = queryValue(searchParams, "wStartDate");
@@ -838,6 +843,22 @@ function useIntegrationDetailModel() {
       handleTabChange("endpoints");
     }
   }, [workspaceServiceActive, activeTab]);
+
+  // Routes an owner surface-import action from the header menu to the right drawer or protocol tab.
+  const openSurfaceImport = (kind: "endpoints" | "webhooks" | "mcp" | "agent") => {
+    // OpenAPI/GraphQL endpoints and webhooks mount their slide-over editors directly on the current view.
+    if (kind === "endpoints" || kind === "webhooks") {
+      setServiceImport(kind);
+      return;
+    }
+    // MCP and A2A Agent Card imports switch to their protocol tab and immediately open its import drawer.
+    handleTabChange(kind);
+    if (kind === "mcp") {
+      setMcpImportRequest((n) => n + 1);
+    } else {
+      setAgentImportRequest((n) => n + 1);
+    }
+  };
 
   const syncWebhookParams = (params: {
     page?: number;
@@ -1337,7 +1358,7 @@ function useIntegrationDetailModel() {
     selectedEndpoint, setSelectedEndpoint, version, resourceVersions,
     setResourceVersions, expandedResources, integrationsByResource,
     loadingResources, hasMoreResources, toggleResource, loadMoreEndpoints,
-    activeTab, serviceImport, setServiceImport, isClientFetchingTab, handleTabChange, syncWebhookParams,
+    activeTab, serviceImport, setServiceImport, mcpImportRequest, agentImportRequest, openSurfaceImport, isClientFetchingTab, handleTabChange, syncWebhookParams,
     webhookEvents, webhookPage, setWebhookPage, webhookTotal, webhookLimit,
     webhookFilterEvent, setWebhookFilterEvent, webhookStartDate,
     setWebhookStartDate, webhookEndDate, setWebhookEndDate, webhookAnalytics,
@@ -1408,7 +1429,6 @@ function LoadedDetail() {
       <DetailNotices srv={srv} importWarnings={importWarnings} />
       <ServiceConfiguration srv={srv} />
       <WebhookConfiguration srv={srv} />
-      <ConnectionProfile srv={srv} />
       <DetailTabs srv={srv} totalEndpoints={totalEndpoints} />
       <ServiceMetadata srv={srv} />
       <SelectedEndpointSidebar srv={srv} />
@@ -1675,6 +1695,20 @@ function WorkspaceMembershipControl({ srv }: { srv: Service }) {
     detail.handleRemoveFromWorkspace();
   }
 
+  const versionName = selectedVersionName(detail.version, srv.current_service_version);
+  const canImportSurfaces = Boolean(
+    detail.workspaceServiceActive === true &&
+      canEditWebhook(srv.is_owner, detail.access) &&
+      versionName
+  );
+  const surfaces = selectedServiceSurfaces(srv, detail.version, detail.serviceVersions);
+
+  // Opens an additional surface import drawer or protocol tab directly from More actions.
+  function startSurfaceImport(kind: "endpoints" | "webhooks" | "mcp" | "agent") {
+    setMenuOpen(false);
+    detail.openSurfaceImport(kind);
+  }
+
   return (
     <div ref={menuRef} className="relative">
       <button
@@ -1691,8 +1725,28 @@ function WorkspaceMembershipControl({ srv }: { srv: Service }) {
       </button>
       {/* Destructive workspace membership changes remain one explicit selection beyond opening the menu. */}
       {menuOpen && (
-        <div role="menu" aria-label="More actions" className="absolute right-0 top-full z-40 mt-2 w-56 rounded-lg border border-slate-200 bg-white p-1.5 shadow-xl">
-          <ServiceConfigurationMenuItems srv={srv} onClose={() => setMenuOpen(false)} />
+        <div role="menu" aria-label="More actions" className="absolute right-0 top-full z-40 mt-2 w-64 rounded-lg border border-slate-200 bg-white p-1.5 shadow-xl">
+          {/* Let confirmed service owners attach or update additional protocol surfaces without hunting for hidden empty tabs. */}
+          {canImportSurfaces && (
+            <>
+              <div className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                Import &amp; surfaces
+              </div>
+              <button type="button" role="menuitem" onClick={() => startSurfaceImport("mcp")} className="block w-full rounded-md px-3 py-2 text-left text-sm text-slate-700 hover:bg-slate-50">
+                {surfaces.mcpCatalog ? "Update MCP server" : "Import MCP server"}
+              </button>
+              <button type="button" role="menuitem" onClick={() => startSurfaceImport("agent")} className="block w-full rounded-md px-3 py-2 text-left text-sm text-slate-700 hover:bg-slate-50">
+                {surfaces.agentCard ? "Update A2A Agent Card" : "Import A2A Agent Card"}
+              </button>
+              <button type="button" role="menuitem" onClick={() => startSurfaceImport("webhooks")} className="block w-full rounded-md px-3 py-2 text-left text-sm text-slate-700 hover:bg-slate-50">
+                {(srv.webhook_count ?? 0) > 0 ? "Update Webhooks" : "Import Webhooks"}
+              </button>
+              <button type="button" role="menuitem" onClick={() => startSurfaceImport("endpoints")} className="block w-full rounded-md px-3 py-2 text-left text-sm text-slate-700 hover:bg-slate-50">
+                Import API spec (OpenAPI / GraphQL)
+              </button>
+              <div className="my-1.5 border-t border-slate-100" role="separator" />
+            </>
+          )}
           {/* Workspace management alone does not confer ownership of a provider's service. */}
           {srv.is_owner && <button type="button" role="menuitem" onClick={editDetails} className="block w-full rounded-md px-3 py-2 text-left text-sm text-slate-700 hover:bg-slate-50">Edit details</button>}
           {/* Owners manage the service lifecycle rather than removing only their workspace copy. */}
@@ -1717,22 +1771,6 @@ function WorkspaceMembershipControl({ srv }: { srv: Service }) {
       {editingDetails && srv.is_owner && <ServiceDetailsEditor service={srv} anchor={triggerRef} onClose={closeDetails} onSaved={detailsSaved} />}
     </div>
   );
-}
-
-/** Links service-wide settings only when the corresponding profile section is available. */
-function ServiceConfigurationMenuItems({ srv, onClose }: { srv: Service; onClose: () => void }) {
-  const detail = useDetail();
-  const versionName = selectedVersionName(detail.version, srv.current_service_version);
-  // Connection overrides need an exact workspace version and a supported auth family.
-  const hasVersion = detail.serviceVersions.some((version) => version.name === versionName);
-  const hasProfile = (srv.auth_configs ?? []).some((auth) => ["oauth", "oauth2", "oidc", "openIdConnect"].includes(auth.type));
-  // The shortcut must not invite access to a profile the actor cannot read.
-  const canReadProfile = hasVersion && hasProfile && serviceReadAllowed(detail.access, srv.id) && hasWorkspacePermission(detail.access, "credentials.metadata.read");
-  const className = "block rounded-md px-3 py-2 text-sm text-slate-700 hover:bg-slate-50";
-  return <>
-    {/* Only services with an accessible connection profile show this shortcut. */}
-    {canReadProfile && <a role="menuitem" href="#connection-profile" onClick={onClose} className={className}>Connection profiles</a>}
-  </>;
 }
 
 // DetailNotices combines service-wide lifecycle warnings with existing import and notification notices.
@@ -2172,23 +2210,6 @@ function WebhookConfiguration({ srv }: { srv: Service }) {
   );
 }
 
-/** Resolves read and manage grants for the selected service profile. */
-function ConnectionProfile({ srv }: { srv: Service }) {
-  const detail = useDetail();
-  const { serviceId, serviceVersions, version } = detail;
-  // A profile belongs to a resolved service, never a public route slug.
-  if (!serviceId) return null;
-  const serviceVersion = selectedVersionName(version, srv.current_service_version);
-  const versionID = serviceVersions.find((item) => item.name === serviceVersion)?.id;
-  const canRead =
-    hasResourcePermission(detail.access, "service.read", "SERVICE", serviceId) &&
-    hasWorkspacePermission(detail.access, "credentials.metadata.read");
-  const canManage =
-    canRead &&
-    hasResourcePermission(detail.access, "service.manage", "SERVICE", serviceId);
-  return <div id="connection-profile" tabIndex={-1} className="scroll-mt-24"><WorkspaceConnectionProfileSection serviceId={serviceId} serviceVersionId={versionID} serviceVersion={serviceVersion} authConfigs={srv.auth_configs ?? []} canRead={canRead} canManage={canManage} /></div>;
-}
-
 function tabClass(active: boolean) {
   return `shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-all sm:px-4 sm:text-sm ${active ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`;
 }
@@ -2203,21 +2224,71 @@ function DetailTabs({ srv, totalEndpoints }: { srv: Service; totalEndpoints: num
   );
 }
 
-/** Keeps provider catalogs (operations, webhooks, MCP, agent) in service navigation. */
+/** Counts total tools, prompts, resources, and templates declared in an attached MCP catalog. */
+function mcpCatalogEntryCount(catalog?: Service["mcp_catalog"]): number {
+  // Missing catalogs expose zero MCP entries without treating the surface as attached.
+  if (!catalog) return 0;
+  return (
+    (catalog.tools?.length ?? 0) +
+    (catalog.prompts?.length ?? 0) +
+    (catalog.resources?.length ?? 0) +
+    (catalog.resource_templates?.length ?? 0)
+  );
+}
+
+/** Resolves the active version's attached MCP catalog and A2A agent card, falling back to service-level snapshots. */
+function selectedServiceSurfaces(srv: Service, version: string, serviceVersions: ServiceVersion[]) {
+  const versionName = selectedVersionName(version, srv.current_service_version);
+  const selectedVersion = serviceVersions.find((item) => item.name === versionName);
+  return {
+    mcpCatalog: selectedVersion?.mcp_catalog ?? srv.mcp_catalog,
+    agentCard: selectedVersion?.agent_card ?? srv.agent_card,
+  };
+}
+
+/** Computes surface counts and visibility flags so empty protocol tabs stay hidden until populated or opened directly. */
+function serviceSurfaceTabState(
+  srv: Service,
+  activeTab: DetailTab,
+  version: string,
+  serviceVersions: ServiceVersion[]
+) {
+  const { mcpCatalog, agentCard } = selectedServiceSurfaces(srv, version, serviceVersions);
+  const webhookCount = srv.webhook_count ?? 0;
+  const mcpCount = mcpCatalogEntryCount(mcpCatalog);
+  const skillCount = agentCard?.skills?.length ?? 0;
+  return {
+    webhookCount,
+    mcpCount,
+    skillCount,
+    showWebhooks: webhookCount > 0 || activeTab === "webhooks",
+    showMcp: Boolean(mcpCatalog) || activeTab === "mcp",
+    showAgent: Boolean(agentCard) || activeTab === "agent",
+  };
+}
+
+/** Shows only populated provider surfaces (webhooks, MCP, agent) alongside Operations and Activity. */
 function TabNavigation({ srv, totalEndpoints }: { srv: Service; totalEndpoints: number }) {
-  const { activeTab, handleTabChange, isAuth, workspaceServiceActive, canReadActivity } = useDetail();
-  const mcpCount = srv.mcp_catalog
-    ? (srv.mcp_catalog.tools?.length ?? 0) + (srv.mcp_catalog.prompts?.length ?? 0) + (srv.mcp_catalog.resources?.length ?? 0) + (srv.mcp_catalog.resource_templates?.length ?? 0)
-    : 0;
-  const skillCount = srv.agent_card?.skills?.length ?? 0;
+  const { activeTab, handleTabChange, isAuth, workspaceServiceActive, canReadActivity, version, serviceVersions } = useDetail();
+  const surfaces = serviceSurfaceTabState(srv, activeTab, version, serviceVersions);
+  const showActivity = isAuth && workspaceServiceActive === true && canReadActivity;
+  const mcpLabel = surfaces.mcpCount > 0 ? `MCP (${surfaces.mcpCount})` : "MCP";
+  const agentLabel = surfaces.skillCount > 0 ? `Agent (${surfaces.skillCount})` : "Agent";
   return (
     <div className="mb-6 flex max-w-full overflow-x-auto whitespace-nowrap rounded-lg bg-slate-100/80 p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       <button data-track="view_endpoints_tab" onClick={() => handleTabChange("endpoints")} className={tabClass(activeTab === "endpoints")}>Operations ({totalEndpoints})</button>
-      <button data-track="view_webhooks_tab" onClick={() => handleTabChange("webhooks")} className={tabClass(activeTab === "webhooks")}>Webhooks ({srv.webhook_count ?? 0})</button>
-      <button data-track="view_mcp_catalog_tab" onClick={() => handleTabChange("mcp")} className={tabClass(activeTab === "mcp")}>MCP{mcpCount > 0 ? ` (${mcpCount})` : ""}</button>
-      <button data-track="view_agent_tab" onClick={() => handleTabChange("agent")} className={tabClass(activeTab === "agent")}>Agent{skillCount > 0 ? ` (${skillCount})` : ""}</button>
+      {/* Hide empty secondary protocol tabs unless the service exposes that surface or a direct URL opened it. */}
+      {surfaces.showWebhooks && (
+        <button data-track="view_webhooks_tab" onClick={() => handleTabChange("webhooks")} className={tabClass(activeTab === "webhooks")}>Webhooks ({surfaces.webhookCount})</button>
+      )}
+      {surfaces.showMcp && (
+        <button data-track="view_mcp_catalog_tab" onClick={() => handleTabChange("mcp")} className={tabClass(activeTab === "mcp")}>{mcpLabel}</button>
+      )}
+      {surfaces.showAgent && (
+        <button data-track="view_agent_tab" onClick={() => handleTabChange("agent")} className={tabClass(activeTab === "agent")}>{agentLabel}</button>
+      )}
       {/* Activity requires audit access to an enabled workspace service. */}
-      {isAuth && workspaceServiceActive === true && canReadActivity && (
+      {showActivity && (
         <button data-track="view_activity_tab" onClick={() => handleTabChange("analytics")} className={tabClass(activeTab === "analytics")}>Activity</button>
       )}
     </div>
@@ -2295,7 +2366,9 @@ function ServiceMcpCatalog({ srv }: { srv: Service }) {
       registryCatalog={registryCatalog}
       serviceName={srv.name}
       serviceSlug={srv.slug}
+      canonicalRef={srv.canonical_ref ?? undefined}
       versionName={versionName}
+      openImportRequest={detail.mcpImportRequest}
       onSaved={() => detail.loadData()}
     />
   );
@@ -2311,11 +2384,14 @@ function ServiceAgentCatalog({ srv }: { srv: Service }) {
   const canManage = detail.isAuth && canEditWebhook(srv.is_owner, detail.access) && hasResourcePermission(detail.access, "service.manage", "SERVICE", serviceID);
   return (
     <ServiceAgentTab
+      serviceID={serviceID}
       serviceName={srv.name}
       serviceSlug={srv.slug ?? ""}
+      canonicalRef={srv.canonical_ref ?? undefined}
       versionName={versionName ?? ""}
       card={card}
       canManage={canManage}
+      openImportRequest={detail.agentImportRequest}
       onSaved={() => detail.loadData()}
     />
   );

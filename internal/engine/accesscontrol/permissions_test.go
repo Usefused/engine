@@ -20,9 +20,26 @@ func TestPermissionCatalogueContainsUniqueValidNames(t *testing.T) {
 		}
 		seen[permission] = struct{}{}
 	}
-	// Clean-slate v1 permission catalogue contains 37 explicit permissions across workspace, service, bucket, token, bridge, and Capability App scopes.
-	if len(permissions) != 37 {
-		t.Fatalf("permission catalogue contains %d entries, want 37", len(permissions))
+	// Clean-slate v1 permission catalogue contains 38 explicit permissions across workspace, service, bucket, token, bridge, audit payload, and Capability App scopes.
+	if len(permissions) != 38 {
+		t.Fatalf("permission catalogue contains %d entries, want 38", len(permissions))
+	}
+}
+
+// TestExecutionPayloadReadGrantIsExplicitAndWorkspaceScoped prevents ordinary built-in roles from inheriting full execution payload reveal.
+func TestExecutionPayloadReadGrantIsExplicitAndWorkspaceScoped(t *testing.T) {
+	for _, role := range BuiltInRoles() {
+		// Owner retains its all-permissions contract; Admin, Builder, and Viewer require an explicit payload reveal grant.
+		if role.Slug != RoleOwner && roleHasPermission(role, PermissionExecutionPayloadRead) {
+			t.Fatalf("%s implicitly reveals execution request/response payloads", role.Slug)
+		}
+	}
+	// Execution payload reveal is strictly workspace-scoped and must not bind to service, bucket, or app scopes.
+	if !permissionSupportsRoleScope(PermissionExecutionPayloadRead, ResourceWorkspace) ||
+		permissionSupportsRoleScope(PermissionExecutionPayloadRead, ResourceService) ||
+		permissionSupportsRoleScope(PermissionExecutionPayloadRead, ResourceBucket) ||
+		permissionSupportsRoleScope(PermissionExecutionPayloadRead, ResourceApp) {
+		t.Fatal("execution.payload.read must bind strictly to workspace scope")
 	}
 }
 

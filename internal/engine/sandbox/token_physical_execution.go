@@ -3,19 +3,30 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"net/http"
+	"net/url"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Usefused/engine/internal/engine"
 	"github.com/Usefused/engine/internal/engine/auth"
+	"github.com/Usefused/engine/internal/engine/mcpcatalog"
 	"github.com/Usefused/engine/internal/engine/requestbinding"
 	"github.com/Usefused/engine/internal/engine/store"
 	"github.com/Usefused/engine/internal/shared/authrouting"
+	"github.com/Usefused/engine/internal/shared/connectionprofile"
 	"github.com/Usefused/engine/internal/shared/fusedobject"
 	"github.com/Usefused/engine/internal/shared/models"
+	"github.com/Usefused/engine/internal/shared/secretref"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -23,7 +34,18 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const maxTokenEndUserRefBytes = 255
+const (
+	maxTokenEndUserRefBytes     = 255
+	oauthMCPToolCacheTTL        = 5 * time.Minute
+	maxOAuthMCPToolCacheEntries = 512
+	oauthMCPToolProbeTimeout    = 5 * time.Second
+)
+
+// cachedOAuthToolSet retains one end-user OAuth connection's live upstream MCP tool-name set with bounded TTL.
+type cachedOAuthToolSet struct {
+	names     map[string]struct{}
+	expiresAt time.Time
+}
 
 var (
 	// ErrTokenOperationForbidden indicates the presenting Execution Token does not grant the requested operation.
@@ -78,6 +100,28 @@ type TokenPhysicalExecutor struct {
 	operationCache        *OperationCache
 	cachePolicyResolver   OperationCachePolicyResolver
 	publishedServiceStore store.ServiceExtensionStore
+	discoverToolNames     func(context.Context, string, map[string]string) (map[string]struct{}, error)
+	oauthToolCacheClock   func() time.Time
+	oauthToolCacheMu      sync.Mutex
+	oauthToolCache        map[string]cachedOAuthToolSet
+}
+
+// SetMCPToolNameDiscoverer overrides the live MCP tools/list probe function (used by deterministic runtime tests).
+func (e *TokenPhysicalExecutor) SetMCPToolNameDiscoverer(fn func(context.Context, string, map[string]string) (map[string]struct{}, error)) {
+	// Guard against nil receivers during optional test wiring.
+	if e == nil {
+		return
+	}
+	e.discoverToolNames = fn
+}
+
+// SetOAuthMCPCacheClock overrides the clock used for 5-minute OAuth MCP tool-set cache expiry in unit tests.
+func (e *TokenPhysicalExecutor) SetOAuthMCPCacheClock(now func() time.Time) {
+	// Guard against nil receivers during optional test wiring.
+	if e == nil {
+		return
+	}
+	e.oauthToolCacheClock = now
 }
 
 // SetPIIRuntime attaches an ephemeral PII vault and flat-catalog resolver for outbound input
@@ -150,6 +194,9 @@ func NewTokenPhysicalExecutor(
 		authRefresh:           authRefresh,
 		accountID:             resolvedAccountID,
 		publishedServiceStore: pubStore,
+		discoverToolNames:     mcpcatalog.DiscoverToolNames,
+		oauthToolCacheClock:   time.Now,
+		oauthToolCache:        make(map[string]cachedOAuthToolSet),
 	}
 }
 
@@ -250,9 +297,10 @@ func ValidateAndSanitizeTokenSelector(mode store.ExecutionTokenBindingMode, sel 
 		AuthType:    strings.TrimSpace(sel.AuthType),
 		AuthName:    strings.TrimSpace(sel.AuthName),
 		Environment: strings.TrimSpace(sel.Environment),
+		ReturnURL:   strings.TrimSpace(sel.ReturnURL),
 	}
-	// Reject ASCII control characters in non-identity routing fields before header or profile lookups.
-	if containsControlChars(clean.AuthType) || containsControlChars(clean.AuthName) || containsControlChars(clean.Environment) {
+	// Reject ASCII control characters or oversized return_url values before header, profile, or connect-session lookups.
+	if containsControlChars(clean.AuthType) || containsControlChars(clean.AuthName) || containsControlChars(clean.Environment) || containsControlChars(clean.ReturnURL) || len(clean.ReturnURL) > 2048 {
 		return TokenExecutionSelector{}, ErrTokenSelectorInvalid
 	}
 	// Fixed-binding tokens unconditionally strip caller endUserRef and resourceId selectors.
@@ -353,7 +401,7 @@ func (e *TokenPhysicalExecutor) ExecuteTokenNativeOperation(
 		}
 	}
 
-	srv, resolution, err := serviceForRuntimeEnvironment(metadata, req.Selector.Environment, credentials, bucketValues)
+	srv, resolution, err := serviceForRuntimeEnvironment(metadata, req.Selector.Environment, credentials, bucketValues, endpoint.OperationServers)
 	// Fail closed on invalid environment or SSRF-rejected server template variables.
 	if err != nil {
 		span.SetStatus(codes.Error, "environment_resolution_failed")
@@ -363,6 +411,11 @@ func (e *TokenPhysicalExecutor) ExecuteTokenNativeOperation(
 	if _, err := applyOperationRuntimeServer(metadata, srv, obj, resolution, credentials, bucketValues); err != nil {
 		span.SetStatus(codes.Error, "operation_server_resolution_failed")
 		return TokenNativeExecutionResult{}, err
+	}
+	// Fail closed if neither service metadata nor operation servers yielded a concrete target URL.
+	if strings.TrimSpace(srv.BaseURL) == "" {
+		span.SetStatus(codes.Error, "environment_resolution_failed")
+		return TokenNativeExecutionResult{}, &DefaultEnvironmentNotConfiguredError{Code: "default_environment_not_configured"}
 	}
 
 	piiScope := PIIVaultScopeFromIdentity(req.Identity, req.SessionID)
@@ -547,37 +600,7 @@ func (e *TokenPhysicalExecutor) dispatchWithOptionalOperationCache(
 			dispatchCtx = rlCtx
 		}
 		upstreamDispatched.Store(true)
-		collector := &tokenNativeResponseCollector{}
-		status, dispatchErr := e.dispatcher.ExecuteStream(dispatchCtx, srv, obj, params, creds, vals, collector)
-		// Capture status frames returned directly from ExecuteStream when not streamed via callback.
-		if status > 0 {
-			_ = engine.SendResponseStatus(collector, status)
-		}
-		// Normalize execution policy timeouts and surface transport or dispatcher errors immediately.
-		if dispatchErr != nil {
-			dispatchErr = normalizeExecutionTimeout(dispatchCtx, dispatchErr, executionTimeoutMs)
-			resolvedStatus := status
-			// Fall back to any status frame already observed by the stream collector.
-			if resolvedStatus == 0 {
-				resolvedStatus = collector.status
-			}
-			return OperationCacheNativeResult{Status: resolvedStatus}, dispatchErr
-		}
-		body, resolvedStatus, collectErr := collector.Result()
-		// Prefer the dispatcher HTTP status when collector captured zero before returning an error.
-		if resolvedStatus == 0 {
-			resolvedStatus = status
-		}
-		// Return non-2xx, oversized, or non-JSON responses without marking them cacheable.
-		if collectErr != nil {
-			return OperationCacheNativeResult{Status: resolvedStatus}, collectErr
-		}
-		return OperationCacheNativeResult{
-			Body:      body,
-			Status:    resolvedStatus,
-			MediaType: "json",
-			Cacheable: true,
-		}, nil
+		return e.executeSingleServiceAttempt(dispatchCtx, metadata, endpoint, srv, obj, params, creds, vals, executionTimeoutMs)
 	}
 
 	oc := e.effectiveOperationCache(ctx)
@@ -645,6 +668,450 @@ func (e *TokenPhysicalExecutor) dispatchWithOptionalOperationCache(
 	return res.Body, res.Status, upstreamDispatched.Load(), execErr
 }
 
+// executeSingleServiceAttempt dispatches one provider call over MCP Streamable HTTP or Engine's HTTP Dispatcher
+// and enforces protocol-specific error and caching invariants (such as GraphQL HTTP 200 "errors" detection).
+func (e *TokenPhysicalExecutor) executeSingleServiceAttempt(
+	dispatchCtx context.Context,
+	metadata *fusedobject.ServiceMetadata,
+	endpoint *fusedobject.Endpoint,
+	srv *models.Service,
+	obj *models.IntegrationObject,
+	params map[string]any,
+	creds map[string]any,
+	vals []store.BucketValue,
+	executionTimeoutMs int,
+) (OperationCacheNativeResult, error) {
+	// Route MCP tool, prompt, and resource operations directly over MCP Streamable HTTP rather than plain REST POST.
+	if endpoint != nil && strings.EqualFold(strings.TrimSpace(endpoint.ProviderProtocol), models.ProviderProtocolMCP) {
+		return e.executeMCPAttempt(dispatchCtx, metadata, endpoint, srv, obj, params, creds, vals, executionTimeoutMs)
+	}
+	// Route A2A JSON-RPC operations (v1.0 and v0.3) directly over JSON-RPC 2.0 POST against the service BaseURL.
+	if endpoint != nil && strings.EqualFold(strings.TrimSpace(endpoint.ProviderProtocol), models.ProviderProtocolA2A) &&
+		strings.HasPrefix(strings.TrimSpace(endpoint.Path), "/a2a/jsonrpc") {
+		return e.executeA2AJSONRPCAttempt(dispatchCtx, metadata, endpoint, srv, obj, params, creds, vals, executionTimeoutMs)
+	}
+
+	collector := &tokenNativeResponseCollector{}
+	status, dispatchErr := e.dispatcher.ExecuteStream(dispatchCtx, srv, obj, params, creds, vals, collector)
+	// Capture status frames returned directly from ExecuteStream when not streamed via callback.
+	if status > 0 {
+		_ = engine.SendResponseStatus(collector, status)
+	}
+	// Normalize execution policy timeouts and surface transport or dispatcher errors immediately.
+	if dispatchErr != nil {
+		dispatchErr = normalizeExecutionTimeout(dispatchCtx, dispatchErr, executionTimeoutMs)
+		resolvedStatus := status
+		// Fall back to any status frame already observed by the stream collector.
+		if resolvedStatus == 0 {
+			resolvedStatus = collector.status
+		}
+		return OperationCacheNativeResult{Status: resolvedStatus}, dispatchErr
+	}
+	body, resolvedStatus, collectErr := collector.Result()
+	// Prefer the dispatcher HTTP status when collector captured zero before returning an error.
+	if resolvedStatus == 0 {
+		resolvedStatus = status
+	}
+	// Return non-2xx, oversized, or non-JSON responses without marking them cacheable.
+	if collectErr != nil {
+		return OperationCacheNativeResult{Status: resolvedStatus}, collectErr
+	}
+
+	cacheable := true
+	// Inspect 2xx GraphQL JSON payloads so responses with top-level "errors" are never cached and total failures return 502.
+	if endpoint != nil && strings.EqualFold(strings.TrimSpace(endpoint.ProviderProtocol), models.ProviderProtocolGraphQL) &&
+		resolvedStatus >= 200 && resolvedStatus < 300 {
+		hasErrors, failed := inspectGraphQLResponseEnvelope(body)
+		// Never cache a GraphQL response carrying a non-empty "errors" array, even when partial data is present.
+		if hasErrors {
+			cacheable = false
+		}
+		// Treat non-empty "errors" with missing or null "data" as an upstream GraphQL failure (HTTP 502).
+		if failed {
+			return OperationCacheNativeResult{Status: http.StatusBadGateway, Cacheable: false}, errors.New("upstream GraphQL execution returned errors")
+		}
+	}
+
+	return OperationCacheNativeResult{
+		Body:      body,
+		Status:    resolvedStatus,
+		MediaType: "json",
+		Cacheable: cacheable,
+	}, nil
+}
+
+// executeMCPAttempt builds outbound MCP headers, extracts clean arguments, and dispatches tools/call, prompts/get, or resources/read.
+func (e *TokenPhysicalExecutor) executeMCPAttempt(
+	dispatchCtx context.Context,
+	metadata *fusedobject.ServiceMetadata,
+	endpoint *fusedobject.Endpoint,
+	srv *models.Service,
+	obj *models.IntegrationObject,
+	params map[string]any,
+	creds map[string]any,
+	vals []store.BucketValue,
+	executionTimeoutMs int,
+) (OperationCacheNativeResult, error) {
+	mcpURL := resolveProtocolAttemptBaseURL(srv, vals)
+	headers, secretValues, cleanArgs, prepErr := prepareMCPAttemptInputs(mcpURL, metadata, srv, obj, params, creds, vals)
+	// Fail closed before opening network connections when auth routing or binding headers fail validation.
+	if prepErr != nil {
+		return OperationCacheNativeResult{}, prepErr
+	}
+
+	var (
+		rawOutput json.RawMessage
+		invokeErr error
+		cacheable bool
+	)
+	// Dispatch the exact MCP capability protocol operation declared by endpoint.OperationKind.
+	switch strings.ToLower(strings.TrimSpace(endpoint.OperationKind)) {
+	case models.OperationKindTool:
+		// Always derive the upstream MCP tool name from StableKey ("mcp:tool:<name>") so disambiguated flat names stay accurate.
+		toolName := strings.TrimPrefix(strings.TrimSpace(endpoint.StableKey), "mcp:tool:")
+		rawOutput, invokeErr = mcpcatalog.InvokeTool(dispatchCtx, mcpURL, headers, secretValues, toolName, cleanArgs)
+	case models.OperationKindPrompt:
+		promptName := strings.TrimPrefix(strings.TrimSpace(endpoint.StableKey), "mcp:prompt:")
+		promptArgs := make(map[string]string, len(cleanArgs))
+		for k, v := range cleanArgs {
+			// MCP prompts accept string argument maps; omit nil values and format non-nil values cleanly.
+			if v != nil {
+				promptArgs[k] = fmt.Sprint(v)
+			}
+		}
+		rawOutput, invokeErr = mcpcatalog.InvokePrompt(dispatchCtx, mcpURL, headers, secretValues, promptName, promptArgs)
+		cacheable = true
+	case models.OperationKindResource:
+		targetURI, uriErr := resolveMCPResourceTargetURI(endpoint.Path, cleanArgs)
+		// Fail closed with HTTP 400 when a static URI fails unescaping or a required template variable is missing.
+		if uriErr != nil {
+			return OperationCacheNativeResult{Status: http.StatusBadRequest}, uriErr
+		}
+		rawOutput, invokeErr = mcpcatalog.InvokeResource(dispatchCtx, mcpURL, headers, secretValues, targetURI)
+		cacheable = true
+	default:
+		return OperationCacheNativeResult{Status: http.StatusBadRequest}, errors.New("unsupported MCP operation kind")
+	}
+
+	// Normalize policy timeouts and classify upstream MCP failures as HTTP 502 Bad Gateway.
+	if invokeErr != nil {
+		invokeErr = normalizeExecutionTimeout(dispatchCtx, invokeErr, executionTimeoutMs)
+		return OperationCacheNativeResult{Status: http.StatusBadGateway}, invokeErr
+	}
+	return OperationCacheNativeResult{
+		Body:      rawOutput,
+		Status:    http.StatusOK,
+		MediaType: "json",
+		Cacheable: cacheable,
+	}, nil
+}
+
+// resolveProtocolAttemptBaseURL extracts srv.BaseURL while honoring trusted connection_resource base_url bindings.
+func resolveProtocolAttemptBaseURL(srv *models.Service, vals []store.BucketValue) string {
+	targetURL := ""
+	// Start from the environment-resolved service BaseURL when available.
+	if srv != nil {
+		targetURL = strings.TrimSpace(srv.BaseURL)
+	}
+	// Honor trusted connection-resource base_url bindings identically to Dispatcher.bindingBaseURL.
+	for _, binding := range vals {
+		if binding.Location != "base_url" || binding.SourceKind != "connection_resource" {
+			continue
+		}
+		if binding.Mode == "force" || (binding.Mode == "default" && targetURL == "") {
+			targetURL = strings.TrimSpace(binding.Value)
+		}
+	}
+	return targetURL
+}
+
+// resolveMCPResourceTargetURI unescapes a static /mcp/resources/ URI or expands a /mcp/resource-templates/ URI template.
+func resolveMCPResourceTargetURI(endpointPath string, cleanArgs map[string]any) (string, error) {
+	// Static MCP resources encode their exact target URI after /mcp/resources/.
+	if strings.HasPrefix(endpointPath, "/mcp/resources/") {
+		targetURI, err := url.PathUnescape(strings.TrimPrefix(endpointPath, "/mcp/resources/"))
+		// Reject malformed percent-encoding, blank URIs, or control characters fail-closed.
+		if err != nil || strings.TrimSpace(targetURI) == "" || strings.ContainsAny(targetURI, "\r\n\x00") {
+			return "", errors.New("invalid MCP resource URI")
+		}
+		return targetURI, nil
+	}
+	// Parameterized MCP resource templates encode an RFC 6570 "{var}" / "{+var}" template after /mcp/resource-templates/.
+	if strings.HasPrefix(endpointPath, "/mcp/resource-templates/") {
+		tpl, err := url.PathUnescape(strings.TrimPrefix(endpointPath, "/mcp/resource-templates/"))
+		// Reject malformed percent-encoding or blank templates fail-closed.
+		if err != nil || strings.TrimSpace(tpl) == "" {
+			return "", errors.New("invalid MCP resource template")
+		}
+		return expandMCPResourceTemplate(tpl, cleanArgs)
+	}
+	return "", errors.New("unsupported MCP resource path")
+}
+
+// expandMCPResourceTemplate substitutes "{var}" (via url.PathEscape) and "{+var}" (preserving '/') from cleanArgs,
+// failing closed whenever any template placeholder is missing, nil, empty, or contains control characters.
+func expandMCPResourceTemplate(tpl string, cleanArgs map[string]any) (string, error) {
+	var out strings.Builder
+	for i := 0; i < len(tpl); i++ {
+		// Reject stray closing braces outside placeholder expressions.
+		if tpl[i] == '}' {
+			return "", errors.New("malformed MCP resource template")
+		}
+		// Copy literal template bytes outside "{...}" blocks verbatim.
+		if tpl[i] != '{' {
+			out.WriteByte(tpl[i])
+			continue
+		}
+		closeOff := strings.IndexByte(tpl[i+1:], '}')
+		// Reject unclosed opening braces fail-closed.
+		if closeOff < 0 {
+			return "", errors.New("unclosed MCP resource template placeholder")
+		}
+		expr := tpl[i+1 : i+1+closeOff]
+		// Reject nested braces inside a placeholder expression.
+		if strings.ContainsRune(expr, '{') {
+			return "", errors.New("malformed MCP resource template placeholder")
+		}
+		preserveSlashes := strings.HasPrefix(expr, "+")
+		varName := strings.TrimPrefix(expr, "+")
+		// Require a non-empty variable identifier inside the placeholder.
+		if strings.TrimSpace(varName) == "" || varName != strings.TrimSpace(varName) {
+			return "", errors.New("empty MCP resource template placeholder")
+		}
+		rawVal, exists := cleanArgs[varName]
+		// Fail closed as a validation error when a required template argument was omitted or null.
+		if !exists || rawVal == nil {
+			return "", fmt.Errorf("missing required MCP resource template argument %q", varName)
+		}
+		strVal := fmt.Sprint(rawVal)
+		// Reject empty strings and ASCII control characters before inserting into the resource URI.
+		if strVal == "" || containsControlChars(strVal) {
+			return "", fmt.Errorf("invalid MCP resource template argument %q", varName)
+		}
+		// Escape each slash-delimited segment for "{+var}" while escaping "/" as "%2F" for standard "{var}".
+		if preserveSlashes {
+			segments := strings.Split(strVal, "/")
+			for idx, seg := range segments {
+				if idx > 0 {
+					out.WriteByte('/')
+				}
+				out.WriteString(url.PathEscape(seg))
+			}
+		} else {
+			out.WriteString(url.PathEscape(strVal))
+		}
+		i += closeOff + 1
+	}
+	expanded := out.String()
+	// Ensure the expanded URI is non-empty and free of control characters.
+	if strings.TrimSpace(expanded) == "" || strings.ContainsAny(expanded, "\r\n\x00") {
+		return "", errors.New("expanded MCP resource URI is invalid")
+	}
+	return expanded, nil
+}
+
+// executeA2AJSONRPCAttempt maps synthetic /a2a/jsonrpc* paths to exact A2A v1.0 or v0.3 JSON-RPC method names,
+// resolves outbound headers/auth identically to MCP, and executes a bounded SSRF-safe JSON-RPC 2.0 POST.
+func (e *TokenPhysicalExecutor) executeA2AJSONRPCAttempt(
+	dispatchCtx context.Context,
+	metadata *fusedobject.ServiceMetadata,
+	endpoint *fusedobject.Endpoint,
+	srv *models.Service,
+	obj *models.IntegrationObject,
+	params map[string]any,
+	creds map[string]any,
+	vals []store.BucketValue,
+	executionTimeoutMs int,
+) (OperationCacheNativeResult, error) {
+	rpcMethod, ok := mapA2AJSONRPCMethod(strings.TrimSpace(endpoint.Path))
+	// Reject unrecognized A2A JSON-RPC synthetic paths before touching network construction.
+	if !ok {
+		return OperationCacheNativeResult{Status: http.StatusBadRequest}, errors.New("unsupported A2A JSON-RPC path")
+	}
+
+	rawResolved := resolveProtocolAttemptBaseURL(srv, vals)
+	targetURL := rawResolved
+	// Trim redundant trailing slashes only on bare root origins while preserving explicit non-root A2A interface paths.
+	if parsed, err := url.Parse(rawResolved); err == nil && (parsed.Path == "" || parsed.Path == "/") {
+		targetURL = strings.TrimRight(rawResolved, "/")
+	}
+
+	headers, secretValues, cleanArgs, prepErr := prepareMCPAttemptInputs(targetURL, metadata, srv, obj, params, creds, vals)
+	// Fail closed before opening sockets if auth placement or header binding validation fails.
+	if prepErr != nil {
+		return OperationCacheNativeResult{}, prepErr
+	}
+
+	rawOutput, invokeErr := mcpcatalog.InvokeA2AJSONRPC(dispatchCtx, targetURL, headers, secretValues, rpcMethod, cleanArgs)
+	// Normalize policy timeouts and classify upstream A2A JSON-RPC errors as HTTP 502 Bad Gateway.
+	if invokeErr != nil {
+		invokeErr = normalizeExecutionTimeout(dispatchCtx, invokeErr, executionTimeoutMs)
+		// Preserve deadline/cancellation sentinels so upstream timeout classification remains accurate.
+		if errors.Is(invokeErr, context.DeadlineExceeded) || errors.Is(invokeErr, context.Canceled) {
+			return OperationCacheNativeResult{Status: http.StatusGatewayTimeout}, invokeErr
+		}
+		return OperationCacheNativeResult{Status: http.StatusBadGateway}, errors.New("upstream A2A JSON-RPC execution failed")
+	}
+	return OperationCacheNativeResult{
+		Body:      rawOutput,
+		Status:    http.StatusOK,
+		MediaType: "json",
+		Cacheable: rpcMethod == "GetTask" || rpcMethod == "tasks/get",
+	}, nil
+}
+
+// mapA2AJSONRPCMethod maps canonical synthetic A2A JSON-RPC endpoint paths to exact v1.0 or v0.3 JSON-RPC wire methods.
+func mapA2AJSONRPCMethod(endpointPath string) (string, bool) {
+	// Dispatch exact A2A v1.0 PascalCase and v0.3 slash-method JSON-RPC bindings.
+	switch endpointPath {
+	case "/a2a/jsonrpc/SendMessage":
+		return "SendMessage", true
+	case "/a2a/jsonrpc/GetTask":
+		return "GetTask", true
+	case "/a2a/jsonrpc/CancelTask":
+		return "CancelTask", true
+	case "/a2a/jsonrpc-v0/sendMessage":
+		return "message/send", true
+	case "/a2a/jsonrpc-v0/getTask":
+		return "tasks/get", true
+	case "/a2a/jsonrpc-v0/cancelTask":
+		return "tasks/cancel", true
+	default:
+		return "", false
+	}
+}
+
+// prepareMCPAttemptInputs merges service DefaultHeaders, bucket header bindings, caller _headers, and auth headers
+// while stripping internal _headers from the MCP tool arguments map and collecting secret values for scrubbing.
+func prepareMCPAttemptInputs(
+	mcpURL string,
+	metadata *fusedobject.ServiceMetadata,
+	srv *models.Service,
+	obj *models.IntegrationObject,
+	params map[string]any,
+	creds map[string]any,
+	vals []store.BucketValue,
+) (map[string]string, []string, map[string]any, error) {
+	headers := make(map[string]string)
+	// Seed outbound headers from service-level DefaultHeaders (including published service overlays).
+	if metadata != nil {
+		for k, v := range metadata.DefaultHeaders {
+			if strings.TrimSpace(k) != "" && v != "" {
+				headers[k] = v
+			}
+		}
+	}
+	if srv != nil {
+		for k, v := range srv.DefaultHeaders {
+			if strings.TrimSpace(k) != "" && v != "" && !hasStringHeader(headers, k) {
+				headers[k] = v
+			}
+		}
+	}
+
+	var secretValues []string
+	// Validate and apply non-forced workspace header bindings first so caller _headers retain precedence over defaults.
+	for _, binding := range vals {
+		if !strings.EqualFold(binding.Location, "header") {
+			continue
+		}
+		// Recheck stored header names and values against protected transport header rules.
+		if err := connectionprofile.ValidateResolvedHeader(binding.KeyName, binding.Value); err != nil {
+			return nil, nil, nil, err
+		}
+		// Track bucket secret binding values so reflected header secrets are scrubbed fail-closed.
+		if binding.SourceKind == "bucket_secret" && binding.Value != "" {
+			secretValues = append(secretValues, binding.Value)
+		}
+		if binding.Mode == "default" && !hasStringHeader(headers, binding.KeyName) {
+			headers[binding.KeyName] = binding.Value
+		}
+	}
+
+	cleanArgs := make(map[string]any, len(params))
+	for k, v := range params {
+		// Strip reserved _headers from tool arguments while forwarding caller/idempotency headers onto HTTP transport.
+		if k == "_headers" {
+			for hk, hv := range existingHeaders(params) {
+				strVal := fmt.Sprintf("%v", hv)
+				if strings.TrimSpace(hk) != "" && strVal != "" {
+					setStringHeaderCaseInsensitive(headers, hk, strVal)
+				}
+			}
+			continue
+		}
+		cleanArgs[k] = v
+	}
+
+	// Apply forced tenant header bindings after caller _headers so forced workspace headers cannot be overridden.
+	for _, binding := range vals {
+		if strings.EqualFold(binding.Location, "header") && binding.Mode == "force" {
+			setStringHeaderCaseInsensitive(headers, binding.KeyName, binding.Value)
+		}
+	}
+
+	authHeaders, authSecrets, authErr := engine.ResolveServiceOutboundAuthHeaders(mcpURL, srv, obj, creds)
+	// Abort before MCP connection setup if required authentication material or scheme selection failed.
+	if authErr != nil {
+		return nil, nil, nil, authErr
+	}
+	for k, v := range authHeaders {
+		// Auth headers take final authority except when no Authorization header was produced and caller supplied one.
+		setStringHeaderCaseInsensitive(headers, k, v)
+	}
+	secretValues = append(secretValues, authSecrets...)
+	return headers, secretValues, cleanArgs, nil
+}
+
+// hasStringHeader reports whether headers already contains key under case-insensitive ASCII matching.
+func hasStringHeader(headers map[string]string, key string) bool {
+	for existing := range headers {
+		// Compare HTTP header keys case-insensitively per RFC 9110.
+		if strings.EqualFold(existing, key) {
+			return true
+		}
+	}
+	return false
+}
+
+// setStringHeaderCaseInsensitive replaces any case-insensitive match for key in headers with key=value.
+func setStringHeaderCaseInsensitive(headers map[string]string, key, value string) {
+	for existing := range headers {
+		// Remove prior differently-cased header entries to prevent duplicate conflicting headers.
+		if strings.EqualFold(existing, key) && existing != key {
+			delete(headers, existing)
+		}
+	}
+	headers[key] = value
+}
+
+// inspectGraphQLResponseEnvelope classifies a 2xx GraphQL JSON response for top-level execution errors.
+// It returns hasErrors=true when top-level "errors" is a non-empty array, and failed=true when non-empty "errors"
+// is paired with an omitted or null top-level "data" field.
+func inspectGraphQLResponseEnvelope(body json.RawMessage) (hasErrors bool, failed bool) {
+	var envelope map[string]json.RawMessage
+	// Non-object JSON payloads have no GraphQL response envelope to classify.
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope == nil {
+		return false, false
+	}
+	rawErrors, exists := envelope["errors"]
+	// Responses without a top-level "errors" field succeeded cleanly.
+	if !exists {
+		return false, false
+	}
+	var errorsArr []json.RawMessage
+	// Only a non-empty top-level "errors" array constitutes a GraphQL error signal.
+	if err := json.Unmarshal(rawErrors, &errorsArr); err != nil || len(errorsArr) == 0 {
+		return false, false
+	}
+	rawData, hasData := envelope["data"]
+	// Missing or explicit null "data" alongside non-empty "errors" indicates complete GraphQL operation failure.
+	if !hasData || bytes.Equal(bytes.TrimSpace(rawData), []byte("null")) {
+		return true, true
+	}
+	return true, false
+}
+
 // resolveNativeCredentials enforces token bucket binding, fixed vs dynamic connection binding,
 // static secret decryption, OAuth refresh, and workspace connection profile bindings without any AppRuntime.
 func (e *TokenPhysicalExecutor) resolveNativeCredentials(
@@ -664,8 +1131,9 @@ func (e *TokenPhysicalExecutor) resolveNativeCredentials(
 		return uuid.Nil, nil, nil, err
 	}
 
+	effectiveRequirements := effectiveEndpointSecurityRequirements(metadata, *endpoint)
 	// Prevent fixed-binding tokens with a pinned service connection from switching to static auth or another auth_name.
-	if err := enforceFixedBindingCallerSelector(req.Identity, req.Operation.ServiceID, metadata.AuthConfigs, endpoint.SecurityRequirements, selector); err != nil {
+	if err := enforceFixedBindingCallerSelector(req.Identity, req.Operation.ServiceID, metadata.AuthConfigs, effectiveRequirements, selector); err != nil {
 		return uuid.Nil, nil, nil, err
 	}
 
@@ -698,11 +1166,11 @@ func (e *TokenPhysicalExecutor) resolveNativeCredentials(
 	}
 
 	// Enforce fixed vs dynamic binding semantics strictly before any secret or connection lookup.
-	if err := applyTokenBindingSelector(req.Identity, req.Operation.ServiceID, metadata.AuthConfigs, endpoint.SecurityRequirements, selector, credentials); err != nil {
+	if err := applyTokenBindingSelector(req.Identity, req.Operation.ServiceID, metadata.AuthConfigs, effectiveRequirements, selector, credentials); err != nil {
 		return uuid.Nil, nil, nil, err
 	}
 
-	anonymousAllowed := isNativeOperationAnonymous(metadata.AuthConfigs, endpoint.SecurityRequirements, credentials)
+	anonymousAllowed := isNativeOperationAnonymous(metadata.AuthConfigs, effectiveRequirements, credentials)
 	// Handle tokens with no bound bucket for this service strictly according to anonymous allowance.
 	if bucketID == uuid.Nil {
 		// Fail closed whenever credentials or selectors are required without a bound bucket.
@@ -734,17 +1202,25 @@ func (e *TokenPhysicalExecutor) resolveNativeCredentials(
 
 	// Resolve static secrets and connected OAuth credentials for every non-anonymous or auth-bearing operation,
 	// matching secret_resolver.go so len(SecurityRequirements)==0 && len(AuthConfigs)>0 fails closed.
-	if !anonymousAllowed || len(endpoint.SecurityRequirements) > 0 || len(metadata.AuthConfigs) > 0 {
+	if !anonymousAllowed || len(effectiveRequirements) > 0 || len(metadata.AuthConfigs) > 0 {
 		// Load static secrets strictly from bucketID with zero fallback to other buckets.
-		if err := resolver.mergeStoredSecrets(ctx, bucketID, req.Operation.ServiceID, credentials, metadata.AuthConfigs, endpoint.SecurityRequirements); err != nil {
+		if err := resolver.mergeStoredSecrets(ctx, bucketID, req.Operation.ServiceID, credentials, metadata.AuthConfigs, effectiveRequirements); err != nil {
 			return uuid.Nil, nil, nil, err
 		}
 		// Require an explicit user connection when every required alternative is connected OAuth/OIDC and neither fixed nor dynamic identity was resolved.
-		if err := ensureConnectedIdentityPresent(bucketID, req.Operation.ServiceID, metadata.AuthConfigs, endpoint.SecurityRequirements, credentials); err != nil {
+		if err := ensureConnectedIdentityPresent(bucketID, req.Operation.ServiceID, metadata.AuthConfigs, effectiveRequirements, credentials); err != nil {
 			return uuid.Nil, nil, nil, err
 		}
 		// Resolve connected OAuth/OIDC access tokens (with foreground refresh) strictly inside bucketID.
-		if err := resolver.resolveConnectedAuth(ctx, bucketID, req.Operation.ServiceID, metadata.AuthConfigs, endpoint.SecurityRequirements, credentials); err != nil {
+		if err := resolver.resolveConnectedAuth(ctx, bucketID, req.Operation.ServiceID, metadata.AuthConfigs, effectiveRequirements, credentials); err != nil {
+			return uuid.Nil, nil, nil, err
+		}
+	}
+
+	// On standalone MCP or A2A services declaring zero AuthConfigs, optionally resolve a bound bucket OAuth token or bearer/API secret.
+	if len(metadata.AuthConfigs) == 0 && (strings.EqualFold(endpoint.ProviderProtocol, models.ProviderProtocolMCP) ||
+		strings.EqualFold(endpoint.ProviderProtocol, models.ProviderProtocolA2A)) {
+		if err := resolveFallbackProtocolCredentials(ctx, resolver, req.Identity, bucketID, req.Operation.ServiceID, credentials); err != nil {
 			return uuid.Nil, nil, nil, err
 		}
 	}
@@ -1045,6 +1521,88 @@ func applyNativeWorkspaceOAuthProfile(
 	return resolver.applyWorkspaceOAuthProfile(ctx, req, credentials)
 }
 
+// resolveFallbackProtocolCredentials resolves an optional fixed connection token or stored bearer/API secret
+// from bucketID for standalone MCP or A2A services whose contract declares zero explicit AuthConfigs.
+func resolveFallbackProtocolCredentials(
+	ctx context.Context,
+	resolver *secretResolver,
+	identity auth.ExecutionTokenIdentity,
+	bucketID, serviceID uuid.UUID,
+	credentials map[string]any,
+) error {
+	// Skip fallback lookup when no resolver, bucket, or master key is available, or when caller already supplied a fallback token.
+	if resolver == nil || resolver.db == nil || bucketID == uuid.Nil || engine.FallbackBearerCredential(credentials) != "" {
+		return nil
+	}
+	// Honor a fixed token's pinned OAuth/OIDC connection for this service even when AuthConfigs were omitted on the standalone card.
+	if binding, found := findExecutionTokenFixedBinding(identity.Bindings, serviceID, ""); found {
+		conn, err := resolver.db.GetAuthConnectionByIDForBuckets(ctx, binding.AuthConnectionID, []uuid.UUID{bucketID})
+		// Propagate database failures rather than silently dropping a pinned connection.
+		if err != nil {
+			return fmt.Errorf("load fixed token connection: %w", err)
+		}
+		// Reject cross-bucket or cross-service connection bindings fail-closed.
+		if conn == nil || conn.BucketID != bucketID || conn.ServiceID != serviceID {
+			return store.ErrAppTokenBindingInvalid
+		}
+		usable, err := resolver.ensureUsableAuthConnection(ctx, conn)
+		// Propagate expired/revoked connection errors rather than falling back to unauthenticated dispatch.
+		if err != nil {
+			return err
+		}
+		token, err := decryptAuthConnectionAccessToken(resolver.masterKey, usable)
+		// Fail closed if the stored access token cannot be decrypted.
+		if err != nil {
+			return fmt.Errorf("failed to decrypt auth connection: %w", err)
+		}
+		credentials["fused_connection_id"] = usable.ID.String()
+		credentials["fused_fallback_bearer_token"] = token
+		return nil
+	}
+
+	// Check service-scoped static secrets first, then generic bucket-level secrets in priority order
+	// via GetFirstCompleteSecretSet so only the winning secret row is loaded.
+	serviceAlts := []store.SecretKeyAlternative{
+		{Required: []string{"bearer_token"}},
+		{Required: []string{"access_token"}},
+		{Required: []string{"token"}},
+		{Required: []string{"api_key"}},
+	}
+	bucketAlts := []store.SecretKeyAlternative{
+		{Required: []string{secretref.KeyPrefix + "bearer_token"}},
+		{Required: []string{secretref.KeyPrefix + "access_token"}},
+		{Required: []string{secretref.KeyPrefix + "token"}},
+		{Required: []string{secretref.KeyPrefix + "api_key"}},
+	}
+	for _, lookup := range []struct {
+		targetServiceID uuid.UUID
+		alternatives    []store.SecretKeyAlternative
+	}{
+		{targetServiceID: serviceID, alternatives: serviceAlts},
+		{targetServiceID: uuid.Nil, alternatives: bucketAlts},
+	} {
+		// Skip duplicate uuid.Nil query when serviceID is already uuid.Nil.
+		if lookup.targetServiceID == uuid.Nil && serviceID == uuid.Nil {
+			continue
+		}
+		secrets, err := resolver.db.GetFirstCompleteSecretSet(ctx, bucketID, lookup.targetServiceID, lookup.alternatives)
+		// Propagate secret store failures fail-closed instead of sending unauthenticated requests.
+		if err != nil {
+			return fmt.Errorf("load fallback bucket secret: %w", err)
+		}
+		if len(secrets) > 0 {
+			val, decErr := resolver.decryptStoredSecret(serviceID, secrets[0])
+			// Propagate secret expiry or decryption failures fail-closed.
+			if decErr != nil {
+				return decErr
+			}
+			credentials["fused_fallback_bearer_token"] = val
+			return nil
+		}
+	}
+	return nil
+}
+
 // tokenNativeResponseCollector captures bounded JSON or empty-2xx provider responses without logging provider payloads.
 type tokenNativeResponseCollector struct {
 	statusCapture
@@ -1126,13 +1684,14 @@ type TokenExecuteRequest struct {
 
 // TokenExecuteResult is the transport-neutral outcome returned to POST /v1/execute and POST /mcp.
 type TokenExecuteResult struct {
-	Operation        string
-	Kind             FlatCatalogKind
-	Version          string
-	Output           json.RawMessage
-	StatusCode       int
-	BucketID         *uuid.UUID
-	AuthConnectionID *uuid.UUID
+	Operation         string
+	Kind              FlatCatalogKind
+	Version           string
+	Output            json.RawMessage
+	StatusCode        int
+	BucketID          *uuid.UUID
+	AuthConnectionID  *uuid.UUID
+	ProviderLatencyMs *int
 }
 
 // TokenRuntimeExecutor unifies flat-catalog resolution, token allowlist checks, shared parent+child quota
@@ -1181,11 +1740,247 @@ func (e *TokenRuntimeExecutor) SetPIIVault(vault *PIIVault) {
 
 // Catalog returns the token-filtered GET /v1/catalog projection for the presenting Execution Token.
 func (e *TokenRuntimeExecutor) Catalog(ctx context.Context, identity auth.ExecutionTokenIdentity) (CatalogResponse, error) {
+	return e.CatalogWithSelector(ctx, identity, TokenExecutionSelector{})
+}
+
+// CatalogWithSelector projects the token-filtered flat catalog and narrows MCP tool operations against
+// the active end-user OAuth connection's live upstream tools/list permissions when applicable.
+func (e *TokenRuntimeExecutor) CatalogWithSelector(
+	ctx context.Context,
+	identity auth.ExecutionTokenIdentity,
+	selector TokenExecutionSelector,
+) (CatalogResponse, error) {
 	// Fail closed when catalog resolution is unavailable.
 	if e == nil || e.catalog == nil {
 		return CatalogResponse{}, ErrFlatCatalogUnavailable
 	}
-	return e.catalog.ProjectCatalog(ctx, identity)
+	resp, err := e.catalog.ProjectCatalog(ctx, identity)
+	// Abort before runtime intersection when baseline or bucket catalog projection fails.
+	if err != nil {
+		return CatalogResponse{}, err
+	}
+	// Narrow projected MCP tools when an active end-user OAuth connection is bound or selected.
+	if e.physical != nil && len(resp.Operations) > 0 {
+		e.physical.intersectOAuthMCPTools(ctx, e.catalog, identity, selector, &resp)
+	}
+	return resp, nil
+}
+
+// intersectOAuthMCPTools narrows projected MCP tool operations for targets backed by an active end-user
+// OAuth/OIDC AuthConnection against a 5-minute cached tools/list name set while preserving pinned schemas/descriptions.
+func (e *TokenPhysicalExecutor) intersectOAuthMCPTools(
+	ctx context.Context,
+	catalog *FlatCatalogResolver,
+	identity auth.ExecutionTokenIdentity,
+	selector TokenExecutionSelector,
+	resp *CatalogResponse,
+) {
+	// Skip runtime OAuth intersection when executor, catalog, or projected operations are absent.
+	if e == nil || catalog == nil || resp == nil || len(resp.Operations) == 0 {
+		return
+	}
+	cleanSelector, err := ValidateAndSanitizeTokenSelectorForIdentity(identity, selector)
+	// Leave the Grant-filtered pinned catalog intact if selector validation cannot proceed.
+	if err != nil {
+		return
+	}
+
+	type mcpTargetGroup struct {
+		sampleOp     ResolvedFlatOperation
+		hasSample    bool
+		toolByOpIdx  map[int]string
+	}
+	groups := make(map[string]*mcpTargetGroup)
+	targetOrder := make([]string, 0, 4)
+
+	for idx, op := range resp.Operations {
+		// Capability App entries never expose raw upstream MCP tools directly.
+		if op.Kind != string(FlatCatalogKindService) {
+			continue
+		}
+		resolved, resolveErr := catalog.ResolveOperation(ctx, identity, op.Operation)
+		// Keep non-resolvable entries untouched rather than masking projection invariants.
+		if resolveErr != nil || resolved.Endpoint == nil {
+			continue
+		}
+		// Only MCP tool operations participate in end-user OAuth tools/list name intersection.
+		if !strings.EqualFold(strings.TrimSpace(resolved.Endpoint.ProviderProtocol), models.ProviderProtocolMCP) ||
+			!strings.EqualFold(strings.TrimSpace(resolved.Endpoint.OperationKind), models.OperationKindTool) {
+			continue
+		}
+		grp, exists := groups[op.Target]
+		// Initialize per-target tracking once in deterministic encounter order.
+		if !exists {
+			grp = &mcpTargetGroup{toolByOpIdx: make(map[int]string)}
+			groups[op.Target] = grp
+			targetOrder = append(targetOrder, op.Target)
+		}
+		// Retain the first resolved MCP tool operation on this target to drive single-pass credential resolution.
+		if !grp.hasSample {
+			grp.sampleOp = resolved
+			grp.hasSample = true
+		}
+		grp.toolByOpIdx[idx] = strings.TrimPrefix(strings.TrimSpace(resolved.Endpoint.StableKey), "mcp:tool:")
+	}
+
+	// Fast-return with zero secret or network lookups when no projected operation is an MCP tool.
+	if len(targetOrder) == 0 {
+		return
+	}
+
+	dropIdx := make(map[int]bool)
+	for _, target := range targetOrder {
+		grp := groups[target]
+		liveNames, shouldFilter := e.resolveOAuthLiveMCPToolNames(ctx, identity, cleanSelector, grp.sampleOp)
+		// Static bucket secrets, anonymous servers, unconnected users, or transient probe failures keep pinned tools.
+		if !shouldFilter {
+			continue
+		}
+		for opIdx, upstreamToolName := range grp.toolByOpIdx {
+			// Omit granted MCP tools that the end-user's OAuth token is not permitted to see upstream.
+			if _, allowedUpstream := liveNames[upstreamToolName]; !allowedUpstream {
+				dropIdx[opIdx] = true
+			}
+		}
+	}
+
+	// Avoid slice reallocation when every projected MCP tool remained permitted.
+	if len(dropIdx) == 0 {
+		return
+	}
+	filtered := make([]CatalogOperationDescriptor, 0, len(resp.Operations)-len(dropIdx))
+	for idx, op := range resp.Operations {
+		// Retain all non-dropped operations in their original deterministic flat-catalog order.
+		if !dropIdx[idx] {
+			filtered = append(filtered, op)
+		}
+	}
+	resp.Operations = filtered
+}
+
+// resolveOAuthLiveMCPToolNames checks whether sampleOp resolves an active end-user OAuth AuthConnection
+// and, if so, returns its 5-minute TTL-cached upstream MCP tool-name set.
+func (e *TokenPhysicalExecutor) resolveOAuthLiveMCPToolNames(
+	ctx context.Context,
+	identity auth.ExecutionTokenIdentity,
+	cleanSelector TokenExecutionSelector,
+	sampleOp ResolvedFlatOperation,
+) (map[string]struct{}, bool) {
+	// Require a discoverer function and valid service metadata before resolving credentials.
+	if e.discoverToolNames == nil || sampleOp.ServiceMetadata == nil || sampleOp.Endpoint == nil {
+		return nil, false
+	}
+	probeReq := TokenNativeExecutionRequest{
+		Identity:  identity,
+		Operation: sampleOp,
+		Selector:  cleanSelector,
+	}
+	metadata, _, overlayErr := e.resolvePublishedServiceMetadataOverlay(ctx, probeReq)
+	// Degrade gracefully to pinned catalog descriptors if policy overlay lookup fails during catalog browsing.
+	if overlayErr != nil || metadata == nil {
+		return nil, false
+	}
+	_, credentials, bucketValues, credErr := e.resolveNativeCredentials(ctx, probeReq, metadata, sampleOp.Endpoint)
+	// Unconnected end-users (prior to OAuth connect) keep pinned catalog descriptors so agents can discover and trigger connect.
+	if credErr != nil {
+		return nil, false
+	}
+	connID := strings.TrimSpace(credentialString(credentials, "fused_connection_id"))
+	// Static bucket secrets and anonymous MCP servers never incur runtime tools/list probes.
+	if connID == "" {
+		return nil, false
+	}
+
+	obj := fusedToIntegrationObject(metadata, *sampleOp.Endpoint)
+	srv, resolution, envErr := serviceForRuntimeEnvironment(metadata, cleanSelector.Environment, credentials, bucketValues, sampleOp.Endpoint.OperationServers)
+	// Degrade gracefully if runtime server environment variables cannot be resolved during catalog read.
+	if envErr != nil {
+		return nil, false
+	}
+	// Apply operation-level MCP endpoint URL overrides identically to physical execution.
+	if _, srvErr := applyOperationRuntimeServer(metadata, srv, obj, resolution, credentials, bucketValues); srvErr != nil {
+		return nil, false
+	}
+	mcpURL := strings.TrimSpace(resolveProtocolAttemptBaseURL(srv, bucketValues))
+	// Skip probing if no concrete MCP endpoint URL resolved.
+	if mcpURL == "" {
+		return nil, false
+	}
+	headers, _, _, prepErr := prepareMCPAttemptInputs(mcpURL, metadata, srv, obj, nil, credentials, bucketValues)
+	// Degrade gracefully if outbound auth header synthesis fails.
+	if prepErr != nil {
+		return nil, false
+	}
+
+	cacheKey := buildOAuthMCPToolCacheKey(connID, mcpURL, headers)
+	now := time.Now()
+	// Use injectable test clock when configured.
+	if e.oauthToolCacheClock != nil {
+		now = e.oauthToolCacheClock()
+	}
+
+	e.oauthToolCacheMu.Lock()
+	// Serve unexpired cached tool-name sets without hitting the remote MCP server.
+	if cached, ok := e.oauthToolCache[cacheKey]; ok && now.Before(cached.expiresAt) {
+		e.oauthToolCacheMu.Unlock()
+		return cached.names, true
+	}
+	e.oauthToolCacheMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, oauthMCPToolProbeTimeout)
+	defer cancel()
+	liveNames, probeErr := e.discoverToolNames(probeCtx, mcpURL, headers)
+	// Degrade gracefully to the Grant-filtered pinned catalog on transient upstream timeouts or 5xx errors.
+	if probeErr != nil || liveNames == nil {
+		return nil, false
+	}
+
+	e.oauthToolCacheMu.Lock()
+	// Lazily initialize cache map when tests construct TokenPhysicalExecutor literals directly.
+	if e.oauthToolCache == nil {
+		e.oauthToolCache = make(map[string]cachedOAuthToolSet)
+	}
+	// Bound memory strictly by evicting expired entries (or clearing when full) before inserting a new key.
+	if len(e.oauthToolCache) >= maxOAuthMCPToolCacheEntries {
+		for k, v := range e.oauthToolCache {
+			// Sweep expired entries first to retain active hot OAuth connections.
+			if !now.Before(v.expiresAt) {
+				delete(e.oauthToolCache, k)
+			}
+		}
+		// Reset the map if all 512 slots remain concurrently active within the 5-minute window.
+		if len(e.oauthToolCache) >= maxOAuthMCPToolCacheEntries {
+			e.oauthToolCache = make(map[string]cachedOAuthToolSet)
+		}
+	}
+	e.oauthToolCache[cacheKey] = cachedOAuthToolSet{
+		names:     liveNames,
+		expiresAt: now.Add(oauthMCPToolCacheTTL),
+	}
+	e.oauthToolCacheMu.Unlock()
+
+	return liveNames, true
+}
+
+// buildOAuthMCPToolCacheKey hashes connection ID, endpoint URL, and outbound headers so plaintext OAuth tokens
+// never reside in cache keys while token refreshes or scope changes invalidate stale entries immediately.
+func buildOAuthMCPToolCacheKey(connID, mcpURL string, headers map[string]string) string {
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	_, _ = h.Write([]byte(connID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(mcpURL))
+	for _, k := range keys {
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(k))))
+		_, _ = h.Write([]byte{':'})
+		_, _ = h.Write([]byte(headers[k]))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // Resolve authorizes and resolves one flat-catalog operation without consuming execution quota.
@@ -1262,6 +2057,14 @@ func (e *TokenRuntimeExecutor) ExecuteResolved(
 		input = map[string]any{}
 	}
 
+	// Attach an ExecutionTimings collector when not already present so dispatcher provider_total
+	// round-trip latency is accumulated across direct service calls and nested Capability App calls.
+	timings, hasTimings := engine.ExecutionTimingsFromContext(ctx)
+	if !hasTimings {
+		timings = engine.NewExecutionTimings()
+		ctx = engine.ContextWithExecutionTimings(ctx, timings)
+	}
+
 	// Route resolved operations strictly by their catalog target kind (Go native vs QuickJS capability).
 	switch resolved.Kind {
 	case FlatCatalogKindService:
@@ -1277,13 +2080,14 @@ func (e *TokenRuntimeExecutor) ExecuteResolved(
 			SessionID:      req.SessionID,
 		})
 		return TokenExecuteResult{
-			Operation:        resolved.Operation,
-			Kind:             FlatCatalogKindService,
-			Version:          resolved.Version,
-			Output:           nativeRes.Output,
-			StatusCode:       nativeRes.StatusCode,
-			BucketID:         nativeRes.BucketID,
-			AuthConnectionID: nativeRes.AuthConnectionID,
+			Operation:         resolved.Operation,
+			Kind:              FlatCatalogKindService,
+			Version:           resolved.Version,
+			Output:            nativeRes.Output,
+			StatusCode:        nativeRes.StatusCode,
+			BucketID:          nativeRes.BucketID,
+			AuthConnectionID:  nativeRes.AuthConnectionID,
+			ProviderLatencyMs: extractProviderLatencyMs(timings),
 		}, nativeErr
 
 	case FlatCatalogKindApp:
@@ -1309,19 +2113,41 @@ func (e *TokenRuntimeExecutor) ExecuteResolved(
 			SessionID:      req.SessionID,
 		})
 		return TokenExecuteResult{
-			Operation:        resolved.Operation,
-			Kind:             FlatCatalogKindApp,
-			Version:          resolved.Version,
-			Output:           capRes.Output,
-			StatusCode:       capRes.StatusCode,
-			BucketID:         capRes.BucketID,
-			AuthConnectionID: capRes.AuthConnectionID,
+			Operation:         resolved.Operation,
+			Kind:              FlatCatalogKindApp,
+			Version:           resolved.Version,
+			Output:            capRes.Output,
+			StatusCode:        capRes.StatusCode,
+			BucketID:          capRes.BucketID,
+			AuthConnectionID:  capRes.AuthConnectionID,
+			ProviderLatencyMs: extractProviderLatencyMs(timings),
 		}, capErr
 
 	default:
 		// Reject any unrecognized catalog target kind fail-closed.
 		return TokenExecuteResult{}, ErrFlatCatalogOperationNotFound
 	}
+}
+
+// extractProviderLatencyMs reads accumulated upstream provider_total round-trip latency
+// from an ExecutionTimings collector, returning nil when no provider call occurred.
+func extractProviderLatencyMs(timings *engine.ExecutionTimings) *int {
+	// Skip when no timing collector was attached.
+	if timings == nil {
+		return nil
+	}
+	snap := timings.SnapshotMilliseconds()
+	providerTotal, ok := snap["provider_total"]
+	// Leave provider latency unset when execution completed or failed without calling an upstream provider.
+	if !ok {
+		return nil
+	}
+	ms := int(math.Round(providerTotal))
+	// Clamp negative rounding edge cases to zero.
+	if ms < 0 {
+		ms = 0
+	}
+	return &ms
 }
 
 // recordTokenLineageSpanAttrs attaches secret-free token and operation lineage metadata to OTEL spans.

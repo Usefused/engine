@@ -35,6 +35,8 @@ func executionRequestSchemaQueries() []string {
 			principal_id       uuid NOT NULL,
 			token_id           uuid NOT NULL,
 			parent_token_id    uuid,
+			grant_id           uuid,
+			transport          text NOT NULL DEFAULT 'runtime',
 			scope_fingerprint  text NOT NULL,
 			operation          text NOT NULL,
 			operation_kind     text NOT NULL CHECK (operation_kind IN ('service', 'app')),
@@ -47,9 +49,10 @@ func executionRequestSchemaQueries() []string {
 			request_selector   jsonb,
 			request_pagination jsonb,
 			read_handle_hash   text NOT NULL,
-			status             text NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'indeterminate')),
+			status             text NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'indeterminate', 'action_required')),
 			status_code        integer NOT NULL DEFAULT 200,
 			output_json        bytea,
+			action_required    jsonb,
 			bucket_id          uuid,
 			auth_connection_id uuid,
 			error_code         text,
@@ -76,10 +79,25 @@ func executionRequestSchemaQueries() []string {
 		`CREATE UNIQUE INDEX IF NOT EXISTS uq_fused_execution_requests_idempotency
 			ON fused_execution_requests(principal_id, scope_fingerprint, operation, idempotency_key_hash)
 			WHERE idempotency_key_hash IS NOT NULL;`,
-		// Partial expiry index scopes bounded cleanup strictly to expirable completed/failed receipts.
+		// Partial expiry index scopes bounded cleanup strictly to expirable terminal receipts.
 		`CREATE INDEX IF NOT EXISTS idx_fused_execution_requests_expires
 			ON fused_execution_requests(expires_at)
-			WHERE status IN ('completed', 'failed');`,
+			WHERE status IN ('completed', 'failed', 'action_required');`,
+		// Ensure grant attribution, transport, and action_required metadata exist on upgraded databases as well as standalone tests.
+		`ALTER TABLE fused_execution_requests
+			ADD COLUMN IF NOT EXISTS grant_id uuid;`,
+		`ALTER TABLE fused_execution_requests
+			ADD COLUMN IF NOT EXISTS transport text NOT NULL DEFAULT 'runtime';`,
+		`ALTER TABLE fused_execution_requests
+			ADD COLUMN IF NOT EXISTS action_required jsonb;`,
+		`ALTER TABLE fused_execution_requests
+			ADD COLUMN IF NOT EXISTS provider_latency_ms integer;`,
+		// Upgrade legacy status CHECK constraints so action_required receipts persist cleanly on existing databases.
+		`ALTER TABLE fused_execution_requests
+			DROP CONSTRAINT IF EXISTS fused_execution_requests_status_check;`,
+		`ALTER TABLE fused_execution_requests
+			ADD CONSTRAINT fused_execution_requests_status_check
+			CHECK (status IN ('queued', 'running', 'completed', 'failed', 'indeterminate', 'action_required'));`,
 
 		// Trigger delivery fences provide atomic cross-replica at-most-once dispatch for both
 		// inbound webhook events (trigger_id, event_id) and cron occurrences (trigger_id, schedule:<id>:<minute>).

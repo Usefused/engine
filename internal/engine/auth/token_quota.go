@@ -1,16 +1,23 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nats-io/nats.go"
 )
 
 const (
-	tokenQuotaWindow        = time.Minute
-	tokenQuotaSweepInterval = time.Minute
+	tokenQuotaWindow         = time.Minute
+	tokenQuotaSweepInterval  = time.Minute
+	tokenQuotaKVKeyPrefix    = "v1.quota."
+	tokenQuotaLeaseTTL       = 5 * time.Minute
+	tokenQuotaMaxCASAttempts = 16
+	tokenQuotaBucketWidthMs  = int64(250)
 )
 
 var (
@@ -55,9 +62,10 @@ type tokenQuotaTarget struct {
 }
 
 type tokenQuotaReservation struct {
-	tokenID     uuid.UUID
-	reservedRPM bool
-	reservedCon bool
+	tokenID          uuid.UUID
+	reservedRPM      bool
+	reservedCon      bool
+	reservedBucketMs int64
 }
 
 type tokenQuotaState struct {
@@ -65,46 +73,76 @@ type tokenQuotaState struct {
 	timestamps []time.Time
 }
 
+// kvRollingBucket aggregates per-minute RPM hits into 250ms sub-buckets (<= 240 buckets = ~6 KiB max even at millions of RPM).
+type kvRollingBucket struct {
+	BucketMs int64 `json:"b"`
+	Count    int   `json:"c"`
+}
+
+// kvTokenQuotaState is the compacted JetStream KV payload stored per limited token, parent, or Grant UUID.
+type kvTokenQuotaState struct {
+	RPM    []kvRollingBucket `json:"r,omitempty"`
+	Leases map[string]int64  `json:"l,omitempty"`
+}
+
 // TokenQuotaLimiter atomically enforces per-minute sliding-window rate limits and in-flight
-// concurrency limits across both a substitute token and its parent token so spawning N
-// substitutes can never multiply the parent's quota allowance.
+// concurrency limits across token, parent, and Grant tiers so spawning N tokens can never
+// multiply a parent or Grant's quota allowance. When backed by JetStream KV, limits are shared
+// authoritatively across horizontal Engine replicas; when kv is nil, enforcement stays in-memory.
 type TokenQuotaLimiter struct {
 	now func() time.Time
+	kv  nats.KeyValue
 
 	mu        sync.Mutex
 	states    map[uuid.UUID]*tokenQuotaState
 	lastSweep time.Time
 }
 
-// NewTokenQuotaLimiter constructs a production quota limiter using the wall clock.
+// NewTokenQuotaLimiter constructs an in-memory quota limiter using the wall clock.
 func NewTokenQuotaLimiter() *TokenQuotaLimiter {
 	return NewTokenQuotaLimiterWithClock(time.Now)
 }
 
-// NewTokenQuotaLimiterWithClock constructs a quota limiter with an injectable clock for deterministic tests.
+// NewTokenQuotaLimiterWithClock constructs an in-memory quota limiter with an injectable clock for deterministic tests.
 func NewTokenQuotaLimiterWithClock(now func() time.Time) *TokenQuotaLimiter {
+	return NewJetStreamTokenQuotaLimiterWithClock(nil, now)
+}
+
+// NewJetStreamTokenQuotaLimiter constructs a JetStream KV-backed distributed quota limiter using the wall clock.
+func NewJetStreamTokenQuotaLimiter(kv nats.KeyValue) *TokenQuotaLimiter {
+	return NewJetStreamTokenQuotaLimiterWithClock(kv, time.Now)
+}
+
+// NewJetStreamTokenQuotaLimiterWithClock constructs a JetStream KV-backed quota limiter with an injectable clock
+// (falling back cleanly to in-memory enforcement when kv is nil).
+func NewJetStreamTokenQuotaLimiterWithClock(kv nats.KeyValue, now func() time.Time) *TokenQuotaLimiter {
 	// Fall back to time.Now when callers omit a custom clock.
 	if now == nil {
 		now = time.Now
 	}
 	return &TokenQuotaLimiter{
 		now:    now,
+		kv:     kv,
 		states: make(map[uuid.UUID]*tokenQuotaState),
 	}
 }
 
-// Acquire atomically reserves RPM and concurrency slots across both the presenting token
-// and its parent token (if present). Partial reservations roll back completely on denial,
-// and the returned release function decrements reserved concurrency slots idempotently.
+// Acquire atomically reserves RPM and concurrency slots across token, parent, and Grant tiers.
+// Partial reservations roll back completely on denial, and the returned release function decrements
+// reserved concurrency slots idempotently.
 func (l *TokenQuotaLimiter) Acquire(spec TokenQuotaSpec) (func(), error) {
 	// Fail closed if limiter or token identity is missing.
 	if l == nil || spec.TokenID == uuid.Nil {
 		return nil, ErrExecutionTokenUnauthorized
 	}
 	targets := buildQuotaTargets(spec)
-	// Fast path when neither child nor parent configures any rate or concurrency limit.
+	// Fast path when none of the tiers configures a rate or concurrency limit.
 	if len(targets) == 0 {
 		return func() {}, nil
+	}
+	// Coordinate quotas through JetStream KV whenever a distributed bucket is attached.
+	if l.kv != nil {
+		return l.acquireKV(targets)
 	}
 
 	l.mu.Lock()
@@ -149,6 +187,10 @@ func (l *TokenQuotaLimiter) Acquire(spec TokenQuotaSpec) (func(), error) {
 
 // Snapshot returns current in-flight count and active-window RPM count for one token ID (used by diagnostics/tests).
 func (l *TokenQuotaLimiter) Snapshot(tokenID uuid.UUID) (inFlight int, recentRPM int) {
+	// Read directly from JetStream KV when distributed coordination is active.
+	if l.kv != nil {
+		return l.snapshotKV(tokenID)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	state, ok := l.states[tokenID]
@@ -321,4 +363,274 @@ func pruneExpiredTimestamps(state *tokenQuotaState, cutoff time.Time) {
 	}
 	copy(state.timestamps, state.timestamps[firstValid:])
 	state.timestamps = state.timestamps[:remaining]
+}
+
+// quotaKVKey returns the canonical JetStream KV key for one token, parent, or Grant UUID.
+func quotaKVKey(id uuid.UUID) string {
+	return tokenQuotaKVKeyPrefix + id.String()
+}
+
+// isKVCASConflict reports whether a JetStream KV write failed due to a concurrent optimistic CAS conflict.
+func isKVCASConflict(err error) bool {
+	// nats.go maps key creation races to ErrKeyExists; update CAS races surface as ErrKeyExists or wrong-last-sequence (10071).
+	if errors.Is(err, nats.ErrKeyExists) {
+		return true
+	}
+	var apiErr *nats.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == nats.JSErrCodeStreamWrongLastSequence
+}
+
+// rollingBucketStartMs floors now onto its 250ms rolling sub-bucket boundary so RPM state stays <= 240 entries.
+func rollingBucketStartMs(now time.Time) int64 {
+	return (now.UnixMilli() / tokenQuotaBucketWidthMs) * tokenQuotaBucketWidthMs
+}
+
+// sumKVRPMCount sums the hit counts across all active 250ms rolling sub-buckets.
+func sumKVRPMCount(buckets []kvRollingBucket) int {
+	total := 0
+	for _, b := range buckets {
+		total += b.Count
+	}
+	return total
+}
+
+// pruneKVQuotaState drops expired 250ms RPM sub-buckets, zero-count buckets, and expired crash-safe concurrency leases in place.
+func pruneKVQuotaState(state *kvTokenQuotaState, now time.Time) {
+	nowNano := now.UnixNano()
+	cutoffMs := now.Add(-tokenQuotaWindow).UnixMilli()
+	// Retain only positive-count sub-buckets strictly inside (now - 1m, now].
+	if len(state.RPM) > 0 {
+		kept := state.RPM[:0]
+		for _, bucket := range state.RPM {
+			if bucket.BucketMs > cutoffMs && bucket.Count > 0 {
+				kept = append(kept, bucket)
+			}
+		}
+		// Release the backing slice once all sub-buckets have expired or drained.
+		if len(kept) == 0 {
+			state.RPM = nil
+		} else {
+			state.RPM = kept
+		}
+	}
+	// Reclaim concurrency leases whose crash-safety TTL has expired so dead replicas cannot wedge slots.
+	for id, expNano := range state.Leases {
+		if expNano <= nowNano {
+			delete(state.Leases, id)
+		}
+	}
+}
+
+// updateKVQuotaState executes one optimistic CAS read-modify-write loop on key, persisting only when mutate reports a change.
+func (l *TokenQuotaLimiter) updateKVQuotaState(
+	key string,
+	mutate func(state *kvTokenQuotaState, now time.Time) (changed bool, err error),
+) error {
+	for attempt := 0; attempt < tokenQuotaMaxCASAttempts; attempt++ {
+		entry, err := l.kv.Get(key)
+		var (
+			state   kvTokenQuotaState
+			rev     uint64
+			existed bool
+		)
+		// Start from an empty state when the key does not yet exist; propagate unexpected storage errors fail-closed.
+		if errors.Is(err, nats.ErrKeyNotFound) {
+			existed = false
+		} else if err != nil {
+			return fmt.Errorf("load token quota KV state: %w", err)
+		} else {
+			existed = true
+			rev = entry.Revision()
+			// Reject corrupt KV payloads fail-closed instead of silently resetting active quotas.
+			if len(entry.Value()) > 0 {
+				if decErr := json.Unmarshal(entry.Value(), &state); decErr != nil {
+					return fmt.Errorf("decode token quota KV state: %w", decErr)
+				}
+			}
+		}
+
+		now := l.now()
+		pruneKVQuotaState(&state, now)
+		changed, mutateErr := mutate(&state, now)
+		// Return denial sentinels or no-op completions immediately without issuing a KV write.
+		if mutateErr != nil || !changed {
+			return mutateErr
+		}
+
+		payload, encErr := json.Marshal(state)
+		// Abort if state encoding unexpectedly fails.
+		if encErr != nil {
+			return fmt.Errorf("encode token quota KV state: %w", encErr)
+		}
+		var writeErr error
+		// Use Create for brand-new keys and revision-pinned Update for existing keys to guarantee atomic CAS.
+		if existed {
+			_, writeErr = l.kv.Update(key, payload, rev)
+		} else {
+			_, writeErr = l.kv.Create(key, payload)
+		}
+		// Succeed immediately once the CAS write commits.
+		if writeErr == nil {
+			return nil
+		}
+		// Retry on optimistic CAS contention; propagate transport or permission errors immediately.
+		if !isKVCASConflict(writeErr) {
+			return fmt.Errorf("write token quota KV state: %w", writeErr)
+		}
+	}
+	return errors.New("token quota JetStream CAS contention exceeded retry budget")
+}
+
+// acquireKV reserves RPM and concurrency slots across every target tier in JetStream KV with exact reservation-ID rollback.
+func (l *TokenQuotaLimiter) acquireKV(targets []tokenQuotaTarget) (func(), error) {
+	reservationID := uuid.NewString()
+	reservations := make([]tokenQuotaReservation, 0, len(targets))
+
+	for _, target := range targets {
+		res, err := l.reserveKVTarget(target, reservationID)
+		// Roll back every earlier tier reservation on denial or coordination error so rejected calls never leak quota.
+		if err != nil {
+			l.rollbackKVReservations(reservations, reservationID)
+			return nil, err
+		}
+		reservations = append(reservations, res)
+	}
+
+	concurrencyIDs := make([]uuid.UUID, 0, len(reservations))
+	for _, res := range reservations {
+		// Track only tiers where this Acquire call inserted a concurrency lease.
+		if res.reservedCon {
+			concurrencyIDs = append(concurrencyIDs, res.tokenID)
+		}
+	}
+	// Return a fast no-op release when only RPM limits were configured.
+	if len(concurrencyIDs) == 0 {
+		return func() {}, nil
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.releaseKVConcurrency(concurrencyIDs, reservationID)
+		})
+	}, nil
+}
+
+// reserveKVTarget atomically checks and records one tier's concurrency lease and aggregated 250ms RPM bucket in JetStream KV.
+func (l *TokenQuotaLimiter) reserveKVTarget(target tokenQuotaTarget, reservationID string) (tokenQuotaReservation, error) {
+	var res tokenQuotaReservation
+	err := l.updateKVQuotaState(quotaKVKey(target.tokenID), func(state *kvTokenQuotaState, now time.Time) (bool, error) {
+		// Reject concurrency exhaustion before recording an RPM hit so rejected calls do not burn RPM budget.
+		if target.concurrencyLimit != nil {
+			// Fail closed on non-positive ceilings or saturated active concurrency leases.
+			if *target.concurrencyLimit <= 0 || len(state.Leases) >= *target.concurrencyLimit {
+				return false, ErrTokenConcurrencyLimitExceeded
+			}
+		}
+		// Reject RPM exhaustion across the active 60-second rolling sub-bucket window.
+		if target.rateLimitRPM != nil {
+			// Fail closed on non-positive ceilings or saturated aggregated rolling-window hits.
+			if *target.rateLimitRPM <= 0 || sumKVRPMCount(state.RPM) >= *target.rateLimitRPM {
+				return false, ErrTokenRateLimitExceeded
+			}
+		}
+
+		res = tokenQuotaReservation{tokenID: target.tokenID}
+		// Attach a crash-safe bounded lease when this tier enforces a concurrency limit.
+		if target.concurrencyLimit != nil {
+			if state.Leases == nil {
+				state.Leases = make(map[string]int64, 1)
+			}
+			state.Leases[reservationID] = now.Add(tokenQuotaLeaseTTL).UnixNano()
+			res.reservedCon = true
+		}
+		// Increment the matching 250ms sub-bucket (or append a new one) when this tier enforces a per-minute limit.
+		if target.rateLimitRPM != nil {
+			bucketMs := rollingBucketStartMs(now)
+			res.reservedRPM = true
+			res.reservedBucketMs = bucketMs
+			incremented := false
+			// Scan backward because the current 250ms sub-bucket is almost always at the tail.
+			for i := len(state.RPM) - 1; i >= 0; i-- {
+				if state.RPM[i].BucketMs == bucketMs {
+					state.RPM[i].Count++
+					incremented = true
+					break
+				}
+			}
+			// Append a new sub-bucket when no entry exists yet for this 250ms interval.
+			if !incremented {
+				state.RPM = append(state.RPM, kvRollingBucket{BucketMs: bucketMs, Count: 1})
+			}
+		}
+		return res.reservedCon || res.reservedRPM, nil
+	})
+	if err != nil {
+		return tokenQuotaReservation{}, err
+	}
+	return res, nil
+}
+
+// rollbackKVReservations decrements only the exact sub-bucket and concurrency lease written by an aborted Acquire across earlier tiers.
+func (l *TokenQuotaLimiter) rollbackKVReservations(reservations []tokenQuotaReservation, reservationID string) {
+	for i := len(reservations) - 1; i >= 0; i-- {
+		res := reservations[i]
+		_ = l.updateKVQuotaState(quotaKVKey(res.tokenID), func(state *kvTokenQuotaState, _ time.Time) (bool, error) {
+			changed := false
+			// Remove only the exact concurrency lease written by this aborted Acquire.
+			if res.reservedCon && state.Leases != nil {
+				if _, exists := state.Leases[reservationID]; exists {
+					delete(state.Leases, reservationID)
+					changed = true
+				}
+			}
+			// Decrement only the exact 250ms sub-bucket incremented by this aborted Acquire without disturbing concurrent hits.
+			if res.reservedRPM && len(state.RPM) > 0 {
+				for idx := len(state.RPM) - 1; idx >= 0; idx-- {
+					if state.RPM[idx].BucketMs != res.reservedBucketMs {
+						continue
+					}
+					state.RPM[idx].Count--
+					changed = true
+					// Drop empty sub-buckets immediately so KV state stays compact.
+					if state.RPM[idx].Count <= 0 {
+						state.RPM = append(state.RPM[:idx], state.RPM[idx+1:]...)
+					}
+					break
+				}
+			}
+			return changed, nil
+		})
+	}
+}
+
+// releaseKVConcurrency removes reservationID from each reserved tier's active concurrency lease map in JetStream KV.
+func (l *TokenQuotaLimiter) releaseKVConcurrency(tokenIDs []uuid.UUID, reservationID string) {
+	for _, tokenID := range tokenIDs {
+		_ = l.updateKVQuotaState(quotaKVKey(tokenID), func(state *kvTokenQuotaState, _ time.Time) (bool, error) {
+			// Skip writing when the lease already expired or was never present.
+			if state.Leases == nil {
+				return false, nil
+			}
+			if _, exists := state.Leases[reservationID]; !exists {
+				return false, nil
+			}
+			delete(state.Leases, reservationID)
+			return true, nil
+		})
+	}
+}
+
+// snapshotKV reads and prunes one target's JetStream KV quota entry to report active concurrency and RPM counts.
+func (l *TokenQuotaLimiter) snapshotKV(tokenID uuid.UUID) (inFlight int, recentRPM int) {
+	entry, err := l.kv.Get(quotaKVKey(tokenID))
+	// Absent or unreadable keys report zero active usage for diagnostic callers.
+	if err != nil || len(entry.Value()) == 0 {
+		return 0, 0
+	}
+	var state kvTokenQuotaState
+	if json.Unmarshal(entry.Value(), &state) != nil {
+		return 0, 0
+	}
+	pruneKVQuotaState(&state, l.now())
+	return len(state.Leases), sumKVRPMCount(state.RPM)
 }

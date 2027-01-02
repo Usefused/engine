@@ -16,8 +16,8 @@ test("renderStarterFusedAppSource emits valid Fused v1 starter TypeScript", () =
   assert.match(defaultStarter, /import \{ app, useFunction \} from "@fused\/unified-app";/);
   assert.match(defaultStarter, /export default app\("my-app", \{ version: "1\.0\.0" \}, \(\) => \{/);
   assert.match(defaultStarter, /const run = useFunction\(\{/);
-  // Starter must bind `{ fused: _fused }` without `void fused;` so Engine's AST compiler accepts it out of the box.
-  assert.match(defaultStarter, /async execute\(_input, \{ fused: _fused \}\) \{/);
+  // Starter binds `{ fused }` directly without `void fused;` so Engine's AST compiler accepts it out of the box.
+  assert.match(defaultStarter, /async execute\(_input, \{ fused \}\) \{/);
   assert.doesNotMatch(defaultStarter, /\bvoid\s+fused\b/);
   assert.deepEqual(readUnifiedAppSourceConfig(defaultStarter), { name: "my-app", version: "1.0.0" });
 
@@ -44,7 +44,7 @@ test("form changes update only the Fused v1 app(...) header without altering bod
     "    input: z.object({}),",
     "    output: z.object({ ok: z.boolean() }),",
     '    idempotency: "off",',
-    "    async execute(_input, { fused: _fused }) {",
+    "    async execute(_input, { fused }) {",
     '      const re = /"/;',
     "      void re;",
     "      return { ok: true };",
